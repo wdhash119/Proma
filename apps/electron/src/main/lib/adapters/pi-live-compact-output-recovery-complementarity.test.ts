@@ -13,6 +13,9 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { isContextOverflow, isRecoverableLength } from '@earendil-works/pi-ai'
+// 全量跑时的 Bun `mock.module` 跨文件泄漏只覆盖 `electron`、`node:os`、`./proxy-settings-service`
+// 与 `@earendil-works/pi-coding-agent` 的顶层 specifier（见仓库内 mock.module 清单），
+// `@earendil-works/pi-ai` 没有 mock，因此这两个判定函数在全量与单跑下都是真实实现。
 import type { AssistantMessage, Usage } from '@earendil-works/pi-ai'
 import type {
   ExtensionAPI,

@@ -14,10 +14,11 @@
  * 这个真正想验证的判定一起 mock 掉，测试就退化成自证。
  */
 import { afterAll, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import * as sdk from '@earendil-works/pi-coding-agent'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import type * as PiSdk from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessage, AssistantMessageEventStream, Model, Usage } from '@earendil-works/pi-ai'
 import { createLiveCompactExtension } from './pi-live-compact-extension'
@@ -31,6 +32,78 @@ import {
 } from './live-compact-boundary'
 
 const roots: string[] = []
+
+/**
+ * 真实 Pi SDK 的运行时实体。
+ *
+ * 为什么不用顶层 `import * as sdk from '@earendil-works/pi-coding-agent'`：仓库里
+ * `apps/electron/src/main/lib/agent-session-manager.test.ts` 对同一个 specifier 调了
+ * `mock.module('@earendil-works/pi-coding-agent', ...)`，而 Bun 的 `mock.module` 是**跨文件**
+ * 生效的：全量 `bun test` 时先加载那个文件，本文件拿到的就是 fake（`SettingsManager` 为
+ * `undefined`），单跑通过、全量失败。本文件的意义正是验证宿主的真实契约，换成 fake 就等于
+ * 自证，所以必须绕开被 mock 的 specifier，而不是绕开宿主。
+ *
+ * 做法：按绝对文件 URL 直接加载 `dist/` 里的实现模块。
+ * - `exports` 字段只放行 `.` 与 `./rpc-entry`，子路径 specifier 会被拦；绝对路径 import 不走
+ *   包的 `exports` 解析，因此不受限制。
+ * - 这些 dist 文件之间只互相相对引用（`./agent-session.js` 等），没有任何一个 import 顶层
+ *   `dist/index.js` 桶文件，所以整张依赖图都拿不到被 mock 的桶。
+ * - Bun 按解析后的绝对路径去重模块实例，因此这里加载到的 `AgentSession` 与
+ *   `createAgentSession` 内部使用的是同一份类，没有“两份 host”的问题。
+ * - 类型仍然来自顶层 type-only 导入（编译期擦除，不受运行时 mock 影响）。
+ */
+interface RealPiSdk {
+  createAgentSession: typeof PiSdk.createAgentSession
+  DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader
+  SessionManager: typeof PiSdk.SessionManager
+  SettingsManager: typeof PiSdk.SettingsManager
+}
+
+let realSdkPromise: Promise<RealPiSdk> | undefined
+
+/**
+ * 从当前文件向上找到 `node_modules/@earendil-works/pi-coding-agent/dist`。
+ *
+ * 不用 `import.meta.resolve` / `createRequire().resolve` 解析 specifier：那条路径会回到
+ * “按包名解析”的世界，而本文件要的恰恰是“磁盘上的真实实现目录”。向上查找只依赖文件系统，
+ * 与模块解析器、mock 注册表都无关，Bun 与 Node 下行为一致。
+ */
+function findRealDistDir(): string {
+  let dir = import.meta.dir
+  for (let depth = 0; depth < 16; depth += 1) {
+    const candidate = join(dir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')
+    if (existsSync(candidate)) return candidate
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  throw new Error('找不到 @earendil-works/pi-coding-agent/dist：探针需要真实 Pi SDK 才能验证宿主契约')
+}
+
+/** 加载一次并缓存：同一进程内四个 dist 模块只解析一遍。 */
+function loadRealPiSdk(): Promise<RealPiSdk> {
+  if (realSdkPromise) return realSdkPromise
+  realSdkPromise = (async (): Promise<RealPiSdk> => {
+    const distDir = findRealDistDir()
+    const load = async <T>(file: string): Promise<T> => {
+      const url = pathToFileURL(join(distDir, file)).href
+      return (await import(url)) as unknown as T
+    }
+    const [sdkModule, settingsModule, sessionModule, resourceModule] = await Promise.all([
+      load<{ createAgentSession: typeof PiSdk.createAgentSession }>('core/sdk.js'),
+      load<{ SettingsManager: typeof PiSdk.SettingsManager }>('core/settings-manager.js'),
+      load<{ SessionManager: typeof PiSdk.SessionManager }>('core/session-manager.js'),
+      load<{ DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader }>('core/resource-loader.js'),
+    ])
+    return {
+      createAgentSession: sdkModule.createAgentSession,
+      DefaultResourceLoader: resourceModule.DefaultResourceLoader,
+      SessionManager: sessionModule.SessionManager,
+      SettingsManager: settingsModule.SettingsManager,
+    }
+  })()
+  return realSdkPromise
+}
 
 afterAll(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
@@ -98,7 +171,7 @@ function assistantMessage(step: Step, index: number): AssistantMessage {
 }
 
 interface Probe {
-  session: sdk.AgentSession
+  session: PiSdk.AgentSession
   /** 实际发生的 provider 请求数。 */
   calls: () => number
   /** 每次请求看到的上下文角色序列，用于断言注入消息确实进了请求。 */
@@ -115,11 +188,12 @@ interface Probe {
 async function runWithScript(script: Step[]): Promise<Probe> {
   const cwd = createRoot()
   const agentDir = createRoot()
-  const settingsManager = sdk.SettingsManager.inMemory({})
-  const sessionManager = sdk.SessionManager.inMemory(cwd)
+  const realSdk = await loadRealPiSdk()
+  const settingsManager = realSdk.SettingsManager.inMemory({})
+  const sessionManager = realSdk.SessionManager.inMemory(cwd)
   const model = probeModel()
 
-  const resourceLoader = new sdk.DefaultResourceLoader({
+  const resourceLoader = new realSdk.DefaultResourceLoader({
     cwd,
     agentDir,
     settingsManager,
@@ -159,7 +233,7 @@ async function runWithScript(script: Step[]): Promise<Probe> {
     dispose: () => undefined,
   }
 
-  const { session } = await sdk.createAgentSession({
+  const { session } = await realSdk.createAgentSession({
     cwd,
     agentDir,
     model: model as never,

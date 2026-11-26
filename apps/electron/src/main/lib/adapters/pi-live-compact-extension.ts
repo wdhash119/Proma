@@ -31,8 +31,15 @@
  * - `ctx.ui.notify` 在 utility 进程没有真正的 UI 落点（FINDINGS §5.7），改为
  *   `onCut` 结构化回调，由主进程/日志侧消费；同时**不**把总量交给算法的内部紧急线，
  *   避免算法里硬编码的 48000 抢先触发云端切段、压过 Proma 的 0.75W 紧急线（见 turn_end 注释）。
+ *
+ * 输出触顶恢复（PORTING #47，Proma 专属）：`stopReason === 'length'` 原先直接早退，交给 Pi 的
+ * overflow / recoverable-length 路径。Pi 只处理「输出没打满就被截断」的两种形态；真正打满模型
+ * 原始 maxTokens 的情形没有任何宿主恢复，整轮以半句话结束。这里补上这一分支持续：注入一条
+ * `custom_message` 并 `continue: true`，让 Pi 在同一个 agent run 内再发一次请求。
+ * 详见 `handleOutputLengthStop` 的触发矩阵与互斥注释。
  */
 
+import { randomUUID } from 'node:crypto'
 import type {
   ContextEditEntryDraft,
   CustomMessageEntryDraft,
@@ -62,6 +69,10 @@ import {
   classifyCustomMessage,
   IMITATION_GUARD_CUSTOM_TYPE,
   isCustomProjectedEntry,
+  OUTPUT_RECOVERY_CUSTOM_TYPE,
+  OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE,
+  OUTPUT_RECOVERY_FINAL_INSTRUCTION,
+  OUTPUT_RECOVERY_INSTRUCTION,
   SPINE_IMITATION_CORRECTION,
 } from './live-compact-boundary'
 import { appendLiveCompactEvent } from '../live-compact-events'
@@ -96,6 +107,18 @@ export const SPINE_IMAGES_MERGED_NOTE = '[Spine 压缩] 本段其它工具结果
 
 /** 模仿拦截的强制继续上限：超过后只保留拦截后的正文，不再要求模型继续。 */
 const MAX_IMITATION_RETRIES = 2
+
+/**
+ * 一次 agent run 内允许的输出恢复注入次数上限。
+ *
+ * 与 `imitationRetries` 同位置管理：`agent_start`（新的一轮用户回合）重置，因此上限只约束
+ * 「同一个 run 内连续触顶」，不会跨用户回合累积。第二次恢复之后仍触顶时只记上限事件，不再
+ * `continue`，避免把一次故障变成一个无限自动续写的循环。
+ */
+const MAX_OUTPUT_RECOVERIES = 2
+
+/** `maintenance` 事件的 operation 口径：一个 turn_end 维护动作一个 id。 */
+const LIVE_COMPACT_OPERATION = 'live_compact'
 
 /** 判定事件的字段：只允许水位数字、原因等短字符串，禁止工具正文。 */
 type LiveCompactEventFields = Record<string, string | number | boolean | undefined>
@@ -144,6 +167,23 @@ export interface LiveCompactCutRecord {
   spans: LiveCompactCutSpanRecord[]
   /** 记录时间（毫秒时间戳）。 */
   at: number
+}
+
+/** 一次 turn_end 维护动作的累积计数（目前只有实际完成的刀数）。 */
+interface MaintenanceCounters {
+  cuts: number
+}
+
+/**
+ * turn_end 处理器拆包后的返回值。
+ *
+ * `entries` 与 `continue` 与 Pi 的 `TurnEndEventResult` 同形；`result` 只用于维护事件的终态口径，
+ * 不再交给宿主。
+ */
+interface TurnEndHandled {
+  entries: (ContextEditEntryDraft | CustomMessageEntryDraft)[]
+  continue?: boolean
+  result: 'completed' | 'recovered'
 }
 
 export interface LiveCompactExtensionOptions {
@@ -337,6 +377,126 @@ function readToolCalls(message: unknown): ToolCallView[] {
   return calls
 }
 
+/** 有限数字判定：挡掉 null / undefined / 非数字与 NaN、Infinity。 */
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+/**
+ * 是否有排队中的用户输入（两种来源都查）。
+ *
+ * - `ctx.hasPendingMessages()`：宿主维护的排队状态（主判据）；
+ * - `event.context.pendingMessages`：本次 turn_end 预览上下文里的同一份排队消息。
+ *
+ * 两者任一命中就不注入恢复：用户刚插话时应当由 Pi 带着这条输入继续，而不是被系统指令抢走。
+ * `pendingMessages` 里可能混入其他扩展排队的 `custom_message`（`role: 'custom'`），它们不是用户
+ * 输入，不能当“用户刚插话”处理，所以只认 `role === 'user'` 的条目。
+ * `ctx.hasPendingMessages()` 查询抛错时按“有输入”保守处理。
+ */
+function hasPendingUserInput(event: TurnEndEvent, ctx: ExtensionContext): boolean {
+  if (Array.isArray(event.context.pendingMessages)) {
+    const userPending = event.context.pendingMessages.some((message) => asRecord(message)?.role === 'user')
+    if (userPending) return true
+  }
+  try {
+    return ctx.hasPendingMessages()
+  } catch {
+    return true
+  }
+}
+
+/**
+ * 按 assistant 消息的 `provider` / `model` 双匹配解析模型的原始输出上限。
+ *
+ * 口径与 Pi `AgentSession._modelForMessage` 一致：provider + id 都相等才算同模型，
+ * `sameModel === false` 时 Pi 自己也是直接放弃（不做 overflow / recoverable-length 恢复）。
+ * 因此这里遇到“当前模型存在但与消息不匹配”（例如运行中切了模型，而这条截断消息来自旧模型）
+ * 直接返回 null 记 `model_unknown`，**不再**扫目录——否则会拿另一个模型的 maxTokens 判“打满”，
+ * 把一次普通的短截断当成触顶，插到宿主已经放弃的消息上。
+ *
+ * 目录（`ctx.modelRegistry.getAll()`）兜底只在 `ctx.model` 缺失，或当前模型就是同 provider/id
+ * 但自身未带上限时使用：同 provider/id 已匹配，不会把另一个模型的上限误用过来。
+ * 虚拟模型到物理模型的映射不在胶层处理：解析不到就保守让位。
+ */
+function resolveMessageMaxTokens(ctx: ExtensionContext, message: AssistantMessage): number | null {
+  const provider = message.provider
+  const modelId = message.model
+  if (typeof provider !== 'string' || provider.length === 0) return null
+  if (typeof modelId !== 'string' || modelId.length === 0) return null
+
+  const current = ctx.model
+  if (current && (current.provider !== provider || current.id !== modelId)) {
+    // sameModel 不成立：与 Pi `_modelForMessage` 返回 undefined 的语义对齐，直接放弃。
+    return null
+  }
+  if (current && isFiniteNumber(current.maxTokens) && current.maxTokens > 0) return current.maxTokens
+  try {
+    for (const listed of ctx.modelRegistry.getAll()) {
+      if (listed.provider !== provider || listed.id !== modelId) continue
+      if (isFiniteNumber(listed.maxTokens) && listed.maxTokens > 0) return listed.maxTokens
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/**
+ * 消息是否只有 thinking 块（没有 text、没有 toolCall，也没有图片）。
+ *
+ * 空内容也算：模型吐出一整段思考后一个字正文都没给就触顶，正是收敛指令要打中的形态。
+ */
+function isThinkingOnly(message: unknown): boolean {
+  const blocks = contentBlocks(message)
+  if (blocks.length === 0) return true
+  return blocks.every((block) => asRecord(block)?.type === 'thinking')
+}
+
+/**
+ * 投影条目是否本扩展注入的输出恢复消息（首段或收敛段）。
+ *
+ * 两种 kind 都必须认：否则第二次注入之后，下一次 turn_end 再找 marker 时会因为 `customType`
+ * 不同而找不到，"期间无新输入"的判定永远退化成保守跳过。新增 kind 时必须同步 `MAX_OUTPUT_RECOVERIES`
+ * 旁的 marker 集合。
+ */
+function isOutputRecoveryEntry(item: ProjectedSessionEntry): boolean {
+  if (classifyCustomMessage(item) !== 'self') return false
+  const customType = asRecord(item.sourceEntry)?.customType
+  return customType === OUTPUT_RECOVERY_CUSTOM_TYPE || customType === OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE
+}
+
+/**
+ * 第二次恢复前必须成立的前提：首次恢复之后没有任何新的用户输入或工具结果。
+ *
+ * 判定依据（三条都是宿主机读：不靠胶层自己记账，所以重启/重载后仍然成立）：
+ * - `event.toolResults`：本轮执行过的工具结果集合，非空说明模型已经拿到真实进展；
+ * - `event.context.contextEntries` 投影：自最后一条自家 output-recovery 注入之后，
+ *   只允许出现 assistant 条目；出现 user / toolResult / 其它 custom 就说明期间有新输入；
+ * - 投影里找不到注入标记（例如宿主已重写投影）：无法证明“期间无新输入”，保守跳过。
+ *
+ * 返回 `null` 表示前提成立；否则返回可记录的短原因（只进日志，不进正文）。
+ */
+function inputSinceRecoveryReason(event: TurnEndEvent): string | null {
+  if (event.toolResults.length > 0) return 'tool_results'
+  const projected = event.context.contextEntries
+  let markerIndex = -1
+  for (let index = projected.length - 1; index >= 0; index -= 1) {
+    const item = projected[index]
+    if (!item) continue
+    if (!isOutputRecoveryEntry(item)) continue
+    markerIndex = index
+    break
+  }
+  if (markerIndex < 0) return 'marker_missing'
+  for (let index = markerIndex + 1; index < projected.length; index += 1) {
+    const item = projected[index]
+    if (!item) continue
+    if (asRecord(item.messages[0])?.role === 'assistant') continue
+    return 'user_input'
+  }
+  return null
+}
+
 /**
  * 一次选段尝试：候选区间已还原成 `work` 的绝对下标。
  *
@@ -497,6 +657,8 @@ export function createLiveCompactExtension(
     const compactionTracker = algorithm.createOfficialCompactionTracker()
     // 模仿拦截的强制继续计数：agent_start（新的一轮用户回合）重置。
     let imitationRetries = 0
+    // 输出触顶恢复计数：与 imitationRetries 同位置重置，只约束同一个 agent run。
+    let outputRecoveries = 0
 
     // 被切工具原文存档：sidecar 落在会话文件同目录（`<sessionFile>.spine.jsonl`）。
     const store = new algorithm.RecallStore()
@@ -514,6 +676,7 @@ export function createLiveCompactExtension(
 
     pi.on('agent_start', () => {
       imitationRetries = 0
+      outputRecoveries = 0
     })
 
     // ---- spine_recall：把被卡片切掉的工具原文按卡片上的 ref 取回 ----
@@ -543,20 +706,173 @@ export function createLiveCompactExtension(
     }
     pi.registerTool(recallTool)
 
+    /** 截断轮的统一日志出口：事件名与 reason 保持旧口径（`skip` / `length_stop`），细分原因放 `detail`。 */
+    const skipOutputLength = (detail: string, fields: LiveCompactEventFields = {}): undefined => {
+      emit('skip', { reason: 'length_stop', detail, ...fields })
+      return undefined
+    }
+
+    /**
+     * 输出触顶恢复：两段式续接。
+     *
+     * ## 与 Pi 原生恢复的互斥
+     *
+     * Pi（`pi-ai/dist/utils/overflow.js`）自己只有两条截断恢复路径：
+     * 1. `isRecoverableLength`：`stopReason === 'length'` 且 `usage.output < 模型原始 maxTokens`，
+     *    agent-session 做一次有界压缩重试；
+     * 2. `isContextOverflow`：`length` + `usage.output === 0` + 输入已到窗口 99%，走压缩重试。
+     * 两条都要求 `usage.output < maxTokens`。本函数只在 `usage.output >= maxTokens` 时注入，
+     * 与两者严格互补，不可能与宿主恢复同时作用于同一条消息。
+     * 工具调用截断由 `pi-agent-core` 的 `failToolCallsFromTruncatedMessage` 处理，并因此让
+     * agent loop 自然再走一轮；我们遇到 toolCall 块就不再注入，避免重复续轮。
+     * Pi 的原生恢复在 `_checkCompaction`（agent run 结束后）才评估，而我们 `continue: true` 会让
+     * run 继续，原消息被新消息接管，也不会两边都反应。
+     *
+     * ## 触发矩阵（全部满足才注入）
+     *
+     * - `outcome === 'completed'`（由调用方已保证）；`stopReason === 'length'`（同上）；
+     * - 未 abort：`ctx.signal?.aborted` 为假；
+     * - 消息不含 `toolCall` 块（否则交给 Pi 自然续轮）；
+     * - 无排队输入：`ctx.hasPendingMessages()` 为假且 `event.context.pendingMessages` 为空；
+     * - 用量可读：`usage.output` 是有限数；
+     * - 模型可解析：按 assistant 的 `provider`/`model` 双匹配在 `ctx.model` 或
+     *   `ctx.modelRegistry.getAll()` 里找到有限正数 `maxTokens`（与 Pi `_modelForMessage` 同口径）；
+     * - 真正打满：`usage.output >= maxTokens`。
+     *
+     * 不满足时一律保持原行为（不返回草案，让位 Pi 原生恢复），并按 `detail` 细分原因。
+     * 每次 agent run 最多注入 2 次（`MAX_OUTPUT_RECOVERIES`），达上限只记
+     * `output_recovery_cap`，不再 `continue`。
+     */
+    const handleOutputLengthStop = (
+      event: TurnEndEvent,
+      ctx: ExtensionContext,
+    ): TurnEndHandled | undefined => {
+      const message = event.message
+      if (message.role !== 'assistant') return skipOutputLength('not_assistant')
+      // 中止轮里的 length 只是被 abort 截下来的，不是模型的真实收尾。
+      if (ctx.signal?.aborted) return skipOutputLength('aborted')
+      if (readToolCalls(message).length > 0) return skipOutputLength('tool_calls')
+      if (hasPendingUserInput(event, ctx)) return skipOutputLength('pending_input')
+
+      const outputTokens = asRecord(message.usage)?.output
+      if (typeof outputTokens !== 'number' || !Number.isFinite(outputTokens)) {
+        return skipOutputLength('usage_unknown')
+      }
+      // output === 0 是 Pi 的上下文溢出分支（input 已到 99% 窗口），必须让位。
+      if (outputTokens <= 0) {
+        return skipOutputLength('output_zero_overflow', { outputTokens })
+      }
+      const maxTokens = resolveMessageMaxTokens(ctx, message)
+      if (maxTokens === null) return skipOutputLength('model_unknown', { outputTokens })
+      // 输出没打满就被截断：Pi 的 recoverableLength 会做一次有界压缩重试。
+      if (outputTokens < maxTokens) {
+        return skipOutputLength('output_below_max', { outputTokens, maxTokens })
+      }
+
+      const attempt = outputRecoveries
+      if (attempt >= MAX_OUTPUT_RECOVERIES) {
+        emit('output_recovery_cap', { attempt, outputTokens, maxTokens })
+        return skipOutputLength('recovery_cap', { attempt, outputTokens, maxTokens })
+      }
+      // 第二次恢复只针对“已经恢复过、还是只输出思考”的形态；只要出现正文或工具调用，
+      // 说明模型已经在正常推进，再注入只会抢走它的下一步。
+      if (attempt > 0 && !isThinkingOnly(message)) {
+        return skipOutputLength('recovery_final_shape', { attempt, outputTokens, maxTokens })
+      }
+      if (attempt > 0) {
+        const interrupted = inputSinceRecoveryReason(event)
+        if (interrupted !== null) {
+          return skipOutputLength('recovery_final_interrupted', { attempt, interrupted })
+        }
+      }
+
+      const kind = attempt === 0 ? 'output-recovery' : 'output-recovery-final'
+      const recovery: CustomMessageEntryDraft = {
+        type: 'custom_message',
+        customType: kind === 'output-recovery' ? OUTPUT_RECOVERY_CUSTOM_TYPE : OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE,
+        content: kind === 'output-recovery' ? OUTPUT_RECOVERY_INSTRUCTION : OUTPUT_RECOVERY_FINAL_INSTRUCTION,
+        display: false,
+        // 版本化 details：下一轮的边界分类器靠它把这条注入认成“自家”（可跨），
+        // 否则同正文的第三方注入会被当成系统指令跨越用户边界。
+        details: buildSelfInjectedDetails(kind),
+      }
+      outputRecoveries += 1
+      // `output_recovery` 记录的是「注入请求」，不是「已送达」：草案还要过宿主的边界门
+      // （`_commitBoundaryDrafts` 与 `_buildBoundaryContext` 的 canContinue 校验），被拒时只有
+      // Pi 侧的扩展错误通道有痕迹，本事件依然已写入。排障时以 maintenance/terminal 的 result
+      // 与随后 turn_end 的输出形态交叉核对，不要把这行当成“模型已看到恢复指令”。
+      emit('output_recovery', { attempt: attempt + 1, outputTokens, maxTokens, kind })
+      // 恢复注入的这趟不切割（与模仿拦截同语义）：压力留到下一次 turn_end。
+      // `continue: true` 让 Pi 在同一个 agent run 内再发一次请求；末条 assistant 后追加
+      // custom_message 会在 `_buildBoundaryContext` 里投影成末条 user，canContinue 为真。
+      return { entries: [recovery], continue: true, result: 'recovered' }
+    }
+
     // ---- turn_end：压力判定 → 冷却 → engine → 选段 → 草案 ----
     pi.on('turn_end', (event: TurnEndEvent, ctx: ExtensionContext) => {
+      // 开关关闭时本轮零行为：连维护事件也不落，保持“关掉即完全回到宿主”的语义。
       if (!options.isEnabled()) return undefined
+      // 维护事件对（PORTING #47）：每个 turn_end 一个 operationId，必有 started/terminal 配对。
+      // terminal 的 result 口径：completed（出了草案或拦截）/ recovered（输出恢复注入）/
+      // skipped（本轮零草案）/ failed（处理器抛错，已被兜住）。
+      const operationId = randomUUID()
+      const counters: MaintenanceCounters = { cuts: 0 }
+      emit('maintenance', {
+        operation: LIVE_COMPACT_OPERATION,
+        operationId,
+        phase: 'started',
+        turnIndex: event.turnIndex,
+      })
+      try {
+        const handled = handleTurnEnd(event, ctx, counters)
+        emit('maintenance', {
+          operation: LIVE_COMPACT_OPERATION,
+          operationId,
+          phase: 'terminal',
+          turnIndex: event.turnIndex,
+          result: handled?.result ?? 'skipped',
+          cuts: counters.cuts,
+        })
+        if (!handled) return undefined
+        return handled.continue === true
+          ? { entries: handled.entries, continue: true }
+          : { entries: handled.entries }
+      } catch (error) {
+        // 先落 failed 终态，再把异常继续抛给 Pi：`ExtensionRunner.emitBoundary` 自带 catch，
+        // 会走 `emitError` 记一条扩展错误（路径/栈完整），与本轮无草案的返回值语义一致。
+        emit('maintenance', {
+          operation: LIVE_COMPACT_OPERATION,
+          operationId,
+          phase: 'terminal',
+          turnIndex: event.turnIndex,
+          result: 'failed',
+          cuts: counters.cuts,
+          error: error instanceof Error ? error.name : typeof error,
+        })
+        throw error
+      }
+    })
+
+    /**
+     * turn_end 的实际处理体（把早退路径从事件外壳里拆出来，让维护事件能统一收尾）。
+     *
+     * 返回值语义与旧实现一致：`undefined` = 本轮不返回任何草案。
+     */
+    const handleTurnEnd = (
+      event: TurnEndEvent,
+      ctx: ExtensionContext,
+      counters: MaintenanceCounters,
+    ): TurnEndHandled | undefined => {
       bindStore(ctx)
 
-      // 借鉴 MerkyorLynn/pi-live-compact 0.1.4：截断轮（length）交给 Pi 溢出恢复，
-      // 中止/错误轮不做任何上下文重写；此时切段或强制继续都会干扰宿主恢复路径。
+      // 借鉴 MerkyorLynn/pi-live-compact 0.1.4：中止/错误轮不做任何上下文重写；
+      // 截断轮（length）先试输出恢复（PORTING #47），不适用时仍然交给 Pi 溢出恢复。
       if (event.outcome !== 'completed') {
         emit('skip', { reason: event.outcome === 'aborted' ? 'outcome_aborted' : 'outcome_error' })
         return undefined
       }
       if (event.message.role === 'assistant' && event.message.stopReason === 'length') {
-        emit('skip', { reason: 'length_stop' })
-        return undefined
+        return handleOutputLengthStop(event, ctx)
       }
 
       // 卡片模仿拦截：模型把卡片格式当成自己的回复输出时（真实故障里还会顺带虚构
@@ -564,7 +880,7 @@ export function createLiveCompactExtension(
       const interception = interceptCardImitation(event, emit, imitationRetries, cardMark)
       if (interception) {
         if (interception.forced) imitationRetries += 1
-        return interception.result
+        return { ...interception.result, result: 'completed' }
       }
 
       const usage = ctx.getContextUsage()
@@ -617,6 +933,10 @@ export function createLiveCompactExtension(
       const spans: LiveCompactCutSpanRecord[] = []
       let cuts = 0
 
+      // 本段 `skip` 事件里的 `cuts` 字段口径：`skip` 只表示**本趟停止继续选段**，不代表本轮零切割。
+      // 例如 drain 先切了两刀、第三趟才撞上尾巴守卫时，事件是 `skip`/`tail_guard` 且 `cuts: 2`；
+      // 真正的“本轮出了几刀”看 `maintenance` 终态的 `cuts` 或 `cut` 事件。
+
       // 本轮受保护的条目：turn_end 携带的末条消息与工具结果。
       // 集合在整次 turn_end 内不变，但每一趟都要重新检查——drain 可能先切旧段，
       // 后续 pass 才把当前轮选成候选。开关关闭时整个护栏不存在（= 上游行为）。
@@ -650,11 +970,19 @@ export function createLiveCompactExtension(
             boundaryEntryId: boundary.id,
           }),
         })
-        if (!chunk) break
+        if (!chunk) {
+          // 算法在本窗口内没有返回候选（含边界右移重选后仍无候选）。
+          emit('skip', { reason: 'no_candidate', cuts, simulatedTokens: simulatedTotal })
+          break
+        }
 
         const span = work.slice(chunk.start, chunk.end + 1)
         const head = span[0]
-        if (!head) break
+        if (!head) {
+          // 算法返回了区间但取不到头部（畸形候选）：与“没有候选”同义处理。
+          emit('skip', { reason: 'no_candidate', cuts, malformed: true })
+          break
+        }
         // 选段后守卫：候选一旦触及刚结束的当前轮或投影尾部，就停止本次后续切段。
         // 这里必须 break 而非 continue：work 与 simulatedTotal 都没变，重试只会
         // 得到同一个候选。若此前 pass 已产生安全旧段草案，保留并返回这些草案。
@@ -675,6 +1003,13 @@ export function createLiveCompactExtension(
 
         const tailBeyondKept = chunk.after - (chunk.keptTokens || 0)
         if (!drain && tailBeyondKept > MAX_TAIL_TOKENS && simulatedTotal < thresholds.urgentTokens) {
+          // 尾巴守卫：切完右侧会只剩超过上限的非卡片尾巴，宁可少切一刀。
+          emit('skip', {
+            reason: 'tail_guard',
+            tailBeyondKept,
+            maxTailTokens: MAX_TAIL_TOKENS,
+            cuts,
+          })
           break
         }
 
@@ -694,7 +1029,11 @@ export function createLiveCompactExtension(
         // 保留，其并行兄弟结果换成 stub 以保住配对。指针卡（span 就是一个工具结果）与
         // 头部本身是工具结果的形态维持上游行为：卡片就地替换这条结果。
         const placement = planCardPlacement(span, head, provisionalCardTokens, estimate)
-        if (!placement) break
+        if (!placement) {
+          // 头部是孤儿调用、或头部没有结果落在 span 内：卡片无处可落，放弃这一刀。
+          emit('skip', { reason: 'placement_rejected', headEntryId: head.id, cuts })
+          break
+        }
 
         // 图片保留（借鉴 0.1.4）：被切段里的 image 块不能丢，但也不能靠保留条目本体——
         // 后续轮次的调用方 assistant 已被置空，保留结果会造出孤儿 tool_result
@@ -721,7 +1060,15 @@ export function createLiveCompactExtension(
         }
         // 头部不再被切：assistant 头 + 卡片 + 全部 stub 的保留量不小于原段时这一刀没有收益。
         const keptTokens = placement.keptTokens - provisionalCardTokens + cardTokens
-        if (keptTokens >= chunk.tokens) break
+        if (keptTokens >= chunk.tokens) {
+          emit('skip', {
+            reason: 'no_net_gain',
+            spanTokens: chunk.tokens,
+            keptTokens,
+            cuts,
+          })
+          break
+        }
 
         for (const item of recallItems) store.put(item)
         const cardEntryId = placement.cardTarget.id
@@ -758,6 +1105,8 @@ export function createLiveCompactExtension(
           ...(mergedImages.length > 0 ? { mergedImageCount: mergedImages.length } : {}),
         })
         cuts += 1
+        // 维护事件终态的 cuts 是“实际完成的刀数”，每一刀立即同步，早退路径也能拿到真值。
+        counters.cuts = cuts
         if (!drain) break
       }
 
@@ -802,8 +1151,8 @@ export function createLiveCompactExtension(
         engine,
         engineSource: resolution.source,
       })
-      return { entries: drafts }
-    })
+      return { entries: drafts, result: 'completed' }
+    }
   }
 }
 

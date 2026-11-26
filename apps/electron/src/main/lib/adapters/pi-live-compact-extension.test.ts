@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type {
   ContextEditEntryDraft,
   CustomMessageEntry,
+  CustomMessageEntryDraft,
   ExtensionAPI,
   ExtensionContext,
   ExtensionToolContext,
@@ -38,11 +39,18 @@ import {
 } from './live-compact-thresholds'
 import {
   buildSelfInjectedDetails,
+  classifyCustomMessage,
   IMITATION_GUARD_CUSTOM_TYPE,
+  isCustomProjectedEntry,
+  OUTPUT_RECOVERY_CUSTOM_TYPE,
+  OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE,
+  OUTPUT_RECOVERY_FINAL_INSTRUCTION,
+  OUTPUT_RECOVERY_INSTRUCTION,
   SELF_INJECTED_PRODUCER,
   SPINE_IMITATION_CORRECTION,
 } from './live-compact-boundary'
 import { estimateLiveCompactTokens } from './live-compact-token-estimator'
+import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 
 /**
  * 让算法层按上游默认旋钮加载。
@@ -122,9 +130,12 @@ function messageEntry(id: string, message: Message): ProjectedSessionEntry {
   return { sourceEntry, messages: [message] }
 }
 
+function userMessage(text: string): UserMessage {
+  return { role: 'user', content: text, timestamp: 0 }
+}
+
 function userEntry(id: string, text: string): ProjectedSessionEntry {
-  const message: UserMessage = { role: 'user', content: text, timestamp: 0 }
-  return messageEntry(id, message)
+  return messageEntry(id, userMessage(text))
 }
 
 function toolCallEntry(id: string, callId: string, name: string, text: string): ProjectedSessionEntry {
@@ -331,13 +342,29 @@ interface FakeContextOptions {
   tokens?: number | null
   provider?: string
   baseUrl?: string
+  /** `ctx.model.maxTokens`；不传时模型不带输出上限（用于验证“解析不到上限”）。 */
+  maxTokens?: number
+  /** `ctx.model.id`；缺省 test-model。 */
+  modelId?: string
+  /** `ctx.modelRegistry.getAll()` 的目录条目（含 maxTokens 才能被解析）。 */
+  registryModels?: Array<{ provider: string; id: string; maxTokens?: number }>
+  /** `ctx.hasPendingMessages()` 的返回值；缺省 false。 */
+  hasPending?: boolean
+  /** 是否模拟用户已中断（`ctx.signal?.aborted`）。 */
+  aborted?: boolean
 }
 
 /** 构造最小的 Pi ExtensionContext；只填胶层真正读取的成员。 */
 function createFakeContext(options: FakeContextOptions = {}): ExtensionContext {
   const model = options.baseUrl === undefined && options.provider === undefined
     ? undefined
-    : { provider: options.provider ?? 'ollama', baseUrl: options.baseUrl ?? 'http://127.0.0.1:11434', id: 'test-model' }
+    : {
+      provider: options.provider ?? 'ollama',
+      baseUrl: options.baseUrl ?? 'http://127.0.0.1:11434',
+      id: options.modelId ?? 'test-model',
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+    }
+  const registryModels = options.registryModels ?? []
   const ctx = {
     ui: {},
     mode: 'rpc',
@@ -346,14 +373,15 @@ function createFakeContext(options: FakeContextOptions = {}): ExtensionContext {
     sessionManager: {
       getSessionFile: () => options.sessionFile,
     } as unknown as ExtensionContext['sessionManager'],
-    modelRegistry: { getAll: () => [] } as unknown as ExtensionContext['modelRegistry'],
+    modelRegistry: { getAll: () => registryModels } as unknown as ExtensionContext['modelRegistry'],
     model: model as unknown as ExtensionContext['model'],
     scopedModels: [],
     isIdle: () => true,
     isProjectTrusted: () => true,
-    signal: undefined,
+    // 只用最小的形状模拟中断：胶层只读 `aborted`。
+    signal: options.aborted ? { aborted: true } as unknown as AbortSignal : undefined,
     abort: () => undefined,
-    hasPendingMessages: () => false,
+    hasPendingMessages: () => options.hasPending === true,
     shutdown: () => undefined,
     getContextUsage: () => ({
       tokens: options.tokens ?? null,
@@ -375,6 +403,20 @@ interface TurnEndIds {
   assistantStopReason?: AssistantMessage['stopReason']
   /** assistant 末条消息的正文；缺省 'done'。 */
   assistantText?: string
+  /** assistant 消息的完整内容块；给了就优先于 assistantText（思考块/工具块用例）。 */
+  assistantContent?: AssistantMessage['content']
+  /** assistant 消息的用量；缺省 emptyUsage()。 */
+  assistantUsage?: Usage
+  /** assistant 消息声明的 provider / 模型（模型上限解析靠它们匹配）。 */
+  assistantProvider?: string
+  assistantModel?: string
+  /** 本轮待处理消息（宿主排队中的用户输入，按 user 消息构造）。 */
+  pendingMessages?: string[]
+  /** 本轮待处理消息里的非 user 自定义消息（其它扩展的 `_pendingCustomMessages`）。 */
+  pendingCustomMessages?: UserMessage[]
+  /** 本轮工具结果（只为长度判定用，形状足够即可）。 */
+  toolResults?: ToolResultMessage[]
+  turnIndex?: number
   /** 本轮结局；缺省 completed。 */
   outcome?: 'completed' | 'aborted' | 'error'
 }
@@ -394,19 +436,19 @@ function createTurnEndEvent(
       }
     : {
         role: 'assistant',
-        content: [{ type: 'text', text: ids.assistantText ?? 'done' }],
+        content: ids.assistantContent ?? [{ type: 'text', text: ids.assistantText ?? 'done' }],
         api: 'anthropic-messages',
-        provider: 'anthropic',
-        model: 'test-model',
-        usage: emptyUsage(),
+        provider: ids.assistantProvider ?? 'anthropic',
+        model: ids.assistantModel ?? 'test-model',
+        usage: ids.assistantUsage ?? emptyUsage(),
         stopReason: ids.assistantStopReason,
         timestamp: 0,
       }
   return {
     type: 'turn_end',
-    turnIndex: 1,
+    turnIndex: ids.turnIndex ?? 1,
     message,
-    toolResults: [],
+    toolResults: ids.toolResults ?? [],
     messageEntryId: ids.messageEntryId ?? 'a5',
     toolResultEntryIds: ids.toolResultEntryIds ?? [],
     entries: [],
@@ -416,7 +458,10 @@ function createTurnEndEvent(
       contextEntries,
       contextMessages: [],
       llmMessages: [],
-      pendingMessages: [],
+      pendingMessages: [
+        ...(ids.pendingMessages ?? []).map((text) => userMessage(text)),
+        ...(ids.pendingCustomMessages ?? []),
+      ],
       canContinue: false,
     },
   }
@@ -495,6 +540,8 @@ function install(options: {
   /** 引擎判定用的 provider / baseUrl；缺省是本地 ollama 端点。 */
   provider?: string
   baseUrl?: string
+  /** 伪造 ctx 的其余可调项（模型上限、待处理消息、中断等）。 */
+  context?: Omit<FakeContextOptions, 'sessionFile' | 'tokens' | 'provider' | 'baseUrl'>
 } = {}): Harness {
   const pi = createFakePi()
   const records: LiveCompactCutRecord[] = []
@@ -515,6 +562,7 @@ function install(options: {
     tokens: options.tokens === undefined ? 60400 : options.tokens,
     provider: options.provider ?? 'ollama',
     baseUrl: options.baseUrl ?? 'http://127.0.0.1:11434',
+    ...options.context,
   })
   return { pi, ctx, records }
 }
@@ -1444,14 +1492,29 @@ describe('Live Compact 胶层：卡片模仿拦截', () => {
 })
 
 describe('Live Compact 胶层：决策事件日志', () => {
+  /**
+   * 读回某个 turn_end 写下的判定事件，可按事件名过滤。
+   *
+   * PORTING #47 之后每次 turn_end 都会额外写一对 `maintenance`（started/terminal）事件，
+   * 因此“文件里有几条行”不再等于“某类判定发生了几次”。下面的用例改为按事件名取子集，
+   * 断言强度不变（仍然是“恰好一条 cut / 一条 skip”），只是不再把维护事件算进来。
+   */
+  function readDecisionEvents(eventsPath: string, name?: string): Array<Record<string, unknown>> {
+    return readFileSync(eventsPath, 'utf8')
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((record) => name === undefined || record.event === name)
+  }
+
   test('Given 传了 eventsPath 且发生切段 When turn_end Then 事件文件里有一条带水位字段的 cut', () => {
     const eventsPath = join(createTemporaryRoot(), 'live-compact', 'events.jsonl')
     const harness = install({ eventsPath })
     runTurnEnd(harness, cuttableProjection())
 
-    const lines = readFileSync(eventsPath, 'utf8').split('\n').filter((line) => line.length > 0)
-    expect(lines).toHaveLength(1)
-    const record = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>
+    const cuts = readDecisionEvents(eventsPath, 'cut')
+    expect(cuts).toHaveLength(1)
+    const record = cuts[0] ?? {}
     expect(record.event).toBe('cut')
     expect(record.sessionId).toBe('session-1')
     expect(record.hostTokens).toBe(60400)
@@ -1461,6 +1524,13 @@ describe('Live Compact 胶层：决策事件日志', () => {
     expect(JSON.stringify(record)).not.toContain('Spine extract.')
     expect(JSON.stringify(record)).not.toContain('alphaWidget')
     expect(typeof record.at).toBe('string')
+    // 总量与顺序断言：一次切段的 turn_end 只应写 started → cut → terminal 三条，
+    // 任何多写、漏写或事件名拼错都会让这里失败（此前只按名字取子集，查不出多余事件）。
+    expect(readDecisionEvents(eventsPath).map((item) => item.event)).toEqual([
+      'maintenance',
+      'cut',
+      'maintenance',
+    ])
   })
 
   test('Given 传了 eventsPath 且宿主未报用量 When turn_end Then 记 skip/usage_unknown', () => {
@@ -1468,11 +1538,9 @@ describe('Live Compact 胶层：决策事件日志', () => {
     const harness = install({ tokens: null, eventsPath })
     expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
 
-    const lines = readFileSync(eventsPath, 'utf8').split('\n').filter((line) => line.length > 0)
-    expect(lines).toHaveLength(1)
-    const record = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>
-    expect(record.event).toBe('skip')
-    expect(record.reason).toBe('usage_unknown')
+    const skips = readDecisionEvents(eventsPath, 'skip')
+    expect(skips).toHaveLength(1)
+    expect(skips[0]?.reason).toBe('usage_unknown')
   })
 
   test('Given 传了 eventsPath 且截断轮 When turn_end Then 记 skip/length_stop', () => {
@@ -1493,9 +1561,64 @@ describe('Live Compact 胶层：决策事件日志', () => {
     const event = createTurnEndEvent(cuttableProjection(), { messageEntryId: 'a5' })
     handler({ ...event, message: assistantTail }, harness.ctx)
 
-    const lines = readFileSync(eventsPath, 'utf8').split('\n').filter((line) => line.length > 0)
-    expect(lines).toHaveLength(1)
-    expect((JSON.parse(lines[0] ?? '{}') as Record<string, unknown>).reason).toBe('length_stop')
+    const skips = readDecisionEvents(eventsPath, 'skip')
+    expect(skips).toHaveLength(1)
+    // emptyUsage() 的 output 是 0：属于 Pi 的上下文溢出分支，本扩展必须让位。
+    expect(skips[0]?.reason).toBe('length_stop')
+    expect(skips[0]?.detail).toBe('output_zero_overflow')
+  })
+
+  test('Given 每次 turn_end When 读维护事件 Then started/terminal 成对且 operationId 相同', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath })
+    runTurnEnd(harness, cuttableProjection())
+
+    const maintenance = readDecisionEvents(eventsPath, 'maintenance')
+    expect(maintenance.map((record) => record.phase)).toEqual(['started', 'terminal'])
+    expect(maintenance[0]?.operationId).toBe(maintenance[1]?.operationId)
+    expect(maintenance[1]?.result).toBe('completed')
+    expect(maintenance[1]?.cuts).toBe(1)
+    expect(maintenance[1]?.turnIndex).toBe(1)
+  })
+
+  test('Given 早退路径 When turn_end Then 仍然有 terminal 配对且 result 为 skipped', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ tokens: 999, eventsPath })
+    expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
+
+    const maintenance = readDecisionEvents(eventsPath, 'maintenance')
+    expect(maintenance.map((record) => record.phase)).toEqual(['started', 'terminal'])
+    expect(maintenance[1]?.result).toBe('skipped')
+    expect(maintenance[1]?.cuts).toBe(0)
+  })
+
+  test('Given 处理器内部抛异常 When turn_end Then 记 result:failed 并把异常继续抛给宿主', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath })
+    // 让 ctx 的用量读取抛异常，模拟宿主实现变更导致的意外错误。
+    const broken = {
+      ...harness.ctx,
+      getContextUsage: () => {
+        throw new Error('boom')
+      },
+    } as unknown as typeof harness.ctx
+    const handler = harness.pi.handlers.get('turn_end')
+    if (!handler) throw new Error('turn_end handler 未注册')
+    // 异常必须继续外抛：Pi 的 `ExtensionRunner.emitBoundary` 自带 catch 并走扩展错误通道，
+    // 若这里吞掉，同一故障在宿主侧就没有痕迹，只剩我们自己的 JSONL。
+    let thrown: unknown
+    try {
+      handler(createTurnEndEvent(cuttableProjection()), broken)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toBe('boom')
+
+    const maintenance = readDecisionEvents(eventsPath, 'maintenance')
+    expect(maintenance.map((record) => record.phase)).toEqual(['started', 'terminal'])
+    expect(maintenance[1]?.result).toBe('failed')
+    expect(maintenance[1]?.error).toBe('Error')
   })
 
   test('Given 未传 eventsPath When 切段 Then 照常出草案且不触发写日志告警', () => {
@@ -2194,5 +2317,738 @@ describe('Live Compact 胶层：CJK 估算校准（PORTING #46）', () => {
     expect(span?.spanTokens).toBe(
       estimateLiveCompactTokens('reading current file') + legacyEstimate(chineseText),
     )
+  })
+})
+
+// ---- 输出触顶两段式续接（@proma/live-compact PORTING #47） ----
+//
+// 与 Pi 原生恢复的分工：Pi 的 `isRecoverableLength` 只在 `usage.output < 模型 maxTokens` 时
+// 做一次有界压缩重试，`isContextOverflow` 覆盖 `output === 0 && input ≥ 99% 窗口`。本扩展只补
+// 「output 确实打满模型输出上限」这一段，下面逐条钉住互斥边界：能落进 Pi 分支的输入一律不让位
+// 给本扩展注入，能落进本扩展的输入也不可能被 Pi 抢先处理。
+
+/** 读回某个 turn_end 写下的判定事件，可按事件名过滤。 */
+function readEvents(eventsPath: string, name?: string): Array<Record<string, unknown>> {
+  return readFileSync(eventsPath, 'utf8')
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((record) => name === undefined || record.event === name)
+}
+
+/** 打满输出上限的用量形态。 */
+function cappedUsage(maxTokens: number, inputTokens = 12000): Usage {
+  return {
+    input: inputTokens,
+    output: maxTokens,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: inputTokens + maxTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  }
+}
+
+/** 只含 thinking 块的 assistant 内容（第二轮收敛判定的前提）。 */
+function thinkingOnlyContent(text = 'considering next step'): AssistantMessage['content'] {
+  return [{ type: 'thinking', thinking: text }]
+}
+
+/** 自家 output-recovery 注入在投影里的形态（与生产者写入的字段逐项一致）。 */
+function outputRecoveryEntry(id: string): ProjectedSessionEntry {
+  return customMessageEntry(id, {
+    customType: OUTPUT_RECOVERY_CUSTOM_TYPE,
+    content: OUTPUT_RECOVERY_INSTRUCTION,
+    display: false,
+    details: buildSelfInjectedDetails('output-recovery'),
+  })
+}
+
+/** 尾部 assistant 条目：模拟被截断的消息已经进入投影。 */
+function assistantEntry(
+  id: string,
+  text = 'partial',
+  stopReason: AssistantMessage['stopReason'] = 'length',
+): ProjectedSessionEntry {
+  return messageEntry(id, {
+    role: 'assistant',
+    content: [{ type: 'text', text }],
+    api: 'anthropic-messages',
+    provider: 'anthropic',
+    model: 'test-model',
+    usage: emptyUsage(),
+    stopReason,
+    timestamp: 0,
+  })
+}
+
+/** 输出恢复用例统一调用的 turn_end 驱动器（返回 handler 的原始返回值）。 */
+function runLengthTurnEnd(
+  harness: Harness,
+  contextEntries: ProjectedSessionEntry[],
+  ids: TurnEndIds,
+  ctx: ExtensionContext = harness.ctx,
+) {
+  const handler = harness.pi.handlers.get('turn_end')
+  if (!handler) throw new Error('turn_end handler 未注册')
+  // 缺省让 assistant 声明的 provider 与 ctx.model 一致（都是 ollama），
+  // 否则模型输出上限无法按 provider/id 匹配，用例就绪不进恢复分支。
+  return handler(createTurnEndEvent(contextEntries, { assistantProvider: 'ollama', ...ids }), ctx) as
+    | { entries: Array<ContextEditEntryDraft | CustomMessageEntryDraft>; continue?: boolean }
+    | undefined
+}
+
+/** 重置 agent run 状态（新用户回合开始时 Pi 会发 agent_start）。 */
+function fireAgentStart(harness: Harness): void {
+  const handler = harness.pi.handlers.get('agent_start')
+  if (!handler) throw new Error('agent_start handler 未注册')
+  handler(createTurnEndEvent([], {}), harness.ctx)
+}
+
+/** 含可切旧段 + 已落盘的首次恢复注入：验证恢复趟不切割。 */
+function cuttableTailProjection(): ProjectedSessionEntry[] {
+  return [...cuttableProjection(), assistantEntry('a-length'), outputRecoveryEntry('c-recovery')]
+}
+
+describe('Live Compact 胶层：输出触顶两段式续接（PORTING #47）', () => {
+  test('Given output 打满 maxTokens 且无工具调用 When turn_end Then 注入首次恢复并 continue', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+
+    expect(result?.continue).toBe(true)
+    expect(result?.entries).toHaveLength(1)
+    const draft = result?.entries[0]
+    if (draft?.type !== 'custom_message') throw new Error('期望 custom_message 草案')
+    expect(draft.customType).toBe(OUTPUT_RECOVERY_CUSTOM_TYPE)
+    expect(draft.content).toBe(OUTPUT_RECOVERY_INSTRUCTION)
+    expect(draft.display).toBe(false)
+    expect(draft.details).toEqual(buildSelfInjectedDetails('output-recovery'))
+
+    const recovery = readEvents(eventsPath, 'output_recovery')
+    expect(recovery).toHaveLength(1)
+    expect(recovery[0]?.attempt).toBe(1)
+    expect(recovery[0]?.outputTokens).toBe(4096)
+    expect(recovery[0]?.maxTokens).toBe(4096)
+    expect(recovery[0]?.kind).toBe('output-recovery')
+    // 恢复注入的趟不切割：不许同时返回 context_edit。
+    expect(harness.records).toHaveLength(0)
+  })
+
+  test('Given 首次恢复后再次触顶且只有 thinking 块 When turn_end Then 注入收敛版恢复', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    expect(runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+
+    // 第二次：投影里能看到首次注入，且其后只有 thinking 的 assistant。
+    const projection = [
+      ...cuttableProjection(),
+      outputRecoveryEntry('c-recovery'),
+      assistantEntry('a-length-2'),
+    ]
+    const result = runLengthTurnEnd(harness, projection, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+    })
+
+    expect(result?.continue).toBe(true)
+    const draft = result?.entries[0]
+    if (draft?.type !== 'custom_message') throw new Error('期望 custom_message 草案')
+    expect(draft.customType).toBe(OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE)
+    expect(draft.content).toBe(OUTPUT_RECOVERY_FINAL_INSTRUCTION)
+    expect(draft.display).toBe(false)
+    expect(draft.details).toEqual(buildSelfInjectedDetails('output-recovery-final'))
+
+    const recovery = readEvents(eventsPath, 'output_recovery')
+    expect(recovery.map((record) => record.kind)).toEqual(['output-recovery', 'output-recovery-final'])
+    expect(recovery[1]?.attempt).toBe(2)
+    expect(harness.records).toHaveLength(0)
+  })
+
+  test('Given 第二次触顶但内容是空数组 When turn_end Then 仍注入收敛版恢复', () => {
+    // 空回应触顶正是收敛指令要治的形态：模型什么都没输出就撞到上限，
+    // `blocks.length === 0` 必须和“只有 thinking 块”一样进入第二次恢复。
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    expect(runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+
+    const projection = [
+      ...cuttableProjection(),
+      outputRecoveryEntry('c-recovery'),
+      assistantEntry('a-length-2'),
+    ]
+    const result = runLengthTurnEnd(harness, projection, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: [],
+    })
+
+    expect(result?.continue).toBe(true)
+    const draft = result?.entries[0]
+    if (draft?.type !== 'custom_message') throw new Error('期望 custom_message 草案')
+    expect(draft.customType).toBe(OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE)
+  })
+
+  test('Given 期间插入了新的用户输入 When 第二次触顶 Then 不注入（记 recovery_final_interrupted/user_input）', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    expect(runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+
+    // 首次注入之后又出现一条真实 user 条目：用户插话，续轮该由 Pi 带着这条输入走。
+    const projection = [
+      ...cuttableTailProjection(),
+      outputRecoveryEntry('c-recovery'),
+      userEntry('u-interrupt', 'wait, do something else first'),
+      assistantEntry('a-length-2'),
+    ]
+    const result = runLengthTurnEnd(harness, projection, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+    })
+
+    expect(result).toBeUndefined()
+    const skip = readEvents(eventsPath, 'skip')[0]
+    expect(skip?.detail).toBe('recovery_final_interrupted')
+    expect(skip?.interrupted).toBe('user_input')
+  })
+
+  test('Given 第二次触顶但消息带 text When turn_end Then 不再注入并让位', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    expect(runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+
+    const projection = [
+      ...cuttableProjection(),
+      outputRecoveryEntry('c-recovery'),
+      assistantEntry('a-length-2'),
+    ]
+    const result = runLengthTurnEnd(harness, projection, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantText: '部分正文',
+    })
+
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip').map((record) => record.detail)).toContain('recovery_final_shape')
+    expect(readEvents(eventsPath, 'output_recovery')).toHaveLength(1)
+  })
+
+  test('Given 两次恢复都已用完 When 第三次触顶 Then 记 output_recovery_cap 且不再 continue', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const first = [...cuttableProjection(), assistantEntry('a-length'), outputRecoveryEntry('c-recovery')]
+    expect(runLengthTurnEnd(harness, first, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+    const second = [
+      ...cuttableProjection(),
+      outputRecoveryEntry('c-recovery'),
+      assistantEntry('a-length-2'),
+    ]
+    expect(runLengthTurnEnd(harness, second, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+    })?.continue).toBe(true)
+
+    const result = runLengthTurnEnd(harness, second, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+    })
+    expect(result).toBeUndefined()
+
+    const cap = readEvents(eventsPath, 'output_recovery_cap')
+    expect(cap).toHaveLength(1)
+    expect(cap[0]?.attempt).toBe(2)
+    expect(cap[0]?.outputTokens).toBe(4096)
+    expect(cap[0]?.maxTokens).toBe(4096)
+    // 达上限后不再 continue，但仍然留下 skip/length_stop 的可读判定。
+    expect(readEvents(eventsPath, 'skip').map((record) => record.detail)).toContain('recovery_cap')
+  })
+
+  test('Given output 低于 maxTokens When turn_end Then 让位 Pi 的 recoverableLength 且不注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(3000),
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'output_recovery')).toHaveLength(0)
+    const skips = readEvents(eventsPath, 'skip')
+    expect(skips[0]?.reason).toBe('length_stop')
+    expect(skips[0]?.detail).toBe('output_below_max')
+  })
+
+  test('Given output 为 0 When turn_end Then 让位 Pi 的上下文溢出分支', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: { ...cappedUsage(4096), output: 0 },
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'output_recovery')).toHaveLength(0)
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('output_zero_overflow')
+  })
+
+  test('Given 消息里带 toolCall 块 When turn_end Then 不注入（Pi 已把调用置失败并自然续轮）', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: [
+        { type: 'text', text: 'calling' },
+        { type: 'toolCall', id: 'call-1', name: 'bash', arguments: { command: 'ls' } },
+      ],
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'output_recovery')).toHaveLength(0)
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('tool_calls')
+  })
+
+  test('Given ctx.hasPendingMessages 为真 When turn_end Then 不注入（让位排队中的用户输入）', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096, hasPending: true } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('pending_input')
+  })
+
+  test('Given event.context.pendingMessages 非空 When turn_end Then 不注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      pendingMessages: ['queued user input'],
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('pending_input')
+  })
+
+  test('Given pendingMessages 里只有非 user 的自定义消息 When turn_end Then 仍然注入', () => {
+    // `event.context.pendingMessages` 可能混入其它扩展的 `_pendingCustomMessages`；
+    // 只有 role === 'user' 的排队消息才算“用户插话”，否则会白白放弃一次恢复。
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      pendingCustomMessages: [
+        {
+          role: 'custom',
+          customType: 'other-extension-hint',
+          content: 'not a user input',
+          display: false,
+          timestamp: 0,
+        } as unknown as UserMessage,
+      ],
+    })
+    expect(result?.continue).toBe(true)
+    expect(readEvents(eventsPath, 'skip')).toHaveLength(0)
+  })
+
+  test('Given 用户已中断 When turn_end Then 不注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096, aborted: true } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('aborted')
+  })
+
+  test('Given 解析不到模型输出上限 When turn_end Then 不注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    // ctx.model 不带 maxTokens，registry 也没有同名模型。
+    const harness = install({ eventsPath, context: { registryModels: [] } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('model_unknown')
+    expect(readEvents(eventsPath, 'output_recovery')).toHaveLength(0)
+  })
+
+  test('Given 运行中切了模型且旧消息来自上一个模型 When 旧消息触顶 Then 不注入', () => {
+    // 与 Pi `_modelForMessage` 的 sameModel 语义对齐：ctx.model 存在但与消息 provider/id 不符时
+    // 放弃（registry 里即便有旧模型条目也不用），避免拿当前模型的上限去判旧消息“打满”。
+    // 虚拟模型→物理模型映射不在胶层处理，这里保守让位。
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({
+      eventsPath,
+      context: {
+        modelId: 'switched-model',
+        maxTokens: 8192,
+        registryModels: [
+          { provider: 'ollama', id: 'test-model', maxTokens: 4096 },
+          { provider: 'ollama', id: 'switched-model', maxTokens: 8192 },
+        ],
+      },
+    })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      // 旧消息声明的是 test-model，用量按它的上限打满。
+      assistantModel: 'test-model',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('model_unknown')
+    expect(readEvents(eventsPath, 'output_recovery')).toHaveLength(0)
+  })
+
+  test('Given 当前模型不带上限但 registry 有同 provider/id 条目 When turn_end Then 用目录上限注入', () => {
+    const harness = install({
+      context: {
+        modelId: 'test-model',
+        registryModels: [{ provider: 'ollama', id: 'test-model', maxTokens: 4096 }],
+      },
+    })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result?.continue).toBe(true)
+    const draft = result?.entries[0]
+    if (draft?.type !== 'custom_message') throw new Error('期望 custom_message 草案')
+    expect(draft.customType).toBe(OUTPUT_RECOVERY_CUSTOM_TYPE)
+  })
+
+  test('Given 宿主未报 output When turn_end Then 不注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: {
+        input: 12000,
+        output: Number.NaN,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 12000,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('usage_unknown')
+  })
+
+  test('Given 会话开关关闭 When 输出触顶 Then 零注入、零事件', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, isEnabled: () => false, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result).toBeUndefined()
+    expect(existsSync(eventsPath)).toBe(false)
+  })
+
+  test('Given agent_start 重置计数 When 新回合再次触顶 Then 重新从首次恢复开始', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const first = [...cuttableProjection(), assistantEntry('a-length'), outputRecoveryEntry('c-recovery')]
+    expect(runLengthTurnEnd(harness, first, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+    const second = [
+      ...cuttableProjection(),
+      outputRecoveryEntry('c-recovery'),
+      assistantEntry('a-length-2'),
+    ]
+    expect(runLengthTurnEnd(harness, second, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+    })?.continue).toBe(true)
+
+    fireAgentStart(harness)
+
+    const result = runLengthTurnEnd(harness, first, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      turnIndex: 2,
+    })
+    expect(result?.continue).toBe(true)
+    const draft = result?.entries[0]
+    if (draft?.type !== 'custom_message') throw new Error('期望 custom_message 草案')
+    expect(draft.customType).toBe(OUTPUT_RECOVERY_CUSTOM_TYPE)
+    const kinds = readEvents(eventsPath, 'output_recovery').map((record) => record.kind)
+    expect(kinds).toEqual(['output-recovery', 'output-recovery-final', 'output-recovery'])
+  })
+
+  test('Given 恢复注入的趟还有可切旧段 When turn_end Then 只注入不切割', () => {
+    const harness = install({ protectCurrentTurn: false, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })
+    expect(result?.continue).toBe(true)
+    expect(result?.entries.every((draft) => draft.type === 'custom_message')).toBe(true)
+    expect(harness.records).toHaveLength(0)
+  })
+
+  test('Given 第二次触顶期间出现了工具结果 When turn_end Then 不再收敛注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    expect(runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+
+    const projection = [
+      ...cuttableProjection(),
+      outputRecoveryEntry('c-recovery'),
+      assistantEntry('a-length-2'),
+    ]
+    const result = runLengthTurnEnd(harness, projection, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+      toolResults: [
+        {
+          role: 'toolResult',
+          toolCallId: 'call-x',
+          toolName: 'bash',
+          content: [{ type: 'text', text: 'ok' }],
+          isError: false,
+          timestamp: 0,
+        },
+      ],
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('recovery_final_interrupted')
+  })
+
+  test('Given 投影里没有首次恢复记录 When 第二次触顶 Then 保守不注入', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    expect(runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+    })?.continue).toBe(true)
+
+    // 投影被宿主重建（例如压缩）后看不到自家注入：无法证明“期间无新输入”，保守跳过。
+    const projection = [...cuttableProjection(), assistantEntry('a-length-2')]
+    const result = runLengthTurnEnd(harness, projection, {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      assistantContent: thinkingOnlyContent(),
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.detail).toBe('recovery_final_interrupted')
+  })
+
+  test('Given outcome 为 aborted When turn_end Then 仍按 outcome 分支早退', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath, context: { maxTokens: 4096 } })
+    const result = runLengthTurnEnd(harness, cuttableTailProjection(), {
+      assistantStopReason: 'length',
+      assistantUsage: cappedUsage(4096),
+      outcome: 'aborted',
+    })
+    expect(result).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.reason).toBe('outcome_aborted')
+  })
+})
+
+describe('Live Compact 胶层：输出恢复注入的边界分类（PORTING #47）', () => {
+  test('Given 首次恢复的落盘形态 When 分类 Then 属于自家注入（可跨）', () => {
+    const entry = outputRecoveryEntry('c-recovery')
+    expect(isCustomProjectedEntry(entry)).toBe(true)
+    expect(classifyCustomMessage(entry)).toBe('self')
+  })
+
+  test('Given 收敛恢复的落盘形态 When 分类 Then 属于自家注入（可跨）', () => {
+    const entry = customMessageEntry('c-final', {
+      customType: OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE,
+      content: OUTPUT_RECOVERY_FINAL_INSTRUCTION,
+      display: false,
+      details: buildSelfInjectedDetails('output-recovery-final'),
+    })
+    expect(classifyCustomMessage(entry)).toBe('self')
+  })
+
+  test('Given 恢复消息缺 details When 分类 Then 不可信（新 kind 无 legacy 豁免）', () => {
+    const entry = customMessageEntry('c-recovery', {
+      customType: OUTPUT_RECOVERY_CUSTOM_TYPE,
+      content: OUTPUT_RECOVERY_INSTRUCTION,
+      display: false,
+    })
+    expect(classifyCustomMessage(entry)).toBe('untrusted')
+  })
+
+  test('Given 恢复消息的 details.kind 与 customType 不匹配 When 分类 Then 不可信', () => {
+    const entry = customMessageEntry('c-recovery', {
+      customType: OUTPUT_RECOVERY_CUSTOM_TYPE,
+      content: OUTPUT_RECOVERY_INSTRUCTION,
+      display: false,
+      details: buildSelfInjectedDetails('output-recovery-final'),
+    })
+    expect(classifyCustomMessage(entry)).toBe('untrusted')
+  })
+
+  test('Given 恢复消息正文被改写 When 分类 Then 不可信', () => {
+    const entry = customMessageEntry('c-recovery', {
+      customType: OUTPUT_RECOVERY_CUSTOM_TYPE,
+      content: `${OUTPUT_RECOVERY_INSTRUCTION} 额外一句`,
+      display: false,
+      details: buildSelfInjectedDetails('output-recovery'),
+    })
+    expect(classifyCustomMessage(entry)).toBe('untrusted')
+  })
+
+  test('Given 投影里夹着一条恢复注入 When turn_end 选段 Then 可以跨越它切旧段', () => {
+    const harness = install({ protectCurrentTurn: false })
+    const projection: ProjectedSessionEntry[] = [
+      userEntry('u1', 'please build the widget'),
+      outputRecoveryEntry('c-recovery'),
+      ...toolRounds(4, 15000),
+      toolCallEntry('a5', 'c5', 'bash', 'done'),
+    ]
+    const result = runTurnEnd(harness, projection)
+    // 恢复注入不形成硬边界：后面的旧段照常被切成卡片（否则会被当成 user 边界饿死）。
+    expect(result?.entries.length ?? 0).toBeGreaterThan(0)
+  })
+})
+// ---- 静默 break 的 skip reason（PORTING #47 的 5c） ----
+//
+// 这四条以前是真正的“静默”退出：切段循环直接 break，事件日志里什么也没有，
+// 复盘时无法区分“没有候选”“尾巴太长”“卡片无处可落”“切了不省”。下面各钉一条，
+// 事件里只出现判定名与数字（不出现卡片正文或工具原文）。
+
+describe('Live Compact 胶层：切段循环的 skip reason', () => {
+  /** 用真实算法层做底，只替换选段：其余字段（engine 判定、卡片工具等）保持生产口径。 */
+  function stubSelection(
+    select: LiveCompactAlgorithm['selectNewestChunk'],
+  ): LiveCompactAlgorithm {
+    return { ...bundledAlgorithm, selectNewestChunk: select }
+  }
+
+  /** 一个可控候选：各字段由用例直接给，绕开算法层对投影规模的依赖。 */
+  function stubChunk(overrides: Partial<Card> & {
+    start: number
+    end: number
+    tokens: number
+    after: number
+    keptTokens: number
+  }): NonNullable<ReturnType<LiveCompactAlgorithm['selectNewestChunk']>> {
+    const {
+      start, end, tokens, after, keptTokens, ...card
+    } = overrides
+    return {
+      start,
+      end,
+      tokens,
+      after,
+      keptTokens,
+      pointerOnly: false,
+      card: { ...stubCard('短卡片正文'), ...card },
+    }
+  }
+
+  test('Given 算法在窗口里没有候选 When turn_end Then 记 skip/no_candidate', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({
+      eventsPath,
+      tokens: 1500,
+      algorithm: stubSelection(() => null),
+    })
+    expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip')[0]?.reason).toBe('no_candidate')
+  })
+
+  test('Given 候选右侧尾巴超过上限且未到紧急线 When turn_end Then 记 skip/tail_guard', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({
+      eventsPath,
+      tokens: 1500,
+      algorithm: stubSelection(() => stubChunk({
+        start: 0,
+        end: 0,
+        tokens: 5000,
+        after: 4000,
+        keptTokens: 0,
+      })),
+    })
+    expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
+    const skip = readEvents(eventsPath, 'skip')[0]
+    expect(skip?.reason).toBe('tail_guard')
+    expect(skip?.tailBeyondKept).toBe(4000)
+    expect(skip?.maxTailTokens).toBe(2200)
+  })
+
+  test('Given 候选段里没有可承载卡片的头部 When turn_end Then 记 skip/placement_rejected', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({
+      eventsPath,
+      tokens: 1500,
+      // 只圈住第一条 user 条目：没有带工具调用的 assistant 头部，卡片无处可落。
+      algorithm: stubSelection(() => stubChunk({
+        start: 0,
+        end: 0,
+        tokens: 5000,
+        after: 1000,
+        keptTokens: 0,
+      })),
+    })
+    expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
+    const skip = readEvents(eventsPath, 'skip')[0]
+    expect(skip?.reason).toBe('placement_rejected')
+    expect(skip?.headEntryId).toBe('u1')
+  })
+
+  test('Given 头部保留量不小于原段 When turn_end Then 记 skip/no_net_gain', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const projection: ProjectedSessionEntry[] = [
+      userEntry('u1', 'please build the widget'),
+      toolCallEntry('a1', 'c1', 'bash', bigToolText(800)),
+      toolResultEntry('t1', 'c1', 'bash', 'result'),
+      toolCallEntry('a2', 'c2', 'bash', 'next'),
+      toolResultEntry('t2', 'c2', 'bash', 'result'),
+    ]
+    const harness = install({
+      eventsPath,
+      tokens: 1500,
+      // 声明的原段只有 200 token，而头部 assistant 本身就有约 800 token：
+      // 卡片再小也补不回头部保留量，这一刀没有净收益。
+      algorithm: stubSelection(() => stubChunk({
+        start: 1,
+        end: 2,
+        tokens: 200,
+        after: 0,
+        keptTokens: 0,
+      })),
+    })
+    expect(runTurnEnd(harness, projection)).toBeUndefined()
+    const skip = readEvents(eventsPath, 'skip')[0]
+    expect(skip?.reason).toBe('no_net_gain')
+    expect(skip?.spanTokens).toBe(200)
+    expect(typeof skip?.keptTokens).toBe('number')
   })
 })

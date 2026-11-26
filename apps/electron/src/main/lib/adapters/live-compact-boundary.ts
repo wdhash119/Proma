@@ -23,11 +23,17 @@ export const SELF_INJECTED_PRODUCER = 'proma-live-compact'
 /** 模仿拦截纠正消息的 `customType`（精确匹配，不做前缀或大小写归一）。 */
 export const IMITATION_GUARD_CUSTOM_TYPE = 'live-compact-imitation-guard'
 
+/** 输出触顶恢复（第一次）注入的 `customType`；同样是精确匹配的自家标记。 */
+export const OUTPUT_RECOVERY_CUSTOM_TYPE = 'live-compact-output-recovery'
+
+/** 输出触顶恢复（第二次、收敛用）注入的 `customType`。 */
+export const OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE = 'live-compact-output-recovery-final'
+
 /** 版本化 `details` 的当前版本；键集合与取值都必须精确匹配。 */
 export const SELF_INJECTION_DETAILS_VERSION = 1
 
 /** 本扩展会注入的消息种类；后续新增种类时在这里扩展，并同步 `SELF_INJECTIONS`。 */
-export type SelfInjectedMessageKind = 'imitation-guard'
+export type SelfInjectedMessageKind = 'imitation-guard' | 'output-recovery' | 'output-recovery-final'
 
 /**
  * 模仿拦截注入的纠正正文。
@@ -36,6 +42,17 @@ export type SelfInjectedMessageKind = 'imitation-guard'
  * 因此正文漂移会同时改变两侧，而不是悄悄让自家消息降级成不可跨（或反过来放宽识别）。
  */
 export const SPINE_IMITATION_CORRECTION = '【系统纠正】你上一条回复以「Spine extract.」开头，模仿了系统上下文压缩卡片的格式。那是系统生成的压缩产物，不是有效的助手回复，已被拦截移除。请不要在回复中使用该格式。现在请：1) 如果任务尚未完成（例如有仍在运行的委派、未重跑的测试、未核实的结果），继续执行必要步骤；2) 用正常语言给出当前真实状态的总结，只陈述你实际执行过的操作和真实结果，不要虚构工具调用、测试结果或委派结果。'
+
+/**
+ * 输出触顶恢复（第一次）的指令正文。
+ *
+ * 与 `SPINE_IMITATION_CORRECTION` 同理：这是生产者与分类器共用的唯一真源，正文漂移会同时
+ * 影响两侧，不会悄悄让自家消息降级成不可跨。
+ */
+export const OUTPUT_RECOVERY_INSTRUCTION = '【系统恢复】上一条回复因触发输出长度上限被截断，不是正常收尾，内容也不完整。请从已经完成的工作继续原请求：小步推进，每一步之后立刻用工具验证真实结果（读文件、跑测试、看命令输出），不要重复已完成的工作，不要虚构工具调用或测试结果；完成后用简洁语言汇报实际状态。'
+
+/** 输出触顶恢复（第二次）的指令正文：先要一个真实工具动作，压低分析篇幅。 */
+export const OUTPUT_RECOVERY_FINAL_INSTRUCTION = '【系统恢复·收敛】本次运行已连续两次触顶输出上限。请先立刻做一个能推进任务的小工具调用（读一个文件、列一次目录或跑一条最小命令），拿到真实结果之后再继续；分析过程从简，不要长篇复述已知信息或重述计划。'
 
 /** 新注入消息携带的版本化 `details` 形状：三个键，没有额外字段。 */
 export interface SelfInjectedDetails {
@@ -58,6 +75,14 @@ interface SelfInjectionSpec {
   readonly customType: string
   readonly body: string
   readonly details: SelfInjectedDetails
+  /**
+   * 是否允许两侧同时缺失 `details` 的 legacy 形态。
+   *
+   * 只有 `imitation-guard` 需要这一豁免：它在 #45 之前就已经落过盘，历史会话里存在没有
+   * `details` 的同正文消息。此后新增的注入种类（`output-recovery*`）没有 legacy 存量，
+   * 两侧必须精确匹配版本化 `details`——否则一条只有相同正文的第三方注入就能冒充自家消息。
+   */
+  readonly legacyDetailsAllowed: boolean
 }
 
 const SELF_INJECTIONS: readonly SelfInjectionSpec[] = [
@@ -65,6 +90,21 @@ const SELF_INJECTIONS: readonly SelfInjectionSpec[] = [
     customType: IMITATION_GUARD_CUSTOM_TYPE,
     body: SPINE_IMITATION_CORRECTION,
     details: buildSelfInjectedDetails('imitation-guard'),
+    legacyDetailsAllowed: true,
+  },
+  // 输出恢复的两种注入都是本项（PORTING #47）之后才出现的形态，没有 legacy 落盘消息，
+  // 因此两侧 `details` 必须同时精确匹配 `producer` / `kind` / `version`，不存在豁免。
+  {
+    customType: OUTPUT_RECOVERY_CUSTOM_TYPE,
+    body: OUTPUT_RECOVERY_INSTRUCTION,
+    details: buildSelfInjectedDetails('output-recovery'),
+    legacyDetailsAllowed: false,
+  },
+  {
+    customType: OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE,
+    body: OUTPUT_RECOVERY_FINAL_INSTRUCTION,
+    details: buildSelfInjectedDetails('output-recovery-final'),
+    legacyDetailsAllowed: false,
   },
 ]
 
@@ -113,7 +153,7 @@ export function classifyCustomMessage(item: BoundaryClassifiableEntry): CustomIn
   if (!spec) return 'untrusted'
   if (!contentEqualsBody(source.content, spec.body)) return 'untrusted'
   if (!contentEqualsBody(message.content, spec.body)) return 'untrusted'
-  if (!detailsPairMatch(source.details, message.details, spec.details)) return 'untrusted'
+  if (!detailsPairMatch(source.details, message.details, spec)) return 'untrusted'
   return 'self'
 }
 
@@ -131,10 +171,10 @@ function contentEqualsBody(content: unknown, body: string): boolean {
  * 要么两侧都是 legacy（整键缺失），要么两侧都精确匹配版本化形状；混合形态（一侧缺失、另一侧
  * 带合法 v1）一律失败——否则「一侧缺失」会被用来给另一侧放宽识别口径。
  */
-function detailsPairMatch(source: unknown, message: unknown, expected: SelfInjectedDetails): boolean {
+function detailsPairMatch(source: unknown, message: unknown, spec: SelfInjectionSpec): boolean {
   if ((source === undefined) !== (message === undefined)) return false
-  if (source === undefined) return true
-  return detailsMatch(source, expected) && detailsMatch(message, expected)
+  if (source === undefined) return spec.legacyDetailsAllowed
+  return detailsMatch(source, spec.details) && detailsMatch(message, spec.details)
 }
 
 /**

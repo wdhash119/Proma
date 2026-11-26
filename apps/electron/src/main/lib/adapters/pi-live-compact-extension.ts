@@ -56,6 +56,7 @@ import type {
 import { MARK } from '@proma/live-compact'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactThresholds } from './live-compact-thresholds'
+import { estimateLiveCompactTokens } from './live-compact-token-estimator'
 import {
   buildSelfInjectedDetails,
   classifyCustomMessage,
@@ -194,6 +195,7 @@ interface SpanProjection {
 function toSpanEntries(
   projected: ProjectedSessionEntry[],
   algorithm: LiveCompactAlgorithm,
+  estimateTokens: (text: string) => number,
 ): SpanProjection {
   const entries: SpanEntry[] = []
   const untrustedBoundaryIds = new Set<string>()
@@ -240,7 +242,7 @@ function toSpanEntries(
       id: item.sourceEntry.id,
       role,
       text,
-      tokens: algorithm.estimateTokens(text),
+      tokens: estimateTokens(text),
       toolCalls,
       toolResultFor,
       isError: role === 'toolResult' && firstRecord?.isError === true,
@@ -471,7 +473,9 @@ export function createLiveCompactExtension(
   const now = options.now ?? (() => Date.now())
   // 本地绑定：选段/模拟都不在工厂主体里，闭包级引用能避免每处都写 algorithm.。
   const cardMark = MARK
-  const estimate = (text: string): number => algorithm.estimateTokens(text)
+  // 估算统一走胶层校准（PORTING #46）：上游 estimateTokens 只认 U+4E00..U+9FFF，
+  // 假名/谚文算成 1/4 token，日文长读会漏掉 CHUNK_MIN 长读轮。
+  const estimate = (text: string): number => estimateLiveCompactTokens(text)
 
   // 判定事件的唯一出口：console 保留现有 `[live-compact] {json}` 前缀（日志 grep 依赖它），
   // eventsPath 存在时再落一行 JSONL。日志失败绝不外抛（见 live-compact-events）。
@@ -567,7 +571,7 @@ export function createLiveCompactExtension(
       const projected = event.context.contextEntries
       // 按条目 id 反查原始投影：图片保留要拿到 toolResult 消息的真实 image 块。
       const projectedById = new Map(projected.map((item) => [item.sourceEntry.id, item]))
-      const projection = toSpanEntries(projected, algorithm)
+      const projection = toSpanEntries(projected, algorithm, estimate)
       const untrustedBoundaryIds = projection.untrustedBoundaryIds
       let work = projection.entries
       // 借鉴 0.1.4：用量未知时 fail-closed。文本估算与实际 tokenizer 偏差不可控，
@@ -679,7 +683,7 @@ export function createLiveCompactExtension(
         if (recallItems.length > 0) cardText += `\n${algorithm.recallHint(recallItems)}`
         // 先用不含并入说明的卡片文本算落点：落点决定哪些条目被省略，
         // 而被省略条目里的图片要并进卡片，卡片文本与 token 会随之变。
-        const provisionalCardTokens = algorithm.estimateTokens(cardText)
+        const provisionalCardTokens = estimate(cardText)
         if (provisionalCardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens: provisionalCardTokens })
           break
@@ -709,7 +713,7 @@ export function createLiveCompactExtension(
           mergedImages.push(...imageBlocksOf(projectedById.get(target.id)))
         }
         if (mergedImages.length > 0) cardText += `\n${SPINE_IMAGES_MERGED_NOTE}`
-        const cardTokens = algorithm.estimateTokens(cardText)
+        const cardTokens = estimate(cardText)
         // 卡片不比原段小就没有意义：放弃这一刀，交给官方压缩。
         if (cardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens })

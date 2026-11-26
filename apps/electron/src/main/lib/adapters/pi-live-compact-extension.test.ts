@@ -42,6 +42,7 @@ import {
   SELF_INJECTED_PRODUCER,
   SPINE_IMITATION_CORRECTION,
 } from './live-compact-boundary'
+import { estimateLiveCompactTokens } from './live-compact-token-estimator'
 
 /**
  * 让算法层按上游默认旋钮加载。
@@ -2112,5 +2113,86 @@ describe('Live Compact 胶层：custom 注入边界（#45）', () => {
     const nextTurn = runTurnEnd(harness, persistedProjection)
     expect(omittedAtOrBefore(persistedProjection, nextTurn?.entries ?? [], 'x1')).toEqual(['x1'])
     expect(harness.records[0]?.spans[0]?.omittedEntryIds).toEqual(['x1', 'a2', 't2'])
+  })
+})
+
+describe('Live Compact 胶层：CJK 估算校准（PORTING #46）', () => {
+  /** 一段日文长读：每行 14 个片假名 + 换行，171 行共 2565 码元。 */
+  const JAPANESE_READ_TEXT = 'カタカナのヨミトリケッカデス\n'.repeat(171)
+
+  /** 旧公式的本地副本，只用于行为对照（上游 plan.ts 的 estimateTokens）。 */
+  function legacyEstimate(text: string): number {
+    const cjk = (text.match(/[一-鿿]/g) || []).length
+    return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4)
+  }
+
+  function assistantTextEntry(id: string, text: string): ProjectedSessionEntry {
+    const message: AssistantMessage = {
+      role: 'assistant',
+      content: [{ type: 'text', text }],
+      api: 'anthropic-messages',
+      provider: 'anthropic',
+      model: 'test-model',
+      usage: emptyUsage(),
+      stopReason: 'stop',
+      timestamp: 0,
+    }
+    return messageEntry(id, message)
+  }
+
+  test('Given 日文 read 结果用旧公式够不到 CHUNK_MIN When turn_end Then 新校准让它成为候选并落卡片', () => {
+    // 旧公式只按 1/4 计（642 token），低于 CHUNK_MIN=1000：不论普通候选还是
+    // 长读轮候选，收益都不过门槛，这条日文结果永远不会被选中。
+    // 新公式把片假名计入 CJK 档（1639 token），候选收益过门槛，切段成立。
+    expect(legacyEstimate(JAPANESE_READ_TEXT)).toBeLessThan(bundledAlgorithm.CHUNK_MIN)
+    expect(estimateLiveCompactTokens(JAPANESE_READ_TEXT)).toBeGreaterThanOrEqual(bundledAlgorithm.CHUNK_MIN)
+
+    const harness = install()
+    const callText = 'reading notes'
+    const projection: ProjectedSessionEntry[] = [
+      userEntry('u1', 'inspect the japanese notes'),
+      toolCallEntry('a-jp', 'call-jp', 'read', callText),
+      toolResultEntry('t-jp', 'call-jp', 'read', JAPANESE_READ_TEXT),
+      assistantTextEntry('a-final', 'done'),
+    ]
+    const result = runTurnEnd(harness, projection, { messageEntryId: 'a-final' })
+
+    // 行为证据：这一刀确实落在日文 read 结果上，而不是被当成「够不到门槛」跳过。
+    expect(result?.entries.length).toBeGreaterThan(0)
+    expect(harness.records).toHaveLength(1)
+    const span = harness.records[0]?.spans[0]
+    expect(span?.cardEntryId).toBe('t-jp')
+    expect(span?.pointerOnly).toBe(false)
+    // spanTokens 必须等于新估算的逐条目和：旧公式会得到 4 + 642 = 646，根本进不了选段。
+    expect(span?.spanTokens).toBe(
+      estimateLiveCompactTokens(callText) + estimateLiveCompactTokens(JAPANESE_READ_TEXT),
+    )
+    expect(span?.spanTokens).toBeGreaterThan(bundledAlgorithm.CHUNK_MIN)
+
+    const cardDraft = result?.entries.find((draft) => draft.targetId === 't-jp')
+    expect(cardDraft?.replacement).not.toBeNull()
+  })
+
+  test('Given 中文 Han 长读 When turn_end Then 切割记录 token 与旧公式逐值一致（既有记录不变）', () => {
+    // 50400 个 Han 基础区字符：旧公式 50400/1.5 = 33600，新公式 33600，逐值相等。
+    const chineseText = '中文读取结果'.repeat(8400)
+    expect(estimateLiveCompactTokens(chineseText)).toBe(legacyEstimate(chineseText))
+    expect(estimateLiveCompactTokens(chineseText)).toBe(33600)
+
+    const harness = install({ protectCurrentTurn: false })
+    const projection: ProjectedSessionEntry[] = [
+      userEntry('u1', 'inspect the large files'),
+      ...toolRounds(6, 5000),
+      toolCallEntry('a-current', 'call-current', 'read', 'reading current file'),
+      toolResultEntry('t-current', 'call-current', 'read', chineseText),
+    ]
+    runTurnEnd(harness, projection)
+
+    const span = harness.records[0]?.spans[0]
+    expect(span?.cardEntryId).toBe('t-current')
+    expect(span?.pointerOnly).toBe(true)
+    expect(span?.spanTokens).toBe(
+      estimateLiveCompactTokens('reading current file') + legacyEstimate(chineseText),
+    )
   })
 })

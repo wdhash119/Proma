@@ -7,7 +7,8 @@
  *
  * 与上游的语义对应关系（逐段）：
  * 1. 工厂注册：`spine_recall` 工具在工厂主体注册（上游同位置——注册必须发生在扩展加载期，
- *    否则首轮工具清单里没有它），`session_start` 只负责把 RecallStore 绑到会话 sidecar。
+ *    否则首轮工具清单里没有它），`session_start` / `turn_end` / 工具调用三处只负责把原文存档
+ *    实例绑到会话 sidecar（Proma 适配器，见 `live-compact-recall-store.ts` 与 PORTING #48）。
  * 2. `turn_end` 压力判定：`ctx.getContextUsage().tokens` 低于触发线直接返回；
  *    拿不到 usage 时 fail-closed 直接返回（Proma 偏向官方压缩，见 turn_end 注释）。
  * 3. 冷却：`latestOfficialCompaction` → 身份 tracker（同一压缩 id 让过一刀，首见只建基线）
@@ -17,7 +18,8 @@
  *    （含 SPINE_ENGINE 覆盖与 Strata/本地地址识别）。
  * 5. 云端 drain：按“观测到的最大单轮增长”预测下一轮是否越过保留轮预算，或直接到紧急线。
  * 6. 选段与草案：`selectNewestChunk` → 头部保留、卡片落到工具结果、其余置 null 省略；
- *    卡片追加 `recallHint` 并把被切工具原文写进 RecallStore；卡片比原段还大时放弃这一刀。
+ *    卡片追加 `recallHint`，本刀全部原文先原子提交进存档（写失败/冲突/容量超限则不出草案）；
+ *    卡片比原段还大时放弃这一刀。
  * 7. 多趟：云端 drain 在多轮里连续切，直到压后总量落在保留轮预算内（上游把多趟折进一次
  *    turn_end）。
  *
@@ -64,6 +66,11 @@ import { MARK } from '@proma/live-compact'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactThresholds } from './live-compact-thresholds'
 import { estimateLiveCompactTokens } from './live-compact-token-estimator'
+import {
+  LiveCompactRecallStore,
+  recallFailureEventReason,
+  recallStoreResult,
+} from './live-compact-recall-store'
 import {
   buildSelfInjectedDetails,
   classifyCustomMessage,
@@ -196,6 +203,11 @@ export interface LiveCompactExtensionOptions {
   sessionId: string
   /** 已解析的算法表面（bundled 或同步覆盖层，见 live-compact-algorithm-loader）。 */
   algorithm: LiveCompactAlgorithm
+  /**
+   * 原文存档适配器（PORTING #48）：缺省新建一个。测试注入同一实例即可验证
+   * 写失败/容量满/只读降级等路径，生产不需要传。
+   */
+  recallStore?: LiveCompactRecallStore
   /** 按模型窗口换算好的阈值（见 live-compact-thresholds）。 */
   thresholds: LiveCompactThresholds
   /**
@@ -661,7 +673,9 @@ export function createLiveCompactExtension(
     let outputRecoveries = 0
 
     // 被切工具原文存档：sidecar 落在会话文件同目录（`<sessionFile>.spine.jsonl`）。
-    const store = new algorithm.RecallStore()
+    // 用的是 Proma 自有适配器（PORTING #48），算法层只保留 recallHint 的纯文本格式；
+    // 加载器的 RecallStore 必需导出形状不变，覆盖层契约不受影响。
+    const store = options.recallStore ?? new LiveCompactRecallStore()
     const bindStore = (ctx: ExtensionContext): void => {
       try {
         store.bind(readSessionFile(ctx))
@@ -688,7 +702,7 @@ export function createLiveCompactExtension(
         Type.Boolean({ description: 'Write the original to a file and return its path instead of returning it inline' }),
       ),
     })
-    const recallTool: ToolDefinition<typeof recallParameters, { found: boolean }> = {
+    const recallTool: ToolDefinition<typeof recallParameters, { found: boolean; reason?: string }> = {
       name: 'spine_recall',
       label: 'Spine Recall',
       description:
@@ -700,9 +714,17 @@ export function createLiveCompactExtension(
       parameters: recallParameters,
       async execute(_toolCallId, params, _signal, _onUpdate, toolCtx: ExtensionToolContext) {
         bindStore(toolCtx)
-        const result = algorithm.recallResult(store, params.ref, params.toFile === true)
-        return { content: [{ type: 'text', text: result.text }], details: { found: result.found } }
-      },
+        // Proma 替代（PORTING #48）：保留 {text, found} 契约，另给机器可判 reason
+        // （missing / corrupt / conflict / unreadable / write_failed）。取回失败一律走
+        // 文本答复，不抛错：工具层异常会让整个 turn 失败。
+        const result = recallStoreResult(store, params.ref, params.toFile === true)
+        return {
+          content: [{ type: 'text', text: result.text }],
+          details: result.reason
+            ? { found: result.found, reason: result.reason }
+            : { found: result.found },
+        }
+      }
     }
     pi.registerTool(recallTool)
 
@@ -1070,7 +1092,24 @@ export function createLiveCompactExtension(
           break
         }
 
-        for (const item of recallItems) store.put(item)
+        // 存档先落盘、后出草案（PORTING #48）：卡片上的 ref 只有在 sidecar 里确实可校验
+        // 取回时才允许出现。一次提交本刀全部存档、整体原子重写 sidecar，写成功才更新内存。
+        // 旧实现是逐条 `put`（先写内存、append 失败也照常出卡），会产出永远取不回的 ref。
+        // 失败即放弃这一刀（break）：此前 pass 已完成的草案与存档保持不变，不存在
+        // 「卡片已生效、存档只写了一半」的中间态。
+        // 只有真的需要新增存档时才碰存储：没有 recall 项的合法切割不受容量/写入故障影响。
+        if (recallItems.length > 0) {
+          const archived = store.putMany(recallItems)
+          if (!archived.ok) {
+            emit('skip', {
+              reason: recallFailureEventReason(archived.reason),
+              headEntryId: head.id,
+              cuts,
+              ...(archived.detail ? { detail: archived.detail } : {}),
+            })
+            break
+          }
+        }
         const cardEntryId = placement.cardTarget.id
         const omittedEntryIds = omittedCandidates.map((target) => target.id)
         for (const targetId of omittedEntryIds) {
@@ -1113,6 +1152,9 @@ export function createLiveCompactExtension(
       // 纵深不变量（PORTING #45）：任何草案都不得把未信任 custom 边界本身当目标。选段层已保证
       // 候选 span 不覆盖边界（含指针卡的调用→结果范围），这里再兜一层：命中时整趟 fail-closed
       // 不返回草案，并把增长基线退回真实水位，不让模拟值污染下一轮预测。
+      // 注意：本刀此前已提交的存档不会被回收（PORTING #48）。存档是卡片引用的数据，不是可淘汰的
+      // 日志：整批草案被丢弃后这些存档会**永久占用容量**，属有意的磁盘代价（不回收、不驱逐）；
+      // 容量满时只拒绝需要新增存档的后续切割（由官方压缩兜底）。
       const boundaryTarget = drafts.find((draft) => untrustedBoundaryIds.has(draft.targetId))
       if (boundaryTarget) {
         emit('skip', {

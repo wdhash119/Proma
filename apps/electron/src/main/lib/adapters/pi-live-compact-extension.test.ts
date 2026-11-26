@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type {
   ContextEditEntryDraft,
   CustomMessageEntry,
@@ -37,6 +38,7 @@ import {
   computeLiveCompactThresholds,
   type LiveCompactThresholdOverrides,
 } from './live-compact-thresholds'
+import { LiveCompactRecallStore } from './live-compact-recall-store'
 import {
   buildSelfInjectedDetails,
   classifyCustomMessage,
@@ -100,6 +102,10 @@ function createTemporaryRoot(): string {
   const root = mkdtempSync(join(tmpdir(), 'proma-live-compact-'))
   temporaryRoots.push(root)
   return root
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
 afterEach(() => {
@@ -542,6 +548,8 @@ function install(options: {
   baseUrl?: string
   /** 伪造 ctx 的其余可调项（模型上限、待处理消息、中断等）。 */
   context?: Omit<FakeContextOptions, 'sessionFile' | 'tokens' | 'provider' | 'baseUrl'>
+  /** 注入原文存档适配器（PORTING #48）：验证写失败/容量满/只读降级等路径。 */
+  recallStore?: LiveCompactRecallStore
 } = {}): Harness {
   const pi = createFakePi()
   const records: LiveCompactCutRecord[] = []
@@ -550,6 +558,7 @@ function install(options: {
     sessionId: 'session-1',
     algorithm: options.algorithm ?? bundledAlgorithm,
     thresholds: options.thresholds ?? testThresholds(),
+    ...(options.recallStore ? { recallStore: options.recallStore } : {}),
     ...(options.protectCurrentTurn === undefined ? {} : { protectCurrentTurn: options.protectCurrentTurn }),
     onCut: (record) => records.push(record),
     ...(options.now ? { now: options.now } : {}),
@@ -878,6 +887,12 @@ describe('Live Compact 胶层：spine_recall 工具', () => {
     runTurnEnd(harness, cuttableProjection())
     const sidecar = readFileSync(`${sessionFile}.spine.jsonl`, 'utf8')
     expect(sidecar).toContain('"id":"t1"')
+    // v2 记录：hash 绑定原文（PORTING #48），不再是裸 {id,label,text}。
+    const records = sidecar.split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line) as Record<string, unknown>)
+    const archived = records.find((record) => record.id === 't1')
+    expect(archived?.version).toBe(2)
+    expect(archived?.bytes).toBe(Buffer.byteLength(bigToolText(15000), 'utf8'))
+    expect(typeof archived?.sha256).toBe('string')
 
     const tool = harness.pi.tools[0]
     if (!tool) throw new Error('spine_recall 未注册')
@@ -890,7 +905,10 @@ describe('Live Compact 胶层：spine_recall 工具', () => {
     )
     const textBlocks = result.content.filter((block): block is TextContent => block.type === 'text')
     expect(textBlocks[0]?.text).toContain('的存档原文')
-    expect(textBlocks[0]?.text).toContain('spine-recall-t1.txt')
+    // 文件名只用原文 sha256：ref 不参与路径拼接（手改 ref 无法路径穿越）。
+    const path = textBlocks[0]?.text.match(/已写入 (\S+)，/)?.[1] ?? ''
+    expect(basename(path)).toMatch(/^spine-recall-[0-9a-f]{64}\.txt$/)
+    expect(readFileSync(path, 'utf8')).toBe(bigToolText(15000))
     expect(result.details).toEqual({ found: true })
   })
 
@@ -906,9 +924,32 @@ describe('Live Compact 胶层：spine_recall 工具', () => {
       undefined,
       harness.ctx as unknown as ExtensionToolContext,
     )
-    expect(result.details).toEqual({ found: false })
+    expect(result.details).toEqual({ found: false, reason: 'missing' })
     const textBlocks = result.content.filter((block): block is TextContent => block.type === 'text')
     expect(textBlocks[0]?.text).toContain('没有找到')
+  })
+
+  test('Given 重启后的新扩展实例 When 按旧卡片 ref 取回 Then 从 sidecar 读回并校验', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    runTurnEnd(install({ sessionFile }), cuttableProjection())
+
+    // 新实例 = 新进程重载：内存态清零，只能靠 sidecar。
+    const restarted = install({ sessionFile })
+    const tool = restarted.pi.tools[0]
+    if (!tool) throw new Error('spine_recall 未注册')
+    const result = await tool.execute(
+      'call-restart',
+      { ref: 't1' },
+      undefined,
+      undefined,
+      restarted.ctx as unknown as ExtensionToolContext,
+    )
+    const textBlocks = result.content.filter((block): block is TextContent => block.type === 'text')
+    expect(result.details).toEqual({ found: true })
+    expect(textBlocks[0]?.text).toContain('的存档原文')
+    const path = textBlocks[0]?.text.match(/已写入 (\S+)，/)?.[1] ?? ''
+    expect(readFileSync(path, 'utf8')).toBe(bigToolText(15000))
   })
 
   test('Given 无会话文件 When 切段 Then 存档退化为内存态且不影响草案', () => {
@@ -916,6 +957,279 @@ describe('Live Compact 胶层：spine_recall 工具', () => {
     const result = runTurnEnd(harness, cuttableProjection())
     // 两轮各一条省略（a2、t2）+ 一条落卡（t1）；头部 a1 保留不动。
     expect(result?.entries.map((draft) => draft.targetId)).toEqual(['a2', 't2', 't1'])
+  })
+})
+
+describe('Live Compact 胶层：原文存档完整性与容量（PORTING #48）', () => {
+  /**
+   * 连续给刀的选段桩：第 1 刀 a1/t1，之后每刀取窗口右端的一对（aX/tX）。
+   *
+   * 真实算法在这份投影上第二趟会 `no_candidate`，多趟路径只能用桩钉住；
+   * `maxCuts` 用来做「第二趟停在哪」的对照运行。
+   */
+  function stubCuts(maxCuts: number) {
+    const calls = { count: 0 }
+    const algorithm = {
+      ...bundledAlgorithm,
+      selectNewestChunk: (window: Array<{ id: string }>) => {
+        calls.count += 1
+        if (calls.count > maxCuts) return null
+        const start = calls.count === 1 ? 1 : Math.max(1, window.length - 5)
+        const end = calls.count === 1 ? 2 : Math.min(start + 1, window.length - 2)
+        return {
+          start,
+          end,
+          tokens: 60000,
+          after: 0,
+          keptTokens: 1000,
+          card: stubCard('Spine extract.\n两趟桩卡片'),
+          pointerOnly: false,
+        }
+      },
+    } as unknown as LiveCompactExtensionOptions['algorithm']
+    return { algorithm, calls }
+  }
+
+  test('Given 原子写失败 When turn_end Then 零草案、零卡片 ref，只记短 reason', () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const eventsPath = join(root, 'events.jsonl')
+    const store = new LiveCompactRecallStore({
+      writeText: () => {
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+      },
+    })
+    const harness = install({ sessionFile, eventsPath, recallStore: store })
+
+    const result = runTurnEnd(harness, cuttableProjection())
+    // 存档写不进去就不出卡片：旧实现在这里会返回带 ref 的草案。
+    expect(result).toBeUndefined()
+    expect(harness.records).toHaveLength(0)
+    expect(existsSync(`${sessionFile}.spine.jsonl`)).toBe(false)
+
+    const events = readEvents(eventsPath)
+    const skip = events.find((event) => event.event === 'skip' && event.reason === 'recall_write_failed')
+    expect(skip?.['detail']).toBe('ENOSPC')
+    const terminal = events.find((event) => event.event === 'maintenance' && event.phase === 'terminal')
+    expect(terminal?.['result']).toBe('skipped')
+    // 事件只记短 reason 与错误码，不写工具正文。
+    expect(readFileSync(eventsPath, 'utf8')).not.toContain('alphaWidget')
+  })
+
+  test('Given sidecar 已满 When turn_end Then 报 recall_capacity、零驱逐，既有 ref 仍可取', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const eventsPath = join(root, 'events.jsonl')
+    const sidecar = `${sessionFile}.spine.jsonl`
+    const existingText = 'existing archived body'
+    writeFileSync(sidecar, `${JSON.stringify({
+      version: 2,
+      id: 't9',
+      label: 'read "t9"',
+      text: existingText,
+      bytes: Buffer.byteLength(existingText, 'utf8'),
+      sha256: sha256(existingText),
+    })}\n`)
+    const before = readFileSync(sidecar, 'utf8')
+    const store = new LiveCompactRecallStore({ maxSidecarBytes: Buffer.byteLength(before) })
+    const harness = install({ sessionFile, eventsPath, recallStore: store })
+
+    expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
+    expect(harness.records).toHaveLength(0)
+    expect(readEvents(eventsPath).map((event) => event.reason)).toContain('recall_capacity')
+    // 不驱逐旧存档：文件字节不变，旧 ref 仍按原文取回。
+    expect(readFileSync(sidecar, 'utf8')).toBe(before)
+
+    const tool = harness.pi.tools[0]
+    if (!tool) throw new Error('spine_recall 未注册')
+    const recalled = await tool.execute(
+      'call-capacity',
+      { ref: 't9' },
+      undefined,
+      undefined,
+      harness.ctx as unknown as ExtensionToolContext,
+    )
+    expect(recalled.details).toEqual({ found: true })
+    const textBlocks = recalled.content.filter((block): block is TextContent => block.type === 'text')
+    expect(textBlocks[0]?.text).toContain(existingText)
+  })
+
+  test('Given 容量已满但本刀原文已在档 When turn_end Then 幂等放行、照常出草案', () => {
+    // 上一刀草案被丢弃后下一轮重新选到同一段：不新增字节就不碰容量，切割照常发生。
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const sidecar = `${sessionFile}.spine.jsonl`
+    runTurnEnd(install({ sessionFile }), cuttableProjection())
+    const before = readFileSync(sidecar, 'utf8')
+
+    const harness = install({
+      sessionFile,
+      recallStore: new LiveCompactRecallStore({ maxSidecarBytes: Buffer.byteLength(before) }),
+    })
+    const result = runTurnEnd(harness, cuttableProjection())
+    expect(result?.entries.map((draft) => draft.targetId)).toEqual(['a2', 't2', 't1'])
+    expect(readFileSync(sidecar, 'utf8')).toBe(before)
+  })
+
+  test('Given drain 第二刀存档失败 When turn_end Then 第一刀草案与存档保留、计数一致', () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const eventsPath = join(root, 'events.jsonl')
+    const sidecar = `${sessionFile}.spine.jsonl`
+    let attempts = 0
+    const store = new LiveCompactRecallStore({
+      writeText: (path, content) => {
+        attempts += 1
+        if (attempts > 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+        writeFileSync(path, content)
+      },
+    })
+    // 两趟桩：第一刀 a1/t1、第二刀 a2/t2，把 drain 的多趟路径变成确定的。
+    const { algorithm: stubAlgorithm, calls } = stubCuts(2)
+    const harness = install({
+      sessionFile,
+      eventsPath,
+      recallStore: store,
+      algorithm: stubAlgorithm,
+      tokens: 100000,
+      provider: 'deepseek-official',
+      baseUrl: 'https://api.deepseek.com/anthropic',
+      thresholds: testThresholds({ urgentTokens: 2000 }),
+    })
+
+    const result = runTurnEnd(harness, cuttableProjection())
+    // 第二刀存档失败：第一刀的草案不回收，第二刀不产出。
+    expect(calls.count).toBe(2)
+    expect(attempts).toBe(2)
+    expect(result?.entries.map((draft) => draft.targetId)).toEqual(['t1'])
+    expect(harness.records).toHaveLength(1)
+    expect(harness.records[0]?.spans).toHaveLength(1)
+    expect(harness.records[0]?.spans[0]?.recallRefs).toEqual(['t1'])
+    const record = harness.records[0]
+    expect(record?.savedTokens).toBe((record?.hostTokens ?? 0) - (record?.simulatedTokens ?? 0))
+    // 失败的第二刀不参与记账：与「第二趟直接没有候选」的同形运行逐字段对照。
+    const single = stubCuts(1)
+    const singleHarness = install({
+      sessionFile: join(root, 'single-pass.jsonl'),
+      algorithm: single.algorithm,
+      tokens: 100000,
+      provider: 'deepseek-official',
+      baseUrl: 'https://api.deepseek.com/anthropic',
+      thresholds: testThresholds({ urgentTokens: 2000 }),
+    })
+    expect(runTurnEnd(singleHarness, cuttableProjection())?.entries.map((draft) => draft.targetId))
+      .toEqual(['t1'])
+    expect(single.calls.count).toBe(2)
+    expect(record?.simulatedTokens).toBe(singleHarness.records[0]?.simulatedTokens)
+    expect(record?.savedTokens).toBe(singleHarness.records[0]?.savedTokens)
+    // 第一刀的存档完整落在盘上，没有被第二刀的部分写入污染。
+    const archived = readFileSync(sidecar, 'utf8').split('\n').filter((line) => line.trim().length > 0)
+    expect(archived).toHaveLength(1)
+    expect((JSON.parse(archived[0] ?? '{}') as Record<string, unknown>).id).toBe('t1')
+    // 维护事件终态的 cuts 与实际完成的刀数一致。
+    const events = readEvents(eventsPath)
+    expect(events.map((event) => event.reason)).toContain('recall_write_failed')
+    const terminal = events.find((event) => event.event === 'maintenance' && event.phase === 'terminal')
+    expect(terminal?.['result']).toBe('completed')
+    expect(terminal?.['cuts']).toBe(1)
+  })
+
+  test('Given 存档校验失败 When turn_end Then 报 recall_corrupt 零草案；同文自证记录可救回', () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const eventsPath = join(root, 'events.jsonl')
+    const sidecar = `${sessionFile}.spine.jsonl`
+    const original = bigToolText(15000)
+    // 坏行：text 被截断，hash/bytes 还是完整原文的（证据仍在）。
+    writeFileSync(sidecar, `${JSON.stringify({
+      version: 2,
+      id: 't1',
+      label: 'bash "npm test"',
+      text: original.slice(0, 80),
+      bytes: Buffer.byteLength(original, 'utf8'),
+      sha256: sha256(original),
+    })}\n`)
+
+    // 第一刀：投影里 t1 的正文与坏行记下的原文不同 → 拒绝（引用重绑定风险）。
+    const mismatched = cuttableProjection().map((entry) => (entry.sourceEntry.id === 't1'
+      ? toolResultEntry('t1', 'c1', 'bash', 'a different original body')
+      : entry))
+    const first = install({ sessionFile, eventsPath })
+    expect(runTurnEnd(first, mismatched)).toBeUndefined()
+    expect(first.records).toHaveLength(0)
+    expect(readEvents(eventsPath).map((event) => event.reason)).toContain('recall_corrupt')
+    expect(readFileSync(sidecar, 'utf8')).toContain('"sha256"')
+
+    // 第二刀：t1 恢复成坏行记下的原文 → 自证记录覆盖坏行，切割恢复。
+    const second = install({ sessionFile })
+    const result = runTurnEnd(second, cuttableProjection())
+    expect(result?.entries.map((draft) => draft.targetId)).toEqual(['a2', 't2', 't1'])
+    const records = readFileSync(sidecar, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(records.map((record) => record.id).sort()).toEqual(['t1', 't2'])
+    for (const record of records) {
+      expect(record.version).toBe(2)
+      expect(record.sha256).toBe(sha256(String(record.text)))
+    }
+  })
+
+  test('Given 重启后同 ref 出现不同内容 When turn_end Then 报 recall_conflict 且不出草案', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const eventsPath = join(root, 'events.jsonl')
+    const sidecar = `${sessionFile}.spine.jsonl`
+    runTurnEnd(install({ sessionFile }), cuttableProjection())
+    // 手改/串会话的写法：同一 ref 又被追加了一份不同内容（v1 形态）。
+    appendFileSync(sidecar, `${JSON.stringify({ id: 't1', label: 'bash', text: 'a different body' })}\n`)
+
+    const restarted = install({ sessionFile, eventsPath })
+    expect(runTurnEnd(restarted, cuttableProjection())).toBeUndefined()
+    expect(restarted.records).toHaveLength(0)
+    const reasons = readEvents(eventsPath).map((event) => event.reason)
+    expect(reasons).toContain('recall_conflict')
+
+    const tool = restarted.pi.tools[0]
+    if (!tool) throw new Error('spine_recall 未注册')
+    const recalled = await tool.execute(
+      'call-conflict',
+      { ref: 't1' },
+      undefined,
+      undefined,
+      restarted.ctx as unknown as ExtensionToolContext,
+    )
+    // 冲突 ref 不返回任何一份内容，绝不静默重绑定。
+    expect(recalled.details).toEqual({ found: false, reason: 'conflict' })
+  })
+
+  test('Given sidecar 读不出来 When turn_end Then 只读降级、不崩 turn、报 recall_write_failed', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const eventsPath = join(root, 'events.jsonl')
+    const store = new LiveCompactRecallStore({
+      readText: () => {
+        throw Object.assign(new Error('locked'), { code: 'EACCES' })
+      },
+    })
+    const harness = install({ sessionFile, eventsPath, recallStore: store })
+
+    expect(runTurnEnd(harness, cuttableProjection())).toBeUndefined()
+    expect(harness.records).toHaveLength(0)
+    const skip = readEvents(eventsPath).find((event) => event.reason === 'recall_write_failed')
+    expect(skip?.['detail']).toBe('unreadable')
+    expect(existsSync(`${sessionFile}.spine.jsonl`)).toBe(false)
+
+    const tool = harness.pi.tools[0]
+    if (!tool) throw new Error('spine_recall 未注册')
+    const recalled = await tool.execute(
+      'call-readonly',
+      { ref: 'anything' },
+      undefined,
+      undefined,
+      harness.ctx as unknown as ExtensionToolContext,
+    )
+    expect(recalled.details).toEqual({ found: false, reason: 'unreadable' })
   })
 })
 

@@ -9,7 +9,7 @@ Proma 的 live compact 算法层。本包以**上游基线 + 已登记 Proma 补
 | `package.json` 的 `version`（`@proma/live-compact`） | Proma 自己的**包补丁版本**，随本包任何改动递增 |
 | `UPSTREAM.json` 的 `version` / `commit` | **上游基线**版本与 commit，只在真的换上游基线时改 |
 
-两者无需对齐：`0.12.2` 表示「上游基线 0.12.0 + Proma 补丁若干」，不是上游发布过 0.12.2。
+两者无需对齐：`0.12.3` 表示「上游基线 0.12.0 + Proma 补丁若干」，不是上游发布过 0.12.3。
 
 ## 来源
 

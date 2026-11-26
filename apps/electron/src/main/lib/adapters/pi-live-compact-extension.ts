@@ -56,6 +56,13 @@ import type {
 import { MARK } from '@proma/live-compact'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactThresholds } from './live-compact-thresholds'
+import {
+  buildSelfInjectedDetails,
+  classifyCustomMessage,
+  IMITATION_GUARD_CUSTOM_TYPE,
+  isCustomProjectedEntry,
+  SPINE_IMITATION_CORRECTION,
+} from './live-compact-boundary'
 import { appendLiveCompactEvent } from '../live-compact-events'
 
 /** 上游胶层的两道本地护栏：切点右侧保留尾巴的上限，以及单次 turn_end 的最大趟数。 */
@@ -85,9 +92,6 @@ const SPINE_INTERCEPTED_STUB = '[系统拦截] 上一条回复模仿了 Spine �
  * 后续轮次的调用方 assistant 已被置空，保留结果会产生孤儿 tool_result。
  */
 export const SPINE_IMAGES_MERGED_NOTE = '[Spine 压缩] 本段其它工具结果的图片保留在卡片下方；文本原文用 spine_recall 按卡片「原文存档」ref 取回。'
-
-/** 拦截命中后注入的纠正消息（turn_end 里以 custom_message 追加，在 LLM 上下文里转为 user 消息）。 */
-const SPINE_IMITATION_CORRECTION = '【系统纠正】你上一条回复以「Spine extract.」开头，模仿了系统上下文压缩卡片的格式。那是系统生成的压缩产物，不是有效的助手回复，已被拦截移除。请不要在回复中使用该格式。现在请：1) 如果任务尚未完成（例如有仍在运行的委派、未重跑的测试、未核实的结果），继续执行必要步骤；2) 用正常语言给出当前真实状态的总结，只陈述你实际执行过的操作和真实结果，不要虚构工具调用、测试结果或委派结果。'
 
 /** 模仿拦截的强制继续上限：超过后只保留拦截后的正文，不再要求模型继续。 */
 const MAX_IMITATION_RETRIES = 2
@@ -174,12 +178,25 @@ export interface LiveCompactExtensionOptions {
   eventsPath?: string
 }
 
+/**
+ * 一次投影的算法视图：交给算法的条目表，加上「切割不得跨越」的边界条目 id。
+ *
+ * `untrustedBoundaryIds` 只收录被保守折算成 user 的未知 custom 条目。真实 user 条目仍由算法层
+ * 自己的 user 边界逻辑处理（span 收敛、轮次保留、不可信证据标记），这里不重复登记，
+ * 以免改变既有切割形态。
+ */
+interface SpanProjection {
+  entries: SpanEntry[]
+  untrustedBoundaryIds: Set<string>
+}
+
 /** 把会话条目投影翻译成算法层的 SpanEntry（上游 toSpanEntries 的 typed 版本）。 */
 function toSpanEntries(
   projected: ProjectedSessionEntry[],
   algorithm: LiveCompactAlgorithm,
-): SpanEntry[] {
+): SpanProjection {
   const entries: SpanEntry[] = []
+  const untrustedBoundaryIds = new Set<string>()
   const callIndex = new Map<string, CallInfo>()
   let turn: number | null = null
 
@@ -188,8 +205,18 @@ function toSpanEntries(
     const first = messages[0]
     if (!first) continue
     const firstRecord = asRecord(first)
-    const role = typeof firstRecord?.role === 'string' ? firstRecord.role : 'custom'
+    const originalRole = typeof firstRecord?.role === 'string' ? firstRecord.role : 'custom'
+    // custom 消息边界（PORTING #45）：真实 user 已是硬边界；custom 只有在严格匹配本扩展
+    // 生产者规格时才保留算法 role `custom`（可跨越），其余全部折算成 `user`，
+    // 让 select.ts 现有的 `untrustedNotice`（role 判定）与 user 边界逻辑生效。
+    // 无法判定时同样按硬边界。
+    const untrustedCustom = originalRole !== 'user' && isCustomProjectedEntry(item)
+      && classifyCustomMessage(item) !== 'self'
+    const role = untrustedCustom ? 'user' : originalRole
+    // turn 计数跟着折算后的 role 走：边界之后的条目属于新的一轮，卡片上的「第 N 轮」
+    // 与「边界之后」保持同一个口径，不会出现“声称是边界、轮次却跨过去”的错位。
     if (role === 'user') turn = (turn ?? 0) + 1
+    if (untrustedCustom) untrustedBoundaryIds.add(item.sourceEntry.id)
 
     const toolCalls: string[] = []
     // 与上游一致：工具调用只扫首条消息的内容块（投影里通常一对一，
@@ -223,7 +250,7 @@ function toSpanEntries(
       seq: entries.length,
     })
   }
-  return entries
+  return { entries, untrustedBoundaryIds }
 }
 
 /**
@@ -306,6 +333,75 @@ function readToolCalls(message: unknown): ToolCallView[] {
     })
   }
   return calls
+}
+
+/**
+ * 一次选段尝试：候选区间已还原成 `work` 的绝对下标。
+ *
+ * `pointerOnly` 不变，`after` 代表终止下标之后的条目 token（换窗口时按窗口内重算）。
+ */
+type ChunkSelection = NonNullable<ReturnType<LiveCompactAlgorithm['selectNewestChunk']>>
+
+/**
+ * 最多允许跳过的冲突边界条数，同时也是首次尝试之后的最大重试次数：
+ * 一次`turn_end`里最多调用算法 `1 + MAX_BOUNDARY_SKIPS` 次（首次 + 最多 16 次右移重选）。
+ */
+const MAX_BOUNDARY_SKIPS = 16
+
+interface BoundaryAwareSelectionOptions {
+  work: SpanEntry[]
+  /** 被保守折算成 user 的未知 custom 条目 id：任何候选 span 都不得覆盖它们。 */
+  untrustedBoundaryIds: ReadonlySet<string>
+  /** 在给定窗口上调用算法选段（与上游相同的 opts）。 */
+  select: (window: SpanEntry[]) => ChunkSelection | null
+  /** 每跳过一次冲突边界记一次：冲突候选的头部与它横穿的那条边界。 */
+  onConflict: (boundary: SpanEntry, conflictHead: SpanEntry) => void
+}
+
+/**
+ * 选出一个不横穿未信任 custom 边界的候选；冲突时在边界右侧窗口重选。
+ *
+ * 为什么需要重选：算法层把每一条 `role=user` 条目都当硬边界，但它的部分路径（指针卡的
+ * 「调用→结果」配对范围、长读轮的 `finishedToolRounds` 分组）仍可能让候选 span 横穿边界；
+ * 若直接放弃整趟，边界**右侧**本来合法的旧段会被白白饿掉。这里只右移候选窗口，
+ * 不改变 `work` 本身，也不改算法：
+ *
+ * - 窗口从「冲突边界 + 1」开始，返回的 start/end 加回窗口偏移；
+ * - 每次冲突后 `windowStart` 至少 +1（新窗口从冲突边界之后开始），最多 `MAX_BOUNDARY_SKIPS` 次，
+ *   右移不会回退，因此不会死循环；
+ * - 窗口截断会让算法看不到左侧条目，因此按右侧条目重算 `after`（只影响胶层的尾长守卫，
+ *   让它在重选时同样按真实右侧尾巴判断），`keptTokens` 仍是算法给的卡片保留量。
+ */
+function selectChunkAwayFromBoundaries(options: BoundaryAwareSelectionOptions): ChunkSelection | null {
+  const { work, untrustedBoundaryIds, select, onConflict } = options
+  let windowStart = 0
+  for (let attempt = 0; attempt <= MAX_BOUNDARY_SKIPS; attempt += 1) {
+    const chunk = select(windowStart === 0 ? work : work.slice(windowStart))
+    if (!chunk) return null
+    // 算法返回的是相对窗口的下标；加回偏移就是 `work` 的绝对下标。
+    const start = windowStart + chunk.start
+    const end = windowStart + chunk.end
+    const span = work.slice(start, end + 1)
+    const head = span[0]
+    if (!head) return null
+    const boundaryIndex = span.findIndex((entry) => untrustedBoundaryIds.has(entry.id))
+    if (boundaryIndex < 0) {
+      if (windowStart === 0) return chunk
+      return {
+        ...chunk,
+        start,
+        end,
+        after: work.slice(end + 1).reduce((sum, entry) => sum + entry.tokens, 0),
+      }
+    }
+    const boundary = span[boundaryIndex]
+    if (!boundary) return null
+    onConflict(boundary, head)
+    // 新窗口从冲突边界之后开始：`start + boundaryIndex + 1` 严格大于上一轮的 `windowStart`。
+    windowStart = start + boundaryIndex + 1
+    if (windowStart >= work.length) return null
+  }
+  return null
 }
 
 /**
@@ -471,7 +567,9 @@ export function createLiveCompactExtension(
       const projected = event.context.contextEntries
       // 按条目 id 反查原始投影：图片保留要拿到 toolResult 消息的真实 image 块。
       const projectedById = new Map(projected.map((item) => [item.sourceEntry.id, item]))
-      let work = toSpanEntries(projected, algorithm)
+      const projection = toSpanEntries(projected, algorithm)
+      const untrustedBoundaryIds = projection.untrustedBoundaryIds
+      let work = projection.entries
       // 借鉴 0.1.4：用量未知时 fail-closed。文本估算与实际 tokenizer 偏差不可控，
       // 宁可交给官方压缩，也不按猜测的水位切割。
       if (typeof usage?.tokens !== 'number') {
@@ -525,13 +623,28 @@ export function createLiveCompactExtension(
 
       for (let pass = 0; pass < MAX_PASSES; pass += 1) {
         if (drain && simulatedTotal <= thresholds.keepRoundTokens) break
-        const chunk = algorithm.selectNewestChunk(work, {
-          engine,
-          drain,
-          // 只在 drain 时把总量交给算法：算法层的 URGENT_TOKENS 是硬编码 48000、
-          // 不跟随 Proma 的 0.75W 紧急线。若平时也传总量，云端会话会在 48K 就被
-          // 算法内部判成 draining 而逐轮切段，绕开 Proma 的紧急线。
-          ...(drain ? { totalTokens: simulatedTotal } : {}),
+        // 未知/伪造 custom 的硬边界（PORTING #45）：候选 span 一旦覆盖被保守折算成 user 的
+        // custom 条目（指针卡的候选 span 就是「调用→结果」整段，长读轮的 finished 分组也可能
+        // 把它夹在中间），就跳过这条冲突边界，在它**右侧**的窗口重新选段——不能整趟放弃，
+        // 否则边界后面本来合法的旧段会被白白饿掉。窗口内的 start/end 由
+        // selectChunkAwayFromBoundaries 还原成 `work` 的绝对下标，后续所有守卫
+        // （当前轮/投影尾部、卡片收益、配对）照旧作用在重选后的候选上。
+        const chunk = selectChunkAwayFromBoundaries({
+          work,
+          untrustedBoundaryIds,
+          select: (entries) => algorithm.selectNewestChunk(entries, {
+            engine,
+            drain,
+            // 只在 drain 时把总量交给算法：算法层的 URGENT_TOKENS 是硬编码 48000、
+            // 不跟随 Proma 的 0.75W 紧急线。若平时也传总量，云端会话会在 48K 就被
+            // 算法内部判成 draining 而逐轮切段，绕开 Proma 的紧急线。
+            ...(drain ? { totalTokens: simulatedTotal } : {}),
+          }),
+          onConflict: (boundary, conflictHead) => emit('skip', {
+            reason: 'untrusted_custom_boundary',
+            headEntryId: conflictHead.id,
+            boundaryEntryId: boundary.id,
+          }),
         })
         if (!chunk) break
 
@@ -644,6 +757,20 @@ export function createLiveCompactExtension(
         if (!drain) break
       }
 
+      // 纵深不变量（PORTING #45）：任何草案都不得把未信任 custom 边界本身当目标。选段层已保证
+      // 候选 span 不覆盖边界（含指针卡的调用→结果范围），这里再兜一层：命中时整趟 fail-closed
+      // 不返回草案，并把增长基线退回真实水位，不让模拟值污染下一轮预测。
+      const boundaryTarget = drafts.find((draft) => untrustedBoundaryIds.has(draft.targetId))
+      if (boundaryTarget) {
+        emit('skip', {
+          reason: 'untrusted_custom_draft',
+          targetId: boundaryTarget.targetId,
+          cuts,
+        })
+        turnBase = hostTotal
+        return undefined
+      }
+
       // 基线即使没有切段也要更新（上游同）：否则下一次“增长”会把整段历史算进去。
       turnBase = simulatedTotal
       if (cuts === 0) return undefined
@@ -726,9 +853,11 @@ function interceptCardImitation(
   emit('imitation_intercepted', { attempt })
   const correction: CustomMessageEntryDraft = {
     type: 'custom_message',
-    customType: 'live-compact-imitation-guard',
+    customType: IMITATION_GUARD_CUSTOM_TYPE,
     content: SPINE_IMITATION_CORRECTION,
     display: false,
+    // 版本化 details：让下一轮的分类器能把这条消息与“恰好模仿了相同文本的第三方注入”区分开。
+    details: buildSelfInjectedDetails('imitation-guard'),
   }
   return { result: { entries: [edit, correction], continue: true }, forced: true }
 }

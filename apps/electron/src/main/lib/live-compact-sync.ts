@@ -109,12 +109,15 @@ const MAX_TOTAL_EXTRACT_BYTES = 8 * 1024 * 1024
  *
  * 内容与 `packages/live-compact/src/index.ts` 的再导出段落一致：覆盖层入口必须导全
  * 四件算法的导出，加载器的形状闸才可能过。测试里有一条守卫会把这个字符串与基线文件
- * 的导出行逐行比对，防止两处漂移。
+ * 的导出行逐行比对，防止两处漂移；另有一条守卫确认本字符串除了注释与 `export *`
+ * 再导出之外没有别的代码（激活入口不写业务逻辑）。
  */
 export const OVERRIDE_INDEX_SOURCE = [
   '// @proma/live-compact 覆盖层统一出口（同步服务生成，勿手改）。',
   '//',
   '// 内容与 packages/live-compact/src/index.ts 的再导出段落一致：只做再导出，不写业务逻辑。',
+  '// 上游基线与同步来源见同目录 UPSTREAM.json（repo / sha / version，由同步服务写入）；',
+  '// Proma 包补丁版本与上游基线版本无需对齐。',
   ...LIVE_COMPACT_ALGORITHM_MODULES.map((name) => `export * from "./${name}.ts";`),
   '',
 ].join('\n')

@@ -15,5 +15,85 @@
     "tests/recall.test.ts",
     "tests/cooldown.test.ts"
   ],
-  "generatedTypes": "types/"
+  "generatedTypes": "types/",
+  "integrity": {
+    "algorithm": "sha256",
+    "evidence": [
+      "2026-11-26 复核：本地检出 D:/workspace/src/pi-live-compact 的 HEAD 即 6da2d086f111171446e0eda610527732b1800f4a 且工作区干净，用 `git show <commit>:<upstreamPath>` 取 pinned 上游字节计算 sha256。",
+      "2026-11-26 复核：同一批 8 个文件从 https://raw.githubusercontent.com/carrotciallo/pi-live-compact/6da2d086f111171446e0eda610527732b1800f4a/<upstreamPath> 取得的字节，sha256 与本地检出完全一致；两条独立来源互相印证。",
+      "currentSha256 取自本包工作树的实际字节，不从当前文件反填 upstreamSha256；两者的差异就是已登记的 Proma 补丁或导入本地化。"
+    ],
+    "files": {
+      "src/plan.ts": {
+        "upstreamPath": "extensions/plan.ts",
+        "upstreamSha256": "a09ff4941504596e7866c5a89938ee1a2ba6d8f60f6f7bc110661bf6b81095fa",
+        "currentSha256": "15cf00cbac47e6ae5624c76dc9b798cefdc9a4e0454ee2a401d8149d61f3f2b8",
+        "status": "proma-patch",
+        "portingRefs": [
+          "#43"
+        ],
+        "note": "导出 CARD_HEADER_LINE_2 并让 buildCard 复用它（卡片落点改动后，isCardEntry 需要一个随文案一起改的单一来源）。"
+      },
+      "src/select.ts": {
+        "upstreamPath": "extensions/select.ts",
+        "upstreamSha256": "55bd0313003671e7363ef4b6e9ad987d7b83f948df878f199d6d33f717b09e3b",
+        "currentSha256": "10b94fca28c4e41aa738eca223fcd1d499a826f98d797ab23299a9572661a17b",
+        "status": "proma-patch",
+        "portingRefs": [
+          "#43"
+        ],
+        "note": "isCardEntry 改认「toolResult + 完整普通卡头」为卡片（普通切割的卡片现在落在 toolResult 上，必须继续当地板）；裸 MARK 与指针卡仍不算。"
+      },
+      "src/cooldown.ts": {
+        "upstreamPath": "extensions/cooldown.ts",
+        "upstreamSha256": "31855befa80ef378bd3a4ee4c76e3f5ee9537b6819124aa767824de2fe99da85",
+        "currentSha256": "31855befa80ef378bd3a4ee4c76e3f5ee9537b6819124aa767824de2fe99da85",
+        "status": "identical",
+        "portingRefs": [],
+        "note": "与 pinned 上游逐字节一致，含上游遗留的 `latestOfficialCompaction(projected: any[])`。"
+      },
+      "src/recall.ts": {
+        "upstreamPath": "extensions/recall.ts",
+        "upstreamSha256": "b4ed491a16a7b83da3acd4a6081302db599720f93b4b8ec973cb5224814d89bb",
+        "currentSha256": "b4ed491a16a7b83da3acd4a6081302db599720f93b4b8ec973cb5224814d89bb",
+        "status": "identical",
+        "portingRefs": [],
+        "note": "与 pinned 上游逐字节一致。"
+      },
+      "tests/plan.test.ts": {
+        "upstreamPath": "tests/plan.test.ts",
+        "upstreamSha256": "cc70d13e5bc3a4099b4d1b7d022d5ee2c735e01a6c7afb6d5185d1cc5affc35c",
+        "currentSha256": "9f02f382231c5148855e114fb486f002e74bd5c97c83c48a2c2e22631c233ae9",
+        "status": "import-paths",
+        "portingRefs": [],
+        "note": "只把 `../extensions/plan.ts` 导入改写为 `../src/plan.ts`，逆转后与 pinned 上游逐字节一致。"
+      },
+      "tests/select.test.ts": {
+        "upstreamPath": "tests/select.test.ts",
+        "upstreamSha256": "4c4e618d8a31e61175f19bd632f07ffdc43de2ef01c281e5df31b8a98fe7a52a",
+        "currentSha256": "3483cb17debaa79dc4ca22670f12ed1add759d9be30aaf4ae3b0383b216ec1a6",
+        "status": "proma-patch",
+        "portingRefs": [
+          "#43"
+        ],
+        "note": "导入本地化之外，删掉上游「toolResult 不算卡片」的断言，并新增 4 条 Proma 卡片识别/地板回归（#43）。"
+      },
+      "tests/recall.test.ts": {
+        "upstreamPath": "tests/recall.test.ts",
+        "upstreamSha256": "8871247e6a799b95b306eadc6c0e88bdb83d78bfc3cdf345edf1f57489574564",
+        "currentSha256": "3ff5ce9208de156828c7aba281c06a3730beba16f2f4214acd0151b1fb9749bd",
+        "status": "import-paths",
+        "portingRefs": [],
+        "note": "只把 `../extensions/recall.ts` 导入改写为 `../src/recall.ts`，逆转后与 pinned 上游逐字节一致。"
+      },
+      "tests/cooldown.test.ts": {
+        "upstreamPath": "tests/cooldown.test.ts",
+        "upstreamSha256": "f7c0f7755e5070cc9fed55134d7a888724165df15eb87e27dfb36be2cf9f4066",
+        "currentSha256": "898f424efeaed8a348bc288affa8e48346478fd352e8c3986c049b4da97291cc",
+        "status": "import-paths",
+        "portingRefs": [],
+        "note": "只把 `../extensions/cooldown.ts` 导入改写为 `../src/cooldown.ts`，逆转后与 pinned 上游逐字节一致。"
+      }
+    }
+  }
 }

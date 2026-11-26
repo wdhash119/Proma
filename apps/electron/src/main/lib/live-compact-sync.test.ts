@@ -174,6 +174,14 @@ describe('Live Compact 同步：bundled 基线', () => {
     expect(generated).toEqual(baseline)
   })
 
+  test('Given 覆盖层入口模板 When 检查代码形状 Then 除注释外只有四条再导出语句', () => {
+    const codeLines = OVERRIDE_INDEX_SOURCE.split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('//'))
+
+    expect(codeLines).toEqual(LIVE_COMPACT_ALGORITHM_MODULES.map((name) => `export * from "./${name}.ts";`))
+  })
+
   test('Given 解包白名单 When 检查 Then 只含算法四件、四份测试与两份元数据', () => {
     expect([...UPSTREAM_TARBALL_WHITELIST].sort()).toEqual(
       [

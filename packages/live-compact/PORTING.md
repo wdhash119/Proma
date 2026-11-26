@@ -3,6 +3,8 @@
 原版：dsh-live-compact 1.1.12（MerkyorLynn，MIT）。本表只记「被迫不同」处；
 没列的即与原版一致（阈值、卡片算法、安全门、保留轮规则、双模式选段、文案结构）。
 
+台账编号也是机器可读溯源的锚点：`UPSTREAM.json` 的 `integrity.files[*].portingRefs` 只能引用本表存在的 `#N`，`bun run check:live-compact-upstream` 会校验引用是否落空。当前 Proma 算法补丁是 #43，落在 `src/plan.ts`、`src/select.ts` 与 `tests/select.test.ts`；其余受管文件按 `identical` / `import-paths` 登记（后者只做导入本地化，逆转后必须与 pinned 上游逐字节一致）。
+
 | # | 方面 | DSH 原版 | Pi 版 | 为什么 |
 |---|---|---|---|---|
 | 1 | 挂载点 | 继承宿主 `BasicCompactionEngine`，`agent/status idle` 后跑维护流程 | Pi 扩展 `turn_end` 边界，返回 `context_edit` 草案 | Pi 没有可替换的 compaction engine 类；turn_end 是官方可提议条目的边界（Phase 0 已实测形态成立） |

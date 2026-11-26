@@ -18,7 +18,8 @@
     "dist:linux": "bun run --filter='@proma/electron' dist:linux",
     "build": "bun run --filter='*' build",
     "typecheck": "bun run --filter='*' typecheck",
-    "test": "bun test"
+    "test": "bun test",
+    "check:live-compact-upstream": "bun packages/live-compact/scripts/check-upstream-drift.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

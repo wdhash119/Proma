@@ -40,7 +40,8 @@ import type { DelegationPolicySnapshot } from '../delegation-target'
 import { appendCheckoutEntry, checkoutFromActiveWorktree } from '../session-checkout'
 import { readWorktreeHeadCommit } from '../session-checkout-restore'
 import { getMainWindow } from '../main-window-store'
-import { getMainRepoRoot, listWorktrees } from '../git-diff-service'
+import { getMainRepoRoot, listWorktrees, normalizeGitRoot } from '../git-diff-service'
+import { isAgentWorktreeBindingAuthorized } from '../worktree-authorization'
 import { fetchPageAsMarkdown, formatWebFetchOutcome } from '../web-fetch-service'
 import { formatWebSearchOutcome, searchWeb } from '../web-search-service'
 import { buildPromaSelfTools } from './pi-proma-self-tools'
@@ -1339,8 +1340,10 @@ function canonicalPath(path: string): string {
 }
 
 /**
- * 仅允许绑定当前会话已授权仓库（或工作区已登记仓库）的 linked worktree。
- * 这让 Agent 能在 `proma-worktree start` 后接管新目录，但不能借此扩大文件访问边界。
+ * 仅允许绑定当前会话授权范围内的 linked worktree：worktree 目录已在授权根内，
+ * 或其主仓库可由授权根（向上/向下双向解析）得到，或属于工作区已登记仓库。
+ * 这让 Agent 能在 `proma-worktree start` 后接管新目录，但不能借此把文件访问
+ * 扩到本来未授权的仓库。
  */
 async function selectAgentWorktree(ctx: PiBuiltinToolsContext, worktreePath: string) {
   const requestedPath = resolve(ctx.agentCwd ?? process.cwd(), worktreePath)
@@ -1352,27 +1355,26 @@ async function selectAgentWorktree(ctx: PiBuiltinToolsContext, worktreePath: str
 
   const mainRepoRoot = await getMainRepoRoot(selected.path)
   if (!mainRepoRoot) throw new Error('无法确认 worktree 的主仓库')
-  const targetMainRepo = normalizePathForCompare(canonicalPath(mainRepoRoot))
   const authorizedRoots = [ctx.agentCwd, ...(ctx.allowedRoots ?? [])].filter((root): root is string => Boolean(root))
-  let authorized = false
-  for (const root of authorizedRoots) {
-    const rootMainRepo = await getMainRepoRoot(root)
-    if (rootMainRepo && normalizePathForCompare(canonicalPath(rootMainRepo)) === targetMainRepo) {
-      authorized = true
-      break
-    }
+  const workspaceSlug = ctx.workspaceSlug
+  const decision = await isAgentWorktreeBindingAuthorized({
+    worktreePath: canonicalPath(selected.path),
+    mainRepoRoot,
+    authorizedRoots,
+    // 只有在授权根里解析不到主仓库时才读工作区级登记配置，避免为常见路径多读一次盘
+    loadRegisteredRepoRoots: workspaceSlug
+      ? async () => (await getWorktreeRepos(workspaceSlug)).map((repo) => repo.repoPath)
+      : undefined,
+  })
+  if (!decision.authorized) {
+    // 把两侧仓库根都写进错误信息，授权缺口才不会又要人工排查一遍
+    const knownRoots = [...decision.authorizedMainRepoRoots, ...decision.registeredMainRepoRoots]
+    throw new Error(
+      `该 worktree 的主仓库不在当前会话的授权范围内：worktree=${canonicalPath(selected.path)}；`
+      + `主仓库=${normalizeGitRoot(mainRepoRoot)}；`
+      + `已授权或已登记的仓库根=${knownRoots.length > 0 ? knownRoots.join('、') : '（未解析到任何 git 仓库）'}`,
+    )
   }
-  if (!authorized && ctx.workspaceSlug) {
-    const repos = await getWorktreeRepos(ctx.workspaceSlug)
-    for (const repo of repos) {
-      const repoMainRoot = await getMainRepoRoot(repo.repoPath)
-      if (repoMainRoot && normalizePathForCompare(canonicalPath(repoMainRoot)) === targetMainRepo) {
-        authorized = true
-        break
-      }
-    }
-  }
-  if (!authorized) throw new Error('该 worktree 不属于当前会话已授权或已登记的仓库')
 
   const previous = getAgentSessionMeta(ctx.sessionId)
   const activeWorktree = {

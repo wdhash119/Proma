@@ -28,7 +28,8 @@ import {
   RETIRED_DEFAULT_SKILL_SLUGS,
   isRetiredDefaultSkill,
 } from './config-paths'
-import { findAllGitRoots, normalizeGitRoot } from './git-diff-service'
+import { getMainRepoRoot, normalizeGitRoot } from './git-diff-service'
+import { collectRepoRootsFromDirs } from './worktree-authorization'
 import { listBuiltinMcpServers } from './builtin-mcp/catalog'
 import { RESERVED_BUILTIN_KEYS } from './builtin-mcp/baseline'
 import { inferMcpTransportType, normalizeMcpTransportType } from '@proma/shared'
@@ -2046,10 +2047,13 @@ export function detachWorkspaceFile(workspaceSlug: string, filePath: string): st
 /**
  * 获取工作区的 Worktree 仓库列表。
  *
- * 优先从工作区的「附加目录」中自动探测 git 仓库根，避免依赖手动维护的
+ * 优先从「本地项目根 + 工作区附加目录」中自动探测 git 仓库根，避免依赖手动维护的
  * worktreeRepos 配置（其 repoPath 容易因仓库移动而失效，导致 WorktreeSelector
- * 静默找不到 worktree）。同时保留 config 中仍然存在的手动配置项（如不在附加
- * 目录内的额外仓库），并自动过滤掉路径已不存在的陈旧条目。
+ * 静默找不到 worktree）。项目根必须在扫描范围内：本地项目往往在仓库的上一级
+ * 被选中，项目根本身不是仓库，只扫附加目录会让真正的主仓库直接缺席。同时保留
+ * config 中仍然存在的手动配置项（如不在扫描范围内的额外仓库），并自动过滤掉路径
+ * 已不存在的陈旧条目。手动配置与已探测仓库属于同一主仓库时不重复列出，但把用户
+ * 自定义的 name / worktreesPath / priority 合并进探测条目，避免归并吞掉手工配置。
  */
 export async function getWorktreeRepos(workspaceSlug: string): Promise<import('@proma/shared').WorkspaceWorktreeRepo[]> {
   const config = readWorkspaceConfig(workspaceSlug)
@@ -2057,31 +2061,44 @@ export async function getWorktreeRepos(workspaceSlug: string): Promise<import('@
   // repoPath 归一化后去重
   const byPath = new Map<string, import('@proma/shared').WorkspaceWorktreeRepo>()
 
-  // 1. 从附加目录自动探测 git 仓库根
-  const attachedDirs = config.attachedDirectories ?? []
-  for (const dir of attachedDirs) {
-    let roots: string[]
-    try {
-      roots = await findAllGitRoots(dir)
-    } catch {
-      continue
-    }
-    for (const root of roots) {
-      if (!byPath.has(root)) {
-        byPath.set(root, {
-          name: basename(root),
-          repoPath: root,
-          worktreesPath: '',
-          priority: 1,
-        })
-      }
+  // 1. 从本地项目根与工作区附加目录自动探测 git 仓库根；
+  //    同一主仓库的多个 worktree 会被归并成一条，避免选择器重复列出
+  const scanRoots = [getProjectFilesPath(workspaceSlug), ...(config.attachedDirectories ?? [])]
+  const detectedRepos = await collectRepoRootsFromDirs(scanRoots)
+  const detectedKeyByMainRepo = new Map<string, string>()
+  for (const detected of detectedRepos) {
+    detectedKeyByMainRepo.set(detected.mainRepoRoot, detected.repoRoot)
+    if (!byPath.has(detected.repoRoot)) {
+      byPath.set(detected.repoRoot, {
+        name: basename(detected.repoRoot),
+        repoPath: detected.repoRoot,
+        worktreesPath: '',
+        priority: 1,
+      })
     }
   }
 
-  // 2. 合并手动配置中仍然存在的仓库（自动过滤失效路径）
+  // 2. 合并手动配置中仍然存在的仓库（过滤失效路径，且不重复报告已探测到的主仓库）
   for (const repo of config.worktreeRepos ?? []) {
+    if (!existsSync(repo.repoPath)) continue
     const normalized = normalizeGitRoot(repo.repoPath)
-    if (!byPath.has(normalized) && existsSync(repo.repoPath)) {
+    const main = await getMainRepoRoot(normalized)
+    const mainRepoRoot = main ? normalizeGitRoot(main) : normalized
+    const detectedKey = detectedKeyByMainRepo.get(mainRepoRoot)
+    if (detectedKey) {
+      // 同一主仓库：不新增重复条目，但保留用户自定义的名称、worktrees 目录与优先级
+      const detectedEntry = byPath.get(detectedKey)
+      if (detectedEntry) {
+        byPath.set(detectedKey, {
+          ...detectedEntry,
+          name: repo.name.trim() ? repo.name : detectedEntry.name,
+          worktreesPath: repo.worktreesPath.trim() ? repo.worktreesPath : detectedEntry.worktreesPath,
+          priority: repo.priority ?? detectedEntry.priority,
+        })
+      }
+      continue
+    }
+    if (!byPath.has(normalized)) {
       byPath.set(normalized, repo)
     }
   }

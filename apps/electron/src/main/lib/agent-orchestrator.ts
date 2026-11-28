@@ -82,7 +82,7 @@ import { isVisibleRunMessage } from './agent-run-message-visibility'
 import { resolvePiThinkingLevel } from './agent-thinking-level'
 import { resolvePiReasoningCapability } from './adapters/pi-model-registry'
 import { generateCodexTitle } from './adapters/pi-codex-title-generator'
-import { createFallbackTitle, sanitizeGeneratedTitle, TITLE_PROMPT } from './title-generation'
+import { createFallbackTitle, resolveGeneratedTitle, TITLE_PROMPT } from './title-generation'
 import { claimWorkspaceMemoryRefreshOpportunity } from './agent-memory-refresh-service'
 import { browserController } from './browser-controller'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
@@ -304,25 +304,25 @@ export class AgentOrchestrator {
   /**
    * 生成 Agent 会话标题
    *
-   * 使用 Provider 适配器系统，支持所有渠道。任何错误返回 null。
+   * 使用 Provider 适配器系统，支持所有渠道。任何取不到可用标题的情况都会回退到
+   * 首行兜底，避免会话长期停留在默认名称。
    */
   async generateTitle(input: AgentGenerateTitleInput, signal?: AbortSignal): Promise<string | null> {
     const { userMessage, channelId, modelId } = input
     if (signal?.aborted) return null
     console.log('[Agent 标题生成] 开始生成标题:', { channelId, modelId, userMessage: userMessage.slice(0, 50) })
 
-    // 渠道信息在异常路径也要用于判断是否应用自定义渠道本地兜底，因此提前解析；
-    // 同时保留 listChannels 自身的错误边界：解析失败时按“无渠道”处理并返回 null。
+    // 渠道信息用于选择标题生成方式；渠道不可用时仍然回退首行，避免会话长时间停留在默认标题。
     let channel: import('@proma/shared').Channel | undefined
     try {
       channel = listChannels().find((c) => c.id === channelId)
     } catch (error) {
-      console.warn('[Agent 标题生成] 渠道解析失败:', error)
-      return null
+      console.warn('[Agent 标题生成] 渠道解析失败，使用本地兜底:', error)
+      return createFallbackTitle(userMessage)
     }
     if (!channel) {
-      console.warn('[Agent 标题生成] 渠道不存在:', channelId)
-      return null
+      console.warn('[Agent 标题生成] 渠道不存在，使用本地兜底:', channelId)
+      return createFallbackTitle(userMessage)
     }
 
     if (channel.provider === 'xai' || channel.provider === 'github-copilot') {
@@ -332,7 +332,6 @@ export class AgentOrchestrator {
     }
 
     if (channel.provider === 'openai-codex') {
-      const fallbackTitle = createFallbackTitle(userMessage)
       try {
         const [credentials, proxyUrl] = await Promise.all([
           resolveCodexOAuthCredentials(channelId),
@@ -348,17 +347,19 @@ export class AgentOrchestrator {
           onCredentialsRefreshed: (refreshed) => persistCodexOAuthCredentials(channelId, refreshed),
         })
         if (signal?.aborted) return null
-        const title = generatedTitle ? sanitizeGeneratedTitle(generatedTitle) : null
+        const title = resolveGeneratedTitle(generatedTitle, userMessage)
         if (title) {
           console.log(`[Agent 标题生成] ChatGPT OAuth 语义标题生成成功: "${title}"`)
           return title
         }
-        console.warn('[Agent 标题生成] ChatGPT OAuth 返回空标题，使用本地兜底')
+        // resolveGeneratedTitle 已内置首行兜底；走到这里说明用户消息为空。
+        console.warn('[Agent 标题生成] 用户消息为空，保留默认标题')
+        return null
       } catch (error) {
         if (signal?.aborted) return null
         console.warn('[Agent 标题生成] ChatGPT OAuth 语义标题生成失败，使用本地兜底:', error)
+        return createFallbackTitle(userMessage)
       }
-      return fallbackTitle
     }
 
     try {
@@ -374,20 +375,18 @@ export class AgentOrchestrator {
       const proxyUrl = await getEffectiveProxyUrl()
       const fetchFn = getFetchFn(proxyUrl)
       const title = await fetchTitle(request, providerAdapter, fetchFn)
-      const result = title ? sanitizeGeneratedTitle(title) : null
+      const result = resolveGeneratedTitle(title, userMessage)
       if (!result) {
-        console.warn('[Agent 标题生成] API 未返回可用标题')
-        // 自定义渠道（custom）可能返回空/异常；任何取不到可用标题的情况
-        // 都回退到首行兜底，保证会话一定被重命名。
-        return (channel.provider === 'custom') ? createFallbackTitle(userMessage) : null
+        console.warn('[Agent 标题生成] 用户消息为空，保留默认标题')
+        return null
       }
 
       console.log(`[Agent 标题生成] 生成标题成功: "${result}"`)
       return result
     } catch (error) {
-      console.warn('[Agent 标题生成] 生成失败:', error)
-      // 自定义渠道的服务端偶发返回空标题/异常响应/超时，异常路径同样要完成重命名。
-      return (channel.provider === 'custom') ? createFallbackTitle(userMessage) : null
+      if (signal?.aborted) return null
+      console.warn('[Agent 标题生成] 生成失败，使用本地兜底:', error)
+      return createFallbackTitle(userMessage)
     }
   }
 

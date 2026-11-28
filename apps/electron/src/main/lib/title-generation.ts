@@ -65,3 +65,13 @@ export function createFallbackTitle(userMessage: string): string | null {
 
   return cleaned.slice(0, MAX_TITLE_LENGTH) || null
 }
+
+/**
+ * 把模型返回的标题落成可写入会话的标题。
+ *
+ * 标题只影响展示，不应因为模型返回空内容、渠道不支持或请求异常，让会话长期
+ * 停留在默认名称；因此所有生成路径统一走这里，取不到可用文本时回退首行。
+ */
+export function resolveGeneratedTitle(title: unknown, userMessage: string): string | null {
+  return sanitizeGeneratedTitle(title) ?? createFallbackTitle(userMessage)
+}

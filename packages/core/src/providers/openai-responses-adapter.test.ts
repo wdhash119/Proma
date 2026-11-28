@@ -147,4 +147,65 @@ describe('OpenAIResponsesAdapter', () => {
   test('Given 标题响应 When parseTitleResponse Then 提取 output_text', () => {
     expect(adapter.parseTitleResponse({ output_text: ' 简短标题 ' })).toBe('简短标题')
   })
+
+  test('Given 兼容端点未知推理模型 When buildTitleRequest Then 尝试 effort none 并限制输出', () => {
+    const request = adapter.buildTitleRequest({
+      baseUrl: 'http://192.168.71.51:8123/v1',
+      apiKey: 'test-key',
+      modelId: 'qwen3.8-flash-next-iq3_s',
+      prompt: '生成标题',
+    })
+    const body = JSON.parse(request.body) as {
+      max_output_tokens: number
+      reasoning?: { effort?: string }
+    }
+
+    expect(body.max_output_tokens).toBe(50)
+    expect(body.reasoning).toEqual({ effort: 'none' })
+  })
+
+  test('Given 官方端点非推理模型 When buildTitleRequest Then 省略 reasoning 字段', () => {
+    const request = adapter.buildTitleRequest({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'test-key',
+      modelId: 'gpt-4.1',
+      prompt: '生成标题',
+    })
+    const body = JSON.parse(request.body) as { reasoning?: unknown }
+
+    expect(body.reasoning).toBeUndefined()
+  })
+
+  test('Given 已知模型 When buildTitleRequest Then 按 reasoning profile 的 off 档位发送', () => {
+    const solRequest = adapter.buildTitleRequest({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'test-key',
+      modelId: 'gpt-6-sol',
+      prompt: '生成标题',
+    })
+    expect((JSON.parse(solRequest.body) as { reasoning?: { effort?: string } }).reasoning)
+      .toEqual({ effort: 'none' })
+
+    // Astra 不支持完全关闭推理，off 档位映射为 low
+    const astraRequest = adapter.buildTitleRequest({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'test-key',
+      modelId: 'gpt-6-astra',
+      prompt: '生成标题',
+    })
+    expect((JSON.parse(astraRequest.body) as { reasoning?: { effort?: string } }).reasoning)
+      .toEqual({ effort: 'low' })
+  })
+
+  test('Given output 内容块使用 text 类型 When parseTitleResponse Then 提取文本', () => {
+    expect(adapter.parseTitleResponse({
+      output: [{ type: 'message', content: [{ type: 'text', text: '本地模型标题' }] }],
+    })).toBe('本地模型标题')
+  })
+
+  test('Given 只有 reasoning 输出 When parseTitleResponse Then 返回 null', () => {
+    expect(adapter.parseTitleResponse({
+      output: [{ type: 'reasoning', summary: [{ text: '思考内容' }] }],
+    })).toBeNull()
+  })
 })

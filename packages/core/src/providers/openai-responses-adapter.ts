@@ -6,7 +6,7 @@
  * - 标题生成、视觉中继等直连调用也按 Responses API 构建 input / tools / SSE 解析
  */
 
-import type { ProviderType } from '@proma/shared'
+import { resolveReasoningProfile, type ProviderType } from '@proma/shared'
 import type {
   ContinuationMessage,
   ImageAttachmentData,
@@ -209,10 +209,38 @@ function collectOutputText(items: ResponsesStreamItem[] | undefined): string | n
   if (!items) return null
   const text = items
     .flatMap((item) => item.content ?? [])
-    .map((content) => content.type === 'output_text' ? content.text ?? '' : content.refusal ?? '')
+    // 标准 Responses 返回 output_text；部分兼容端点（如本地 llama-server）
+    // 仍使用 chat 风格的 text，两者都要识别。
+    .map((content) => {
+      if (content.type === 'output_text' || content.type === 'text') return content.text ?? ''
+      return content.refusal ?? ''
+    })
     .join('')
     .trim()
   return text || null
+}
+
+/**
+ * 解析标题请求应携带的 reasoning effort。
+ *
+ * 已知模型按 shared reasoning profile 的 off 档位发送（与主聊天路径的
+ * injectOpenAIReasoningLevel 同一套映射）；未知模型无法确认是否接受
+ * reasoning 参数：官方端点的非推理模型会直接拒绝该字段，因此省略；
+ * 兼容端点（如本地 llama-server）的推理模型常把输出预算耗尽在思考上，
+ * 尝试 effort none，失败时由调用方回退首行标题。
+ */
+function resolveTitleReasoningEffort(modelId: string, baseUrl: string): string | undefined {
+  const profile = resolveReasoningProfile({ modelId, transport: 'openai-responses' })
+  const encoding = profile?.encodings['openai-responses']
+  if (encoding?.kind === 'openai-reasoning-effort') {
+    const off = encoding.effortMap.off
+    return typeof off === 'string' ? off : undefined
+  }
+  try {
+    return new URL(baseUrl).hostname === 'api.openai.com' ? undefined : 'none'
+  } catch {
+    return undefined
+  }
 }
 
 function mapResponsesStatusToStopReason(status: string | undefined): string | undefined {
@@ -378,6 +406,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
 
   buildTitleRequest(input: TitleRequestInput): ProviderRequest {
     const url = resolveOpenAIResponsesUrl(input.baseUrl, this.providerType)
+    const reasoningEffort = resolveTitleReasoningEffort(input.modelId, input.baseUrl)
 
     return {
       url,
@@ -389,6 +418,11 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         model: input.modelId,
         input: [{ role: 'user', content: input.prompt }],
         max_output_tokens: 50,
+        // 标题生成不需要推理：推理模型的输出预算很容易被思考耗尽，导致
+        // output_text 为空、标题生成失败。是否携带 reasoning 字段由
+        // resolveTitleReasoningEffort 按模型能力决定，避免不支持该参数的
+        // 模型直接拒绝请求。
+        ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
       }),
     }
   }

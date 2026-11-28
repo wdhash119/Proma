@@ -477,24 +477,10 @@ export class AnthropicAdapter implements ProviderAdapter {
     const data = responseBody as AnthropicTitleResponse
     if (!data.content || data.content.length === 0) return null
 
-    // 优先查找 type === "text" 的块
+    // 只接受 text 块。thinking 块是模型的推理过程（常见如“用户想要根据第一条
+    // 消息生成简洁对话标题…”），把它当标题只会得到被截断的思维片段；取不到
+    // 标题时返回 null，由调用方用首行兜底。
     const textBlock = data.content.find((block) => block.type === 'text')
-    if (textBlock?.text) return textBlock.text
-
-    // 如果没有 text 块，尝试从第一个 thinking 块中提取（MiniMax 兼容）
-    const thinkingBlock = data.content.find((block) => block.type === 'thinking')
-    if (thinkingBlock?.thinking) {
-      // thinking 内容可能很长，尝试提取最后一行或关键部分
-      const lines = thinkingBlock.thinking.trim().split('\n')
-      const lastLine = lines[lines.length - 1]?.trim()
-      // 如果最后一行以 "- " 开头，提取它（常见的标题格式）
-      if (lastLine?.startsWith('- ')) {
-        return lastLine.slice(2).trim()
-      }
-      // 否则返回最后一行
-      return lastLine || null
-    }
-
-    return null
+    return textBlock?.text ?? null
   }
 }

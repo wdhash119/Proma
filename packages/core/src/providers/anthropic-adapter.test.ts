@@ -114,4 +114,21 @@ describe('AnthropicAdapter headers', () => {
     expect(request.url).toBe('https://token-plan.maas.qianwenaiapi.com/apps/anthropic/v1/messages')
     expect(body.thinking).toBeUndefined()
   })
+
+  test('Given 标题响应只有 thinking 块 When 解析 Then 返回 null 而不是推理文本', () => {
+    const adapter = new AnthropicAdapter('qianwen-token-plan')
+    expect(adapter.parseTitleResponse({
+      content: [{ type: 'thinking', thinking: '用户想要根据第一条消息生成简洁对话标题，' }],
+    })).toBeNull()
+  })
+
+  test('Given 标题响应同时包含 thinking 与 text When 解析 Then 优先使用 text', () => {
+    const adapter = new AnthropicAdapter('qianwen-token-plan')
+    expect(adapter.parseTitleResponse({
+      content: [
+        { type: 'thinking', thinking: '用户想要根据第一条消息生成简洁对话标题' },
+        { type: 'text', text: '会话标题机制' },
+      ],
+    })).toBe('会话标题机制')
+  })
 })

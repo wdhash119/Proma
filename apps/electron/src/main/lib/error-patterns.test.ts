@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { isTransientNetworkError, isMalformedResponseError, isSessionNotFoundError } from './error-patterns'
+import {
+  isAbortError,
+  isMalformedResponseError,
+  isQuotaExhaustedError,
+  isSessionNotFoundError,
+  isTransientNetworkError,
+} from './error-patterns'
 
 describe('isTransientNetworkError', () => {
   // 原有覆盖：确保扩展正则未回归
@@ -23,35 +29,53 @@ describe('isTransientNetworkError', () => {
     'peer closed connection',
     'incomplete chunked read',
     'peer closed connection without sending complete message body (incomplete chunked read)',
+    // 补丁单源里的无前缀断流错误码：曾经因为不在分类正则里而漏成「服务繁忙」。
+    'Error: stream_read_error',
   ])('Given 已知瞬时网络错误 "%s" Then 判定为可重试', (msg) => {
     expect(isTransientNetworkError(msg)).toBe(true)
   })
 
   // #903 新增覆盖：这些断连此前会绕过自动重试、误入终止分支并清除 sdkSessionId
   test.each([
-    'The operation was aborted',
-    'This operation was aborted',
-    'AbortError: The operation was aborted',
     'Connection error.',
     'connection closed',
     'Connection reset by peer',
     'other side closed',
-    'request was aborted',
     'request timed out',
     'connect ECONNABORTED',
+    // 超时 abort 是网络故障（undici TimeoutError / “due to timeout”），Pi 也会重试。
+    'The operation was aborted due to timeout',
+    'TimeoutError: Headers Timeout Error',
   ])('Given #903 断连错误 "%s" Then 也判定为可重试', (msg) => {
     expect(isTransientNetworkError(msg)).toBe(true)
+  })
+
+  // 与 Pi 对齐：abort 是终态、永不重试，不能显示成可重试的网络错误。
+  test.each([
+    'The operation was aborted',
+    'This operation was aborted',
+    'AbortError: The operation was aborted',
+    'request was aborted',
+  ])('Given 裸中止措辞 "%s" Then 不判定为瞬时网络错误', (msg) => {
+    expect(isTransientNetworkError(msg)).toBe(false)
+    expect(isAbortError(msg)).toBe(true)
   })
 
   test('Given stderr 含瞬时网络错误 Then 判定为可重试', () => {
     expect(isTransientNetworkError(undefined, 'undici: other side closed')).toBe(true)
   })
 
-  test('Given 普通业务错误 Then 不判定为瞬时网络错误', () => {
+  test('Given 普通错误 Then 不判定为瞬时网络错误', () => {
     expect(isTransientNetworkError('invalid api key')).toBe(false)
     expect(isTransientNetworkError('400 Bad Request: model not found')).toBe(false)
     expect(isTransientNetworkError('stream ended before an unrelated local marker')).toBe(false)
     expect(isTransientNetworkError()).toBe(false)
+  })
+
+  test('Given 本地文件/进程错误 Then 不判定为瞬时网络错误', () => {
+    expect(isTransientNetworkError('ENOENT: no such file or directory, open /tmp/x')).toBe(false)
+    expect(isTransientNetworkError('EACCES: permission denied, open /tmp/x')).toBe(false)
+    expect(isTransientNetworkError('spawn claude ENOENT')).toBe(false)
   })
 })
 
@@ -65,6 +89,31 @@ describe('isMalformedResponseError', () => {
   test('Given 普通错误 Then 不判定为响应体解析失败', () => {
     expect(isMalformedResponseError('socket hang up')).toBe(false)
     expect(isMalformedResponseError('Unexpected non-whitespace character in local config')).toBe(false)
+  })
+
+  test('Given abort 文案 Then 不判定为响应体解析失败', () => {
+    expect(isMalformedResponseError('AbortError: The operation was aborted')).toBe(false)
+  })
+})
+
+describe('isQuotaExhaustedError', () => {
+  test.each([
+    '429 insufficient_quota: billing limit reached',
+    'quota exceeded',
+    'Monthly usage limit reached',
+    'GoUsageLimitError: free tier exhausted',
+    '{"error":{"code":1308,"message":"usage limit reached"}}',
+    '{"code": 1308, "message": "plan limit"}',
+  ])('Given 额度耗尽文案 "%s" Then 判定为额度耗尽', (msg) => {
+    expect(isQuotaExhaustedError(msg)).toBe(true)
+  })
+
+  test('Given 普通错误 Then 不判定为额度耗尽', () => {
+    expect(isQuotaExhaustedError('invalid api key')).toBe(false)
+    expect(isQuotaExhaustedError('at position 1308 in the JSON body')).toBe(false)
+    expect(isQuotaExhaustedError('status_code=1308')).toBe(false)
+    expect(isQuotaExhaustedError('code=1308')).toBe(false)
+    expect(isQuotaExhaustedError()).toBe(false)
   })
 })
 

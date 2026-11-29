@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO,
+  calculatePiAutoCompactionThresholdTokensWithLiveCompact,
+} from '@proma/shared'
+import {
   computeLiveCompactThresholds,
   describeLiveCompactThresholds,
   LIVE_COMPACT_BIG_GATE_RATIO,
@@ -158,7 +162,23 @@ describe('Live Compact 阈值：env 记录', () => {
     expect(LIVE_COMPACT_TRIGGER_RATIO).toBe(0.5)
     expect(LIVE_COMPACT_KEEP_ROUND_RATIO).toBe(0.35)
     expect(LIVE_COMPACT_URGENT_RATIO).toBe(0.75)
-    expect(LIVE_COMPACT_BIG_GATE_RATIO).toBe(0.9)
+    // 停手线不是本地字面量：它必须引用 shared 里“原生压缩推迟到 0.9W”的同一个常量。
+    expect(LIVE_COMPACT_BIG_GATE_RATIO).toBe(PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO)
+  })
+
+  test('Given 任意窗口 When 检查停手线 Then 与官方压缩接管线重合且高于紧急线', () => {
+    for (const window of [50_000, 100_001, 128_000, 200_000, 1_000_000]) {
+      const thresholds = computeLiveCompactThresholds(window)
+      expect(thresholds.urgentTokens).toBeLessThan(thresholds.bigGateTokens)
+      expect(thresholds.bigGateTokens).toBe(Math.round(window * PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO))
+      // 官方压缩的接管线直接用本会话停手线：spine 停手的那一点就是官方压缩接手的起点，
+      // 两者之间既没有无人接管的缝隙，也不会提前抢线。
+      expect(calculatePiAutoCompactionThresholdTokensWithLiveCompact(window, thresholds.bigGateTokens))
+        .toBe(thresholds.bigGateTokens)
+      expect(calculatePiAutoCompactionThresholdTokensWithLiveCompact(window)).toBe(
+        Math.min(thresholds.bigGateTokens, Math.max(1, window - 1)),
+      )
+    }
   })
 })
 

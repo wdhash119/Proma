@@ -11,7 +11,7 @@
  * 直接照搬到 Proma 的 128K–200K+ 云端会话会把上下文压到 32K 左右，比 Proma 现有
  * “约 80% 窗口才自动压缩”激进一个数量级。因此 Proma 按模型窗口比例换算四条线：
  * 触发线 0.5W、保留轮预算 0.35W、紧急线 0.75W（紧急线刻意低于 Proma 自带自动压缩的
- * 0.8W：spine 先行、官方压缩兜底）、停手线 0.9W。算法层的四个选段旋钮（单段最小/最大、
+ * 0.8W：spine 先行、官方压缩兜底；开启 Live Compact 后官方压缩改由本会话停手线接手）、停手线 0.9W。算法层的四个选段旋钮（单段最小/最大、
  * 指针化阈值、保留轮数）沿用上游默认值。
  *
  * 用户可在设置里把四条线改成**绝对值模式**（不随窗口变化，值即上游 Origin token 数）。
@@ -24,6 +24,7 @@
  * - env 字符串记录：P2b 注入 utility 进程 fork env，供算法层模块加载时读取。
  */
 
+import { PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO } from '@proma/shared'
 import type { LiveCompactLineAbsolute, LiveCompactLineMode, LiveCompactLineRatios } from '../../../types'
 
 /** 窗口占比：触发线（上游 MIN_PRESSURE=20000 的 Proma 化）。 */
@@ -32,8 +33,8 @@ export const LIVE_COMPACT_TRIGGER_RATIO = 0.5
 export const LIVE_COMPACT_KEEP_ROUND_RATIO = 0.35
 /**
  * 窗口占比：紧急线（上游硬编码 URGENT_TOKENS=48000 的 Proma 化）。
- * 必须严格低于 Proma 自带自动压缩的 0.8W（packages/shared/src/utils/pi-compaction.ts），
- * 否则 spine 与官方压缩会抢同一条线。
+ * 必须严格低于 Proma 自带自动压缩的 0.8W；Live Compact 开启后官方压缩改由本会话停手线
+ * 接手（缺省 0.9W，见 `PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO`），紧急线仍然必须先于两者。
  */
 export const LIVE_COMPACT_URGENT_RATIO = 0.75
 /**
@@ -41,9 +42,11 @@ export const LIVE_COMPACT_URGENT_RATIO = 0.75
  *
  * 上游这个 650000 是面向小窗口的绝对常数，在 1M 级窗口上会低于紧急线而自相矛盾。
  * 它的真实语义是“总量已经大到 spine 拉不回来，完全让位给官方压缩”，因此同样按窗口
- * 比例给出：0.9W 严格高于紧急线 0.75W，且已越过官方压缩的 0.8W（spine 平时到不了）。
+ * 比例给出：0.9W 严格高于紧急线 0.75W。这条线不仅决定 spine 何时停手，也直接作为
+ * 官方压缩的接管线交给 shared 的 `calculatePiAutoCompaction*WithLiveCompact`（同源）：
+ * 停手在哪儿，官方就从哪儿接手，不会出现缝隙或抢线。
  */
-export const LIVE_COMPACT_BIG_GATE_RATIO = 0.9
+export const LIVE_COMPACT_BIG_GATE_RATIO = PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO
 
 /** 上游 select.ts 的 CHUNK_MIN 默认值（issue #15 的 env 旋钮，默认不变）。 */
 const UPSTREAM_CHUNK_MIN_TOKENS = 1000

@@ -39,8 +39,11 @@ export {
   type GeminiThinkingLevel,
 } from './gemini-model-capabilities'
 export {
+  PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO,
   calculatePiAutoCompactionReserveTokens,
   calculatePiAutoCompactionThresholdTokens,
+  calculatePiAutoCompactionReserveTokensWithLiveCompact,
+  calculatePiAutoCompactionThresholdTokensWithLiveCompact,
 } from './pi-compaction'
 export {
   inferMcpTransportType,
@@ -85,3 +88,8 @@ export {
   hasModelCapabilityOverrides,
 } from './model-capabilities'
 export { normalizeProjectInstructionSessionState } from './project-instruction-state'
+export {
+  TOOL_ACCESS_SUMMARIES,
+  describeToolAccess,
+  resolveToolAccessKind,
+} from './tool-annotations'

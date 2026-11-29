@@ -133,12 +133,12 @@ const LINE_HELP: Readonly<Record<LiveCompactLineKey, { ratio: string; absolute: 
     absolute: '收尾停止水位与保留预算（token）。上游 Origin 就是 32000 > 起切线 20000，所以绝对值模式不要求它更低。',
   },
   urgent: {
-    ratio: '云端占用达到这条线即强制收尾。缺省 75%，刻意低于 Pi 官方自动压缩的 80% 窗口（spine 先行、官方兜底）。',
+    ratio: '云端占用达到这条线即强制收尾。缺省 75%，先于官方自动压缩动作；关闭 Live Compact 时官方压缩在 80% 窗口，开启后改为按停手线接手。',
     absolute: '云端占用达到这条线即强制收尾（绝对 token 数）。',
   },
   bigGate: {
-    ratio: '总量到这条线即完全让位给官方自动压缩，不再切。缺省 90%，高于紧急线与官方 80% 线。',
-    absolute: '总量到这条线即完全让位给官方自动压缩（绝对 token 数）。',
+    ratio: '总量到这条线即完全让位给官方自动压缩，不再切。缺省 90%：这条线同时就是官方自动压缩的接管线，停手在哪儿，官方就从哪儿接手。',
+    absolute: '总量到这条线即完全让位给官方自动压缩（绝对 token 数）。开启 Live Compact 时它也是官方自动压缩的接管线，官方线随它移动。',
   },
 }
 

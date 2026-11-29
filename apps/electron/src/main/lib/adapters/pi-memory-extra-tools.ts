@@ -7,11 +7,16 @@
  * - 无人值守会话（自动化 / 协作子会话）不提供画像整合工具，避免替用户改写跨项目画像。
  */
 
+import { lstatSync } from 'node:fs'
+import { basename } from 'node:path'
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
 import { Type } from 'typebox'
 import { serializePiToolResultPayload } from './pi-tool-result-json'
 import {
   archiveMemoryTheme,
+  GLOBAL_PROFILE_TARGET,
+  MemoryError,
+  PROJECT_INDEX_TARGET,
   type MemoryArchiveResult,
 } from '../memory-service'
 import {
@@ -54,6 +59,92 @@ function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
 function requireWorkspace(ctx: MemoryExtraToolsContext): string {
   if (!ctx.workspaceSlug) throw new Error('当前会话没有工作区，无法维护项目记忆。')
   return ctx.workspaceSlug
+}
+
+/**
+ * 阶段三试点的嵌套调用契约：只约束真正用到的 `ctx.executeTool()`。
+ *
+ * 与 Pi SDK 的 `AgentToolCallOutcome`（`@earendil-works/pi-agent-core`）结构兼容：
+ * 子工具结果在 `result` 上，失败不 reject，而是 `isError: true`。
+ */
+export interface NestedToolCallOutcome {
+  isError?: boolean
+  result?: { content?: Array<{ type?: string; text?: string }> }
+}
+
+export interface NestedToolCallContext {
+  executeTool?: (
+    name: string,
+    args: unknown,
+    options?: { signal?: AbortSignal },
+  ) => Promise<NestedToolCallOutcome>
+}
+
+/** 取出产品工具 JSON 结果里的载荷；`jsonToolResult` 把载荷整体写进第一段文本。 */
+function readNestedToolPayload(outcome: NestedToolCallOutcome | undefined): Record<string, unknown> | undefined {
+  const text = outcome?.result?.content?.[0]?.text
+  if (typeof text !== 'string') return undefined
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    return parsed as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 归档前的目标形状检查：命中任一条就说明服务层会先给出自己的错误，试点校验必须让位。
+ *
+ * 逐条对齐 `archiveMemoryTheme` 的校验顺序（全局画像 / 索引 / 非法目标 / 空索引正文 /
+ * 索引仍带主题入口），避免试点把服务层的报错换成冲突文案。
+ */
+function shouldSkipNestedArchiveCheck(target: string, indexContent: string): boolean {
+  if (target === GLOBAL_PROFILE_TARGET) return true
+  if (target === PROJECT_INDEX_TARGET) return true
+  if (!target.endsWith('.md') || target.includes('/') || target.includes('\\') || target.startsWith('.')) return true
+  if (!indexContent.trim()) return true
+  return indexContent.toLowerCase().includes(basename(target).toLowerCase())
+}
+
+/**
+ * 用嵌套 `MemoryInspect` 预读主题，拦住 revision 已过期的归档。
+ *
+ * 只有「读得到、是普通文件、正文非空」时才接管判断，其余情况一律放行交给
+ * `archiveMemoryTheme` 给出唯一文案；`ctx.executeTool` 缺失（单测直调）或嵌套失败同样放行，
+ * 因此对外行为与改造前一致。
+ */
+async function assertThemeRevisionCurrent(
+  toolCtx: NestedToolCallContext | undefined,
+  target: string,
+  expectedRevision: string,
+): Promise<void> {
+  const executeTool = toolCtx?.executeTool
+  if (!executeTool) return
+
+  let outcome: NestedToolCallOutcome | undefined
+  try {
+    outcome = await executeTool('MemoryInspect', { target })
+  } catch {
+    return
+  }
+  if (!outcome || outcome.isError) return
+
+  const payload = readNestedToolPayload(outcome)
+  const content = typeof payload?.content === 'string' ? payload.content : ''
+  const revision = typeof payload?.revision === 'string' ? payload.revision : ''
+  const filePath = typeof payload?.path === 'string' ? payload.path : ''
+  if (!content.trim() || !revision || !filePath) return
+  // 服务层对符号链接、非普通文件与超限文件有自己的报错，这里不抢它的判断。
+  try {
+    if (!lstatSync(filePath).isFile()) return
+  } catch {
+    return
+  }
+  if (revision === expectedRevision) return
+
+  // 与 memory-service 的归档冲突文案保持一致，避免同一冲突出现两套说法。
+  throw new MemoryError(`记忆已被修改，请重新读取后再归档（当前 revision: ${revision}）`)
 }
 
 function projectMemoryContext(ctx: MemoryExtraToolsContext): ProjectMemoryContext {
@@ -124,17 +215,30 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
         indexRevision: Type.String({ description: '最近一次 MemoryInspect 返回的 MEMORY.md revision。', ...REVISION_SCHEMA }),
         indexContent: Type.String({ description: '移除该主题入口后的完整 MEMORY.md 正文；其他主题入口必须保留。', ...CONTENT_SCHEMA }),
       }),
-      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+      async execute(
+        _toolCallId: string,
+        params: unknown,
+        _signal?: AbortSignal,
+        _onUpdate?: unknown,
+        toolCtx?: NestedToolCallContext,
+      ): Promise<AgentToolResult<unknown>> {
         const input = params as Record<string, unknown>
+        const workspaceSlug = requireWorkspace(ctx)
+        const target = readString(input.target)
+        const revision = readString(input.revision)
+        const indexContent = typeof input.indexContent === 'string' ? input.indexContent : ''
+        if (!shouldSkipNestedArchiveCheck(target, indexContent)) {
+          await assertThemeRevisionCurrent(toolCtx, target, revision)
+        }
         const result: MemoryArchiveResult = archiveMemoryTheme(
-          requireWorkspace(ctx),
-          readString(input.target),
-          readString(input.revision),
+          workspaceSlug,
+          target,
+          revision,
           readString(input.indexRevision),
-          typeof input.indexContent === 'string' ? input.indexContent : '',
+          indexContent,
         )
         return jsonToolResult(result)
-      },
+      }
     }),
   ]
 

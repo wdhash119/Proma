@@ -1,11 +1,24 @@
 import type { RetryAttempt } from '@proma/shared'
 
-/** 前 N 次 Pi native retry 不通知 UI，与 Claude runtime 的自动恢复体验保持一致。 */
-const PI_RETRY_VISIBILITY_THRESHOLD = 5
+/**
+ * Pi 在取消重试时写入 `auto_retry_end.finalError` 的固定文案。
+ *
+ * 见 `pi-coding-agent` 的 `_finishCancelledRetry()`：取消不是失败，
+ * 它是用户/上层主动结束重试段，UI 必须显示 cancelled 而不是「重试失败」。
+ */
+const CANCELLED_RETRY_REASON = 'Retry cancelled'
 
-/** 将 Pi native retry 与当前 renderer stream 绑定，拒绝迟到事件污染下一轮。 */
-interface PiRetryEventContext {
+/**
+ * 与当前 renderer stream 绑定的 Pi native retry 上下文。
+ *
+ * - `runStartedAt`：拒绝迟到事件污染下一轮。
+ * - `maxAttempts`：本次运行的 Pi native retry 预算（adapter 的 `PI_NATIVE_MAX_RETRIES`）。
+ *   Pi 只在 `auto_retry_start` 里带 `maxAttempts`，`auto_retry_end` 不带，
+ *   因此终态事件必须回退到这里，否则 UI 会把「第 6 次 / 上限 6 次」当成预算耗尽。
+ */
+export interface PiRetryEventContext {
   runStartedAt: number
+  maxAttempts: number
 }
 
 interface PiRetryMetadata {
@@ -62,21 +75,32 @@ export function createPiRetryTerminalGate<T>(): {
   }
 }
 
+/** 事件自带的预算优先；终态事件没有该字段时回退到本次运行的固定预算。 */
+function resolveMaxAttempts(event: PiNativeRetryDetails, context: PiRetryEventContext): number {
+  return event.maxAttempts ?? context.maxAttempts
+}
+
 function retryMetadata(event: PiNativeRetryDetails, context: PiRetryEventContext): PiRetryMetadata {
+  const maxAttempts = resolveMaxAttempts(event, context)
   return {
     attempt: event.attempt,
-    maxAttempts: event.maxAttempts ?? event.attempt,
+    maxAttempts,
     totalAttempt: event.attempt,
-    maxTotalAttempts: event.maxAttempts ?? event.attempt,
+    maxTotalAttempts: maxAttempts,
     runStartedAt: context.runStartedAt,
   }
 }
 
-function retryAttempt(event: PiNativeRetryDetails, timestamp: number, errorMessage: string): RetryAttempt {
+function retryAttempt(
+  event: PiNativeRetryDetails,
+  context: PiRetryEventContext,
+  timestamp: number,
+  errorMessage: string,
+): RetryAttempt {
   return {
     attempt: event.attempt,
     totalAttempt: event.attempt,
-    maxTotalAttempts: event.maxAttempts ?? event.attempt,
+    maxTotalAttempts: resolveMaxAttempts(event, context),
     timestamp,
     reason: errorMessage,
     errorMessage,
@@ -85,22 +109,23 @@ function retryAttempt(event: PiNativeRetryDetails, timestamp: number, errorMessa
   }
 }
 
-/** Pi 0.84 只暴露连续失败段的 attempt；超过前五次才向 UI 展示重试生命周期。 */
-function shouldExposePiRetry(event: PiNativeRetryDetails): boolean {
-  return event.attempt > PI_RETRY_VISIBILITY_THRESHOLD
+/** Pi 在取消重试时会用成功标记为 false 的终态事件 + 固定文案报告。 */
+function isCancelledRetry(event: PiNativeRetryEvent): boolean {
+  if (event.type !== 'auto_retry_end' || event.success) return false
+  return (event.finalError ?? '').trim().toLowerCase().startsWith(CANCELLED_RETRY_REASON.toLowerCase())
 }
 
 /**
  * 将 Pi native retry 生命周期转换为 Proma UI 已识别的 retry 事件。
- * 前五次恢复的完整生命周期都会被过滤；若最终未恢复，终态 assistant error 仍会正常展示。
+ *
+ * 从第 1 次尝试起就上报：Pi 的 retry 预算（`PI_NATIVE_MAX_RETRIES = 14`）与退避节奏不变，
+ * 只是不再隐藏前几次恢复过程，用户能立即看到「正在重试」。
  */
 export function mapPiNativeRetryEvent(
   event: PiNativeRetryEvent,
   context: PiRetryEventContext,
   timestamp = Date.now(),
 ): PiRetryUpdate[] {
-  if (!shouldExposePiRetry(event)) return []
-
   const metadata = retryMetadata(event, context)
 
   if (event.type === 'auto_retry_start') {
@@ -113,14 +138,17 @@ export function mapPiNativeRetryEvent(
     }]
   }
 
-  if (event.type === 'auto_retry_end' && event.success) {
+  if (event.success) {
     return [{ status: 'cleared', ...metadata }]
   }
 
-  const error = event.type === 'auto_retry_end' ? event.finalError ?? '未知错误' : 'Retry cancelled'
+  if (isCancelledRetry(event)) {
+    return [{ status: 'cancelled', ...metadata, reason: CANCELLED_RETRY_REASON }]
+  }
+
   return [{
     status: 'failed',
     ...metadata,
-    attemptData: retryAttempt(event, timestamp, error),
+    attemptData: retryAttempt(event, context, timestamp, event.finalError ?? '未知错误'),
   }]
 }

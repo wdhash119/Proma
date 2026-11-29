@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO } from '@proma/shared'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -92,7 +93,7 @@ describe('Live Compact 四条线：缺省值与主进程漂移守卫', () => {
     expect(RENDERER_DEFAULT_LINE_RATIOS.trigger).toBe(readMainConstant(thresholdSource, 'LIVE_COMPACT_TRIGGER_RATIO'))
     expect(RENDERER_DEFAULT_LINE_RATIOS.keepRound).toBe(readMainConstant(thresholdSource, 'LIVE_COMPACT_KEEP_ROUND_RATIO'))
     expect(RENDERER_DEFAULT_LINE_RATIOS.urgent).toBe(readMainConstant(thresholdSource, 'LIVE_COMPACT_URGENT_RATIO'))
-    expect(RENDERER_DEFAULT_LINE_RATIOS.bigGate).toBe(readMainConstant(thresholdSource, 'LIVE_COMPACT_BIG_GATE_RATIO'))
+    expect(RENDERER_DEFAULT_LINE_RATIOS.bigGate).toBe(PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO)
     // 缺省组合本身必须通过渲染层校验，否则打开设置页就报错。
     expect(validateLineDraft('ratio', ratiosToDraft(RENDERER_DEFAULT_LINE_RATIOS)).ok).toBe(true)
   })

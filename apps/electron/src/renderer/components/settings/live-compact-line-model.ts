@@ -226,12 +226,16 @@ export interface LiveCompactPreviewRow {
 export interface LiveCompactLinePreview {
   windowTokens: number
   rows: LiveCompactPreviewRow[]
-  /** Pi 官方自动压缩线（packages/shared 的 pi-compaction 语义，窗口 − 预留 20%）。 */
+  /**
+   * **关闭** Live Compact 时的官方自动压缩线（窗口 − 预留 20%，即 0.8W）。
+   * 开启后这条线不再固定：官方压缩改按本会话停手线（`bigGate`，缺省 0.9W）接手，
+   * 见 `calculatePiAutoCompactionThresholdTokensWithLiveCompact`。
+   */
   piAutoCompactionTokens: number
 }
 
 /**
- * 按某个窗口把四条比例线换算成 token 数，并附上 Pi 官方自动压缩线作对比。
+ * 按某个窗口把四条比例线换算成 token 数，并附上关闭 Live Compact 时的官方自动压缩线作对比。
  *
  * 纯预览：结果不落盘、不影响生效值。调用方必须保证 `windowTokens` 为正有限数、
  * `ratios` 已通过 `validateLineDraft`（否则这里直接抛错，避免把 NaN 糊到界面上）。

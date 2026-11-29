@@ -12,7 +12,7 @@
  */
 
 import * as React from 'react'
-import { Bot, AlertTriangle, FileText, FileImage, Download, Split, Undo2, RotateCw, Plus, Minimize2, Wrench, Settings, Cpu, ExternalLink, Quote, Clock, FolderInput, FolderPlus, ListTodo } from 'lucide-react'
+import { Bot, AlertTriangle, FileText, FileImage, Download, Split, Undo2, RotateCw, RotateCcw, Plus, Minimize2, Wrench, Settings, Cpu, ExternalLink, Quote, Clock, FolderInput, FolderPlus, ListTodo } from 'lucide-react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { cn } from '@/lib/utils'
 import { ImageLightbox, type LightboxImage } from '@/components/ui/image-lightbox'
@@ -27,6 +27,7 @@ import { normalizeThinkTagsInContentBlocks } from './thinking-tag-parser'
 import {
   extractUserText,
   extractMeta,
+  findRetryAnchorUuid,
   stripScheduledRunMarker,
   type MessageGroup,
   type AssistantTurn,
@@ -550,6 +551,19 @@ interface AttachedFileRef {
   path: string
 }
 
+/**
+ * 「从此处重新问」需要从源消息带出的附加信息。
+ *
+ * 分叉只截断到锚点，源 user 消息本身不在新会话里，因此附件与引用片段必须显式回填：
+ * 附件按路径重新挂回待发送列表（内容在发送时读取），引用片段无法安全重建，只能提示用户。
+ */
+export interface RetryInBranchSource {
+  /** 原消息的附件（已从 `<attached_files>` 文本块解析为路径） */
+  attachedFiles: readonly AttachedFileRef[]
+  /** 原消息是否带引用片段（引用正文无法带入分支） */
+  hasQuotedSelection: boolean
+}
+
 /** 解析的引用文件 */
 type QuotedFileRef = ParsedQuotedSelectionRef
 
@@ -731,10 +745,16 @@ function ScheduledRunBadge(): React.ReactElement {
   )
 }
 
-function UserInputMessage({ message, onAgentHistoryQuoteClick }: {
+interface UserInputMessageProps {
   message: SDKUserMessage
   onAgentHistoryQuoteClick?: (quote: QuotedSelection) => void
-}): React.ReactElement {
+  /** 该消息之前最后一条主线 assistant 的 uuid；首条 user 消息没有锚点，为 undefined */
+  retryAnchorUuid?: string
+  /** 「从此处重新问」：新建分支会话并预填该问题文本；仅主对话非嵌入场景传入 */
+  onRetryInBranch?: (anchorUuid: string | undefined, questionText: string, source: RetryInBranchSource) => void
+}
+
+function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, onRetryInBranch }: UserInputMessageProps): React.ReactElement {
   const userProfile = useAtomValue(userProfileAtom)
   const rawText = extractUserText(message) ?? ''
   const isScheduledRun = rawText.includes(SCHEDULED_RUN_MARKER)
@@ -870,6 +890,17 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick }: {
       {text && (
         <MessageActions className="pl-[46px] mt-0.5">
           <CopyButton content={replaceAgentHistoryQuoteMentionsWithLabels(text)} />
+          {onRetryInBranch && (
+            <MessageAction
+              tooltip="从此处重新问（新建分支，原对话不变）"
+              onClick={() => onRetryInBranch(retryAnchorUuid, text, {
+                attachedFiles,
+                hasQuotedSelection: quotes.length > 0,
+              })}
+            >
+              <RotateCcw className="size-3.5" />
+            </MessageAction>
+          )}
         </MessageActions>
       )}
     </Message>
@@ -1198,6 +1229,8 @@ interface MessageGroupRendererProps {
   onRetry?: (errorUuid?: string) => void
   /** 在新会话中重试回调（仅当 turn 含错误消息时使用） */
   onRetryInNewSession?: () => void
+  /** 从此处重新问：以该 user 消息之前的上下文新建分支会话（锚点为 undefined 时新建空会话）。 */
+  onRetryInBranch?: (anchorUuid: string | undefined, questionText: string, source: RetryInBranchSource) => void
   /** 压缩上下文回调（仅 prompt_too_long 错误使用） */
   onCompact?: () => void
   onRelinkProjectRoot?: () => void
@@ -1258,13 +1291,20 @@ export function getGroupId(group: MessageGroup): string {
 
 // getGroupPreview 已迁移至 @proma/session-core（本文件从该包 import 并 re-export）
 
-export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ group, allMessages, basePath, onFork, onRewind, onAgentHistoryQuoteClick, onCreateTodo, onRetry, onRetryInNewSession, onCompact, onRelinkProjectRoot, onRestoreProjectRoot, historyTurn, isStreaming, stoppedByUser, sessionModelId }: MessageGroupRendererProps): React.ReactElement | null {
+export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ group, allMessages, basePath, onFork, onRewind, onAgentHistoryQuoteClick, onCreateTodo, onRetry, onRetryInNewSession, onRetryInBranch, onCompact, onRelinkProjectRoot, onRestoreProjectRoot, historyTurn, isStreaming, stoppedByUser, sessionModelId }: MessageGroupRendererProps): React.ReactElement | null {
   const groupId = getGroupId(group)
 
   if (group.type === 'user') {
+    // 「从此处重新问」的截断点是这条 user 消息之前最后一条主线 assistant。
+    const retryAnchorUuid = findRetryAnchorUuid(allMessages, group.message)
     return (
       <div data-message-id={groupId} data-message-role="user" data-message-turn={historyTurn}>
-        <UserInputMessage message={group.message} onAgentHistoryQuoteClick={onAgentHistoryQuoteClick} />
+        <UserInputMessage
+          message={group.message}
+          onAgentHistoryQuoteClick={onAgentHistoryQuoteClick}
+          retryAnchorUuid={retryAnchorUuid}
+          onRetryInBranch={onRetryInBranch}
+        />
       </div>
     )
   }
@@ -1324,6 +1364,7 @@ export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ g
   && previous.onCreateTodo === next.onCreateTodo
   && previous.onRetry === next.onRetry
   && previous.onRetryInNewSession === next.onRetryInNewSession
+  && previous.onRetryInBranch === next.onRetryInBranch
   && previous.onCompact === next.onCompact
   && previous.onRelinkProjectRoot === next.onRelinkProjectRoot
   && previous.onRestoreProjectRoot === next.onRestoreProjectRoot

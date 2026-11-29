@@ -15,12 +15,15 @@ import type {
   PermissionRequest,
   DangerLevel,
   AskUserRequest,
+  ToolAnnotationHints,
 } from '@proma/shared'
 import {
   SAFE_TOOLS,
   isSafeBashCommand,
   isDangerousCommand,
   hasDangerousStructure,
+  describeToolAccess,
+  resolveToolAccessKind,
 } from '@proma/shared'
 
 /** SDK PermissionBehavior */
@@ -82,6 +85,11 @@ export interface CanUseToolOptions {
   title?: string
   displayName?: string
   description?: string
+  /**
+   * 工具自带的行为注解（Pi `ToolDefinition.annotations`）。
+   * 只被 `buildPermissionRequest` 转到权限提示上做展示，不参与任何审批判定。
+   */
+  annotations?: ToolAnnotationHints
 }
 
 /** 待处理的权限请求 */
@@ -341,6 +349,10 @@ export class AgentPermissionService {
     const command = (toolName === 'Bash' || toolName === 'PowerShell') && typeof input.command === 'string'
       ? input.command
       : undefined
+    const annotations = options.annotations
+    const accessSummary = resolveToolAccessKind(annotations) === undefined
+      ? undefined
+      : describeToolAccess(annotations)
 
     return {
       requestId: randomUUID(),
@@ -356,6 +368,9 @@ export class AgentPermissionService {
       sdkDisplayName: options.displayName,
       sdkTitle: options.title,
       sdkDescription: options.description,
+      // 工具注解仅作展示：原样透传供 UI 自行渲染，accessSummary 是同一份推导的文案。
+      ...(annotations && Object.keys(annotations).length > 0 ? { toolAnnotations: annotations } : {}),
+      ...(accessSummary ? { accessSummary } : {}),
       // PowerShell 目前没有 Bash 等价的命令级白名单和危险分类；每次都要求明确批准。
       ...(toolName === 'PowerShell' ? { allowAlways: false } : {}),
     }

@@ -93,7 +93,8 @@ export interface LiveCompactQueryInput {
  * 为什么不在这里查 Pi 模型目录：目录查询只在 utility 进程构建模型时才拿到最终值，
  * 主进程另查一次会多一次目录加载且可能因订阅渠道的补丁路径而得到不同结果。
  * 用不到精确值时按 200K 保守估计——窗口估小只会让 spine 更早触发（仍高于 0.5 倍
- * 真实窗口的触发线），不会让上下文真的溢出，官方 0.8W 自动压缩继续兜底。
+ * 真实窗口的触发线），不会让上下文真的溢出；原生接管线随后直接使用同一份 bigGateTokens，
+ * 不再另按真实窗口推算一个可能分叉的 90% 阈值。
  */
 export function resolveLiveCompactContextWindow(input: {
   modelId?: string

@@ -100,6 +100,9 @@ function writeAgentSessionsIndex(sessions: Array<{
   resumeAtMessageUuid?: string
   archived?: boolean
   changeRequests?: Array<Record<string, unknown>>
+  personaId?: string
+  delegationPolicy?: { mode: 'default' | 'inherit' | 'specified'; channelId?: string; modelId?: string }
+  sessionWorkbenchLayout?: 'legacy-context' | 'root'
 }>): void {
   const dir = join(tempHome, '.proma')
   mkdirSync(dir, { recursive: true })
@@ -616,6 +619,119 @@ describe('Pi entry binding recovery', () => {
     expect(forked.piEntryBindings).toEqual({ 'assistant-keep': 'entry-keep' })
     expect(manager.getAgentSessionMeta(forked.id)?.piEntryBindings).toEqual({ 'assistant-keep': 'entry-keep' })
     expect(forked.piSessionFile && existsSync(forked.piSessionFile)).toBe(true)
+  })
+
+  test('Given forkKind=retry When fork Then 标题带 (重新问) 且不写探索元数据', async () => {
+    const piSessionFile = join(tempHome, '.pi-source-retry.jsonl')
+    writeFileSync(piSessionFile, '', 'utf-8')
+    writeAgentSessionsIndex([{
+      id: 'pi-retry-source', title: 'Pi retry', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
+      agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
+      piEntryBindings: { 'assistant-keep': 'entry-keep' },
+    }])
+    writeAgentSessionJsonl('pi-retry-source', [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { content: [{ type: 'text', text: '开始' }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-keep', message: { content: [{ type: 'text', text: '保留' }] } }),
+      JSON.stringify({ type: 'user', uuid: 'user-2', message: { content: [{ type: 'text', text: '原问题' }] } }),
+    ])
+
+    const forked = await manager.forkAgentSession({
+      sessionId: 'pi-retry-source',
+      upToMessageUuid: 'assistant-keep',
+      forkKind: 'retry',
+    })
+
+    expect(forked.title).toBe('Pi retry (重新问)')
+    expect(forked.explorationParentSessionId).toBeUndefined()
+    expect(forked.explorationSourceLabel).toBeUndefined()
+  })
+
+  test('Given forkKind=explore When fork Then 标题保持 (fork) 并写入探索元数据', async () => {
+    const piSessionFile = join(tempHome, '.pi-source-explore.jsonl')
+    writeFileSync(piSessionFile, '', 'utf-8')
+    writeAgentSessionsIndex([{
+      id: 'pi-explore-source', title: 'Pi explore', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
+      agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
+      piEntryBindings: { 'assistant-keep': 'entry-keep' },
+    }])
+    writeAgentSessionJsonl('pi-explore-source', [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { content: [{ type: 'text', text: '开始' }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-keep', message: { content: [{ type: 'text', text: '保留' }] } }),
+    ])
+
+    const forked = await manager.forkAgentSession({
+      sessionId: 'pi-explore-source',
+      upToMessageUuid: 'assistant-keep',
+      forkKind: 'explore',
+      explorationSourceLabel: '这条 Agent 回复',
+    })
+
+    expect(forked.title).toBe('Pi explore (fork)')
+    expect(forked.explorationParentSessionId).toBe('pi-explore-source')
+    expect(forked.explorationSourceLabel).toBe('这条 Agent 回复')
+  })
+
+  test('Given 未传 forkKind When fork Then 标题保持 (fork)', async () => {
+    const piSessionFile = join(tempHome, '.pi-source-default.jsonl')
+    writeFileSync(piSessionFile, '', 'utf-8')
+    writeAgentSessionsIndex([{
+      id: 'pi-default-source', title: 'Pi default', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
+      agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
+      piEntryBindings: { 'assistant-keep': 'entry-keep' },
+    }])
+    writeAgentSessionJsonl('pi-default-source', [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { content: [{ type: 'text', text: '开始' }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-keep', message: { content: [{ type: 'text', text: '保留' }] } }),
+    ])
+
+    const forked = await manager.forkAgentSession({
+      sessionId: 'pi-default-source',
+      upToMessageUuid: 'assistant-keep',
+    })
+
+    expect(forked.title).toBe('Pi default (fork)')
+    expect(forked.explorationParentSessionId).toBeUndefined()
+  })
+
+  test('Given 源会话带人设与委派策略 When 以其为模板新建会话 Then 继承会话级设定', () => {
+    writeAgentWorkspacesIndex([
+      { id: 'workspace-a', name: '工作区 A', slug: 'workspace-a', createdAt: 1, updatedAt: 1 },
+    ])
+    writeAgentSessionsIndex([{
+      id: 'retry-source-session',
+      title: '源会话',
+      workspaceId: 'workspace-a',
+      createdAt: 1,
+      updatedAt: 1,
+      agentRuntime: 'pi',
+      agentCwdMode: 'session',
+      sessionWorkbenchLayout: 'legacy-context',
+      personaId: 'persona-writer',
+      delegationPolicy: { mode: 'inherit' },
+    }])
+
+    const created = manager.createAgentSessionLikeSource('retry-source-session')
+
+    // 标题后缀与 forkKind=retry 对齐，让两个入口在侧栏里看得出同一用途。
+    expect(created.title).toBe('源会话 (重新问)')
+    expect(created.workspaceId).toBe('workspace-a')
+    expect(created.agentCwdMode).toBe('session')
+    expect(created.sessionWorkbenchLayout).toBe('legacy-context')
+    expect(created.personaId).toBe('persona-writer')
+    expect(created.delegationPolicy).toEqual({ mode: 'inherit' })
+
+    // 返回值必须与持久化结果一致，否则侧栏与输入框会读到旧值。
+    const persisted = manager.getAgentSessionMeta(created.id)
+    expect(persisted?.personaId).toBe('persona-writer')
+    expect(persisted?.delegationPolicy).toEqual({ mode: 'inherit' })
+    expect(persisted?.agentCwdMode).toBe('session')
+    expect(persisted?.sessionWorkbenchLayout).toBe('legacy-context')
+  })
+
+  test('Given 源会话不存在 When 以其为模板新建会话 Then 报错而不是建出无源会话', () => {
+    writeAgentSessionsIndex([])
+
+    expect(() => manager.createAgentSessionLikeSource('missing-source')).toThrow('Agent 会话不存在')
   })
 
   test('Given rewind excludes transcript and artifact entries When rewinding Then keeps only valid retained assistant bindings', async () => {

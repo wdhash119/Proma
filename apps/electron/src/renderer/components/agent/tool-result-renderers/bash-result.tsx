@@ -12,6 +12,7 @@ interface BashResultRendererProps {
   result: string
   isError: boolean
   input: Record<string, unknown>
+  onExpandedChange?: (expanded: boolean) => void
 }
 
 /** 简单检测 stderr 行（常见模式） */
@@ -31,7 +32,7 @@ function classifyLine(line: string): 'stderr' | 'normal' {
   return 'normal'
 }
 
-export function BashResultRenderer({ result, isError, input }: BashResultRendererProps): React.ReactElement {
+export function BashResultRenderer({ result, isError, input, onExpandedChange }: BashResultRendererProps): React.ReactElement {
   const command = typeof input.command === 'string' ? input.command : undefined
 
   const renderTerminal = React.useCallback((text: string): React.ReactNode => {
@@ -68,9 +69,12 @@ export function BashResultRenderer({ result, isError, input }: BashResultRendere
   }, [command, isError])
 
   return (
-    <CollapsibleResult
-      content={result}
-      renderContent={renderTerminal}
-    />
+    <div>
+      <CollapsibleResult
+        content={result}
+        renderContent={renderTerminal}
+        onExpandedChange={onExpandedChange}
+      />
+    </div>
   )
 }

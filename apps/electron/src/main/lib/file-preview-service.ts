@@ -815,7 +815,8 @@ export async function convertOfficeToHtml(filePath: string, basePaths?: string[]
     console.error('[file-preview] convertOfficeToHtml structured preview failed:', err)
     try {
       const officeParser = await import('officeparser')
-      const text = await officeParser.parseOfficeAsync(safePath)
+      const ast = await officeParser.parseOffice(safePath)
+      const text = (await ast.to('text')).value
       const ext = extname(safePath).toLowerCase()
       const kind: OfficePreviewResult['kind'] = ext === '.pptx'
         ? 'presentation'

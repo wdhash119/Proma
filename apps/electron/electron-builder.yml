@@ -6,7 +6,7 @@ productName: Proma
 copyright: Copyright © 2024-2026 Erlich Liu
 
 # Electron 版本（CI 环境 bun workspace 下无法自动检测，需显式指定）
-electronVersion: 43.2.0
+electronVersion: 43.8.13
 
 # 目录配置
 directories:
@@ -160,7 +160,8 @@ linux:
   icon: resources/icon.png
   executableName: proma
   desktop:
-    StartupWMClass: proma
+    entry:
+      StartupWMClass: proma
   category: Development
   synopsis: 本地优先的 AI 桌面 Agent
   description: Proma 把多模型通用 Agent、工作区、Skills、MCP 与记忆能力放进同一个开源客户端，数据和配置默认留在本地（~/.proma/）。

@@ -1,4 +1,4 @@
-// 由 vendored 算法经 tsc 宽松模式生成，随上游同步再生；实现文件禁止手改
+// 由 vendored 算法经 tsc 宽松模式生成，算法层变更后再生；实现文件禁止手改
 /** Default cooldown window: 5 minutes. Named, not a magic number. */
 export declare const DEFAULT_COOLDOWN_MS = 300000;
 /**

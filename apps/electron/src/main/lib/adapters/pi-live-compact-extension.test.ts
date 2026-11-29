@@ -867,6 +867,35 @@ describe('Live Compact 胶层：官方压缩冷却', () => {
     expect(thirdTurn?.entries.length).toBeGreaterThan(0)
     expect(harness.records).toHaveLength(2)
   })
+
+  test('Given 新官方压缩落在低于触发线的一轮 When 之后首次达标 Then 仍只让过一刀', () => {
+    // 0.1.6：原生压缩的跳过标记保留到首个符合条件的正常轮次。
+    // 低于触发线 / 停手线的轮次不评估，也不应提前消耗这张新压缩的“让一刀”名额。
+    const harness = install()
+    expect(runTurnEnd(harness, cuttableProjection())?.entries.length).toBeGreaterThan(0)
+
+    const liveCompaction = [compactionEntry('c2', '新的官方压缩摘要'), ...cuttableProjection()]
+    harness.ctx.getContextUsage = (() => ({
+      tokens: 999,
+      contextWindow: 200000,
+      percent: 999 / 200000,
+    })) as ExtensionContext['getContextUsage']
+    expect(runTurnEnd(harness, liveCompaction)).toBeUndefined()
+    expect(harness.records).toHaveLength(1)
+
+    harness.ctx.getContextUsage = (() => ({
+      tokens: 60400,
+      contextWindow: 200000,
+      percent: 60400 / 200000,
+    })) as ExtensionContext['getContextUsage']
+    // 首次达标：为这张新压缩让过一刀。
+    expect(runTurnEnd(harness, liveCompaction)).toBeUndefined()
+    expect(harness.records).toHaveLength(1)
+
+    // 同一压缩 id 的下一次达标轮恢复切段。
+    expect(runTurnEnd(harness, liveCompaction)?.entries.length).toBeGreaterThan(0)
+    expect(harness.records).toHaveLength(2)
+  })
 })
 
 describe('Live Compact 胶层：spine_recall 工具', () => {
@@ -3364,5 +3393,35 @@ describe('Live Compact 胶层：切段循环的 skip reason', () => {
     expect(skip?.reason).toBe('no_net_gain')
     expect(skip?.spanTokens).toBe(200)
     expect(typeof skip?.keptTokens).toBe('number')
+  })
+
+  test('Given 每刀收益不足 200 token When turn_end Then 记 skip/insufficient_savings', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const projection: ProjectedSessionEntry[] = [
+      userEntry('u1', 'please build the widget'),
+      toolCallEntry('a1', 'c1', 'bash', 'calling'),
+      toolResultEntry('t1', 'c1', 'bash', 'result'),
+      toolCallEntry('a2', 'c2', 'bash', 'next'),
+      toolResultEntry('t2', 'c2', 'bash', 'result'),
+    ]
+    const harness = install({
+      eventsPath,
+      tokens: 1500,
+      // 头部很短、卡片也不大，净收益只剩一百多 token；
+      // 0.1.5/0.1.6 的最小收益门要求至少省 200，这一刀应当让给官方压缩。
+      algorithm: stubSelection(() => stubChunk({
+        start: 1,
+        end: 2,
+        tokens: 210,
+        after: 0,
+        keptTokens: 0,
+      })),
+    })
+    expect(runTurnEnd(harness, projection)).toBeUndefined()
+    const skip = readEvents(eventsPath, 'skip')[0]
+    expect(skip?.reason).toBe('insufficient_savings')
+    expect(skip?.spanTokens).toBe(210)
+    expect(skip?.minSavedTokens).toBe(200)
+    expect(skip?.savedTokens).toBeLessThan(200)
   })
 })

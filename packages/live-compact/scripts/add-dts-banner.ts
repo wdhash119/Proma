@@ -10,7 +10,7 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const BANNER = "// 由 vendored 算法经 tsc 宽松模式生成，随上游同步再生；实现文件禁止手改";
+const BANNER = "// 由 vendored 算法经 tsc 宽松模式生成，算法层变更后再生；实现文件禁止手改";
 const typesDir = join(import.meta.dir, "..", "types");
 
 let touched = 0;

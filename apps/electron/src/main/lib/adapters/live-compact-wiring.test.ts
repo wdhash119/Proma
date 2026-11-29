@@ -173,7 +173,7 @@ describe('Live Compact 接线契约（源码级）', () => {
     expect(source).toContain('isEnabled: () => enabledRef.enabled')
     // 保护开关随查询输入白名单显式透传（Live Compact 字段逐项传入，不整体展开）。
     expect(source).toContain('protectCurrentTurn: liveCompact.protectCurrentTurn')
-    expect(source).toContain('resolveLiveCompactAlgorithm(liveCompact.configDir')
+    expect(source).toContain('loadLiveCompactAlgorithm()')
     // cut 事件的结构化日志出口（保留）。
     expect(source).toContain("console.log('[live-compact] ' + JSON.stringify(record))")
     // 切割事件另推成会话流 system 消息（spine_cut），发射不受渲染层开关影响。

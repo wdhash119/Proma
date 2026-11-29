@@ -36,7 +36,7 @@ describe('Live Compact 会话开关 IPC 通道', () => {
     expect(handlerStart).toBeGreaterThan(-1)
     const handler = ipc.slice(handlerStart, handlerStart + 900)
 
-    expect(handler).toContain('assertLiveCompactMainRenderer(event.sender.id)')
+    expect(handler).toContain('assertLiveCompactSessionToggle(event.sender.id)')
     expect(handler).toContain("typeof enabled !== 'boolean'")
     expect(handler).toContain('setAgentSessionLiveCompactEnabled(sessionId, enabled)')
   })

@@ -13,12 +13,11 @@
  *    自定义生效时单一 `md:grid-cols-2` 网格逐行成对渲染：左 cell 是上游 Origin 只读值，
  *    右 cell 可编辑四条线，比例与绝对值两组输入并排，非生效一侧灰显显示按「参考上下文长度」
  *    实时换算的预览；保存是显式按钮（Enter 同效）。原算法生效时改单列全宽只读行。
- * 3. 算法更新：内置 / 当前生效 / 上游最新三行 + 检查、同步（三重闸）、回退。
- *    下载、解包、测试闸全部在主进程完成，本页只展示结论。
+ * 3. 算法来源：维护方式与上游出处；算法随 App 发版，运行时不再联网检查或下载。
  *
  * 说明文字一律收进问号 tooltip（`SettingsHelpTip`），页面本身只留标题与控件。
- * 状态管理刻意保持页面内瞬态（与 ComputerUseSettings 一致）：版本状态与四条线草稿都不进
- * 全局 atom，离开设置页后重新挂载再拉一次即可，避免过期状态在其它视图里被误读。
+ * 状态管理刻意保持页面内瞬态（与 ComputerUseSettings 一致）：四条线草稿不进全局 atom，
+ * 离开设置页后重新挂载再拉一次即可，避免过期状态在其它视图里被误读。
  * 草稿一律留在本组件的 `useState` 里：阈值设置整节按主开关条件渲染会卸载子树，
  * 但草稿不在子树内，重新开启后仍是上次的取值来源、档位与尚未保存的输入。
  * 唯一的例外是主闸：会话工具栏按钮读 `liveCompactGlobalEnabledAtom`，保存成功后必须同步。
@@ -26,17 +25,14 @@
 
 import * as React from 'react'
 import {
-  AlertTriangle,
   Check,
-  Layers,
+  ExternalLink,
   Loader2,
   Package,
-  RefreshCw,
   RotateCcw,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useSetAtom } from 'jotai'
-import type { LiveCompactState } from '@proma/shared'
 import type {
   LiveCompactLineMode,
   LiveCompactSettings as LiveCompactSettingsValue,
@@ -112,15 +108,8 @@ const ORIGIN_COLUMN_HELP =
 const PREVIEW_WINDOW_HELP =
   '只用于灰框的换算预览：灰框显示按这个长度换算出的另一列数值，不是保存值，也不影响实际生效阈值。缺省 200000（200K 窗口）。'
 
-/** 检查上游问号。 */
-const CHECK_HELP = '只查询上游默认分支的最新提交（sha 与日期），不下载、不激活。'
-
-/** 同步上游问号：三重闸。 */
-const SYNC_HELP =
-  '下载上游算法并过三重闸：版本号合法、导出形状齐全、上游 94 例算法测试实跑通过；任一失败都不会激活，继续使用当前版本。只对之后启动的会话生效。'
-
-/** 回退内置版本问号。 */
-const RESET_HELP = '只删除激活标记，不删除已下载的版本目录，随时可以重新同步。只对之后启动的会话生效。'
+/** 上游出处：设置页只做只读展示，不提供运行时下载。 */
+const LIVE_COMPACT_SOURCE_URL = 'https://github.com/MerkyorLynn/pi-live-compact'
 
 /** 四条线的语义（比例谈窗口占比，绝对值谈固定 token）。 */
 const LINE_HELP: Readonly<Record<LiveCompactLineKey, { ratio: string; absolute: string }>> = {
@@ -140,18 +129,6 @@ const LINE_HELP: Readonly<Record<LiveCompactLineKey, { ratio: string; absolute: 
     ratio: '总量到这条线即完全让位给官方自动压缩，不再切。缺省 90%：这条线同时就是官方自动压缩的接管线，停手在哪儿，官方就从哪儿接手。',
     absolute: '总量到这条线即完全让位给官方自动压缩（绝对 token 数）。开启 Live Compact 时它也是官方自动压缩的接管线，官方线随它移动。',
   },
-}
-
-/** sha 短码：7 位足够在状态卡里区分版本（与激活目录命名一致）。 */
-function shortSha(sha: string | undefined): string {
-  return sha ? sha.slice(0, 7) : ''
-}
-
-/** ISO 时间转本地可读格式；无法解析时原样展示，避免状态卡整行消失。 */
-function formatTimestamp(iso: string | undefined): string {
-  if (!iso) return ''
-  const parsed = new Date(iso)
-  return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString()
 }
 
 /** 把异常转换为可读文案。 */
@@ -244,12 +221,8 @@ export function LiveCompactSettings(): React.ReactElement {
   const setGlobalEnabledAtom = useSetAtom(liveCompactGlobalEnabledAtom)
   const setShowEventsAtom = useSetAtom(liveCompactShowEventsAtom)
 
-  const [state, setState] = React.useState<LiveCompactState | null>(null)
   const [loading, setLoading] = React.useState(true)
   const [loadError, setLoadError] = React.useState<string | null>(null)
-  const [checking, setChecking] = React.useState(false)
-  const [syncing, setSyncing] = React.useState(false)
-  const [resetting, setResetting] = React.useState(false)
 
   /**
    * 用主进程返回的设置整页刷新（首次加载与保存四条线成功后共用）。
@@ -273,13 +246,9 @@ export function LiveCompactSettings(): React.ReactElement {
     let cancelled = false
     void (async () => {
       try {
-        const [appSettings, liveCompactState] = await Promise.all([
-          window.electronAPI.getSettings(),
-          window.electronAPI.getLiveCompactState(),
-        ])
+        const appSettings = await window.electronAPI.getSettings()
         if (cancelled) return
         applySettings(appSettings.liveCompact ?? DEFAULT_SETTINGS)
-        setState(liveCompactState)
       } catch (error) {
         console.error('[Live Compact 设置] 加载失败:', error)
         if (!cancelled) setLoadError(describeError(error))
@@ -291,20 +260,6 @@ export function LiveCompactSettings(): React.ReactElement {
       cancelled = true
     }
   }, [applySettings])
-
-  /** 重新读版本状态：检查/同步/回退后都走这里，状态卡与主进程保持同一来源。 */
-  const refreshState = React.useCallback(async (): Promise<LiveCompactState | null> => {
-    try {
-      const next = await window.electronAPI.getLiveCompactState()
-      setState(next)
-      setLoadError(null)
-      return next
-    } catch (error) {
-      console.error('[Live Compact 设置] 刷新状态失败:', error)
-      setLoadError(describeError(error))
-      return null
-    }
-  }, [])
 
   /** 只改已落盘字段，不动四条线草稿。 */
   const patchSettings = (patch: Partial<LiveCompactSettingsValue>): void => {
@@ -478,65 +433,14 @@ export function LiveCompactSettings(): React.ReactElement {
     setAbsoluteDraft(absoluteToDraft(RENDERER_DEFAULT_LINE_ABSOLUTE))
   }
 
-  /** 检查上游 HEAD：只查 sha 与日期，不下载、不激活。 */
-  const handleCheck = async (): Promise<void> => {
-    if (checking || syncing) return
-    setChecking(true)
-    try {
-      const result = await window.electronAPI.checkLiveCompactUpstream()
-      await refreshState()
-      if (result.updateAvailable) {
-        toast.info(`上游有新提交：${shortSha(result.sha)}`)
-      } else {
-        toast.success('当前算法已是上游最新版本')
-      }
-    } catch (error) {
-      console.error('[Live Compact 设置] 检查上游失败:', error)
-      toast.error('检查上游失败', { description: describeError(error) })
-    } finally {
-      setChecking(false)
-    }
+  /** 打开上游仓库：设置页只做只读来源展示，不运行时下载。 */
+  const openSource = (): void => {
+    void window.electronAPI.openExternal(LIVE_COMPACT_SOURCE_URL).catch((error: unknown) => {
+      console.error('[Live Compact 设置] 打开来源链接失败:', error)
+      toast.error('打开来源链接失败', { description: describeError(error) })
+    })
   }
 
-  /** 同步上游：主进程跑三重闸，失败原因直接展示在弹窗与状态卡。 */
-  const handleSync = async (): Promise<void> => {
-    if (syncing || checking) return
-    setSyncing(true)
-    try {
-      const result = await window.electronAPI.syncLiveCompactUpstream()
-      setState(result.state)
-      if (result.ok) {
-        toast.success('已同步上游算法，新会话启动后生效')
-      } else {
-        toast.error('同步上游失败', { description: result.error })
-      }
-    } catch (error) {
-      console.error('[Live Compact 设置] 同步上游失败:', error)
-      toast.error('同步上游失败', { description: describeError(error) })
-    } finally {
-      setSyncing(false)
-    }
-  }
-
-  /** 回退内置版本：只删激活标记，已下载的版本目录保留。 */
-  const handleReset = async (): Promise<void> => {
-    if (resetting || syncing) return
-    setResetting(true)
-    try {
-      const next = await window.electronAPI.resetLiveCompactToBundled()
-      setState(next)
-      toast.success('已回退到内置算法，新会话启动后生效')
-    } catch (error) {
-      console.error('[Live Compact 设置] 回退内置版本失败:', error)
-      toast.error('回退内置版本失败', { description: describeError(error) })
-    } finally {
-      setResetting(false)
-    }
-  }
-
-  const active = state?.active
-  const upstream = state?.upstream
-  const busy = syncing || state?.syncing === true
   /** 缺省保护：只有显式 false 才算关闭（与主进程归一化一致）。 */
   const protectCurrentTurn = settings.protectCurrentTurn !== false
   const showEvents = settings.showEvents !== false
@@ -754,120 +658,39 @@ export function LiveCompactSettings(): React.ReactElement {
         </SettingsSection>
       )}
 
-      {/* 算法更新：内置 / 当前生效 / 上游最新 + 检查、同步、回退 */}
-      <SettingsSection
-        title="算法更新"
-        action={(
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={loading}
-            onClick={() => void refreshState()}
-          >
-            <RefreshCw className={loading ? 'animate-spin' : undefined} />
-            刷新状态
-          </Button>
-        )}
-      >
+      {/* 算法来源：只读展示；运行时不再检查/下载上游算法 */}
+      <SettingsSection title="算法来源">
         <SettingsCard>
           <SettingsRow
-            label="内置版本"
+            label="维护方式"
             icon={<Package className="size-4 text-muted-foreground" />}
-            description="随 App 发布的算法，始终可用，回退时回到这一版。"
+            description="算法层随 App 发版，由 Proma 直接维护；不再在运行时联网检查或下载上游代码。"
           >
-            <span className="text-xs tabular-nums text-muted-foreground">
-              {state ? `v${state.bundledVersion}` : '读取中…'}
-              {state?.bundledSha ? ` · ${shortSha(state.bundledSha)}` : ''}
-            </span>
+            <span className="text-xs text-muted-foreground">随 App 发版</span>
           </SettingsRow>
-
           <SettingsRow
-            label="当前生效"
-            icon={<Layers className="size-4 text-muted-foreground" />}
-            description={active
-              ? `已同步覆盖层，同步于 ${formatTimestamp(active.syncedAt)}。`
-              : '未同步，使用内置算法。'}
+            label="上游出处"
+            icon={<ExternalLink className="size-4 text-muted-foreground" />}
+            description="算法源自 MerkyorLynn 的 Live Compact 项目（MIT）：dsh-live-compact 与 pi-live-compact。Proma 使用并维护 Pi 适配分支，语义差异见 PORTING。"
           >
-            <span className="text-xs tabular-nums text-muted-foreground">
-              {active ? `v${active.version} · ${shortSha(active.sha)}` : '内置'}
-            </span>
+            <Button type="button" variant="outline" size="sm" onClick={openSource}>
+              <ExternalLink />
+              在 GitHub 查看
+            </Button>
           </SettingsRow>
-
           <SettingsRow
-            label="上游最新"
-            icon={<RefreshCw className="size-4 text-muted-foreground" />}
-            description={upstream
-              ? `上游提交时间 ${formatTimestamp(upstream.date)}，检查于 ${formatTimestamp(upstream.checkedAt)}。`
-              : '未检查。点「检查上游」查询上游默认分支的最新提交。'}
+            label="升级策略"
+            icon={<RotateCcw className="size-4 text-muted-foreground" />}
+            description="算法随 App 升级，避免用户目录里的旧算法与新胶层错配；已同步过旧覆盖层的用户升级后直接使用随包算法。"
           >
-            <span className="text-xs tabular-nums text-muted-foreground">
-              {upstream ? shortSha(upstream.sha) : '未检查'}
-            </span>
+            <span className="text-xs text-muted-foreground">随 App 更新</span>
           </SettingsRow>
-
-          <div className="flex flex-wrap items-center gap-2 px-4 py-3">
-            <span className="inline-flex items-center gap-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={loading || checking || busy}
-                onClick={() => void handleCheck()}
-              >
-                {checking
-                  ? <><Loader2 className="animate-spin" />正在检查…</>
-                  : <><RefreshCw />检查上游</>}
-              </Button>
-              <SettingsHelpTip content={CHECK_HELP} label="检查上游说明" />
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Button
-                type="button"
-                size="sm"
-                disabled={loading || syncing || checking}
-                onClick={() => void handleSync()}
-              >
-                {syncing
-                  ? <><Loader2 className="animate-spin" />正在同步…</>
-                  : <><RefreshCw />同步上游</>}
-              </Button>
-              <SettingsHelpTip content={SYNC_HELP} label="同步上游说明" />
-            </span>
-            {active && (
-              <span className="inline-flex items-center gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={loading || resetting || busy}
-                  onClick={() => void handleReset()}
-                >
-                  {resetting
-                    ? <><Loader2 className="animate-spin" />正在回退…</>
-                    : <><RotateCcw />回退内置版本</>}
-                </Button>
-                <SettingsHelpTip content={RESET_HELP} label="回退内置版本说明" />
-              </span>
-            )}
-            {syncing && (
-              <span className="text-xs text-muted-foreground">
-                正在下载并跑版本、导出形状与上游算法测试三重校验，通常需要十几秒。
-              </span>
-            )}
-          </div>
         </SettingsCard>
-
-        {state?.lastError && (
-          <div className="flex items-start gap-2 rounded-lg bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-700 dark:text-amber-400">
-            <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
-            <span>上次同步未激活：{state.lastError}</span>
-          </div>
-        )}
-        {loadError && (
-          <p className="text-xs text-muted-foreground">读取版本状态失败：{loadError}</p>
-        )}
       </SettingsSection>
+
+      {loadError && (
+        <p className="text-xs text-muted-foreground">读取 Live Compact 设置失败：{loadError}</p>
+      )}
     </div>
   )
 }

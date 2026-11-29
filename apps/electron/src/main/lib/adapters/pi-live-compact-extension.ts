@@ -88,6 +88,14 @@ import { appendLiveCompactEvent } from '../live-compact-events'
 const MAX_TAIL_TOKENS = 2200
 const MAX_PASSES = 8
 
+/**
+ * 每刀至少节省的估算 token（借鉴 MerkyorLynn/pi-live-compact 0.1.5/0.1.6）。
+ *
+ * 卡片与保留头部的收益不足 200 token 时不值得改写已缓存前缀；这一刀让给官方压缩，
+ * 避免长会话里堆出一串只省几十 token 的卡片。
+ */
+const MIN_SAVED_TOKENS = 200
+
 /** 一张卡片最多为哪些被切工具结果留原文存档（上游同：按文本长度取前 3）。 */
 const MAX_RECALL_ITEMS = 3
 
@@ -1087,6 +1095,19 @@ export function createLiveCompactExtension(
             reason: 'no_net_gain',
             spanTokens: chunk.tokens,
             keptTokens,
+            cuts,
+          })
+          break
+        }
+        // 最小收益门（0.1.5/0.1.6）：收益不足 200 token 的刀不改写前缀。
+        const savedTokens = chunk.tokens - keptTokens
+        if (savedTokens < MIN_SAVED_TOKENS) {
+          emit('skip', {
+            reason: 'insufficient_savings',
+            spanTokens: chunk.tokens,
+            keptTokens,
+            savedTokens,
+            minSavedTokens: MIN_SAVED_TOKENS,
             cuts,
           })
           break

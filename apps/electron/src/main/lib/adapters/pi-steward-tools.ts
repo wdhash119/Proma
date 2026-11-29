@@ -33,6 +33,7 @@ import {
   getStewardRelay,
   listStewardRelays,
 } from '../steward-relay-service'
+import { getChannelById, listChannels } from '../channel-manager'
 
 interface StewardToolsContext {
   sessionId?: string
@@ -289,28 +290,70 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     }),
 
     defineTool({
+      name: 'steward_list_channels',
+      label: '列出渠道',
+      description: '列出已启用的供应渠道及其启用模型目录（不含密钥）。用户明确指定渠道/模型时，先用它把名称解析为 channelId/modelId，并确认模型在目标渠道可用。',
+      parameters: Type.Object({}),
+      async execute() {
+        assertSteward(ctx)
+        // 只投影执行所需的公开目录字段；apiKey / baseUrl / 额度凭据绝不进入管家上下文。
+        const channels = listChannels()
+          .filter((channel) => channel.enabled)
+          .map((channel) => ({
+            id: channel.id,
+            name: channel.name,
+            provider: channel.provider,
+            models: channel.models
+              .filter((model) => model.enabled)
+              .map((model) => ({ id: model.id, name: model.name })),
+          }))
+        return jsonToolResult({ count: channels.length, channels })
+      },
+    }),
+
+    defineTool({
       name: 'steward_route',
       label: '转发消息',
-      description: '把用户消息转发到指定项目里最近活跃的普通会话；没有可用会话时新建。立即返回 relayId，执行是异步的。用于用户不想自己切换项目/会话的场景。调用前必须确认目标项目；只有用户明确指定会话时才传 sessionId，明确指定执行模型时才传 modelId。',
+      description: '把用户消息转发到指定项目里最近活跃的普通会话；没有可用会话时新建。立即返回 relayId，执行是异步的。用于用户不想自己切换项目/会话的场景。调用前必须确认目标项目；只有用户明确指定会话时才传 sessionId。用户明确指定渠道/模型时传 channelId/modelId（先用 steward_list_channels 解析名称并确认模型在目标渠道可用）；都省略时继承管家会话的渠道与模型。',
       parameters: Type.Object({
         message: Type.String({ minLength: 1, description: '要转发的完整消息；保留用户原意，不要自行扩写任务范围。' }),
         workspaceId: Type.String({ minLength: 1, description: '目标项目 ID；先用 steward_list_projects 查询。' }),
         sessionId: Type.Optional(Type.String({ description: '可选：明确指定目标会话；省略时复用该项目最近活跃会话。' })),
-        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，须在管家会话当前渠道可用；省略时继承管家会话的模型。只有用户明确指定模型时才传。' })),
+        channelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的渠道 ID；先用 steward_list_channels 查询。省略时沿用管家会话渠道。只有用户明确指定渠道时才传。' })),
+        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，须在目标渠道可用；省略时继承管家会话模型（仅换渠道时沿用当前模型或取目标渠道首个启用模型）。只有用户明确指定模型时才传。' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
-        if (!ctx.channelId) throw new Error('当前会话缺少渠道 ID，无法转发')
         const input = params as Record<string, unknown>
+        const requestedChannelId = typeof input.channelId === 'string' && input.channelId.trim() ? input.channelId.trim() : undefined
         const requestedModelId = typeof input.modelId === 'string' && input.modelId.trim() ? input.modelId.trim() : undefined
+        const effectiveChannelId = requestedChannelId ?? ctx.channelId
+        if (!effectiveChannelId) throw new Error('当前会话缺少渠道 ID，无法转发')
+
+        // 渠道/模型解析：显式指定优先；都未指定时维持继承管家会话的既有行为。
+        let channelId = effectiveChannelId
+        let modelId = requestedModelId ?? ctx.modelId
+        if (requestedChannelId) {
+          const channel = getChannelById(requestedChannelId)
+          if (!channel || !channel.enabled) throw new Error(`渠道不存在或未启用: ${requestedChannelId}`)
+          channelId = channel.id
+          if (!requestedModelId) {
+            // 只换渠道未指定模型：当前模型在目标渠道可用则沿用，否则取首个启用模型（与 UI 换渠道惯例一致）。
+            const enabledModels = channel.models.filter((model) => model.enabled)
+            const kept = ctx.modelId ? enabledModels.find((model) => model.id === ctx.modelId) : undefined
+            const resolved = kept ?? enabledModels[0]
+            if (!resolved) throw new Error(`渠道「${channel.name}」没有可用模型`)
+            modelId = resolved.id
+          }
+        }
+
         const relay = createStewardRelay({
           workspaceId: String(input.workspaceId ?? ''),
           message: String(input.message ?? ''),
           sessionId: typeof input.sessionId === 'string' && input.sessionId.trim() ? input.sessionId.trim() : undefined,
           originSessionId: ctx.sessionId ?? '',
-          channelId: ctx.channelId,
-          // 显式指定模型时优先使用；未指定则维持继承管家会话模型的既有行为。
-          modelId: requestedModelId ?? ctx.modelId,
+          channelId,
+          modelId,
         })
         return jsonToolResult({
           relay,

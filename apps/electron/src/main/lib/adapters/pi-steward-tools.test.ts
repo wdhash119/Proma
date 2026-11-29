@@ -57,6 +57,7 @@ type SessionManager = typeof import('../agent-session-manager')
 type ConfigPaths = typeof import('../config-paths')
 type ActiveSessionRegistry = typeof import('../agent-active-session-registry')
 type HeadlessRunnerRegistry = typeof import('../agent-headless-runner-registry')
+type ChannelManager = typeof import('../channel-manager')
 
 let tools: StewardToolsModule
 let manager: WorkspaceManager
@@ -65,6 +66,7 @@ let sessions: SessionManager
 let configPaths: ConfigPaths
 let registry: ActiveSessionRegistry
 let headlessRegistry: HeadlessRunnerRegistry
+let channelManager: ChannelManager
 
 interface ToolContextInput {
   sessionId?: string
@@ -87,6 +89,7 @@ beforeAll(async () => {
   sessions = await import('../agent-session-manager')
   registry = await import('../agent-active-session-registry')
   headlessRegistry = await import('../agent-headless-runner-registry')
+  channelManager = await import('../channel-manager')
 })
 
 beforeEach(() => {
@@ -333,6 +336,18 @@ describe('IPC 授权', () => {
   })
 })
 
+/** 建立测试渠道；models 只需 id 与启用态，名称默认同 id。 */
+function createTestChannel(name: string, models: Array<{ id: string; enabled: boolean }>, enabled = true) {
+  return channelManager.createChannel({
+    name,
+    provider: 'custom',
+    baseUrl: 'https://example.invalid/v1',
+    apiKey: 'test-key',
+    models: models.map((model) => ({ id: model.id, name: model.id, enabled: model.enabled })),
+    enabled,
+  })
+}
+
 describe('steward_route 模型覆盖', () => {
   interface RouteResult {
     details: { relay: { modelId?: string; channelId?: string }; note: string }
@@ -379,5 +394,118 @@ describe('steward_route 模型覆盖', () => {
       message: '只读列出文件名',
     }) as RouteResult
     expect(result.details.relay.modelId).toBeUndefined()
+  })
+})
+
+describe('steward_route 渠道/模型显式指定', () => {
+  interface RouteResult {
+    details: { relay: { modelId?: string; channelId?: string }; note: string }
+  }
+
+  test('Given 显式 channelId 与 modelId When 转发 Then 使用指定渠道与模型', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const target = createTestChannel('目标渠道', [{ id: 'target-model', enabled: true }])
+    const map = buildToolMap(ctx)
+
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+      channelId: target.id,
+      modelId: 'target-model',
+    }) as RouteResult
+
+    expect(result.details.relay.channelId).toBe(target.id)
+    expect(result.details.relay.modelId).toBe('target-model')
+  })
+
+  test('Given 仅 channelId 且当前模型在目标渠道可用 When 转发 Then 沿用当前模型', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const target = createTestChannel('目标渠道', [
+      { id: 'target-first', enabled: true },
+      { id: 'shared-model', enabled: true },
+    ])
+    const map = buildToolMap({ ...ctx, modelId: 'shared-model' })
+
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+      channelId: target.id,
+    }) as RouteResult
+
+    expect(result.details.relay.channelId).toBe(target.id)
+    expect(result.details.relay.modelId).toBe('shared-model')
+  })
+
+  test('Given 仅 channelId 且当前模型不在目标渠道 When 转发 Then 取目标渠道首个启用模型', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const target = createTestChannel('目标渠道', [
+      { id: 'target-first', enabled: true },
+      { id: 'target-second', enabled: true },
+    ])
+    const map = buildToolMap({ ...ctx, modelId: 'other-model' })
+
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+      channelId: target.id,
+    }) as RouteResult
+
+    expect(result.details.relay.channelId).toBe(target.id)
+    expect(result.details.relay.modelId).toBe('target-first')
+  })
+
+  test('Given 渠道不存在或未启用 When 转发 Then 拒绝', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const disabled = createTestChannel('停用渠道', [{ id: 'm', enabled: true }], false)
+    const map = buildToolMap(ctx)
+
+    await expect(requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id, message: '只读列出文件名', channelId: 'no-such-channel',
+    })).rejects.toThrow('渠道不存在或未启用')
+    await expect(requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id, message: '只读列出文件名', channelId: disabled.id,
+    })).rejects.toThrow('渠道不存在或未启用')
+  })
+
+  test('Given 目标渠道没有启用模型 When 转发 Then 拒绝', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const empty = createTestChannel('空渠道', [{ id: 'm-off', enabled: false }])
+    const map = buildToolMap(ctx)
+
+    await expect(requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id, message: '只读列出文件名', channelId: empty.id,
+    })).rejects.toThrow('没有可用模型')
+  })
+})
+
+describe('steward_list_channels', () => {
+  test('Given 启用与停用的渠道和模型 When 列出 Then 只返回启用项且不含密钥', async () => {
+    const { ctx } = await setupSteward()
+    const visible = createTestChannel('可见渠道', [
+      { id: 'm-on', enabled: true },
+      { id: 'm-off', enabled: false },
+    ])
+    createTestChannel('隐藏渠道', [{ id: 'm', enabled: true }], false)
+    const map = buildToolMap(ctx)
+
+    const result = await requireTool(map, 'steward_list_channels').execute('call-1', {}) as {
+      details: { count: number; channels: Array<{ id: string; name: string; models: Array<{ id: string }> }> }
+    }
+
+    const entry = result.details.channels.find((channel) => channel.id === visible.id)
+    expect(entry?.models.map((model) => model.id)).toEqual(['m-on'])
+    expect(result.details.channels.some((channel) => channel.name === '隐藏渠道')).toBe(false)
+    expect(result.details.count).toBe(result.details.channels.length)
+    expect(JSON.stringify(result.details)).not.toContain('apiKey')
+    expect(JSON.stringify(result.details)).not.toContain('test-key')
+  })
+
+  test('Given 管家已停用 When 列出渠道 Then 拒绝', async () => {
+    const { ctx } = await setupSteward()
+    // 停用前已拿到的工具表，停用后 execute 必须全部失效
+    const map = buildToolMap(ctx)
+    await steward.disableSteward()
+
+    await expect(requireTool(map, 'steward_list_channels').execute('call-1', {})).rejects.toThrow('管家已停用')
   })
 })

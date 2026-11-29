@@ -248,6 +248,15 @@ describe('管家中继', () => {
       expect(relay.modelId).toBeUndefined()
       expect(runnerCalls[0]?.input.modelId).toBeUndefined()
     })
+
+    test('Given 显式传入渠道 When 创建中继 Then runner 输入与记录都用该渠道', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId, { channelId: 'other-channel', modelId: 'other-model' })
+      expect(relay.channelId).toBe('other-channel')
+      expect(relay.modelId).toBe('other-model')
+      expect(runnerCalls[0]?.input.channelId).toBe('other-channel')
+      expect(runnerCalls[0]?.input.modelId).toBe('other-model')
+    })
   })
 
   describe('并发占位', () => {

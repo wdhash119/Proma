@@ -26,8 +26,20 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { getConfigDir } from './config-paths'
-import { getWorkspaceAutoMemoryDir, listAgentWorkspaces } from './agent-workspace-manager'
+import { getWorkspaceAutoMemoryDir, listAgentWorkspaces, resolveWorkspaceAutoMemoryDir } from './agent-workspace-manager'
 import { writeTextFileAtomic } from './safe-file'
+import type {
+  MemoryDeleteTargetResult,
+  MemoryExportBundle,
+  MemoryExportFile,
+  MemoryExportProject,
+  MemoryExportScope,
+  MemoryImportApplyInput,
+  MemoryImportApplyResult,
+  MemoryImportPreview,
+  MemoryOverviewPayload,
+  MemoryWorkspaceSummary,
+} from '@proma/shared'
 import {
   applyMemoryOperations,
   assertMemoryContentEntries,
@@ -100,12 +112,14 @@ interface MemoryRevisionSummary {
 }
 
 interface MemorySearchHit {
-  /** 展示用来源：`全局画像` 或 `项目记忆/MEMORY.md` 等。 */
+  /** 展示用来源：`全局画像` 或 `项目名/项目记忆/MEMORY.md` 等。 */
   source: string
   target: string
   line: number
   text: string
   score: number
+  workspaceSlug?: string
+  projectName?: string
 }
 
 interface MemoryUpdateInput {
@@ -188,6 +202,8 @@ function slugifyTarget(target: string): string {
 interface MemoryRootsOverride {
   globalMemoryDir: string
   projectMemoryDir: (workspaceSlug: string) => string
+  /** 仅供测试：注入工作区清单，避免读取真实 agent-workspaces.json。 */
+  listWorkspaces?: () => MemoryWorkspaceEntry[]
 }
 
 let rootsOverride: MemoryRootsOverride | undefined
@@ -216,12 +232,34 @@ function projectMemoryDir(workspaceSlug: string): string {
   return getWorkspaceAutoMemoryDir(workspaceSlug)
 }
 
+/** 只解析目录、不创建；跨项目概览使用，避免打开设置页就给每个项目建目录。 */
+function peekProjectMemoryDir(workspaceSlug: string): string {
+  if (rootsOverride) return rootsOverride.projectMemoryDir(workspaceSlug)
+  return resolveWorkspaceAutoMemoryDir(workspaceSlug)
+}
+
+/** 概览与迁移用到的项目清单；生产环境来自 agent-workspaces.json。 */
+interface MemoryWorkspaceEntry {
+  id: string
+  name: string
+  slug: string
+  projectRootPath?: string
+  updatedAt: number
+}
+
+function listMemoryWorkspaces(): MemoryWorkspaceEntry[] {
+  return rootsOverride?.listWorkspaces
+    ? rootsOverride.listWorkspaces()
+    : listAgentWorkspaces()
+}
+
 function ensureDirectory(dir: string): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
 }
 
-function projectThemeTargets(workspaceSlug: string): string[] {
-  const dir = projectMemoryDir(workspaceSlug)
+/** 枚举目录内的主题文件；目录不存在时返回空，不创建目录。 */
+function themeTargetsIn(dir: string): string[] {
+  if (!existsSync(dir)) return []
   return readdirSync(dir)
     .filter((name) => name.endsWith('.md'))
     .filter((name) => name !== PROJECT_INDEX_TARGET && name !== 'user-profile.md' && name !== 'user_profile.md' && name !== 'project-preferences.md')
@@ -240,18 +278,21 @@ export function getWorkspaceMemoryDirectory(workspaceSlug: string): string {
 
 /** 列出可维护的记忆目标：全局画像 + 项目索引 + 项目主题文件。 */
 export function listMemoryTargets(workspaceSlug?: string): MemoryTargetInfo[] {
+  return listTargetsIn(workspaceSlug ? projectMemoryDir(workspaceSlug) : undefined)
+}
+
+/** 目录已知时的目标枚举；不负责创建目录。 */
+function listTargetsIn(projectDir?: string): MemoryTargetInfo[] {
   const targets: MemoryTargetInfo[] = []
-  const globalPath = getGlobalMemoryFilePath()
   targets.push({
     target: GLOBAL_PROFILE_TARGET,
     kind: 'global-profile',
     label: '全局画像',
-    ...readMeta(globalPath),
+    ...readMeta(getGlobalMemoryFilePath()),
     budgetChars: TARGET_BUDGET_CHARS[GLOBAL_PROFILE_TARGET],
   })
 
-  if (!workspaceSlug) return targets
-  const projectDir = projectMemoryDir(workspaceSlug)
+  if (!projectDir) return targets
   targets.push({
     target: PROJECT_INDEX_TARGET,
     kind: 'project-index',
@@ -259,7 +300,7 @@ export function listMemoryTargets(workspaceSlug?: string): MemoryTargetInfo[] {
     ...readMeta(join(projectDir, PROJECT_INDEX_TARGET)),
     budgetChars: TARGET_BUDGET_CHARS[PROJECT_INDEX_TARGET],
   })
-  for (const name of projectThemeTargets(workspaceSlug)) {
+  for (const name of themeTargetsIn(projectDir)) {
     targets.push({
       target: name,
       kind: 'project-theme',
@@ -268,6 +309,45 @@ export function listMemoryTargets(workspaceSlug?: string): MemoryTargetInfo[] {
     })
   }
   return targets
+}
+
+/**
+ * 设置页的来源列表：全局画像 + 全部项目的记忆概况。
+ *
+ * 只做读取：不会创建记忆目录，也不会写入任何正文。
+ */
+export function listMemoryOverview(): MemoryOverviewPayload {
+  const globalProfile = listTargetsIn()[0]!
+  const projects = listMemoryWorkspaces()
+    .map((workspace): MemoryWorkspaceSummary => {
+      const projectDir = peekProjectMemoryDir(workspace.slug)
+      const targets = listTargetsIn(projectDir).filter((item) => item.kind !== 'global-profile')
+      const themes = targets.filter((item) => item.kind === 'project-theme')
+      return {
+        workspaceId: workspace.id,
+        slug: workspace.slug,
+        name: workspace.name,
+        ...(workspace.projectRootPath ? { projectRootPath: workspace.projectRootPath } : {}),
+        memoryPath: projectDir,
+        targets,
+        themeCount: themes.length,
+        totalChars: targets.reduce((sum, item) => sum + item.chars, 0),
+        updatedAt: workspace.updatedAt,
+      }
+    })
+    .sort((left, right) => {
+      // 有记忆的项目排在前面；同等条件下按最近使用排序。
+      const leftHasMemory = left.totalChars > 0 ? 1 : 0
+      const rightHasMemory = right.totalChars > 0 ? 1 : 0
+      if (leftHasMemory !== rightHasMemory) return rightHasMemory - leftHasMemory
+      return (right.updatedAt ?? 0) - (left.updatedAt ?? 0)
+    })
+
+  return {
+    globalProfile,
+    globalProfilePath: getGlobalMemoryFilePath(),
+    projects,
+  }
 }
 
 function readMeta(filePath: string): { chars: number; revision: string; updatedAt?: number } {
@@ -283,7 +363,7 @@ function resolveTargetPath(target: string, workspaceSlug?: string): { filePath: 
   if (!workspaceSlug) {
     throw new MemoryError(`项目记忆需要工作区上下文：${target}`)
   }
-  const projectDir = projectMemoryDir(workspaceSlug)
+  const projectDir = peekProjectMemoryDir(workspaceSlug)
   if (target === PROJECT_INDEX_TARGET) {
     return { filePath: join(projectDir, PROJECT_INDEX_TARGET), kind: 'project-index', label: '项目记忆索引' }
   }
@@ -725,8 +805,9 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
     documents.push({ target: GLOBAL_PROFILE_TARGET, source: '全局画像', content: readFileSync(globalPath, 'utf8') })
   }
   if (workspaceSlug) {
-    const projectDir = projectMemoryDir(workspaceSlug)
-    for (const name of [PROJECT_INDEX_TARGET, ...projectThemeTargets(workspaceSlug)]) {
+    // 检索是只读路径：不能用会创建目录的 projectMemoryDir。
+    const projectDir = peekProjectMemoryDir(workspaceSlug)
+    for (const name of [PROJECT_INDEX_TARGET, ...themeTargetsIn(projectDir)]) {
       const filePath = join(projectDir, name)
       if (!existsSync(filePath)) continue
       documents.push({ target: name, source: `项目记忆/${name}`, content: readFileSync(filePath, 'utf8') })
@@ -741,6 +822,63 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
       const score = scoreMemoryLine(memoryQuery, line)
       if (score <= 0) continue
       hits.push({ source: document.source, target: document.target, line: index + 1, text: line.trim(), score })
+    }
+  }
+
+  return hits.sort(compareSearchHits).slice(0, maxHits)
+}
+
+/**
+ * 跨全部项目的词法检索：来源里带上项目名，供「记忆管理」页直接定位到项目。
+ * 排序与 searchMemory 完全一致，只是文档集合更大。
+ */
+export function searchAllMemory(query: string, limit = 20): MemorySearchHit[] {
+  const memoryQuery = buildMemoryQuery(query)
+  if (memoryQuery.totalWeight <= 0) return []
+  const maxHits = Math.min(Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 20), MAX_SEARCH_HITS)
+
+  const documents: Array<{
+    target: string
+    source: string
+    content: string
+    workspaceSlug?: string
+    projectName?: string
+  }> = []
+  const globalPath = getGlobalMemoryFilePath()
+  if (existsSync(globalPath)) {
+    documents.push({ target: GLOBAL_PROFILE_TARGET, source: '全局画像', content: readFileSync(globalPath, 'utf8') })
+  }
+  for (const workspace of listMemoryWorkspaces()) {
+    const projectDir = peekProjectMemoryDir(workspace.slug)
+    for (const name of [PROJECT_INDEX_TARGET, ...themeTargetsIn(projectDir)]) {
+      const filePath = join(projectDir, name)
+      if (!existsSync(filePath)) continue
+      documents.push({
+        target: name,
+        source: `${workspace.name}/项目记忆/${name}`,
+        content: readFileSync(filePath, 'utf8'),
+        workspaceSlug: workspace.slug,
+        projectName: workspace.name,
+      })
+    }
+  }
+
+  const hits: MemorySearchHit[] = []
+  for (const document of documents) {
+    const lines = document.content.split('\n')
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index] ?? ''
+      const score = scoreMemoryLine(memoryQuery, line)
+      if (score <= 0) continue
+      hits.push({
+        source: document.source,
+        target: document.target,
+        line: index + 1,
+        text: line.trim(),
+        score,
+        ...(document.workspaceSlug ? { workspaceSlug: document.workspaceSlug } : {}),
+        ...(document.projectName ? { projectName: document.projectName } : {}),
+      })
     }
   }
 
@@ -1078,6 +1216,97 @@ export function archiveMemoryTheme(
   }
 }
 
+/**
+ * 从项目索引里移除对某个主题的路由行。
+ *
+ * 与 archiveMemoryTheme 的「索引不能再出现该主题」守卫使用同一判定：
+ * 小写文件名子串匹配，删掉整行，其他路由保持原样。
+ */
+export function stripThemeRouteFromIndex(indexContent: string, target: string): string {
+  const needle = basename(target).toLowerCase()
+  if (!needle) return indexContent
+  const kept = indexContent
+    .split('\n')
+    .filter((line) => !line.toLowerCase().includes(needle))
+  const next = kept.join('\n')
+  return next === indexContent ? indexContent : next
+}
+
+/**
+ * 索引里没有路由的主题：只把文件移入归档目录，不需要改写索引。
+ * 仍然校验 revision，避免覆盖并发写入。
+ */
+function archiveOrphanMemoryTheme(workspaceSlug: string, target: string, revision: string): string {
+  const projectDir = projectMemoryDir(workspaceSlug)
+  const themePath = join(projectDir, target)
+  const theme = readMemoryFileAt(themePath)
+  if (!theme.content.trim()) throw new MemoryError(`记忆主题不存在或为空，无法归档：${target}`)
+  if (theme.revision !== revision) {
+    throw new MemoryError(`记忆已被修改，请重新读取后再归档（当前 revision: ${theme.revision}）`)
+  }
+  const archiveRoot = join(projectDir, ARCHIVE_DIR_NAME)
+  mkdirSync(archiveRoot, { recursive: true })
+  const archivedTo = join(createArchiveDirectory(archiveRoot, Date.now()), target)
+  renameSync(themePath, archivedTo)
+  return archivedTo
+}
+
+/**
+ * 从设置页删除一个记忆目标。
+ *
+ * - 全局画像 / 项目索引是常驻核心记忆：清空正文并保留历史快照，可恢复；
+ * - 项目主题：从索引移除路由后归档到 `memory/.archive/`，不会直接 erase。
+ */
+export function deleteMemoryTarget(
+  target: string,
+  revision: string,
+  workspaceSlug?: string,
+): MemoryDeleteTargetResult {
+  const { kind } = resolveTargetPath(target, workspaceSlug)
+  if (kind === 'project-theme') {
+    if (!workspaceSlug) throw new MemoryError('删除项目记忆主题需要工作区上下文')
+    const indexDoc = readMemoryDocument(PROJECT_INDEX_TARGET, workspaceSlug)
+    const routed = indexDoc.content.toLowerCase().includes(basename(target).toLowerCase())
+    if (!routed) {
+      // 索引里没有这个主题（例如索引被手工改过）：没有路由要同步，直接归档文件。
+      const archivedTo = archiveOrphanMemoryTheme(workspaceSlug, target, revision)
+      return {
+        target,
+        kind,
+        revision: hashContent(''),
+        chars: 0,
+        archivedTo,
+        indexRevision: indexDoc.revision,
+      }
+    }
+    const nextIndex = stripThemeRouteFromIndex(indexDoc.content, target)
+    const archived = archiveMemoryTheme(workspaceSlug, target, revision, indexDoc.revision, nextIndex)
+    return {
+      target,
+      kind,
+      revision: hashContent(''),
+      chars: 0,
+      archivedTo: archived.archivedTo,
+      indexRevision: archived.indexRevision,
+      ...(archived.snapshotId ? { snapshotId: archived.snapshotId } : {}),
+    }
+  }
+
+  const update = updateMemory({
+    target,
+    revision,
+    summary: kind === 'global-profile' ? '从记忆管理页清空全局画像' : '从记忆管理页清空项目记忆索引',
+    content: '',
+  }, workspaceSlug)
+  return {
+    target,
+    kind,
+    revision: update.revision,
+    chars: update.chars,
+    ...(update.snapshotId ? { snapshotId: update.snapshotId } : {}),
+  }
+}
+
 // ===== 旧画像来源扫描 =====
 
 function legacyProfileCandidates(workspaceSlug: string): string[] {
@@ -1127,4 +1356,243 @@ export function readLegacyProfileLocations(workspaceSlug: string): LegacyProfile
 /** 按 `id` 取一份旧画像来源；不存在时返回 undefined。 */
 export function findLegacyProfileLocation(workspaceSlug: string, id: string): LegacyProfileLocation | undefined {
   return readLegacyProfileLocations(workspaceSlug).find((location) => location.id === id)
+}
+
+// ===== 记忆备份导出 / 导入 =====
+
+/** 导入备份的格式标识；与导出的 JSON 保持一致。 */
+const MEMORY_BACKUP_FORMAT = 'proma-memory'
+/** 备份里单个记忆文件的正文上限，与活跃记忆文件契约一致。 */
+const MAX_BACKUP_FILE_CHARS = MAX_MEMORY_FILE_BYTES
+/** 允许出现在备份里的项目主题文件名：不穿越、不以点开头、必须是 .md。 */
+const BACKUP_TARGET_PATTERN = /^[^./\\][^/\\]*\.md$/i
+/** 导入时不接受旧画像文件名：它们只作为迁移输入，不能重新变成活跃主题。 */
+const BACKUP_REJECTED_TARGETS: ReadonlySet<string> = new Set([...LEGACY_PROFILE_NAMES])
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readBundleContent(value: unknown, label: string): string {
+  if (typeof value !== 'string') throw new MemoryError(`${label} 必须是字符串`)
+  if (value.length > MAX_BACKUP_FILE_CHARS) {
+    throw new MemoryError(`${label} 超过 ${MAX_BACKUP_FILE_CHARS} 字符上限，无法导入`)
+  }
+  return value
+}
+
+function readBundleTarget(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value) throw new MemoryError(`${label} 必须是非空文件名`)
+  if (BACKUP_REJECTED_TARGETS.has(value)) {
+    throw new MemoryError(`${label} 是旧画像文件，只作为迁移输入，不能导入为活跃记忆`)
+  }
+  if (value !== PROJECT_INDEX_TARGET && !BACKUP_TARGET_PATTERN.test(value)) {
+    throw new MemoryError(`${label} 不是合法的记忆文件名：${value}`)
+  }
+  return value
+}
+
+function readProjectFiles(raw: unknown, projectLabel: string): MemoryExportFile[] {
+  if (!Array.isArray(raw)) throw new MemoryError(`${projectLabel} 的 files 必须是数组`)
+  const seen = new Set<string>()
+  return raw.map((item, index): MemoryExportFile => {
+    const label = `${projectLabel}.files[${index}]`
+    if (!isRecordValue(item)) throw new MemoryError(`${label} 必须是对象`)
+    const target = readBundleTarget(item.target, `${label}.target`)
+    if (seen.has(target)) throw new MemoryError(`${projectLabel} 内存在重复的记忆目标：${target}`)
+    seen.add(target)
+    return { target, content: readBundleContent(item.content, `${label}.content`) }
+  })
+}
+
+/**
+ * 校验并归一化导入的备份。
+ *
+ * 渲染进程传回的是 JSON，不可信：格式、版本、文件名、体积与重复目标都在这里重新校验，
+ * 任何一段不合约都整体拒绝，不做部分写入。
+ */
+export function normalizeMemoryImportBundle(raw: unknown): MemoryExportBundle {
+  if (!isRecordValue(raw)) throw new MemoryError('备份内容不是有效的 JSON 对象')
+  if (raw.format !== MEMORY_BACKUP_FORMAT) throw new MemoryError('不是 Proma 记忆备份文件（format 不匹配）')
+  if (raw.version !== 1) throw new MemoryError(`不支持的记忆备份版本：${String(raw.version)}`)
+  const exportedAt = typeof raw.exportedAt === 'number' && Number.isFinite(raw.exportedAt) ? raw.exportedAt : Date.now()
+
+  let globalProfile: { content: string } | undefined
+  if (raw.globalProfile !== undefined) {
+    if (!isRecordValue(raw.globalProfile)) throw new MemoryError('globalProfile 必须是对象')
+    globalProfile = { content: readBundleContent(raw.globalProfile.content, 'globalProfile.content') }
+  }
+
+  if (!Array.isArray(raw.projects)) throw new MemoryError('projects 必须是数组')
+  if (raw.projects.length > 500) throw new MemoryError('备份包含的项目过多（上限 500）')
+  const seenSlugs = new Set<string>()
+  const projects = raw.projects.map((item, index): MemoryExportProject => {
+    const label = `projects[${index}]`
+    if (!isRecordValue(item)) throw new MemoryError(`${label} 必须是对象`)
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : ''
+    const slug = typeof item.slug === 'string' && item.slug.trim() ? item.slug.trim() : ''
+    if (!name) throw new MemoryError(`${label}.name 必须是非空字符串`)
+    if (!slug) throw new MemoryError(`${label}.slug 必须是非空字符串`)
+    if (slug.includes('/') || slug.includes('\\') || slug.startsWith('.')) {
+      throw new MemoryError(`${label}.slug 非法：${slug}`)
+    }
+    if (seenSlugs.has(slug)) throw new MemoryError(`备份中存在重复项目 slug：${slug}`)
+    seenSlugs.add(slug)
+    const projectRootPath = typeof item.projectRootPath === 'string' && item.projectRootPath.trim()
+      ? item.projectRootPath.trim()
+      : undefined
+    return {
+      name,
+      slug,
+      ...(projectRootPath ? { projectRootPath } : {}),
+      files: readProjectFiles(item.files, label),
+    }
+  })
+
+  return {
+    format: MEMORY_BACKUP_FORMAT,
+    version: 1,
+    exportedAt,
+    ...(globalProfile ? { globalProfile } : {}),
+    projects,
+  }
+}
+
+/** 把备份转成可展示的预览：不写盘。 */
+export function previewMemoryImportBundle(bundle: MemoryExportBundle): MemoryImportPreview {
+  return {
+    ...(bundle.globalProfile ? { globalProfileChars: countChars(bundle.globalProfile.content) } : {}),
+    projects: bundle.projects.map((project) => ({
+      name: project.name,
+      slug: project.slug,
+      targetCount: project.files.length,
+      targets: project.files.map((file) => file.target),
+    })),
+  }
+}
+
+function collectProjectExportFiles(workspaceSlug: string): MemoryExportFile[] {
+  const projectDir = peekProjectMemoryDir(workspaceSlug)
+  if (!existsSync(projectDir)) return []
+  return listTargetsIn(projectDir)
+    .filter((item) => item.kind !== 'global-profile')
+    .map((item) => ({ target: item.target, content: readMemoryDocument(item.target, workspaceSlug).content }))
+    .filter((file) => file.content.trim().length > 0)
+}
+
+/** 构建导出包；只读，不触发文件选择对话框。 */
+export function buildMemoryExportBundle(scope: MemoryExportScope): MemoryExportBundle {
+  const wantsGlobal = scope.kind === 'all' || scope.kind === 'global'
+  const wantsProjects = scope.kind === 'all' || scope.kind === 'workspace'
+  if (scope.kind === 'workspace' && !scope.workspaceSlug) {
+    throw new MemoryError('导出单一项目需要工作区 slug')
+  }
+
+  const globalProfile = wantsGlobal
+    ? { content: readMemoryDocument(GLOBAL_PROFILE_TARGET).content }
+    : undefined
+
+  const projects: MemoryExportProject[] = []
+  if (wantsProjects) {
+    const workspaces = scope.kind === 'workspace'
+      ? listMemoryWorkspaces().filter((workspace) => workspace.slug === scope.workspaceSlug)
+      : listMemoryWorkspaces()
+    if (scope.kind === 'workspace' && workspaces.length === 0) {
+      throw new MemoryError('项目不存在或已删除，无法导出')
+    }
+    for (const workspace of workspaces) {
+      const files = collectProjectExportFiles(workspace.slug)
+      // 全量导出时跳过没有任何记忆的项目，避免备份里塞满空壳。
+      if (scope.kind === 'all' && files.length === 0) continue
+      projects.push({
+        name: workspace.name,
+        slug: workspace.slug,
+        ...(workspace.projectRootPath ? { projectRootPath: workspace.projectRootPath } : {}),
+        files,
+      })
+    }
+  }
+
+  return {
+    format: MEMORY_BACKUP_FORMAT,
+    version: 1,
+    exportedAt: Date.now(),
+    ...(globalProfile ? { globalProfile } : {}),
+    projects,
+  }
+}
+
+/**
+ * 把备份导入全局画像或某个项目。
+ *
+ * 按文件名覆盖同名目标；备份中没有的旧文件保持不动（删除是明确的手动操作）。
+ * 每个目标独立走 updateMemory：失败项记录在 errors，不静默吞掉。
+ */
+export function applyMemoryImportBundle(input: MemoryImportApplyInput): MemoryImportApplyResult {
+  const bundle = normalizeMemoryImportBundle(input.bundle)
+  const imported: string[] = []
+  const unchanged: string[] = []
+  const errors: Array<{ target: string; message: string }> = []
+
+  if (input.destination.kind === 'global') {
+    if (!bundle.globalProfile) throw new MemoryError('备份不包含全局画像')
+    const current = readMemoryDocument(GLOBAL_PROFILE_TARGET)
+    if (current.content === bundle.globalProfile.content) {
+      unchanged.push(GLOBAL_PROFILE_TARGET)
+    } else {
+      try {
+        updateMemory({
+          target: GLOBAL_PROFILE_TARGET,
+          revision: current.revision,
+          summary: '从记忆备份导入全局画像',
+          content: bundle.globalProfile.content,
+        })
+        imported.push(GLOBAL_PROFILE_TARGET)
+      } catch (error) {
+        errors.push({ target: GLOBAL_PROFILE_TARGET, message: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    return { success: errors.length === 0, imported, unchanged, errors }
+  }
+
+  const destinationSlug = input.destination.workspaceSlug
+  if (!listMemoryWorkspaces().some((workspace) => workspace.slug === destinationSlug)) {
+    throw new MemoryError('导入目标项目不存在或已删除')
+  }
+  const project = (input.sourceProjectSlug
+    ? bundle.projects.find((item) => item.slug === input.sourceProjectSlug)
+    : bundle.projects[0])
+  if (!project) throw new MemoryError('备份不包含可导入的项目记忆')
+
+  // 先写主题再写索引：即使中途失败，索引引用的仍是已存在的主题。
+  const files = [...project.files].sort((left, right) => {
+    const leftIsIndex = left.target === PROJECT_INDEX_TARGET ? 1 : 0
+    const rightIsIndex = right.target === PROJECT_INDEX_TARGET ? 1 : 0
+    return leftIsIndex - rightIsIndex
+  })
+  for (const file of files) {
+    // 空正文代表「没有这个文件」，不导入成空文件，避免误清空现有内容。
+    if (!file.content.trim()) {
+      unchanged.push(file.target)
+      continue
+    }
+    try {
+      const current = readMemoryDocument(file.target, destinationSlug)
+      if (current.content === file.content) {
+        unchanged.push(file.target)
+        continue
+      }
+      updateMemory({
+        target: file.target,
+        revision: current.revision,
+        summary: `从记忆备份导入（来源：${project.name}）`,
+        content: file.content,
+      }, destinationSlug)
+      imported.push(file.target)
+    } catch (error) {
+      errors.push({ target: file.target, message: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  return { success: errors.length === 0, imported, unchanged, errors }
 }

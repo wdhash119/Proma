@@ -21,4 +21,9 @@ describe('设置标签页运行时回退', () => {
     expect(normalizeSettingsTab('migration')).toBe('storage')
     expect(normalizeSettingsTab('storage')).toBe('storage')
   })
+
+  test('Given 原关于你页 When 校验 Then 映射到记忆管理页', () => {
+    expect(normalizeSettingsTab('about-you')).toBe('memory')
+    expect(normalizeSettingsTab('memory')).toBe('memory')
+  })
 })

@@ -6,7 +6,7 @@
 
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { release as osRelease, tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -194,6 +194,12 @@ import { resolvePiReasoningCapability, resolveModelCapabilitySummary } from './l
 import { serializeCodexCredentials, serializeGithubCopilotCredentials, serializeQianwenPlanQuotaCredentials, serializeXaiCredentials } from '@proma/shared'
 import type { ChangeRequestsActionInput } from '@proma/shared'
 import type { CodexOAuthLoginMethod, QianwenOAuthDeviceCode } from '@proma/shared'
+import type {
+  MemoryExportScope,
+  MemoryImportApplyInput,
+  MemoryOverviewPayload,
+  MemoryUpdateTargetInput,
+} from '@proma/shared'
 import {
   readAttachmentAsBase64,
   openFileDialog,
@@ -206,13 +212,22 @@ import { appendCheckoutEntry, checkoutFromActiveWorktree } from './lib/session-c
 import { handleChangeRequestsAction } from './lib/change-request-service'
 import { readWorktreeHeadCommit, restoreWorktree } from './lib/session-checkout-restore'
 import {
+  applyMemoryImportBundle,
+  buildMemoryExportBundle,
+  deleteMemoryTarget,
   isValidMemoryRevisionId,
   listMemoryHistory,
+  listMemoryOverview,
   listMemoryTargets,
+  normalizeMemoryImportBundle,
+  previewMemoryImportBundle,
   readMemoryDocument,
   restoreMemoryRevision,
+  searchAllMemory,
   searchMemory,
+  updateMemory,
 } from './lib/memory-service'
+import { writeTextFileAtomic } from './lib/safe-file'
 import { getSkillUsage } from './lib/skill-usage-service'
 import { listSessionArtifacts, removeSessionArtifact } from './lib/session-artifact-service'
 import { setDockBadgeCount } from './lib/dock-badge-service'
@@ -5784,6 +5799,139 @@ export function registerIpcHandlers(): void {
       expectedCurrentRevision,
       readOptionalSlug(payload.workspaceSlug),
     )
+  })
+
+  /** 解析导出范围；只接受明确的 all / global / workspace。 */
+  const parseMemoryExportScope = (value: unknown): MemoryExportScope => {
+    const payload = value && typeof value === 'object' ? value as Record<string, unknown> : {}
+    if (payload.kind === 'all') return { kind: 'all' }
+    if (payload.kind === 'global') return { kind: 'global' }
+    if (payload.kind === 'workspace') {
+      const workspaceSlug = readOptionalSlug(payload.workspaceSlug)
+      if (!workspaceSlug) throw new Error('导出项目记忆需要 workspaceSlug')
+      return { kind: 'workspace', workspaceSlug }
+    }
+    throw new Error('导出范围非法')
+  }
+
+  const formatMemoryBackupFilename = (scope: MemoryExportScope): string => {
+    const stamp = new Date().toISOString().replace(/:/g, '-').slice(0, 16)
+    if (scope.kind === 'workspace') return `proma-memory-project-${scope.workspaceSlug}-${stamp}.json`
+    return `proma-memory-${scope.kind}-${stamp}.json`
+  }
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.OVERVIEW, async (): Promise<MemoryOverviewPayload> => (
+    listMemoryOverview()
+  ))
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.SEARCH_ALL, async (_, query: unknown, limit: unknown) => {
+    if (!isNonEmptyString(query)) return []
+    return searchAllMemory(query, typeof limit === 'number' ? limit : undefined)
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.UPDATE_TARGET, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const target = typeof payload.target === 'string' ? payload.target : ''
+    const revision = typeof payload.revision === 'string' ? payload.revision : ''
+    if (!isNonEmptyString(target) || !isNonEmptyString(revision)) throw new Error('target 与 revision 必填')
+    if (payload.content !== undefined && payload.operations !== undefined) {
+      throw new Error('content 与 operations 只能二选一')
+    }
+    if (typeof payload.content !== 'undefined' && typeof payload.content !== 'string') {
+      throw new Error('content 必须是字符串')
+    }
+    if (payload.operations !== undefined && !Array.isArray(payload.operations)) {
+      throw new Error('operations 必须是数组')
+    }
+    if (payload.content === undefined && payload.operations === undefined) {
+      throw new Error('需要提供 content 或 operations')
+    }
+    const summary = typeof payload.summary === 'string' && payload.summary.trim()
+      ? payload.summary.trim()
+      : '从记忆管理页编辑'
+    const update: MemoryUpdateTargetInput = {
+      target,
+      revision,
+      summary,
+      ...(typeof payload.content === 'string' ? { content: payload.content } : {}),
+      ...(Array.isArray(payload.operations)
+        ? { operations: payload.operations as MemoryUpdateTargetInput['operations'] }
+        : {}),
+    }
+    return updateMemory(update, readOptionalSlug(payload.workspaceSlug))
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.DELETE_TARGET, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const target = typeof payload.target === 'string' ? payload.target : ''
+    const revision = typeof payload.revision === 'string' ? payload.revision : ''
+    if (!isNonEmptyString(target) || !isNonEmptyString(revision)) throw new Error('target 与 revision 必填')
+    return deleteMemoryTarget(target, revision, readOptionalSlug(payload.workspaceSlug))
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.EXPORT, async (event, rawScope: unknown) => {
+    const scope = parseMemoryExportScope(rawScope)
+    const bundle = buildMemoryExportBundle(scope)
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const targetCount = (bundle.globalProfile ? 1 : 0) + bundle.projects.reduce((sum, project) => sum + project.files.length, 0)
+    const options = {
+      title: '导出记忆备份',
+      defaultPath: formatMemoryBackupFilename(scope),
+      filters: [{ name: 'Proma 记忆备份', extensions: ['json'] }],
+    }
+    const result = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options)
+    if (result.canceled || !result.filePath) return { success: false, message: '已取消导出' }
+    writeTextFileAtomic(result.filePath, JSON.stringify(bundle, null, 2))
+    return {
+      success: true,
+      filePath: result.filePath,
+      targetCount,
+      projectCount: bundle.projects.length,
+    }
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.IMPORT_PICK, async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const options = {
+      title: '选择记忆备份',
+      properties: ['openFile' as const],
+      filters: [{ name: 'Proma 记忆备份', extensions: ['json'] }],
+    }
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    if (result.canceled || result.filePaths.length === 0) return { success: false, message: '已取消导入' }
+    const filePath = result.filePaths[0]!
+    try {
+      const fileSize = statSync(filePath).size
+      if (fileSize > 20 * 1024 * 1024) return { success: false, message: '备份文件超过 20 MB，无法导入' }
+      const bundle = normalizeMemoryImportBundle(JSON.parse(readFileSync(filePath, 'utf8')))
+      return { success: true, filePath, preview: previewMemoryImportBundle(bundle), bundle }
+    } catch (error) {
+      return { success: false, message: error instanceof Error ? error.message : '读取记忆备份失败' }
+    }
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.IMPORT_APPLY, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    if (!payload.bundle || typeof payload.bundle !== 'object') throw new Error('缺少备份内容')
+    const destinationRaw = payload.destination && typeof payload.destination === 'object'
+      ? payload.destination as Record<string, unknown>
+      : {}
+    let destination: MemoryImportApplyInput['destination']
+    if (destinationRaw.kind === 'global') {
+      destination = { kind: 'global' }
+    } else if (destinationRaw.kind === 'workspace') {
+      const workspaceSlug = readOptionalSlug(destinationRaw.workspaceSlug)
+      if (!workspaceSlug) throw new Error('导入项目记忆需要 workspaceSlug')
+      destination = { kind: 'workspace', workspaceSlug }
+    } else {
+      throw new Error('导入目的地非法')
+    }
+    const sourceProjectSlug = readOptionalSlug(payload.sourceProjectSlug)
+    return applyMemoryImportBundle({
+      bundle: payload.bundle as MemoryImportApplyInput['bundle'],
+      destination,
+      ...(sourceProjectSlug ? { sourceProjectSlug } : {}),
+    })
   })
 
   // ===== 用户授权的 Markdown Vault =====

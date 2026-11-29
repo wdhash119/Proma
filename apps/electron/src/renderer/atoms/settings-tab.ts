@@ -28,7 +28,7 @@ const SETTINGS_TAB_IDS = [
   'shortcuts',
   'voice-input',
   'storage',
-  'about-you',
+  'memory',
 ] as const
 
 export type SettingsTab = (typeof SETTINGS_TAB_IDS)[number]
@@ -38,10 +38,12 @@ export const DEFAULT_SETTINGS_TAB: SettingsTab = 'channels'
 
 /**
  * 已移除标签页的历史值到现存标签页的映射。
- * 'migration'（原「数据迁移」页）已并入 'storage'（现「数据管理」页）。
+ * 'migration'（原「数据迁移」页）已并入 'storage'（现「数据管理」页）；
+ * 'about-you'（原「关于你」页）已扩展为 'memory'（现「记忆管理」页）。
  */
 const LEGACY_SETTINGS_TAB_ALIASES: Record<string, SettingsTab> = {
   migration: 'storage',
+  'about-you': 'memory',
 }
 
 /**
@@ -69,6 +71,12 @@ export const settingsOpenAtom = atom(false)
 
 /** 渠道创建表单是否有未保存内容（用于拦截导航离开） */
 export const channelFormDirtyAtom = atom(false)
+
+/**
+ * 记忆管理页是否有未保存的正文修改。
+ * 与渠道表单共用导航 / 关闭拦截：页面卸载即丢失草稿，不能静默离开。
+ */
+export const memoryPageDirtyAtom = atom(false)
 
 /** 外部请求关闭设置面板（如 Cmd+W），SettingsPanel 监听后弹出确认对话框 */
 export const settingsCloseRequestedAtom = atom(false)

@@ -193,6 +193,16 @@ import type {
   MemorySearchResultItem,
   MemoryRestoreRevisionInput,
   MemoryRestoreRevisionResult,
+  MemoryOverviewPayload,
+  MemoryUpdateTargetInput,
+  MemoryUpdateTargetResult,
+  MemoryDeleteTargetInput,
+  MemoryDeleteTargetResult,
+  MemoryExportScope,
+  MemoryExportResult,
+  MemoryImportPickResult,
+  MemoryImportApplyInput,
+  MemoryImportApplyResult,
 } from '@proma/shared'
 
 /**
@@ -1258,11 +1268,18 @@ export interface ElectronAPI {
 
   // ===== 记忆维护（全局画像 + 项目记忆） =====
 
+  getMemoryOverview: () => Promise<MemoryOverviewPayload>
   listMemoryTargets: (workspaceSlug?: string) => Promise<MemoryTargetSummary[]>
   readMemoryTarget: (target: string, workspaceSlug?: string) => Promise<MemoryDocumentPayload>
   searchMemory: (query: string, workspaceSlug?: string, limit?: number) => Promise<MemorySearchResultItem[]>
+  searchAllMemory: (query: string, limit?: number) => Promise<MemorySearchResultItem[]>
   listMemoryHistory: (target: string, workspaceSlug?: string, limit?: number) => Promise<MemoryRevisionItem[]>
   restoreMemoryRevision: (input: MemoryRestoreRevisionInput) => Promise<MemoryRestoreRevisionResult>
+  updateMemoryTarget: (input: MemoryUpdateTargetInput) => Promise<MemoryUpdateTargetResult>
+  deleteMemoryTarget: (input: MemoryDeleteTargetInput) => Promise<MemoryDeleteTargetResult>
+  exportMemory: (scope: MemoryExportScope) => Promise<MemoryExportResult>
+  pickMemoryImport: () => Promise<MemoryImportPickResult>
+  importMemory: (input: MemoryImportApplyInput) => Promise<MemoryImportApplyResult>
 }
 
 /**
@@ -2811,16 +2828,30 @@ const electronAPI: ElectronAPI = {
   savePlanningSyncProfile: (input: SavePlanningSyncProfileInput) => ipcRenderer.invoke(PLANNING_IPC_CHANNELS.SAVE_SYNC_PROFILE, input),
 
   // ===== 记忆维护（全局画像 + 项目记忆） =====
+  getMemoryOverview: () =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.OVERVIEW),
   listMemoryTargets: (workspaceSlug?: string) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.LIST_TARGETS, workspaceSlug),
   readMemoryTarget: (target: string, workspaceSlug?: string) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.READ_TARGET, target, workspaceSlug),
   searchMemory: (query: string, workspaceSlug?: string, limit?: number) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.SEARCH, query, workspaceSlug, limit),
+  searchAllMemory: (query: string, limit?: number) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.SEARCH_ALL, query, limit),
   listMemoryHistory: (target: string, workspaceSlug?: string, limit?: number) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.LIST_HISTORY, target, workspaceSlug, limit),
   restoreMemoryRevision: (input: MemoryRestoreRevisionInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.RESTORE_REVISION, input),
+  updateMemoryTarget: (input: MemoryUpdateTargetInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.UPDATE_TARGET, input),
+  deleteMemoryTarget: (input: MemoryDeleteTargetInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DELETE_TARGET, input),
+  exportMemory: (scope: MemoryExportScope) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.EXPORT, scope),
+  pickMemoryImport: () =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.IMPORT_PICK),
+  importMemory: (input: MemoryImportApplyInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.IMPORT_APPLY, input),
 }
 
 // 将 API 暴露到渲染进程的 window 对象上

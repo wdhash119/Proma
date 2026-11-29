@@ -23,7 +23,7 @@ import {
   Keyboard,
   Mic,
   Database,
-  Sparkles,
+  Brain,
   Monitor,
   Layers,
 } from "lucide-react";
@@ -32,6 +32,7 @@ import { ShortcutKeycaps } from "@/components/shortcuts/ShortcutKeycaps";
 import {
   settingsTabAtom,
   channelFormDirtyAtom,
+  memoryPageDirtyAtom,
   settingsCloseRequestedAtom,
   settingsPendingSessionNavigationAtom,
   normalizeSettingsTab,
@@ -64,7 +65,7 @@ import { ShortcutSettings } from "./ShortcutSettings";
 import { VoiceInputSettings } from "./VoiceInputSettings";
 import { DataManagementSettings } from "./DataManagementSettings";
 import { OnboardingSettings } from "./OnboardingSettings";
-import { AboutYouSettings } from "./AboutYouSettings";
+import { MemorySettings } from "./MemorySettings";
 import { useOpenSession } from '@/hooks/useOpenSession'
 import { useComputerUseUpdateStatus } from '@/hooks/useComputerUseUpdateStatus'
 
@@ -97,7 +98,7 @@ const BASE_TABS: TabItem[] = [
   LIVE_COMPACT_TAB,
   { id: "vision-relay", label: "视觉助手", icon: <Eye size={16} /> },
   { id: "personas", label: "人设管理", icon: <Bot size={16} /> },
-  { id: "about-you", label: "关于你", icon: <Sparkles size={16} /> },
+  { id: "memory", label: "记忆管理", icon: <Brain size={16} /> },
   { id: "proxy", label: "代理设置", icon: <Globe size={16} /> },
 ];
 
@@ -144,8 +145,8 @@ function renderTabContent(tab: SettingsTab): React.ReactElement {
       return <VisionRelaySettings />;
     case "personas":
       return <PersonaSettings />;
-    case "about-you":
-      return <AboutYouSettings />
+    case "memory":
+      return <MemorySettings />
     case "proxy":
       return <ProxySettings />;
     case "appearance":
@@ -182,6 +183,7 @@ export function SettingsPanel({
     if (storedTab !== activeTab) setActiveTab(activeTab);
   }, [activeTab, setActiveTab, storedTab]);
   const channelFormDirty = useAtomValue(channelFormDirtyAtom);
+  const memoryPageDirty = useAtomValue(memoryPageDirtyAtom);
   const [closeRequested, setCloseRequested] = useAtom(settingsCloseRequestedAtom);
   const [pendingSessionNavigation, setPendingSessionNavigation] = useAtom(settingsPendingSessionNavigationAtom);
   const hasUpdate = useAtomValue(hasUpdateAtom);
@@ -224,10 +226,15 @@ export function SettingsPanel({
     setPendingAction(null)
   }
 
+  /** 当前设置页是否有未保存内容；渠道表单与记忆正文各自维护 dirty 状态。 */
+  const hasUnsavedSettingsForm =
+    (activeTab === 'channels' && channelFormDirty) ||
+    (activeTab === 'memory' && memoryPageDirty)
+
   /** 切换标签页时检测是否有未保存内容 */
   const handleTabChange = (tabId: SettingsTab): void => {
     if (tabId === activeTab) return
-    if (activeTab === 'channels' && channelFormDirty) {
+    if (hasUnsavedSettingsForm) {
       setPendingAction({ type: 'tab', tabId })
       return
     }
@@ -236,12 +243,12 @@ export function SettingsPanel({
 
   /** 关闭设置面板时检测是否有未保存内容 */
   const handleClose = React.useCallback((): void => {
-    if (activeTab === 'channels' && channelFormDirty) {
+    if (hasUnsavedSettingsForm) {
       setPendingAction({ type: 'close' })
       return
     }
     onClose?.()
-  }, [activeTab, channelFormDirty, onClose])
+  }, [hasUnsavedSettingsForm, onClose])
 
   /** 按 ESC 退出设置面板：window 级监听确保焦点在设置面板内任何位置（含 body）都生效；
    *  Radix 弹层（Select 下拉/AlertDialog/Popover 等）处理 ESC 时会 preventDefault，
@@ -256,7 +263,7 @@ export function SettingsPanel({
     return () => window.removeEventListener('keydown', handleWindowKeyDown)
   }, [handleClose])
 
-  // 左侧会话点击在渠道表单有未保存内容时，由 useOpenSession 暂存目标并交给此处确认。
+  // 左侧会话点击在渠道表单或记忆管理页有未保存内容时，由 useOpenSession 暂存目标并交给此处确认。
   React.useEffect(() => {
     if (!pendingSessionNavigation) return
     setPendingAction({ type: 'session', navigation: pendingSessionNavigation })
@@ -265,11 +272,11 @@ export function SettingsPanel({
 
   // Cmd+W 等外部关闭请求：弹出确认对话框
   React.useEffect(() => {
-    if (closeRequested && activeTab === 'channels') {
+    if (closeRequested && hasUnsavedSettingsForm) {
       setPendingAction({ type: 'close' })
       setCloseRequested(false)
     }
-  }, [closeRequested, activeTab, setCloseRequested])
+  }, [closeRequested, hasUnsavedSettingsForm, setCloseRequested])
 
   // 通用设置导航；Agent Skills / MCP 独立在侧边栏能力中心管理。
   const tabs = React.useMemo(() => {
@@ -351,7 +358,9 @@ export function SettingsPanel({
           <AlertDialogHeader>
             <AlertDialogTitle>放弃未保存的更改？</AlertDialogTitle>
             <AlertDialogDescription>
-              当前渠道配置尚未保存，确定要离开吗？
+              {activeTab === 'memory'
+                ? '记忆管理页有未保存的正文修改，确定要离开吗？'
+                : '当前渠道配置尚未保存，确定要离开吗？'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

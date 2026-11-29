@@ -26,6 +26,7 @@ import {
 } from '@/atoms/agent-atoms'
 import {
   channelFormDirtyAtom,
+  memoryPageDirtyAtom,
   settingsOpenAtom,
   settingsPendingSessionNavigationAtom,
 } from '@/atoms/settings-tab'
@@ -50,12 +51,13 @@ export function useOpenSession(): OpenSessionFn {
   const setUnviewedCompleted = useSetAtom(unviewedCompletedSessionIdsAtom)
   const settingsOpen = useAtomValue(settingsOpenAtom)
   const channelFormDirty = useAtomValue(channelFormDirtyAtom)
+  const memoryPageDirty = useAtomValue(memoryPageDirtyAtom)
   const setSettingsOpen = useSetAtom(settingsOpenAtom)
   const setPendingSessionNavigation = useSetAtom(settingsPendingSessionNavigationAtom)
 
   return React.useCallback(
     (type: TabType, sessionId: string, title: string, options?: OpenSessionOptions): void => {
-      if (!options?.bypassSettingsGuard && settingsOpen && channelFormDirty) {
+      if (!options?.bypassSettingsGuard && settingsOpen && (channelFormDirty || memoryPageDirty)) {
         setPendingSessionNavigation({ type, sessionId, title, onOpened: options?.onOpened })
         return
       }

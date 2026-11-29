@@ -1404,6 +1404,14 @@ function getWorkspaceAutoMemoryPath(workspaceSlug: string): string {
   return join(getAgentWorkspacePath(workspaceSlug), AUTO_MEMORY_DIR)
 }
 
+/**
+ * 只解析工作区记忆目录，不创建目录。
+ * 设置页概览需要遍历全部项目，不能因为打开页面就给每个项目建 memory/。
+ */
+export function resolveWorkspaceAutoMemoryDir(workspaceSlug: string): string {
+  return getWorkspaceAutoMemoryPath(workspaceSlug)
+}
+
 export function getWorkspaceAutoMemoryDir(workspaceSlug: string): string {
   const dir = getWorkspaceAutoMemoryPath(workspaceSlug)
   if (!existsSync(dir)) {

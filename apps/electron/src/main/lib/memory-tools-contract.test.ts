@@ -90,15 +90,22 @@ describe('记忆工具契约', () => {
     expect(prompt).toContain('只读审计')
   })
 
-  test('Given preload When 检查 Then 暴露读取、检索、历史与恢复通道', () => {
+  test('Given preload When 检查 Then 暴露读取、检索、历史、恢复与记忆管理通道', () => {
     const preload = readAppFile('src/preload/index.ts')
 
     for (const api of [
       'listMemoryTargets',
       'readMemoryTarget',
       'searchMemory',
+      'searchAllMemory',
       'listMemoryHistory',
       'restoreMemoryRevision',
+      'getMemoryOverview',
+      'updateMemoryTarget',
+      'deleteMemoryTarget',
+      'exportMemory',
+      'pickMemoryImport',
+      'importMemory',
     ]) {
       expect(preload).toContain(api)
     }
@@ -107,28 +114,51 @@ describe('记忆工具契约', () => {
     expect(preload).toContain('MEMORY_IPC_CHANNELS')
   })
 
-  test('Given 主进程 When 检查 Then 记忆写入只由 Agent 工具完成，渲染进程仅恢复', () => {
+  test('Given 记忆管理页 When 检查 Then 设置页写入仍带 revision 并复用服务层', () => {
     const ipc = readAppFile('src/main/ipc.ts')
 
-    expect(ipc).toContain('MEMORY_IPC_CHANNELS.RESTORE_REVISION')
-    // 渲染进程没有直接改单条事实的通道，避免出现两套写入路径。
-    expect(ipc).not.toContain('MEMORY_IPC_CHANNELS.UPDATE')
+    // 设置页可以编辑正文、整理事实与删除目标，但必须走带 revision 校验的服务层。
+    for (const channel of [
+      'MEMORY_IPC_CHANNELS.UPDATE_TARGET',
+      'MEMORY_IPC_CHANNELS.DELETE_TARGET',
+      'MEMORY_IPC_CHANNELS.EXPORT',
+      'MEMORY_IPC_CHANNELS.IMPORT_PICK',
+      'MEMORY_IPC_CHANNELS.IMPORT_APPLY',
+    ]) {
+      expect(ipc).toContain(channel)
+    }
+    expect(ipc).toContain('updateMemory(update, readOptionalSlug(payload.workspaceSlug))')
+    expect(ipc).toContain('deleteMemoryTarget(target, revision, readOptionalSlug(payload.workspaceSlug))')
   })
 })
 
-describe('关于你设置页', () => {
-  test('Given 设置导航 When 检查 Then 注册了关于你页', () => {
+describe('记忆管理设置页', () => {
+  test('Given 设置导航 When 检查 Then 注册了记忆管理页', () => {
     const panel = readAppFile('src/renderer/components/settings/SettingsPanel.tsx')
 
-    expect(panel).toContain('id: "about-you"')
-    expect(panel).toContain('AboutYouSettings')
+    expect(panel).toContain('id: "memory"')
+    expect(panel).toContain('MemorySettings')
+    expect(panel).not.toContain('AboutYouSettings')
   })
 
-  test('Given 关于你页 When 检查 Then 提供检索、历史与恢复', () => {
-    const page = readAppFile('src/renderer/components/settings/AboutYouSettings.tsx')
+  test('Given 记忆管理页 When 检查 Then 提供来源、检索、编辑、删除与导入导出', () => {
+    const page = [
+      readAppFile('src/renderer/components/settings/MemorySettings.tsx'),
+      readAppFile('src/renderer/components/settings/MemoryImportDialog.tsx'),
+    ].join('\n')
 
-    expect(page).toContain('searchMemory')
-    expect(page).toContain('listMemoryHistory')
-    expect(page).toContain('restoreMemoryRevision')
+    for (const api of [
+      'getMemoryOverview',
+      'searchAllMemory',
+      'updateMemoryTarget',
+      'deleteMemoryTarget',
+      'exportMemory',
+      'pickMemoryImport',
+      'importMemory',
+      'listMemoryHistory',
+      'restoreMemoryRevision',
+    ]) {
+      expect(page).toContain(api)
+    }
   })
 })

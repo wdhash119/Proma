@@ -259,4 +259,240 @@ describe('记忆备份导入', () => {
       destination: { kind: 'global' },
     })).toThrow('不包含全局画像')
   })
+
+  test('Given 某个主题超出体积上限 When 导入 Then 不写索引，原索引逐字保持并给出错误', () => {
+    const dir = projectDir('empty-project')
+    mkdirSync(dir, { recursive: true })
+    const originalIndex = '# 项目记忆索引\n\n- [原有](origin.md)\n'
+    writeFileSync(join(dir, 'MEMORY.md'), originalIndex, 'utf8')
+
+    const bundle = memoryService.normalizeMemoryImportBundle(makeBundle({
+      projects: [{
+        name: '备份项目',
+        slug: 'backup-project',
+        files: [
+          { target: 'MEMORY.md', content: '# 项目记忆索引\n\n- [主题](topic.md)\n' },
+          // 字符数未超过备份上限，但 UTF-8 字节数超过 512 KiB：只有写入阶段才会失败。
+          { target: 'topic.md', content: '中'.repeat(512 * 1024) },
+        ],
+      }],
+    }))
+
+    const result = memoryService.applyMemoryImportBundle({
+      bundle,
+      destination: { kind: 'workspace', workspaceSlug: 'empty-project' },
+    })
+
+    expect(result.success).toBe(false)
+    expect(result.imported).toEqual([])
+    expect(result.errors.map((error) => error.target)).toContain('topic.md')
+    expect(result.errors.some((error) => error.message.includes('MEMORY.md 未写入'))).toBe(true)
+    // 索引必须逐字节保持原样：不能引用一个没写成功的主题。
+    expect(readFileSync(join(dir, 'MEMORY.md'), 'utf8')).toBe(originalIndex)
+    expect(existsSync(join(dir, 'topic.md'))).toBe(false)
+  })
+
+  test('Given Windows 大小写别名 When 导入 Memory.md Then 折叠成项目索引而不是另建主题', () => {
+    const bundle = memoryService.normalizeMemoryImportBundle(makeBundle({
+      projects: [{
+        name: '备份项目',
+        slug: 'backup-project',
+        files: [
+          { target: 'Memory.md', content: '# 项目记忆索引\n\n- [主题](topic.md)\n' },
+          { target: 'topic.md', content: '# 主题\n\n- 导入主题事实\n' },
+        ],
+      }],
+    }))
+
+    expect(bundle.projects[0]!.files.map((file) => file.target)).toEqual(['MEMORY.md', 'topic.md'])
+
+    const result = memoryService.applyMemoryImportBundle({
+      bundle,
+      destination: { kind: 'workspace', workspaceSlug: 'empty-project' },
+    })
+
+    expect(result.success).toBe(true)
+    expect([...result.imported].sort()).toEqual(['MEMORY.md', 'topic.md'])
+    const index = readFileSync(join(projectDir('empty-project'), 'MEMORY.md'), 'utf8')
+    expect(index).toContain('topic.md')
+    // 主题列表里不会多出一个与索引同名、只差大小写的条目。
+    expect(memoryService.listMemoryTargets('empty-project').map((target) => target.target))
+      .toEqual(['global-profile', 'MEMORY.md', 'topic.md'])
+  })
+
+  test('Given 旧画像大小写变体 When 导入 Then 同样按旧画像拒绝', () => {
+    expect(() => memoryService.normalizeMemoryImportBundle(makeBundle({
+      projects: [{
+        name: '坏项目',
+        slug: 'bad',
+        files: [{ target: 'User_Profile.md', content: 'x' }],
+      }],
+    }))).toThrow('旧画像文件')
+  })
+
+  test('Given 同一项目内 foo.md 与 FOO.md When 校验 Then 按规范化文件名判重拒绝', () => {
+    expect(() => memoryService.normalizeMemoryImportBundle(makeBundle({
+      projects: [{
+        name: '重名项目',
+        slug: 'dup-project',
+        files: [
+          { target: 'foo.md', content: 'a' },
+          { target: 'FOO.md', content: 'b' },
+        ],
+      }],
+    }))).toThrow('重复的记忆目标')
+  })
+})
+
+describe('索引与旧画像别名保护', () => {
+  test('Given 项目已有索引 When 以 Memory.md 作为目标写入 Then 拒绝且索引正文不变', () => {
+    const index = memoryService.readMemoryDocument(memoryService.PROJECT_INDEX_TARGET, 'deploy-project')
+
+    expect(() => memoryService.updateMemory({
+      target: 'Memory.md',
+      revision: index.revision,
+      summary: '试图用别名覆盖索引',
+      content: '# 被覆盖\n',
+    }, 'deploy-project')).toThrow('项目索引')
+
+    expect(memoryService.readMemoryDocument(memoryService.PROJECT_INDEX_TARGET, 'deploy-project').content)
+      .toBe(index.content)
+  })
+
+  test('Given 旧画像文件 When 以 User_Profile.md 删除 Then 拒绝，迁移来源仍在', () => {
+    const legacyPath = join(projectDir('deploy-project'), 'user-profile.md')
+    writeFileSync(legacyPath, '# 旧画像\n\n- 待迁移事实\n', 'utf8')
+
+    expect(() => memoryService.deleteMemoryTarget('User_Profile.md', 'a'.repeat(64), 'deploy-project'))
+      .toThrow('旧画像文件')
+    expect(readFileSync(legacyPath, 'utf8')).toContain('待迁移事实')
+  })
+})
+
+describe('主题路由精确匹配', () => {
+  const routeIndex = [
+    '# 项目记忆索引',
+    '',
+    '- [部署](foo.md) — 主主题',
+    '- [同类](myfoo.md) — 名字相近的主题',
+    '- [说明](bar.md) — 归档 foo.md 之前先看这份说明',
+    '- [尖括号](<foo.md>) — 同一主题的另一种写法',
+    '',
+  ].join('\n')
+
+  test('Given 索引同时有 foo.md、myfoo.md 与正文提及 When 剥离 foo.md Then 只删真正的链接行', () => {
+    const next = memoryService.stripThemeRouteFromIndex(routeIndex, 'foo.md')
+
+    expect(next).not.toContain('[部署](foo.md)')
+    expect(next).not.toContain('<foo.md>')
+    expect(next).toContain('[同类](myfoo.md)')
+    // 正文提到 foo.md 但链接指向 bar.md 的行不是路由，必须保留。
+    expect(next).toContain('[说明](bar.md)')
+  })
+
+  test('Given 索引只有 myfoo.md 的链接 When 判断 foo.md 是否存在路由 Then 判定为没有', () => {
+    const index = '# 项目记忆索引\n\n- [同类](myfoo.md)\n- 归档说明：正文提到 foo.md 但没有链接\n'
+
+    expect(memoryService.hasThemeRouteInIndex(index, 'foo.md')).toBe(false)
+    expect(memoryService.hasThemeRouteInIndex(index, 'myfoo.md')).toBe(true)
+    expect(memoryService.stripThemeRouteFromIndex(index, 'foo.md')).toBe(index)
+  })
+
+  test('Given 链接大小写与目标不同 When 剥离 Then 视为同一主题', () => {
+    const next = memoryService.stripThemeRouteFromIndex('# 索引\n\n- [部署](<Foo.MD>)\n', 'foo.md')
+
+    expect(next).not.toContain('Foo.MD')
+  })
+
+  test('Given 索引只保留 myfoo.md 入口 When 归档 foo.md Then 允许归档且不动其他入口', () => {
+    const dir = projectDir('deploy-project')
+    writeFileSync(join(dir, 'foo.md'), '# foo\n\n- foo 事实\n', 'utf8')
+    writeFileSync(join(dir, 'myfoo.md'), '# myfoo\n\n- myfoo 事实\n', 'utf8')
+    const nextIndex = '# 项目记忆索引\n\n- [同类](myfoo.md) — 名字相近的主题\n'
+    writeFileSync(join(dir, 'MEMORY.md'), nextIndex, 'utf8')
+    const theme = memoryService.readMemoryDocument('foo.md', 'deploy-project')
+    const index = memoryService.readMemoryDocument(memoryService.PROJECT_INDEX_TARGET, 'deploy-project')
+
+    const result = memoryService.archiveMemoryTheme(
+      'deploy-project',
+      'foo.md',
+      theme.revision,
+      index.revision,
+      nextIndex,
+    )
+
+    expect(existsSync(join(dir, 'foo.md'))).toBe(false)
+    expect(existsSync(result.archivedTo)).toBe(true)
+    expect(readFileSync(join(dir, 'MEMORY.md'), 'utf8')).toBe(nextIndex)
+    expect(existsSync(join(dir, 'myfoo.md'))).toBe(true)
+  })
+
+  test('Given 新索引仍链到 foo.md When 归档 Then 拒绝且文件留在原位', () => {
+    const dir = projectDir('deploy-project')
+    writeFileSync(join(dir, 'foo.md'), '# foo\n\n- foo 事实\n', 'utf8')
+    const theme = memoryService.readMemoryDocument('foo.md', 'deploy-project')
+    const index = memoryService.readMemoryDocument(memoryService.PROJECT_INDEX_TARGET, 'deploy-project')
+
+    expect(() => memoryService.archiveMemoryTheme(
+      'deploy-project',
+      'foo.md',
+      theme.revision,
+      index.revision,
+      '# 项目记忆索引\n\n- [部署](foo.md) — 主主题\n',
+    )).toThrow('仍保留')
+    expect(existsSync(join(dir, 'foo.md'))).toBe(true)
+  })
+
+  test('Given 索引同时有 foo.md 与 myfoo.md When 从设置页删除 foo.md Then 只移除 foo 入口', () => {
+    const dir = projectDir('deploy-project')
+    writeFileSync(join(dir, 'foo.md'), '# foo\n\n- foo 事实\n', 'utf8')
+    writeFileSync(join(dir, 'myfoo.md'), '# myfoo\n\n- myfoo 事实\n', 'utf8')
+    writeFileSync(join(dir, 'MEMORY.md'), [
+      '# 项目记忆索引',
+      '',
+      '- [部署](foo.md) — 主主题',
+      '- [同类](myfoo.md) — 名字相近的主题',
+      '',
+    ].join('\n'), 'utf8')
+    const theme = memoryService.readMemoryDocument('foo.md', 'deploy-project')
+
+    const result = memoryService.deleteMemoryTarget('foo.md', theme.revision, 'deploy-project')
+
+    const index = readFileSync(join(dir, 'MEMORY.md'), 'utf8')
+    expect(index).not.toContain('[部署](foo.md)')
+    expect(index).toContain('[同类](myfoo.md)')
+    expect(existsSync(join(dir, 'myfoo.md'))).toBe(true)
+    expect(existsSync(result.archivedTo!)).toBe(true)
+  })
+
+  test('Given 索引提到 foo.md 但链接到 bar.md When 删除 foo.md Then 视为无路由，只归档文件不改索引', () => {
+    const dir = projectDir('deploy-project')
+    writeFileSync(join(dir, 'foo.md'), '# foo\n\n- foo 事实\n', 'utf8')
+    const originalIndex = '# 项目记忆索引\n\n- [说明](bar.md) — 归档 foo.md 之前先看这份说明\n'
+    writeFileSync(join(dir, 'MEMORY.md'), originalIndex, 'utf8')
+    const theme = memoryService.readMemoryDocument('foo.md', 'deploy-project')
+
+    const result = memoryService.deleteMemoryTarget('foo.md', theme.revision, 'deploy-project')
+
+    expect(readFileSync(join(dir, 'MEMORY.md'), 'utf8')).toBe(originalIndex)
+    expect(existsSync(join(dir, 'foo.md'))).toBe(false)
+    expect(existsSync(result.archivedTo!)).toBe(true)
+  })
+})
+
+describe('当前项目检索字段', () => {
+  test('Given 当前项目检索 When 同时命中项目与全局 Then 项目命中带 slug 与项目名，全局命中不带', () => {
+    const hits = memoryService.searchMemory('Bun', 'deploy-project', 20)
+    const projectHit = hits.find((hit) => hit.target === 'deploy.md')
+    const globalHit = hits.find((hit) => hit.target === 'global-profile')
+
+    expect(projectHit).toBeDefined()
+    expect(projectHit!.workspaceSlug).toBe('deploy-project')
+    expect(projectHit!.projectName).toBe('部署项目')
+
+    expect(globalHit).toBeDefined()
+    // 全局命中保持无归属，界面才能用「有 slug 即项目命中」区分两层。
+    expect(globalHit!.workspaceSlug).toBeUndefined()
+    expect(globalHit!.projectName).toBeUndefined()
+  })
 })

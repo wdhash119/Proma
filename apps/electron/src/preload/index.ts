@@ -645,17 +645,17 @@ export interface ElectronAPI {
   /** 管家配置或工作区变化 */
   onStewardChanged: (callback: () => void) => () => void
 
-  /** 归档项目；目录、会话与记忆保留 */
-  archiveStewardProject: (workspaceId: string) => Promise<AgentWorkspace>
+  /** 归档项目；目录、会话与记忆保留。originSessionId 必须是管家会话，主进程会重新校验归属。 */
+  archiveStewardProject: (originSessionId: string, workspaceId: string) => Promise<AgentWorkspace>
 
   /** 恢复归档项目 */
-  restoreStewardProject: (workspaceId: string) => Promise<AgentWorkspace>
+  restoreStewardProject: (originSessionId: string, workspaceId: string) => Promise<AgentWorkspace>
 
-  /** 移动会话到另一个项目 */
-  moveStewardSession: (sessionId: string, targetWorkspaceId: string) => Promise<AgentSessionMeta>
+  /** 移动会话到另一个项目；执行中的会话会被拒绝 */
+  moveStewardSession: (originSessionId: string, sessionId: string, targetWorkspaceId: string) => Promise<AgentSessionMeta>
 
-  /** 归档或恢复会话 */
-  archiveStewardSession: (sessionId: string, archived: boolean) => Promise<AgentSessionMeta>
+  /** 归档或恢复会话；归档执行中的会话会被拒绝 */
+  archiveStewardSession: (originSessionId: string, sessionId: string, archived: boolean) => Promise<AgentSessionMeta>
 
   /** 项目或会话归属变化 */
   onStewardProjectsChanged: (callback: () => void) => () => void
@@ -1898,20 +1898,20 @@ const electronAPI: ElectronAPI = {
     return () => { ipcRenderer.removeListener(STEWARD_IPC_CHANNELS.CHANGED, listener) }
   },
 
-  archiveStewardProject: (workspaceId: string) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE, workspaceId)
+  archiveStewardProject: (originSessionId: string, workspaceId: string) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE, originSessionId, workspaceId)
   },
 
-  restoreStewardProject: (workspaceId: string) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.RESTORE, workspaceId)
+  restoreStewardProject: (originSessionId: string, workspaceId: string) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.RESTORE, originSessionId, workspaceId)
   },
 
-  moveStewardSession: (sessionId: string, targetWorkspaceId: string) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION, sessionId, targetWorkspaceId)
+  moveStewardSession: (originSessionId: string, sessionId: string, targetWorkspaceId: string) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION, originSessionId, sessionId, targetWorkspaceId)
   },
 
-  archiveStewardSession: (sessionId: string, archived: boolean) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION, sessionId, archived)
+  archiveStewardSession: (originSessionId: string, sessionId: string, archived: boolean) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION, originSessionId, sessionId, archived)
   },
 
   onStewardProjectsChanged: (callback: () => void) => {

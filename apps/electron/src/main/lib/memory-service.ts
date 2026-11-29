@@ -75,6 +75,50 @@ export const PROFILE_MAX_FACTS = 100
 /** 旧画像可能存在的相对目录与文件名，覆盖历史版本与 Claude 兼容布局。 */
 const LEGACY_PROFILE_DIRS = ['memory', join('.claude', 'memory')] as const
 const LEGACY_PROFILE_NAMES = ['user-profile.md', 'user_profile.md'] as const
+/** 旧项目偏好文件；只作为迁移输入，不出现在活跃主题列表里。 */
+const LEGACY_PREFERENCES_NAME = 'project-preferences.md'
+
+/**
+ * 记忆文件名的比较键：忽略大小写、Unicode 规范化差异与首尾空白。
+ *
+ * Windows 与 macOS 的默认文件系统不区分大小写，`Memory.md` 落盘后直接就是
+ * `MEMORY.md` 那一份文件，`User_Profile.md` 同样是旧画像。所有「保留名」与
+ * 「重复目标」判断都必须走这个键，不能比较原始字符串。
+ */
+function memoryNameKey(name: string): string {
+  return basename(name).trim().normalize('NFC').toLowerCase()
+}
+
+/** 旧画像文件名比较键：`user-profile.md` / `user_profile.md` 及其大小写变体。 */
+const LEGACY_PROFILE_NAME_KEYS: ReadonlySet<string> = new Set(LEGACY_PROFILE_NAMES.map(memoryNameKey))
+/** 项目索引文件名比较键。 */
+const PROJECT_INDEX_NAME_KEY = memoryNameKey(PROJECT_INDEX_TARGET)
+/** 不出现在活跃主题列表里的文件名比较键：索引、旧画像与旧偏好文件。 */
+const HIDDEN_THEME_NAME_KEYS: ReadonlySet<string> = new Set([
+  PROJECT_INDEX_NAME_KEY,
+  ...LEGACY_PROFILE_NAME_KEYS,
+  memoryNameKey(LEGACY_PREFERENCES_NAME),
+])
+
+/** 目标是否为旧画像文件（含大小写变体）。 */
+function isLegacyProfileTargetName(target: string): boolean {
+  return LEGACY_PROFILE_NAME_KEYS.has(memoryNameKey(target))
+}
+
+/** 目标是否为项目索引（含 `Memory.md` 这类大小写变体）。 */
+function isProjectIndexTargetName(target: string): boolean {
+  return memoryNameKey(target) === PROJECT_INDEX_NAME_KEY
+}
+
+/**
+ * 旧画像文件只能作为迁移输入：所有活跃写入动作（续写、恢复、归档、删除）都在入口拒绝，
+ * 判断走规范化文件名，`User_Profile.md` 这类大小写变体同样拒绕。
+ */
+function assertNotLegacyProfileTarget(target: string, action: string): void {
+  if (!isLegacyProfileTargetName(target)) return
+  throw new MemoryError(`记忆目标 ${target} 是旧画像文件（大小写不敏感），只作为迁移输入，不能${action}`)
+}
+
 /** 全局画像与项目索引的常驻预算，与项目 AGENTS.md 的约束保持一致。 */
 const TARGET_BUDGET_CHARS: Record<string, number> = {
   'global-profile': 5000,
@@ -257,12 +301,17 @@ function ensureDirectory(dir: string): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
 }
 
-/** 枚举目录内的主题文件；目录不存在时返回空，不创建目录。 */
+/**
+ * 枚举目录内的主题文件；目录不存在时返回空，不创建目录。
+ *
+ * 保留名按规范化文件名比较，避免 `Memory.md`、`User_Profile.md` 这类大小写变体
+ * 在大小写不敏感的文件系统上变成重复入口。
+ */
 function themeTargetsIn(dir: string): string[] {
   if (!existsSync(dir)) return []
   return readdirSync(dir)
     .filter((name) => name.endsWith('.md'))
-    .filter((name) => name !== PROJECT_INDEX_TARGET && name !== 'user-profile.md' && name !== 'user_profile.md' && name !== 'project-preferences.md')
+    .filter((name) => !HIDDEN_THEME_NAME_KEYS.has(memoryNameKey(name)))
     .sort()
 }
 
@@ -366,6 +415,11 @@ function resolveTargetPath(target: string, workspaceSlug?: string): { filePath: 
   const projectDir = peekProjectMemoryDir(workspaceSlug)
   if (target === PROJECT_INDEX_TARGET) {
     return { filePath: join(projectDir, PROJECT_INDEX_TARGET), kind: 'project-index', label: '项目记忆索引' }
+  }
+  // 大小写别名会落在同一个路径上：Windows 上 `Memory.md` 就是 `MEMORY.md`，
+  // 允许它当主题读写会直接撞上索引。旧画像读取仍保留给迁移预览，写入在各自入口拒绝。
+  if (isProjectIndexTargetName(target)) {
+    throw new MemoryError(`记忆目标 ${target} 与项目索引 ${PROJECT_INDEX_TARGET} 是同一个文件（大小写不敏感），请改用 ${PROJECT_INDEX_TARGET}`)
   }
   // 只允许维护 memory/ 下的 Markdown 主题文件，拒绝路径穿越。
   if (!target.endsWith('.md') || target.includes('/') || target.includes('\\') || target.startsWith('.')) {
@@ -524,6 +578,7 @@ export function restoreMemoryRevision(
   expectedCurrentRevision: string,
   workspaceSlug?: string,
 ): MemoryUpdateResult {
+  assertNotLegacyProfileTarget(target, '恢复历史版本')
   const { filePath } = resolveTargetPath(target, workspaceSlug)
   if (!isValidMemoryRevisionId(target, id)) throw new MemoryError(`非法的历史版本 ID：${id}`)
   assertRegularMemoryFile(filePath)
@@ -554,8 +609,9 @@ export function restoreMemoryRevision(
  * 传入 `operations` 时只改单条事实，传入 `content` 时整篇重写。
  */
 export function updateMemory(input: MemoryUpdateInput, workspaceSlug?: string): MemoryUpdateResult {
-  // 旧项目画像仍可被 MemoryInspect 与迁移扫描读取，但不能再作为活跃主题续写。
-  if (LEGACY_PROFILE_NAMES.some((name) => name === input.target)) {
+  // 旧项目画像仍可被 MemoryInspect 与迁移扫描读取，但不能再作为活跃主题续写；
+  // 比较走规范化文件名，`User_Profile.md` 这类大小写变体同样拒绝。
+  if (isLegacyProfileTargetName(input.target)) {
     throw new MemoryError(`项目旧画像 ${input.target} 只作为迁移输入，不接受 MemoryUpdate 写入；请使用 collaboration.md 或先完成迁移`)
   }
   const { filePath } = resolveTargetPath(input.target, workspaceSlug)
@@ -799,7 +855,13 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
   if (memoryQuery.totalWeight <= 0) return []
   const maxHits = Math.min(Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 20), MAX_SEARCH_HITS)
 
-  const documents: Array<{ target: string; source: string; content: string }> = []
+  const documents: Array<{
+    target: string
+    source: string
+    content: string
+    workspaceSlug?: string
+    projectName?: string
+  }> = []
   const globalPath = getGlobalMemoryFilePath()
   if (existsSync(globalPath)) {
     documents.push({ target: GLOBAL_PROFILE_TARGET, source: '全局画像', content: readFileSync(globalPath, 'utf8') })
@@ -807,10 +869,19 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
   if (workspaceSlug) {
     // 检索是只读路径：不能用会创建目录的 projectMemoryDir。
     const projectDir = peekProjectMemoryDir(workspaceSlug)
+    // 项目命中带上 slug 与项目名，界面才能把「全局 + 当前项目」结果与全部项目结果合并后过滤；
+    // 全局命中保持不带 slug，作为「与项目无关」的区分标记。
+    const workspace = listMemoryWorkspaces().find((item) => item.slug === workspaceSlug)
     for (const name of [PROJECT_INDEX_TARGET, ...themeTargetsIn(projectDir)]) {
       const filePath = join(projectDir, name)
       if (!existsSync(filePath)) continue
-      documents.push({ target: name, source: `项目记忆/${name}`, content: readFileSync(filePath, 'utf8') })
+      documents.push({
+        target: name,
+        source: `项目记忆/${name}`,
+        content: readFileSync(filePath, 'utf8'),
+        workspaceSlug,
+        ...(workspace?.name ? { projectName: workspace.name } : {}),
+      })
     }
   }
 
@@ -821,7 +892,15 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
       const line = lines[index] ?? ''
       const score = scoreMemoryLine(memoryQuery, line)
       if (score <= 0) continue
-      hits.push({ source: document.source, target: document.target, line: index + 1, text: line.trim(), score })
+      hits.push({
+        source: document.source,
+        target: document.target,
+        line: index + 1,
+        text: line.trim(),
+        score,
+        ...(document.workspaceSlug ? { workspaceSlug: document.workspaceSlug } : {}),
+        ...(document.projectName ? { projectName: document.projectName } : {}),
+      })
     }
   }
 
@@ -1149,8 +1228,12 @@ export function archiveMemoryTheme(
   if (!target.endsWith('.md') || target.includes('/') || target.includes('\\') || target.startsWith('.')) {
     throw new MemoryError(`非法的记忆目标：${target}`)
   }
+  if (isProjectIndexTargetName(target)) {
+    throw new MemoryError(`记忆目标 ${target} 与项目索引 ${PROJECT_INDEX_TARGET} 是同一个文件（大小写不敏感），不能归档。`)
+  }
+  assertNotLegacyProfileTarget(target, '归档')
   if (!indexContent.trim()) throw new MemoryError('归档必须同时提供移除该主题入口后的 MEMORY.md 正文。')
-  if (indexContent.toLowerCase().includes(basename(target).toLowerCase())) {
+  if (hasThemeRouteInIndex(indexContent, target)) {
     throw new MemoryError(`归档后的 MEMORY.md 仍保留 ${target} 的入口；请先移除该路由，其他主题入口保持不变。`)
   }
 
@@ -1217,17 +1300,63 @@ export function archiveMemoryTheme(
 }
 
 /**
+ * 一行 Markdown 里的链接目标；兼容 `[文本](foo.md)`、`[文本](<foo.md>)`
+ * 与 `[文本](foo.md "标题")`，并允许文件名本身带一层括号。
+ */
+const MARKDOWN_LINK_TARGET_PATTERN = /\[[^\]]*\]\(\s*(?:<([^>]+)>|((?:[^()\s]|\([^()]*\))+))/g
+
+/** 百分号编码解不开时保留原样：记忆文件名可能是中文或带空格。 */
+function decodeLinkTarget(target: string): string {
+  try {
+    return decodeURIComponent(target)
+  } catch {
+    return target
+  }
+}
+
+/**
+ * 归一成主题文件名比较键：去掉 `<...>` 外壳、`#锚点` 与目录前缀，再折叠大小写。
+ * `foo.md`、`./foo.md`、`memory/foo.md#事实` 指向同一主题，`myfoo.md` 不会。
+ */
+function linkTargetNameKey(linkTarget: string): string {
+  const withoutAnchor = linkTarget.split('#')[0] ?? ''
+  return memoryNameKey(decodeLinkTarget(withoutAnchor))
+}
+
+/** 这一行的某个链接目标是否就是这个主题（链接文本里提到文件名不算路由）。 */
+function lineRoutesToTheme(line: string, themeKey: string): boolean {
+  for (const match of line.matchAll(MARKDOWN_LINK_TARGET_PATTERN)) {
+    const target = (match[1] ?? match[2] ?? '').trim()
+    if (target && linkTargetNameKey(target) === themeKey) return true
+  }
+  return false
+}
+
+/**
+ * 项目索引里是否存在指向该主题的路由行。
+ *
+ * 归档守卫与删除流程共用这一个判定：按 Markdown 链接目标比较文件名，
+ * 不能按文本子串——否则 `foo.md` 会误命中 `myfoo.md` 的路由，
+ * 而正文里提到文件名又不是真正的入口。
+ */
+export function hasThemeRouteInIndex(indexContent: string, target: string): boolean {
+  const themeKey = memoryNameKey(target)
+  if (!themeKey) return false
+  return indexContent.split('\n').some((line) => lineRoutesToTheme(line, themeKey))
+}
+
+/**
  * 从项目索引里移除对某个主题的路由行。
  *
- * 与 archiveMemoryTheme 的「索引不能再出现该主题」守卫使用同一判定：
- * 小写文件名子串匹配，删掉整行，其他路由保持原样。
+ * 路由判定与 hasThemeRouteInIndex 完全一致，删掉整行，其他路由保持原样；
+ * 文件名大小写按规范化后对齐，`Deploy.md` 的入口也算同一主题。
  */
 export function stripThemeRouteFromIndex(indexContent: string, target: string): string {
-  const needle = basename(target).toLowerCase()
-  if (!needle) return indexContent
+  const themeKey = memoryNameKey(target)
+  if (!themeKey) return indexContent
   const kept = indexContent
     .split('\n')
-    .filter((line) => !line.toLowerCase().includes(needle))
+    .filter((line) => !lineRoutesToTheme(line, themeKey))
   const next = kept.join('\n')
   return next === indexContent ? indexContent : next
 }
@@ -1265,8 +1394,10 @@ export function deleteMemoryTarget(
   const { kind } = resolveTargetPath(target, workspaceSlug)
   if (kind === 'project-theme') {
     if (!workspaceSlug) throw new MemoryError('删除项目记忆主题需要工作区上下文')
+    // 旧画像只能作为迁移输入：从设置页删除/归档会直接搬走迁移源。
+    assertNotLegacyProfileTarget(target, '从设置页删除或归档')
     const indexDoc = readMemoryDocument(PROJECT_INDEX_TARGET, workspaceSlug)
-    const routed = indexDoc.content.toLowerCase().includes(basename(target).toLowerCase())
+    const routed = hasThemeRouteInIndex(indexDoc.content, target)
     if (!routed) {
       // 索引里没有这个主题（例如索引被手工改过）：没有路由要同步，直接归档文件。
       const archivedTo = archiveOrphanMemoryTheme(workspaceSlug, target, revision)
@@ -1366,8 +1497,6 @@ const MEMORY_BACKUP_FORMAT = 'proma-memory'
 const MAX_BACKUP_FILE_CHARS = MAX_MEMORY_FILE_BYTES
 /** 允许出现在备份里的项目主题文件名：不穿越、不以点开头、必须是 .md。 */
 const BACKUP_TARGET_PATTERN = /^[^./\\][^/\\]*\.md$/i
-/** 导入时不接受旧画像文件名：它们只作为迁移输入，不能重新变成活跃主题。 */
-const BACKUP_REJECTED_TARGETS: ReadonlySet<string> = new Set([...LEGACY_PROFILE_NAMES])
 
 function isRecordValue(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -1383,12 +1512,17 @@ function readBundleContent(value: unknown, label: string): string {
 
 function readBundleTarget(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value) throw new MemoryError(`${label} 必须是非空文件名`)
-  if (BACKUP_REJECTED_TARGETS.has(value)) {
+  // 保留名一律按规范化文件名比较：Windows 导出再导入时，`Memory.md`、`User_Profile.md`
+  // 这类大小写变体会直接落在索引与旧画像文件上，不能当成普通主题。
+  if (isLegacyProfileTargetName(value)) {
     throw new MemoryError(`${label} 是旧画像文件，只作为迁移输入，不能导入为活跃记忆`)
   }
-  if (value !== PROJECT_INDEX_TARGET && !BACKUP_TARGET_PATTERN.test(value)) {
+  if (!BACKUP_TARGET_PATTERN.test(value)) {
     throw new MemoryError(`${label} 不是合法的记忆文件名：${value}`)
   }
+  // 索引别名统一折叠成正式文件名：否则 Windows 上 `Memory.md` 会直接覆盖 `MEMORY.md`。
+  // 只有裸文件名会走到这里，带目录的写法已在上一条合法性校验里拒绝。
+  if (isProjectIndexTargetName(value)) return PROJECT_INDEX_TARGET
   return value
 }
 
@@ -1399,8 +1533,9 @@ function readProjectFiles(raw: unknown, projectLabel: string): MemoryExportFile[
     const label = `${projectLabel}.files[${index}]`
     if (!isRecordValue(item)) throw new MemoryError(`${label} 必须是对象`)
     const target = readBundleTarget(item.target, `${label}.target`)
-    if (seen.has(target)) throw new MemoryError(`${projectLabel} 内存在重复的记忆目标：${target}`)
-    seen.add(target)
+    const key = memoryNameKey(target)
+    if (seen.has(key)) throw new MemoryError(`${projectLabel} 内存在重复的记忆目标：${target}`)
+    seen.add(key)
     return { target, content: readBundleContent(item.content, `${label}.content`) }
   })
 }
@@ -1527,6 +1662,7 @@ export function buildMemoryExportBundle(scope: MemoryExportScope): MemoryExportB
  *
  * 按文件名覆盖同名目标；备份中没有的旧文件保持不动（删除是明确的手动操作）。
  * 每个目标独立走 updateMemory：失败项记录在 errors，不静默吞掉。
+ * 项目导入时主题先写、索引后写：任一主题失败就不写 `MEMORY.md`，避免索引引用不存在的主题。
  */
 export function applyMemoryImportBundle(input: MemoryImportApplyInput): MemoryImportApplyResult {
   const bundle = normalizeMemoryImportBundle(input.bundle)
@@ -1564,23 +1700,22 @@ export function applyMemoryImportBundle(input: MemoryImportApplyInput): MemoryIm
     : bundle.projects[0])
   if (!project) throw new MemoryError('备份不包含可导入的项目记忆')
 
-  // 先写主题再写索引：即使中途失败，索引引用的仍是已存在的主题。
-  const files = [...project.files].sort((left, right) => {
-    const leftIsIndex = left.target === PROJECT_INDEX_TARGET ? 1 : 0
-    const rightIsIndex = right.target === PROJECT_INDEX_TARGET ? 1 : 0
-    return leftIsIndex - rightIsIndex
-  })
-  for (const file of files) {
+  // 顺序是「主题 → 索引」：索引是唯一的路由入口，主题全部成功后才允许改写它。
+  // 主题目标已经按规范化文件名去重，且 `Memory.md` 已被折叠成 `MEMORY.md`。
+  const themeFiles = project.files.filter((file) => !isProjectIndexTargetName(file.target))
+  const indexFile = project.files.find((file) => isProjectIndexTargetName(file.target))
+
+  const importFile = (file: MemoryExportFile): void => {
     // 空正文代表「没有这个文件」，不导入成空文件，避免误清空现有内容。
     if (!file.content.trim()) {
       unchanged.push(file.target)
-      continue
+      return
     }
     try {
       const current = readMemoryDocument(file.target, destinationSlug)
       if (current.content === file.content) {
         unchanged.push(file.target)
-        continue
+        return
       }
       updateMemory({
         target: file.target,
@@ -1591,6 +1726,23 @@ export function applyMemoryImportBundle(input: MemoryImportApplyInput): MemoryIm
       imported.push(file.target)
     } catch (error) {
       errors.push({ target: file.target, message: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  for (const file of themeFiles) importFile(file)
+
+  // 任何一个主题失败就不写索引：否则索引会引用不存在的主题，
+  // 把「部分成功」变成没人能解释的悬空状态。失败原因仍留在 errors 里。
+  if (indexFile) {
+    if (!indexFile.content.trim()) {
+      unchanged.push(indexFile.target)
+    } else if (errors.length > 0) {
+      errors.push({
+        target: PROJECT_INDEX_TARGET,
+        message: `${PROJECT_INDEX_TARGET} 未写入：本次有 ${errors.length} 个主题导入失败，索引保持原样`,
+      })
+    } else {
+      importFile(indexFile)
     }
   }
 

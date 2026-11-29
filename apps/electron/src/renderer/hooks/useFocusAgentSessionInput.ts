@@ -8,11 +8,13 @@ import * as React from 'react'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import {
   agentSessionsAtom,
+  agentWorkspacesAtom,
   currentAgentSessionIdAtom,
   currentAgentWorkspaceIdAtom,
   unviewedCompletedSessionIdsAtom,
 } from '@/atoms/agent-atoms'
 import { activeTabIdAtom, tabsAtom } from '@/atoms/tab-atoms'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
 
 type FocusAgentSessionInput = (sessionId: string) => boolean
 
@@ -20,6 +22,7 @@ export function useFocusAgentSessionInput(): FocusAgentSessionInput {
   const store = useStore()
   const tabs = useAtomValue(tabsAtom)
   const agentSessions = useAtomValue(agentSessionsAtom)
+  const agentWorkspaces = useAtomValue(agentWorkspacesAtom)
   const setActiveTabId = useSetAtom(activeTabIdAtom)
   const setCurrentAgentSessionId = useSetAtom(currentAgentSessionIdAtom)
   const setCurrentAgentWorkspaceId = useSetAtom(currentAgentWorkspaceIdAtom)
@@ -48,7 +51,12 @@ export function useFocusAgentSessionInput(): FocusAgentSessionInput {
     const session = agentSessions.find((item) => item.id === sessionId)
     if (session?.workspaceId) {
       setCurrentAgentWorkspaceId(session.workspaceId)
-      window.electronAPI.updateSettings({ agentWorkspaceId: session.workspaceId }).catch(console.error)
+      // 管家工作区不写默认工作区设置，普通项目保持原行为。
+      persistAgentWorkspaceSetting(
+        session.workspaceId,
+        agentWorkspaces,
+        (patch) => window.electronAPI.updateSettings(patch),
+      )
     }
 
     // 等待 AgentView 成为当前内容，再复用其既有输入框聚焦事件。
@@ -62,6 +70,7 @@ export function useFocusAgentSessionInput(): FocusAgentSessionInput {
     return true
   }, [
     agentSessions,
+    agentWorkspaces,
     setActiveTabId,
     setCurrentAgentSessionId,
     setCurrentAgentWorkspaceId,

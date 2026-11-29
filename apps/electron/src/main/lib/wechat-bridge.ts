@@ -485,10 +485,6 @@ class WeChatBridge {
     if (!creds) {
       throw new Error('没有已保存的微信凭证，请先扫码登录')
     }
-    registerBridgeOutbound('wechat', async (chatId, text, meta) => {
-      const ctx = meta as { contextToken?: string } | undefined
-      await this.sendTextChunked(chatId, text, ctx?.contextToken ?? '')
-    })
     await this.startPolling(creds)
   }
 
@@ -591,6 +587,13 @@ class WeChatBridge {
     if (this.polling) {
       this.stop()
     }
+
+    // 扫码登录与已有凭证两条路径都经过这里，统一在此注册出站发送能力，
+    // 否则管家扫码登录后无法把中继结果回传到微信。
+    registerBridgeOutbound('wechat', async (chatId, text, meta) => {
+      const ctx = meta as { contextToken?: string } | undefined
+      await this.sendTextChunked(chatId, text, ctx?.contextToken ?? '')
+    })
 
     this.polling = true // 先设标志，防止并发
     this.client = new ILinkClient(creds)
@@ -722,6 +725,8 @@ class WeChatBridge {
 
     const chatId = msg.from_user_id
     const contextToken = msg.context_token
+    // iLink 机器人收到的消息都是一对一聊天，发送者就是会话 ID。
+    const source = { senderId: msg.from_user_id, directMessage: true }
 
     // 纯粹的空消息
     if (!text.trim() && imageItems.length === 0 && fileItems.length === 0) return
@@ -830,7 +835,7 @@ class WeChatBridge {
 
     // 无媒体 → 原有纯文本路径
     if (allImages.length === 0 && allFiles.length === 0) {
-      await this.commandHandler.handleIncomingMessage(chatId, text, { contextToken })
+      await this.commandHandler.handleIncomingMessage(chatId, text, { contextToken }, undefined, source)
       return
     }
 
@@ -842,7 +847,7 @@ class WeChatBridge {
       if (allFiles.length > 0) {
         this.pendingFiles.set(chatId, { files: allFiles, createdAt: Date.now() })
       }
-      await this.commandHandler.handleIncomingMessage(chatId, text, { contextToken })
+      await this.commandHandler.handleIncomingMessage(chatId, text, { contextToken }, undefined, source)
       return
     }
 
@@ -897,7 +902,7 @@ class WeChatBridge {
       attachments.push({ absolutePath, label: file.fileName, kind: 'file' as const })
     }
 
-    await this.commandHandler.handleIncomingMessage(chatId, text, { contextToken }, attachments)
+    await this.commandHandler.handleIncomingMessage(chatId, text, { contextToken }, attachments, source)
   }
 
   // ===== 同步游标持久化 =====

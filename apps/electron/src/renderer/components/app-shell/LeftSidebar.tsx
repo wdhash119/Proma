@@ -15,6 +15,7 @@ import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLef
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 import { SearchDialog } from './SearchDialog'
+import { StewardRemoteSettingsDialog } from './StewardRemoteSettingsDialog'
 import { UserAvatar } from '@/components/ui/user-avatar'
 import { activeViewAtom, agentSkillsTabAtom } from '@/atoms/active-view'
 import { automationFormAtom, automationsAtom } from '@/atoms/automation-atoms'
@@ -593,6 +594,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   const [pendingDeleteId, setPendingDeleteId] = React.useState<string | null>(null)
   /** 待删除项目 ID，非空时显示项目删除确认弹窗 */
   const [pendingDeleteWorkspaceId, setPendingDeleteWorkspaceId] = React.useState<string | null>(null)
+  /** 管家远程指挥设置弹窗：仅管家项目分组菜单可打开，白名单为空时全部拒绝。 */
+  const [stewardRemoteSettingsOpen, setStewardRemoteSettingsOpen] = React.useState(false)
   const [deletingWorkspaceId, setDeletingWorkspaceId] = React.useState<string | null>(null)
   /** 待在原路径重建根目录的本地项目 ID。 */
   const [pendingRestoreProjectRootId, setPendingRestoreProjectRootId] = React.useState<string | null>(null)
@@ -1518,6 +1521,11 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       toast.error('启用管家失败，请重试')
     }
   }, [agentChannelId, agentModelId, openSession, setActiveView, setAgentSessions, setCurrentAgentSessionId, setCurrentWorkspaceId, setWorkspaces])
+
+  /** 打开管家远程指挥设置；弹窗自己读取最新配置，避免侧栏缓存过期数据。 */
+  const handleOpenStewardRemoteSettings = React.useCallback((): void => {
+    setStewardRemoteSettingsOpen(true)
+  }, [])
 
   /** 选择 Agent 会话（打开或聚焦标签页）。协作子 Agent 保持左侧树形条目，但在父会话右侧查看。 */
   const handleSelectAgentSession = React.useCallback((id: string, title: string): void => {
@@ -2594,6 +2602,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               onDrop={isAuto || isSteward ? (() => {}) : handleProjectDrop}
               onDragEnd={isAuto || isSteward ? noopVoid : handleProjectDragEnd}
               onConfigureProject={isAuto ? noopVoid : handleConfigureProject}
+              onOpenStewardRemoteSettings={handleOpenStewardRemoteSettings}
               onRenameWorkspace={isAuto || isSteward ? noopAsync : handleWorkspaceRename}
               onRelinkProjectRoot={isAuto || isSteward ? noopAsync : handleRelinkProjectRoot}
               onRequestRestoreProjectRoot={isAuto || isSteward ? noopVoid : setPendingRestoreProjectRootId}
@@ -2685,6 +2694,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     handleCreateProjectFromFolder,
     handleCreateProjectKeyDown,
     handleEnableSteward,
+    handleOpenStewardRemoteSettings,
     handleProjectDragEnd,
     handleProjectDragLeave,
     handleProjectDragOver,
@@ -2961,6 +2971,10 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
       {deleteDialog}
       {projectDeleteDialog}
+      <StewardRemoteSettingsDialog
+        open={stewardRemoteSettingsOpen}
+        onOpenChange={setStewardRemoteSettingsOpen}
+      />
       {restoreProjectRootDialog}
       {moveDialog}
       <SearchDialog />
@@ -3754,6 +3768,8 @@ interface AgentProjectGroupItemProps {
   onDrop: (e: React.DragEvent, workspaceId: string) => void
   onDragEnd: () => void
   onConfigureProject: (workspaceId: string) => void
+  /** 管家远程指挥设置（白名单 + 仅私聊）；只有管家分组会展示入口。 */
+  onOpenStewardRemoteSettings: () => void
   onRenameWorkspace: (workspaceId: string, newName: string) => Promise<void>
   onRelinkProjectRoot: (workspaceId: string) => Promise<void>
   onRequestRestoreProjectRoot: (workspaceId: string) => void
@@ -3798,6 +3814,7 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
   onDrop,
   onDragEnd,
   onConfigureProject,
+  onOpenStewardRemoteSettings,
   onRenameWorkspace,
   onRelinkProjectRoot,
   onRequestRestoreProjectRoot,
@@ -4006,6 +4023,15 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               <Pencil size={14} />
               重命名
             </DropdownMenuItem>
+            {isSteward && (
+              <DropdownMenuItem
+                className="text-xs py-1 [&>svg]:size-3.5"
+                onSelect={onOpenStewardRemoteSettings}
+              >
+                <ShieldCheck size={14} />
+                管家远程设置
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem
               className="text-xs py-1 [&>svg]:size-3.5"
               onSelect={() => onConfigureProject(group.workspace.id)}

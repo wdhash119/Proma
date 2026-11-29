@@ -54,6 +54,7 @@ import { createQuickCaptureTrigger } from '@/lib/quick-capture-trigger'
 import { isDelegationObservationVisible } from '@/lib/agent-session-list'
 import { getLastInteractedStopTarget, resolveStopGenerationTarget } from '@/lib/stop-generation-target'
 import { CLOSE_ACTIVE_RIGHT_WORKSPACE_TAB_EVENT } from '@/lib/right-workspace-events'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
 import {
   shouldFallbackVoiceDictationToActiveTab,
   VOICE_DICTATION_CLEAR_PREVIEW_EVENT,
@@ -452,9 +453,12 @@ export function GlobalShortcuts(): null {
 
         if (session.workspaceId) {
           store.set(currentAgentWorkspaceIdAtom, session.workspaceId)
-          window.electronAPI.updateSettings({
-            agentWorkspaceId: session.workspaceId,
-          }).catch(console.error)
+          // 管家工作区不写默认工作区设置，普通项目保持原行为。
+          persistAgentWorkspaceSetting(
+            session.workspaceId,
+            store.get(agentWorkspacesAtom),
+            (patch) => window.electronAPI.updateSettings(patch),
+          )
         }
 
         const currentTabs = store.get(tabsAtom)

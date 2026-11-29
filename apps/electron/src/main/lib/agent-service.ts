@@ -46,7 +46,7 @@ import { getAgentSessionMeta, markAgentSessionDeleting, updateAgentSessionMeta }
 import { resolveLiveCompactEnabled } from './live-compact-settings'
 import { getSettings } from './settings-service'
 import { setAgentStopper, setHeadlessAgentRunner } from './agent-headless-runner-registry'
-import { setActiveSessionIdProvider } from './agent-active-session-registry'
+import { setActiveSessionIdProvider, setBusySessionIdProvider } from './agent-active-session-registry'
 import { getHeadlessAgentRunTarget } from './agent-headless-run-target'
 import { sendAgentStreamComplete } from './agent-completion-payload'
 import { AgentStreamForwarder } from './agent-stream-forwarder'
@@ -388,6 +388,20 @@ export async function runAgent(
 }
 
 /**
+ * 无头运行完成信息。
+ *
+ * 只描述刚结束的这一次 run：调用方不得用上一次 run 的结论补齐缺失字段。
+ */
+export interface AgentHeadlessCompleteOptions {
+  /** 本次 run 是否由用户主动停止，停止时结果应为 cancelled 而不是旧答案。 */
+  stoppedByUser?: boolean
+  /** 本次 run 的启动时间戳（毫秒）。 */
+  startedAt?: number
+  /** 本次 run 的代号，用于丢弃跨 run 的迟到回调。 */
+  runGeneration?: number
+}
+
+/**
  * 无渲染进程的 Agent 运行（供飞书 Bridge 等外部调用方使用）
  *
  * 如果桌面窗口存在，同时注册 webContents 以便事件同步到桌面端 UI。
@@ -397,7 +411,7 @@ export async function runAgentHeadless(
   input: AgentSendInput,
   callbacks: {
     onError: (error: string) => void
-    onComplete: (messages?: AgentMessage[]) => void
+    onComplete: (messages?: AgentMessage[], opts?: AgentHeadlessCompleteOptions) => void
     onTitleUpdated: (title: string) => void
     source?: AgentExternalRunSource
     originSessionId?: string
@@ -440,7 +454,11 @@ export async function runAgentHeadless(
         }
       },
       onComplete: (messages, opts) => {
-        callbacks.onComplete(messages)
+        callbacks.onComplete(messages, {
+          ...(opts?.stoppedByUser != null ? { stoppedByUser: opts.stoppedByUser } : {}),
+          ...(opts?.startedAt != null ? { startedAt: opts.startedAt } : {}),
+          ...(opts?.runGeneration != null ? { runGeneration: opts.runGeneration } : {}),
+        })
         publishRunStopped(runInput.sessionId, opts?.stoppedByUser, opts?.startedAt, opts?.runGeneration)
         eventBus.emit(runInput.sessionId, {
           kind: 'proma_event',
@@ -515,7 +533,7 @@ export async function runAgentHeadless(
     console.error('[Agent 服务] runAgentHeadless 未处理异常:', err)
     const errorMessage = err instanceof Error ? err.message : '未知错误'
     callbacks.onError(errorMessage)
-    callbacks.onComplete()
+    callbacks.onComplete(undefined, { startedAt, stoppedByUser: false })
     eventBus.emit(runInput.sessionId, {
       kind: 'proma_event',
       event: { type: 'run_completed', source: callbacks.source ?? 'bridge', stoppedByUser: false, startedAt },
@@ -569,6 +587,9 @@ export async function stopAgentAndDrain(sessionId: string): Promise<void> {
 setHeadlessAgentRunner(runAgentHeadless)
 setAgentStopper(stopAgent)
 setActiveSessionIdProvider(() => orchestrator.listActiveSessionSnapshots().map((snapshot) => snapshot.sessionId))
+// 忙碌口径统一走本文件的 isAgentSessionBusy（启动中 / 运行中 / 排队中），
+// 供管家等无法直接 import 本模块的主进程服务查询。
+setBusySessionIdProvider(isAgentSessionBusy)
 
 /**
  * 快照回退：回退到指定消息点，恢复文件 + 截断对话

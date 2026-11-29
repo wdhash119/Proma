@@ -148,6 +148,7 @@ import {
 import type { AgentQueuedAttachment, AgentQueuedMessage, QueueDropPlacement } from '@/lib/agent-message-queue'
 import { resolveLiveCompactButtonState } from './live-compact-button'
 import type { RetryInBranchSource } from './SDKMessageRenderer'
+import { buildRetryInBranchCarriedNote } from '@/lib/retry-in-branch-note'
 
 /** 稳定的空 string 数组引用，避免无附件会话的 memo 链每次渲染失效。 */
 const EMPTY_STRING_ARRAY: string[] = []
@@ -2700,10 +2701,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         setSessionPendingFiles((prev) => new Map(prev).set(meta.id, carriedFiles))
       }
 
-      // 引用片段的主体已从文本中剔除，无法安全重建，只能提示用户。
-      const carriedNote = carriedFiles.length > 0
-        ? (source.hasQuotedSelection ? '附件已带入，引用片段不会带入分支' : '原消息的附件已带入输入框')
-        : undefined
+      // 引用片段的主体已从文本中剔除、无法安全重建；有引用时必须明确提示不会带入。
+      const carriedNote = buildRetryInBranchCarriedNote(carriedFiles.length, source.hasQuotedSelection)
       toast.success('已在新会话中打开，原对话保持不变', { description: carriedNote })
     } catch (error) {
       console.error('[AgentView] 从此处重新问失败:', error)

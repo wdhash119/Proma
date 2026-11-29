@@ -25,6 +25,7 @@ import { getSettings } from './settings-service'
 import { getDingTalkBotBindingsPath } from './config-paths'
 import { createJsonBridgeChatBindingStore } from './bridge-binding-store'
 import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-redaction'
+import { registerBridgeOutbound } from './bridge-outbound-registry'
 
 // ===== 类型声明 =====
 
@@ -129,26 +130,11 @@ class DingTalkBridge {
       platformId: 'dingtalk',
       adapter: {
         sendText: async (chatId: string, text: string, meta?: unknown) => {
-          const ctx = meta as { sessionWebhook?: string } | undefined
-          const webhook = ctx?.sessionWebhook ?? this.webhookCache.get(chatId)
-          if (!webhook) {
-            console.warn(`[钉钉 Bridge/${this.botConfig.name}] 无法回复：没有可用的 sessionWebhook`)
-            return
-          }
-          try {
-            const resp = await fetch(webhook, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                msgtype: 'text',
-                text: { content: text },
-              }),
-            })
-            if (!resp.ok) {
-              console.warn(`[钉钉 Bridge/${this.botConfig.name}] 发送消息失败: HTTP ${resp.status}`)
-            }
-          } catch (error) {
-            console.error(`[钉钉 Bridge/${this.botConfig.name}] 发送消息异常:`, redactSensitiveLogValue(error))
+          const failure = await this.postWebhookText(chatId, text, meta)
+          if (failure) {
+            console.warn(`[钉钉 Bridge/${this.botConfig.name}] 发送消息失败: ${failure}`)
+            // 出站失败必须让调用方（管家中继、命令回复）看到，否则中继会把失败记成已送达。
+            throw new Error(failure)
           }
         },
       },
@@ -225,6 +211,16 @@ class DingTalkBridge {
       await this.client.connect()
       this.commandHandler.subscribe()
       this.pendingImagesCleanupTimer = setInterval(() => this.cleanExpiredPendingImages(), 20 * 60 * 1000)
+
+      // 管家中继按平台回传结果；注册在连接成功之后，避免失败连接留下假发送能力。
+      registerBridgeOutbound('dingtalk', async (chatId, text, meta) => {
+        const failure = await this.postWebhookText(chatId, text, meta)
+        if (failure) {
+          // 中继会把抛出的原因写进 deliveryError，不能只记日志。
+          console.error(`[钉钉 Bridge/${this.botConfig.name}] 中继回传失败: ${failure}`)
+          throw new Error(failure)
+        }
+      })
 
       this.updateStatus({ status: 'connected', connectedAt: Date.now() })
       console.log(`[钉钉 Bridge/${this.botConfig.name}] Stream 连接已建立`)
@@ -322,6 +318,8 @@ class DingTalkBridge {
 
     const chatId = data.conversationId
     const ctx = { sessionWebhook: data.sessionWebhook }
+    // 钉钉 conversationType：1=单聊，2=群聊；管家远程访问据此判定是否允许群聊。
+    const source = { senderId: data.senderId, directMessage: data.conversationType === '1' }
     this.cacheWebhook(chatId, data.sessionWebhook)
 
     // 根据 msgtype 提取文本 + 图片下载码
@@ -396,14 +394,14 @@ class DingTalkBridge {
     this.pendingImages.delete(chatId)
 
     if (allImages.length === 0) {
-      await this.commandHandler.handleIncomingMessage(chatId, text, ctx)
+      await this.commandHandler.handleIncomingMessage(chatId, text, ctx, undefined, source)
       return
     }
 
     // 命令消息携带图片：把图片放回缓冲，仅处理命令
     if (text.startsWith('/')) {
       this.pendingImages.set(chatId, { images: allImages, createdAt: Date.now() })
-      await this.commandHandler.handleIncomingMessage(chatId, text, ctx)
+      await this.commandHandler.handleIncomingMessage(chatId, text, ctx, undefined, source)
       return
     }
 
@@ -445,7 +443,7 @@ class DingTalkBridge {
       return { absolutePath, label, kind: 'image' as const }
     })
 
-    await this.commandHandler.handleIncomingMessage(chatId, text, ctx, attachments)
+    await this.commandHandler.handleIncomingMessage(chatId, text, ctx, attachments, source)
   }
 
   /** 通过 sessionWebhook 发送纯文本（用于提示/警告） */
@@ -461,6 +459,29 @@ class DingTalkBridge {
       }
     } catch (error) {
       console.error(`[钉钉 Bridge/${this.botConfig.name}] webhook 发送失败:`, redactSensitiveLogValue(error))
+    }
+  }
+
+  /**
+   * 通过 sessionWebhook 发送文本，并把失败原因交回调用方。
+   *
+   * 与 replyTextViaWebhook 的区别：这里不吞错。管家中继需要真实失败原因才能
+   * 落到 deliveryError，而不是看起来发送成功。
+   */
+  private async postWebhookText(chatId: string, text: string, meta?: unknown): Promise<string | null> {
+    const ctx = meta as { sessionWebhook?: string } | undefined
+    const webhook = ctx?.sessionWebhook ?? this.webhookCache.get(chatId)
+    if (!webhook) return '没有可用的 sessionWebhook'
+    try {
+      const resp = await fetch(webhook, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
+      })
+      if (!resp.ok) return `webhook 回复失败: HTTP ${resp.status}`
+      return null
+    } catch (error) {
+      return `webhook 发送异常: ${redactSensitiveLogText(error instanceof Error ? error.message : String(error))}`
     }
   }
 

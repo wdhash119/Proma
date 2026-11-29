@@ -577,9 +577,9 @@ export function MemorySettings(): React.ReactElement {
           </div>
         </div>
 
-        <div className="grid items-stretch gap-4 md:grid-cols-[220px_minmax(0,1fr)]">
-          <SettingsCard divided={false} className="min-h-[380px] p-0">
-            <div className="flex h-full flex-col">
+        <div className="grid gap-4 md:h-[calc(100vh-300px)] md:max-h-[720px] md:min-h-[480px] md:grid-cols-[220px_minmax(0,1fr)] md:items-stretch">
+          <SettingsCard divided={false} className="overflow-hidden p-0 md:h-full">
+            <div className="flex h-full max-h-[420px] flex-col md:max-h-none">
               <div className="flex-shrink-0 px-3 pb-1 pt-2.5 text-[11px] font-medium text-muted-foreground">
                 {searchingFor ? '检索结果' : (source.kind === 'global' ? '全局画像' : `${activeProject?.name ?? '项目'} · 文件`)}
               </div>
@@ -649,10 +649,10 @@ export function MemorySettings(): React.ReactElement {
             </div>
           </SettingsCard>
 
-          <div className="min-w-0 space-y-2">
+          <div className="flex min-h-0 min-w-0 flex-col gap-2 md:h-full">
             <p className="text-xs text-muted-foreground">{sourceDescription}</p>
             {documentReady && document ? (
-              <SettingsCard divided={false} className="p-4 space-y-3">
+              <SettingsCard divided={false} className="flex flex-1 flex-col gap-3 p-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -682,7 +682,7 @@ export function MemorySettings(): React.ReactElement {
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
                   placeholder="这个记忆文件还没有内容。可以直接写入 Markdown 正文。"
-                  className="min-h-[260px] resize-y font-mono text-[13px] leading-relaxed"
+                  className="min-h-[260px] flex-1 resize-none font-mono text-[13px] leading-relaxed"
                 />
 
                 <div className="flex items-center justify-between gap-3">

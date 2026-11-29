@@ -1,5 +1,7 @@
+// 菜单浮层必须能压在设置页之上：设置页是 z-[60] 的整层覆盖，对话框与 Select/Popover 是 z-[100]，
+// 这里取 z-[110] 才能同时盖住两者（此前 z-50 会让设置页里的下拉菜单弹在页面背后）。
 export const menuSurfaceClassName =
-  "z-50 min-w-[8rem] overflow-hidden rounded-lg border border-border/50 bg-popover p-1 text-popover-foreground shadow-lg"
+  "z-[110] min-w-[8rem] overflow-hidden rounded-lg border border-border/50 bg-popover p-1 text-popover-foreground shadow-lg"
 
 export const menuAnimationClassName =
   "data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2"

@@ -1,6 +1,6 @@
 {
   "name": "@proma/electron",
-  "version": "0.19.197",
+  "version": "0.19.198",
   "description": "Proma，为专业用户设计的 Agent",
   "main": "dist/main.cjs",
   "author": {

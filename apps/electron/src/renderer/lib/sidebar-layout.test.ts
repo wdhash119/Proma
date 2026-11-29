@@ -47,8 +47,8 @@ describe('左侧固定图标列与项目面板', () => {
     for (const label of ['Todo', '日程', 'Obsidian', '项目记忆', '定时任务', '设置']) {
       expect(sidebar).toContain(`label="${label}"`)
     }
-    expect(sidebar).toContain('aria-label="收起侧边栏"')
-    expect(sidebar).toContain('aria-label="展开侧边栏"')
+    expect(sidebar).toContain('aria-label="收起项目列表"')
+    expect(sidebar).toContain('aria-label="展开项目列表"')
   })
 
   test('Given 项目与会话面板 When 检查 Then 它位于图标列右侧并可独立收放', () => {

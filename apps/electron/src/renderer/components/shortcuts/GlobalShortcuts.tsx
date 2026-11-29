@@ -201,7 +201,7 @@ export function GlobalShortcuts(): null {
     useCallback(() => { openQuickCapture() }, [openQuickCapture]),
   )
 
-  // Cmd+B → 切换侧边栏
+  // Cmd+B → 切换项目列表
   useShortcut(
     'toggle-sidebar',
     useCallback(

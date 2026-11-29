@@ -307,18 +307,18 @@ function CollapseSidebarButton({
     <Tooltip>
       <TooltipTrigger asChild>
         {collapsed ? (
-          <button type="button" aria-label="展开侧边栏" onClick={onClick} className={buttonClassName}>
+          <button type="button" aria-label="展开项目列表" onClick={onClick} className={buttonClassName}>
             {icon}
           </button>
         ) : (
-          <button type="button" aria-label="收起侧边栏" onClick={onClick} className={buttonClassName}>
+          <button type="button" aria-label="收起项目列表" onClick={onClick} className={buttonClassName}>
             {icon}
           </button>
         )}
       </TooltipTrigger>
       <TooltipContent side="right">
         <span className="flex items-center gap-2">
-          <span>{collapsed ? '展开侧边栏' : '收起侧边栏'}</span>
+          <span>{collapsed ? '展开项目列表' : '收起项目列表'}</span>
           <ShortcutKeycaps
             shortcutId="toggle-sidebar"
             keycapClassName="h-5 min-w-5 px-1 text-[11px]"
@@ -2765,7 +2765,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
           )}
           <SidebarRailButton
             label="设置"
-            icon={<Settings size={16} />}
+            icon={<UserAvatar avatar={userProfile.avatar} size={24} />}
             onClick={handleOpenSettings}
             dot={hasEnvironmentIssues ? (
               <span className="absolute right-1 top-1 size-1.5 rounded-full bg-red-500" />
@@ -2899,29 +2899,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         )}
       </div>
 
-      {/* 底部：用户资料 + 更新入口 */}
-      <div className="px-3 pb-3">
-        <div className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-foreground/70 transition-colors titlebar-no-drag hover:bg-foreground/[0.04] hover:text-foreground">
-          <button
-            onClick={handleOpenSettings}
-            className="min-w-0 flex flex-1 items-center gap-3 text-left"
-          >
-            <UserAvatar avatar={userProfile.avatar} size={28} />
-            <span className="flex-1 text-sm truncate text-left">{userProfile.userName}</span>
-          </button>
-          {hasUpdate && (
-            <SidebarUpdateButton
-              status={updateStatus}
-              onClick={handleUpdateButtonClick}
-              tooltipSide="top"
-              className="h-6 flex-shrink-0 inline-flex items-center justify-center rounded-full bg-primary/10 px-2 text-[11px] font-medium leading-none text-primary hover:bg-primary/15"
-              readyDotClassName="hidden"
-              showText
-              hideIcon
-            />
-          )}
-        </div>
-      </div>
         </div>
       )}
 

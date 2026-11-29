@@ -12,9 +12,21 @@
  * 不能进入 Proma 的错误终态 gate。
  */
 
-import { isContextOverflow } from '@earendil-works/pi-ai'
 import type { AssistantMessage } from '@earendil-works/pi-ai/compat'
 import { isPromptTooLongError } from '../agent-error-utils'
+
+/**
+ * 上游 `@earendil-works/pi-ai` 的 `isContextOverflow` 匹配器。
+ *
+ * 为什么用注入而不是静态 import：主进程 bundle 是 CJS 且把 pi 包设为 external，
+ * 而这些包的 exports 只暴露 `import` 条件；静态值导入会被 esbuild 转成 require，
+ * 运行时抛 ERR_PACKAGE_PATH_NOT_EXPORTED。adapter 经动态 `await import()` 取得
+ * 该函数后注入，与 SDK 的加载方式一致。
+ */
+export type PiContextOverflowMatcher = (
+  message: AssistantMessage,
+  contextWindow: number | undefined,
+) => boolean
 
 /** 输入占满窗口的判定比例，与迁移前窄判定和上游 MiMo 分支保持一致。 */
 const FILLED_CONTEXT_RATIO = 0.99
@@ -43,14 +55,15 @@ function isFilledContextLengthStop(message: AssistantMessage, contextWindow: num
 export function isPiContextOverflow(
   message: AssistantMessage,
   contextWindow: number | undefined,
+  matchUpstream: PiContextOverflowMatcher,
 ): boolean {
   if (message.stopReason === 'error' && isPromptTooLongError(message.errorMessage)) return true
   if (!message.usage) {
     // 上游 error 文案分支不读 usage；仅 error 可以安全继续，stop/length 分支必须先排除。
-    return message.stopReason === 'error' && isContextOverflow(message, undefined)
+    return message.stopReason === 'error' && matchUpstream(message, undefined)
   }
   if (contextWindow && isFilledContextLengthStop(message, contextWindow)) return true
-  return isContextOverflow(message, contextWindow)
+  return matchUpstream(message, contextWindow)
 }
 
 /**
@@ -63,6 +76,7 @@ export function isPiContextOverflow(
 export function shouldTreatCurrentTurnResultAsOverflow(
   message: AssistantMessage,
   contextWindow: number | undefined,
+  matchUpstream: PiContextOverflowMatcher,
 ): boolean {
-  return message.stopReason !== 'stop' && isPiContextOverflow(message, contextWindow)
+  return message.stopReason !== 'stop' && isPiContextOverflow(message, contextWindow, matchUpstream)
 }

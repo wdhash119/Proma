@@ -100,7 +100,7 @@ import { inspectImageWithVisionRelay } from '../vision-relay-service'
 import { createPiRetryTerminalGate, mapPiNativeRetryEvent } from './pi-retry-control'
 import { deferMcpToolsForToolSearch, stripMcpToolSearchFields } from './pi-mcp-tools'
 import { createPiToolSearchActivationExtension } from './pi-tool-search-extension'
-import { shouldTreatCurrentTurnResultAsOverflow } from './pi-context-overflow'
+import { shouldTreatCurrentTurnResultAsOverflow, type PiContextOverflowMatcher } from './pi-context-overflow'
 import { createPiModelConfigWarningReporter } from './pi-model-config-diagnostics'
 import {
   createProviderResponseObserverExtension,
@@ -864,8 +864,9 @@ function shouldDeferPiOverflowTerminalError(
   contextWindow: number | undefined,
   willRetry: boolean,
   abortRequested: boolean,
+  matchUpstream: PiContextOverflowMatcher,
 ): boolean {
-  return !willRetry && !abortRequested && !!message && shouldTreatCurrentTurnResultAsOverflow(message, contextWindow)
+  return !willRetry && !abortRequested && !!message && shouldTreatCurrentTurnResultAsOverflow(message, contextWindow, matchUpstream)
 }
 
 const reportPiModelConfigWarning = createPiModelConfigWarningReporter()
@@ -1545,6 +1546,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         httpIdleTimeoutMs: input.httpIdleTimeoutMs,
       })
       const sdk = await import('@earendil-works/pi-coding-agent')
+      // 上游溢出匹配器经动态 import 取得后注入判定函数：pi 包 exports 仅暴露 import 条件，
+      // 静态值导入会在 CJS bundle 里变成 require 而报 ERR_PACKAGE_PATH_NOT_EXPORTED。
+      const { isContextOverflow } = await import('@earendil-works/pi-ai')
       const piAi = input.codexFastMode && input.provider === 'openai-codex'
         ? await import('@earendil-works/pi-ai/compat')
         : undefined
@@ -1894,7 +1898,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 ...(assistantUuid && { uuid: assistantUuid }),
               })
               const shouldDeferNativeOverflow = isAssistant
-                && shouldTreatCurrentTurnResultAsOverflow(event.message as AssistantMessage, model.contextWindow)
+                && shouldTreatCurrentTurnResultAsOverflow(event.message as AssistantMessage, model.contextWindow, isContextOverflow)
               const shouldDeferAssistantTerminal = isAssistant && (
                 (event.message as AssistantMessage).stopReason === 'error' || shouldDeferNativeOverflow
               )
@@ -1933,6 +1937,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 model.contextWindow,
                 event.willRetry,
                 active.abortRequested,
+                isContextOverflow,
               )
               // Pi 在 agent_end 后才会检测 overflow 并压缩。此时若先将错误交给
               // orchestrator，会触发外层恢复或清理，打断同 transcript 的 continue。

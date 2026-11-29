@@ -1,6 +1,17 @@
 import { describe, expect, test } from 'bun:test'
 import type { AssistantMessage, StopReason } from '@earendil-works/pi-ai'
-import { isPiContextOverflow, shouldTreatCurrentTurnResultAsOverflow } from './pi-context-overflow'
+import { isContextOverflow } from '@earendil-works/pi-ai'
+import {
+  isPiContextOverflow as isPiContextOverflowWithMatcher,
+  shouldTreatCurrentTurnResultAsOverflow as shouldTreatCurrentTurnResultAsOverflowWithMatcher,
+} from './pi-context-overflow'
+
+// 生产由 adapter 动态 import 后注入上游匹配器；测试直接注入真实的 pi-ai 实现，
+// 保持下面所有 2 参调用点不变。
+const isPiContextOverflow = (message: AssistantMessage, contextWindow: number | undefined): boolean =>
+  isPiContextOverflowWithMatcher(message, contextWindow, isContextOverflow)
+const shouldTreatCurrentTurnResultAsOverflow = (message: AssistantMessage, contextWindow: number | undefined): boolean =>
+  shouldTreatCurrentTurnResultAsOverflowWithMatcher(message, contextWindow, isContextOverflow)
 
 interface AssistantMessageOptions {
   stopReason: StopReason

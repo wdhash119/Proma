@@ -8,7 +8,7 @@
  * 沿用旧的 JSONL 追加写入模式。
  */
 
-import { readFileSync, appendFileSync, existsSync, unlinkSync, readdirSync, createReadStream, createWriteStream, statSync, type WriteStream } from 'node:fs'
+import { readFileSync, appendFileSync, existsSync, unlinkSync, readdirSync, createReadStream, createWriteStream, statSync, openSync, readSync, closeSync, type WriteStream } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { writeJsonFileAtomic, writeTextFileAtomic, readJsonFileSafe } from './safe-file'
 import { randomUUID } from 'node:crypto'
@@ -670,11 +670,76 @@ export function getAgentSessionSDKMessages(id: string): SDKMessage[] {
  */
 
 /**
+ * 从会话 JSONL 尾部读取最后一条 assistant 文本。
+ *
+ * `getAgentSessionSDKMessages` 会全量读取并解析整个文件；在长会话里，
+ * 仅为了拿最后一条回复会产生明显延迟。这里从文件末尾按块倒读，
+ * 找到最后一条 assistant 即停止，找不到时返回 undefined（不回退全量）。
+ */
+export function readLastAssistantText(id: string, maxBytes = 512 * 1024): string | undefined {
+  const filePath = getAgentSessionMessagesPath(id)
+  if (!existsSync(filePath)) return undefined
+
+  try {
+    const size = statSync(filePath).size
+    const start = Math.max(0, size - maxBytes)
+    const length = size - start
+    if (length <= 0) return undefined
+
+    const buffer = Buffer.alloc(length)
+    const fd = openSync(filePath, 'r')
+    try {
+      readSync(fd, buffer, 0, length, start)
+    } finally {
+      closeSync(fd)
+    }
+
+    let text = buffer.toString('utf-8')
+    if (start > 0) {
+      // 去掉可能被截断的首行
+      const firstNewline = text.indexOf('\n')
+      text = firstNewline >= 0 ? text.slice(firstNewline + 1) : ''
+    }
+
+    const lines = text.split('\n')
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index]!.trim()
+      if (!line) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        continue
+      }
+      const record = parsed as { type?: unknown; role?: unknown; content?: unknown; message?: { content?: unknown } }
+      const isAssistant = record.type === 'assistant' || record.role === 'assistant'
+      if (!isAssistant) continue
+      // 兼容旧 AgentMessage 格式（role/content）与当前 SDKMessage 格式（type/message.content）。
+      const content = record.message?.content ?? record.content
+      if (typeof content === 'string' && content.trim()) return content.trim()
+      if (!Array.isArray(content)) continue
+      const parts = content
+        .map((part) => {
+          if (!part || typeof part !== 'object') return ''
+          const item = part as { type?: string; text?: string }
+          return item.type === 'text' && typeof item.text === 'string' ? item.text : ''
+        })
+        .filter(Boolean)
+      if (parts.length > 0) return parts.join('\n').trim()
+    }
+    return undefined
+  } catch (error) {
+    console.warn('[Agent 会话] 读取尾部 assistant 文本失败:', error)
+    return undefined
+  }
+}
+
+/**
  * 更新会话元数据
  */
 export function updateAgentSessionMeta(
   id: string,
-  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
+  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
 ): AgentSessionMeta {
   const index = readIndex()
   const idx = index.sessions.findIndex((s) => s.id === id)

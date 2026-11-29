@@ -126,6 +126,7 @@ class DingTalkBridge {
     this.botConfig = botConfig
     this.commandHandler = new BridgeCommandHandler({
       platformName: `钉钉-${botConfig.name}`,
+      platformId: 'dingtalk',
       adapter: {
         sendText: async (chatId: string, text: string, meta?: unknown) => {
           const ctx = meta as { sessionWebhook?: string } | undefined

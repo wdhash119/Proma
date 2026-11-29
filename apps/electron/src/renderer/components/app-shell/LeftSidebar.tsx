@@ -11,7 +11,7 @@
 import * as React from 'react'
 import { useAtom, useSetAtom, useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info } from 'lucide-react'
+import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 import { SearchDialog } from './SearchDialog'
@@ -1049,6 +1049,32 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
   }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap])
 
+  /** 首次启用管家：创建工作区并打开首个会话；已启用时幂等复用。 */
+  const handleEnableSteward = React.useCallback(async (): Promise<void> => {
+    try {
+      const result = await window.electronAPI.enableSteward(
+        agentChannelId || undefined,
+        agentModelId || undefined,
+      )
+      setWorkspaces((prev) => [
+        result.workspace,
+        ...prev.filter((workspace) => workspace.id !== result.workspace.id),
+      ])
+      setAgentSessions((prev) => [
+        result.session,
+        ...prev.filter((session) => session.id !== result.session.id),
+      ])
+      setCollapsedWorkspaceIds((prev) => deleteSetEntry(prev, result.workspace.id))
+      setCurrentWorkspaceId(result.workspace.id)
+      setCurrentAgentSessionId(result.session.id)
+      openSession('agent', result.session.id, result.session.title)
+      setActiveView('conversations')
+    } catch (error) {
+      console.error('[侧边栏] 启用管家失败:', error)
+      toast.error('启用管家失败，请重试')
+    }
+  }, [agentChannelId, agentModelId, openSession, setActiveView, setAgentSessions, setCurrentAgentSessionId, setCurrentWorkspaceId, setWorkspaces])
+
   /** 切换当前项目；点击当前已选中工作区标题时则折叠/展开其会话列表 */
   const handleSelectProject = React.useCallback((workspaceId: string): void => {
     if (workspaceId === currentWorkspaceId) {
@@ -1060,8 +1086,12 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     setActiveView('conversations')
     // 切换到新工作区时，自动展开该工作区
     setCollapsedWorkspaceIds((prev) => deleteSetEntry(prev, workspaceId))
-    window.electronAPI.updateSettings({ agentWorkspaceId: workspaceId }).catch(console.error)
-  }, [currentWorkspaceId, setCurrentWorkspaceId, setActiveView])
+    // 管家是编排角色，不写入应用级默认工作区，避免新建会话与远程消息误落到管家。
+    const targetWorkspace = workspaces.find((workspace) => workspace.id === workspaceId)
+    if (targetWorkspace?.kind !== 'steward') {
+      window.electronAPI.updateSettings({ agentWorkspaceId: workspaceId }).catch(console.error)
+    }
+  }, [currentWorkspaceId, setCurrentWorkspaceId, setActiveView, workspaces])
 
   /** 合成「自动任务」组头部点击：仅折叠/展开，绝不切换当前项目（它不是真实工作区） */
   const handleToggleGroupCollapse = React.useCallback((groupId: string): void => {
@@ -1937,6 +1967,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     () => {
       const sessionsByWorkspaceId = new Map<string, AgentSessionMeta[]>()
       for (const workspace of workspaces) {
+        if (workspace.archivedAt) continue
         sessionsByWorkspaceId.set(workspace.id, [])
       }
 
@@ -1962,10 +1993,12 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         sessionsByWorkspaceId.get(targetId)!.push(session)
       }
 
-      return workspaces.map((workspace) => ({
-        workspace,
-        sessions: sessionsByWorkspaceId.get(workspace.id) ?? [],
-      }))
+      return workspaces
+        .filter((workspace) => !workspace.archivedAt)
+        .map((workspace) => ({
+          workspace,
+          sessions: sessionsByWorkspaceId.get(workspace.id) ?? [],
+        }))
     },
     [agentSessions, draftSessionIds, workspaces],
   )
@@ -2437,6 +2470,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
 
     const hasExpandedProject = displayProjectGroups.some((group) => !collapsedWorkspaceIds.has(group.workspace.id))
+    const hasStewardWorkspace = displayProjectGroups.some((group) => group.workspace.kind === 'steward')
 
     rows.push({
       id: 'agent-project-heading',
@@ -2496,6 +2530,26 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       ),
     })
 
+    if (!hasStewardWorkspace) {
+      rows.push({
+        id: 'agent-steward-enable',
+        estimateSize: 38,
+        content: (
+          <div className="pl-2 pr-3 pb-1">
+            <button
+              type="button"
+              onClick={() => void handleEnableSteward()}
+              className="flex w-full items-center gap-2 rounded-md border border-dashed border-foreground/15 px-2 py-1.5 text-left text-[13px] text-foreground/55 transition-colors hover:border-primary/40 hover:bg-primary/[0.04] hover:text-foreground/80 titlebar-no-drag"
+            >
+              <ShieldCheck size={14} className="flex-shrink-0 text-primary/70" />
+              <span className="min-w-0 flex-1 truncate">启用管家</span>
+              <span className="text-[11px] text-foreground/35">跨项目观察</span>
+            </button>
+          </div>
+        ),
+      })
+    }
+
     if (creatingProject) {
       rows.push({
         id: 'agent-project-create',
@@ -2526,6 +2580,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
     for (const group of displayProjectGroups) {
       const isAuto = group.workspace.id === AUTOMATION_GROUP_ID
+      const isSteward = group.workspace.kind === 'steward'
       const collapsed = collapsedWorkspaceIds.has(group.workspace.id)
       const extraCount = expandedExtraCountMap.get(group.workspace.id) ?? 0
       const visible = getVisibleAgentProjectSessions({
@@ -2544,6 +2599,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
             <AgentProjectGroupItem
               group={group}
               isAutomationGroup={isAuto}
+              isSteward={isSteward}
               workspaceNameMap={isAuto ? workspaceNameMap : undefined}
               currentWorkspaceId={currentWorkspaceId}
               expanded={extraCount > 0}
@@ -2561,17 +2617,17 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               onCollapseExtra={handleCollapseExtraSessions}
               onSelectProject={isAuto ? handleToggleGroupCollapse : handleSelectProject}
               onNewSession={isAuto ? noopAsync : createAgentSessionInWorkspace}
-              onDragStart={handleProjectDragStart}
-              onDragOver={handleProjectDragOver}
-              onDragLeave={handleProjectDragLeave}
-              onDrop={handleProjectDrop}
-              onDragEnd={handleProjectDragEnd}
+              onDragStart={isAuto || isSteward ? noopVoid : handleProjectDragStart}
+              onDragOver={isAuto || isSteward ? (() => {}) : handleProjectDragOver}
+              onDragLeave={isAuto || isSteward ? (() => {}) : handleProjectDragLeave}
+              onDrop={isAuto || isSteward ? (() => {}) : handleProjectDrop}
+              onDragEnd={isAuto || isSteward ? noopVoid : handleProjectDragEnd}
               onConfigureProject={isAuto ? noopVoid : handleConfigureProject}
-              onRenameWorkspace={isAuto ? noopAsync : handleWorkspaceRename}
-              onRelinkProjectRoot={isAuto ? noopAsync : handleRelinkProjectRoot}
-              onRequestRestoreProjectRoot={isAuto ? noopVoid : setPendingRestoreProjectRootId}
-              onRequestDeleteWorkspace={isAuto ? noopVoid : handleRequestDeleteWorkspace}
-              canDeleteWorkspace={isAuto ? false : canDeleteWorkspace(group.workspace)}
+              onRenameWorkspace={isAuto || isSteward ? noopAsync : handleWorkspaceRename}
+              onRelinkProjectRoot={isAuto || isSteward ? noopAsync : handleRelinkProjectRoot}
+              onRequestRestoreProjectRoot={isAuto || isSteward ? noopVoid : setPendingRestoreProjectRootId}
+              onRequestDeleteWorkspace={isAuto || isSteward ? noopVoid : handleRequestDeleteWorkspace}
+              canDeleteWorkspace={isAuto || isSteward ? false : canDeleteWorkspace(group.workspace)}
               onSelectSession={handleSelectAgentSession}
               onRequestDelete={handleRequestDelete}
               onRequestMove={handleRequestMove}
@@ -2656,6 +2712,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     handleCollapseExtraSessions,
     handleConfigureProject,
     handleCreateProjectFromFolder,
+    handleEnableSteward,
     handleCreateProjectKeyDown,
     handleProjectDragEnd,
     handleProjectDragLeave,
@@ -3683,6 +3740,9 @@ const AgentSessionItem = React.memo(function AgentSessionItem({
                 {!suppressAutomationIcon && session.sourceAutomationId && !session.sourceDelegationId && (
                   <Clock size={11} className="flex-shrink-0 text-foreground/40" />
                 )}
+                {session.sourceStewardAssignmentId && (
+                  <ShieldCheck size={11} className="flex-shrink-0 text-primary/60" />
+                )}
                 {session.sourceDelegationId && (
                   <GitBranch size={11} className={cn('flex-shrink-0', getDelegationStatusIconClass(indicatorStatus))} />
                 )}
@@ -3937,6 +3997,8 @@ interface AgentProjectGroupItemProps {
   currentWorkspaceId: string | null
   /** 合成「自动任务」只读组：隐藏拖拽 / 新建会话 / 项目菜单等 workspace 专属操作，会话显示来源工作区角标 */
   isAutomationGroup?: boolean
+  /** 管家工作区：固定置顶、禁止拖拽与删除，但保留会话与配置入口。 */
+  isSteward?: boolean
   /** 工作区 ID → 名称映射，仅合成组用来给跨工作区会话渲染角标 */
   workspaceNameMap?: Map<string, string>
   expanded: boolean
@@ -3982,6 +4044,7 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
   group,
   currentWorkspaceId,
   isAutomationGroup = false,
+  isSteward = false,
   workspaceNameMap,
   expanded,
   collapsed,
@@ -4110,8 +4173,14 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
             type="button"
             aria-expanded={!collapsed}
             aria-controls={hideSessions ? undefined : `project-sessions-${group.workspace.id}`}
-            draggable={!renamingWorkspace}
-            onDragStart={(e) => onDragStart(e, group.workspace.id)}
+            draggable={!renamingWorkspace && !isSteward}
+            onDragStart={(e) => {
+              if (isSteward) {
+                e.preventDefault()
+                return
+              }
+              onDragStart(e, group.workspace.id)
+            }}
             onClick={(e) => {
               e.stopPropagation()
               onSelectProject(group.workspace.id)
@@ -4122,7 +4191,9 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               'text-[hsl(var(--sidebar-primary-foreground))] hover:text-[hsl(var(--sidebar-primary-foreground))]',
             )}
           >
-            {isAutomationGroup ? (
+            {isSteward ? (
+              <ShieldCheck size={14} className="flex-shrink-0 text-primary/70" />
+            ) : isAutomationGroup ? (
               <Clock size={13} className="flex-shrink-0 text-foreground/40" />
             ) : (
               <FolderOpen size={14} className="flex-shrink-0 text-[hsl(var(--sidebar-primary-foreground)/0.78)] dark:text-[hsl(var(--sidebar-primary-foreground)/0.65)]" />
@@ -4197,6 +4268,7 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               设为当前项目
             </DropdownMenuItem>
             <DropdownMenuItem
+              disabled={isSteward}
               className="text-xs py-1 [&>svg]:size-3.5"
               onSelect={handleStartWorkspaceRename}
             >
@@ -4231,18 +4303,22 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
                 )}
               </>
             )}
-            <DropdownMenuSeparator className="my-0.5" />
-            <DropdownMenuItem
-              disabled={!canDeleteWorkspace}
-              className={cn(
-                'text-xs py-1 [&>svg]:size-3.5',
-                canDeleteWorkspace && 'text-destructive focus:text-destructive',
-              )}
-              onSelect={() => onRequestDeleteWorkspace(group.workspace.id)}
-            >
-              <Trash2 size={14} />
-              删除项目
-            </DropdownMenuItem>
+            {!isSteward && (
+              <>
+                <DropdownMenuSeparator className="my-0.5" />
+                <DropdownMenuItem
+                  disabled={!canDeleteWorkspace}
+                  className={cn(
+                    'text-xs py-1 [&>svg]:size-3.5',
+                    canDeleteWorkspace && 'text-destructive focus:text-destructive',
+                  )}
+                  onSelect={() => onRequestDeleteWorkspace(group.workspace.id)}
+                >
+                  <Trash2 size={14} />
+                  删除项目
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
         )}

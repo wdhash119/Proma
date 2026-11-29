@@ -12,6 +12,13 @@ import type { ProviderType } from './channel'
 /** 本地项目根目录的即时可用状态；仅在读取工作区列表时计算，不写入索引。 */
 export type LocalProjectRootStatus = 'available' | 'missing' | 'not_directory' | 'unavailable'
 
+/**
+ * 工作区类型。
+ * - project：普通项目（缺失时的兼容语义）
+ * - steward：跨项目管家，固定置顶且不可删除
+ */
+export type AgentWorkspaceKind = 'project' | 'steward'
+
 /** Agent 工作区 */
 export interface AgentWorkspace {
   /** 工作区唯一标识 */
@@ -20,6 +27,10 @@ export interface AgentWorkspace {
   name: string
   /** URL-safe 目录名（创建后不可变） */
   slug: string
+  /** 工作区类型；旧索引缺失时按 project 处理。 */
+  kind?: AgentWorkspaceKind
+  /** 归档时间；存在时从侧栏主列表隐藏，目录、会话与记忆保留。 */
+  archivedAt?: number
   /**
    * 用户选择的本地项目根目录。未设置时，项目文件使用 Proma 托管的
    * workspace-files/ 目录；设置后，项目文件直接指向该原始目录。
@@ -682,7 +693,7 @@ export type PromaEvent =
   | { type: 'automation_graduated' }
 
 /** 外部入口触发 Agent 运行的来源 */
-export type AgentExternalRunSource = 'feishu' | 'dingtalk' | 'wechat' | 'slack' | 'bridge' | 'delegation'
+export type AgentExternalRunSource = 'feishu' | 'dingtalk' | 'wechat' | 'slack' | 'bridge' | 'delegation' | 'steward'
 
 /** Pi AssistantMessageEvent 的可序列化增量；不携带累计 partial，避免跨进程复制整段输出。 */
 export type AgentAssistantDelta =
@@ -925,6 +936,8 @@ export interface AgentSessionMeta {
   permissionMode?: PromaPermissionMode
   /** 来源定时任务 ID（该会话由定时任务自动创建/复用时标记，用于侧栏显示钟表图标 + 跳转设置） */
   sourceAutomationId?: string
+  /** 由管家指派创建的执行会话；用于侧栏来源标识与台账关联。 */
+  sourceStewardAssignmentId?: string
   /**
    * 自动任务会话是否已被用户手动接管而"毕业"：true 时该会话回到普通项目会话列表，
    * 且调度器不再复用它注入新的定时运行（避免污染用户已接管的会话）。默认 undefined/false。

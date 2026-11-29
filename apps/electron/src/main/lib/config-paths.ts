@@ -790,3 +790,30 @@ export function getAutomationsPath(): string {
 export function getPlanningDatabasePath(): string {
   return join(getConfigDir(), 'planning.db')
 }
+
+/**
+ * 获取管家配置目录。
+ *
+ * 台账与配置独立于管家工作区目录：项目目录可能被归档或手工移动，
+ * 台账必须保持稳定可追溯。
+ *
+ * @returns ~/.proma/steward
+ */
+export function getStewardDir(): string {
+  return join(getConfigDir(), 'steward')
+}
+
+/** @returns ~/.proma/steward/config.json */
+export function getStewardConfigPath(): string {
+  return join(getStewardDir(), 'config.json')
+}
+
+/** @returns ~/.proma/steward/assignments.json（历史台账；P3 起只读保留） */
+export function getStewardAssignmentsPath(): string {
+  return join(getStewardDir(), 'assignments.json')
+}
+
+/** @returns ~/.proma/steward/relays.json */
+export function getStewardRelaysPath(): string {
+  return join(getStewardDir(), 'relays.json')
+}

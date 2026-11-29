@@ -29,6 +29,8 @@ export * from './session-search'
 
 // Agent 相关类型
 export * from './agent'
+// 管家（跨项目编排）相关类型
+export * from './steward'
 export * from './browser'
 export * from './reasoning-profile'
 

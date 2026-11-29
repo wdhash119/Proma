@@ -6,7 +6,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS } from '../types'
 import type {
   RuntimeStatus,
@@ -39,6 +39,9 @@ import type {
   AgentWorkspace,
   CreateAgentWorkspaceInput,
   CreateAgentProjectResult,
+  StewardConfig,
+  StewardEnableResult,
+  StewardUpdateConfigInput,
   AgentSaveFilesInput,
   AgentSaveWorkspaceFilesInput,
   AgentSavedFile,
@@ -624,6 +627,38 @@ export interface ElectronAPI {
 
   /** 重排工作区顺序 */
   reorderAgentWorkspaces: (orderedIds: string[]) => Promise<AgentWorkspace[]>
+
+  // ===== 管家（Steward） =====
+
+  /** 读取管家配置 */
+  getStewardConfig: () => Promise<StewardConfig>
+
+  /** 启用管家并返回首个会话 */
+  enableSteward: (channelId?: string, modelId?: string) => Promise<StewardEnableResult>
+
+  /** 停用管家，不删除工作区与台账 */
+  disableSteward: () => Promise<StewardConfig>
+
+  /** 更新管辖范围、验收策略与远程边界 */
+  updateStewardConfig: (input: StewardUpdateConfigInput) => Promise<StewardConfig>
+
+  /** 管家配置或工作区变化 */
+  onStewardChanged: (callback: () => void) => () => void
+
+  /** 归档项目；目录、会话与记忆保留 */
+  archiveStewardProject: (workspaceId: string) => Promise<AgentWorkspace>
+
+  /** 恢复归档项目 */
+  restoreStewardProject: (workspaceId: string) => Promise<AgentWorkspace>
+
+  /** 移动会话到另一个项目 */
+  moveStewardSession: (sessionId: string, targetWorkspaceId: string) => Promise<AgentSessionMeta>
+
+  /** 归档或恢复会话 */
+  archiveStewardSession: (sessionId: string, archived: boolean) => Promise<AgentSessionMeta>
+
+  /** 项目或会话归属变化 */
+  onStewardProjectsChanged: (callback: () => void) => () => void
 
   // ===== 工作区能力（MCP + Skill） =====
 
@@ -1838,6 +1873,51 @@ const electronAPI: ElectronAPI = {
 
   reorderAgentWorkspaces: (orderedIds: string[]) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.REORDER_WORKSPACES, orderedIds)
+  },
+
+  // ===== 管家（Steward） =====
+  getStewardConfig: () => {
+    return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.GET_CONFIG)
+  },
+
+  enableSteward: (channelId?: string, modelId?: string) => {
+    return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.ENABLE, channelId, modelId)
+  },
+
+  disableSteward: () => {
+    return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.DISABLE)
+  },
+
+  updateStewardConfig: (input: StewardUpdateConfigInput) => {
+    return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.UPDATE_CONFIG, input)
+  },
+
+  onStewardChanged: (callback: () => void) => {
+    const listener = (): void => callback()
+    ipcRenderer.on(STEWARD_IPC_CHANNELS.CHANGED, listener)
+    return () => { ipcRenderer.removeListener(STEWARD_IPC_CHANNELS.CHANGED, listener) }
+  },
+
+  archiveStewardProject: (workspaceId: string) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE, workspaceId)
+  },
+
+  restoreStewardProject: (workspaceId: string) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.RESTORE, workspaceId)
+  },
+
+  moveStewardSession: (sessionId: string, targetWorkspaceId: string) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION, sessionId, targetWorkspaceId)
+  },
+
+  archiveStewardSession: (sessionId: string, archived: boolean) => {
+    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION, sessionId, archived)
+  },
+
+  onStewardProjectsChanged: (callback: () => void) => {
+    const listener = (): void => callback()
+    ipcRenderer.on(STEWARD_PROJECT_IPC_CHANNELS.CHANGED, listener)
+    return () => { ipcRenderer.removeListener(STEWARD_PROJECT_IPC_CHANNELS.CHANGED, listener) }
   },
 
   // 工作区能力（MCP + Skill）

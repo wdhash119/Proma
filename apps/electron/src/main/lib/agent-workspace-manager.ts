@@ -32,15 +32,17 @@ import { getMainRepoRoot, normalizeGitRoot } from './git-diff-service'
 import { collectRepoRootsFromDirs } from './worktree-authorization'
 import { listBuiltinMcpServers } from './builtin-mcp/catalog'
 import { RESERVED_BUILTIN_KEYS } from './builtin-mcp/baseline'
+import { assertWorkspaceArchivable, assertWorkspaceDeletable, migrateWorkspaceKinds } from './workspace-kind-policy'
+export { assertWorkspaceArchivable, assertWorkspaceDeletable, migrateWorkspaceKinds } from './workspace-kind-policy'
 import { inferMcpTransportType, normalizeMcpTransportType } from '@proma/shared'
-import type { AgentWorkspace, CreateAgentWorkspaceInput, WorkspaceMcpConfig, SkillMeta, SkillImportSource, OtherWorkspaceSkillsGroup, WorkspaceCapabilities, SkillFileNode, SkillFileContent, WorkspaceMemorySummary, BulkImportSkillItemResult, BulkImportSkillsResult, BulkImportWorkspaceSelection } from '@proma/shared'
+import type { AgentWorkspace, AgentWorkspaceKind, CreateAgentWorkspaceInput, WorkspaceMcpConfig, SkillMeta, SkillImportSource, OtherWorkspaceSkillsGroup, WorkspaceCapabilities, SkillFileNode, SkillFileContent, WorkspaceMemorySummary, BulkImportSkillItemResult, BulkImportSkillsResult, BulkImportWorkspaceSelection } from '@proma/shared'
 
 interface AgentWorkspacesIndex {
   version: number
   workspaces: AgentWorkspace[]
 }
 
-const INDEX_VERSION = 2
+const INDEX_VERSION = 3
 const WINDOWS_RESERVED_SLUGS = new Set([
   'con',
   'prn',
@@ -88,6 +90,11 @@ function migrateIndex(index: AgentWorkspacesIndex): void {
   // v1 → v2: 为所有工作区默认启用 skill-creator
   if (oldVersion < 2) {
     activateSkillCreatorInAllWorkspaces(index)
+  }
+
+  // v2 → v3: 补齐工作区类型；旧数据一律视为普通项目
+  if (oldVersion < 3) {
+    migrateWorkspaceKinds(index)
   }
 
   index.version = INDEX_VERSION
@@ -198,10 +205,12 @@ export async function listAgentWorkspacesWithProjectRootStatus(): Promise<AgentW
   })
 }
 
-/** 按指定 ID 顺序重排工作区，未列出的追加到末尾 */
+/** 按指定 ID 顺序重排工作区，未列出的追加到末尾；管家固定置顶且不参与排序 */
 export function reorderAgentWorkspaces(orderedIds: string[]): AgentWorkspace[] {
   const index = readIndex()
-  const byId = new Map(index.workspaces.map((w) => [w.id, w]))
+  const stewardWorkspaces = index.workspaces.filter((w) => w.kind === 'steward')
+  const projectWorkspaces = index.workspaces.filter((w) => w.kind !== 'steward')
+  const byId = new Map(projectWorkspaces.map((w) => [w.id, w]))
   const reordered: AgentWorkspace[] = []
   for (const id of orderedIds) {
     const ws = byId.get(id)
@@ -211,9 +220,9 @@ export function reorderAgentWorkspaces(orderedIds: string[]): AgentWorkspace[] {
     }
   }
   for (const ws of byId.values()) reordered.push(ws)
-  index.workspaces = reordered
+  index.workspaces = [...stewardWorkspaces, ...reordered]
   writeIndex(index)
-  return reordered
+  return index.workspaces
 }
 
 export function getAgentWorkspace(id: string): AgentWorkspace | undefined {
@@ -265,9 +274,21 @@ function copyDefaultSkills(workspaceSlug: string, options: { throwOnError?: bool
   }
 }
 
-export async function createAgentWorkspace(input: string | CreateAgentWorkspaceInput): Promise<AgentWorkspace> {
-  const { name, projectRootPath } = typeof input === 'string'
-    ? { name: input, projectRootPath: undefined }
+type InternalCreateWorkspaceInput = CreateAgentWorkspaceInput & { kind?: AgentWorkspaceKind }
+
+interface CreateWorkspaceInternalOptions {
+  /** 指定固定 slug；用于管家等保留工作区。 */
+  slugOverride?: string
+  /** 跳过名称唯一性检查；仅内部保留工作区使用。 */
+  skipDuplicateNameCheck?: boolean
+}
+
+async function createWorkspaceInternal(
+  input: string | InternalCreateWorkspaceInput,
+  options: CreateWorkspaceInternalOptions = {},
+): Promise<AgentWorkspace> {
+  const { name, projectRootPath, kind } = typeof input === 'string'
+    ? { name: input, projectRootPath: undefined, kind: undefined }
     : input
   let normalizedProjectRootPath: string | undefined
 
@@ -290,18 +311,24 @@ export async function createAgentWorkspace(input: string | CreateAgentWorkspaceI
   // 路径校验包含 await，必须在完成后才读取索引并进入无 await 的写入临界区。
   // 这样并发创建/重连不会用过期索引覆盖其他工作区变更。
   const index = readIndex()
-  const duplicate = index.workspaces.find((w) => w.name === name)
+  const duplicate = options.skipDuplicateNameCheck
+    ? undefined
+    : index.workspaces.find((w) => w.name === name)
   if (duplicate) {
     throw new Error(`项目名称「${name}」已存在`)
   }
 
   const existingSlugs = new Set(index.workspaces.map((w) => w.slug))
-  const slug = slugify(name, existingSlugs)
+  if (options.slugOverride && existingSlugs.has(options.slugOverride)) {
+    throw new Error(`工作区目录名「${options.slugOverride}」已被占用`)
+  }
+  const slug = options.slugOverride ?? slugify(name, existingSlugs)
   const now = Date.now()
   const workspace: AgentWorkspace = {
     id: randomUUID(),
     name,
     slug,
+    kind: kind ?? 'project',
     projectRootPath: normalizedProjectRootPath,
     createdAt: now,
     updatedAt: now,
@@ -330,6 +357,34 @@ export async function createAgentWorkspace(input: string | CreateAgentWorkspaceI
 
   console.log(`[Agent 工作区] 已创建工作区: ${name} (slug: ${slug})`)
   return normalizedProjectRootPath ? { ...workspace, projectRootStatus: 'available' } : workspace
+}
+
+export async function createAgentWorkspace(input: string | CreateAgentWorkspaceInput): Promise<AgentWorkspace> {
+  return createWorkspaceInternal(input)
+}
+
+export const STEWARD_WORKSPACE_SLUG = 'steward'
+export const STEWARD_WORKSPACE_NAME = '管家'
+
+/** 读取管家工作区；不存在时返回 undefined。 */
+export function getStewardWorkspace(): AgentWorkspace | undefined {
+  return readIndex().workspaces.find((w) => w.kind === 'steward')
+}
+
+/**
+ * 确保管家工作区存在。
+ *
+ * 已存在时直接返回，不重复创建；slug 固定为 `steward`，若被普通项目占用则
+ * 明确报错而不是自动改名，避免管家到底指向哪个目录变得不可预测。
+ */
+export async function ensureStewardWorkspace(): Promise<AgentWorkspace> {
+  const existing = getStewardWorkspace()
+  if (existing) return existing
+
+  return createWorkspaceInternal(
+    { name: STEWARD_WORKSPACE_NAME, kind: 'steward' },
+    { slugOverride: STEWARD_WORKSPACE_SLUG, skipDuplicateNameCheck: true },
+  )
 }
 
 /** 更新工作区名称（slug 和目录不变） */
@@ -427,6 +482,39 @@ export async function restoreAgentWorkspaceProjectRoot(id: string): Promise<Agen
   return { ...latestWorkspace, projectRootStatus: 'available' }
 }
 
+/**
+ * 归档项目：只写 archivedAt，保留目录、会话、记忆与技能。
+ * 归档不等于删除，恢复时不需要重建任何数据。
+ */
+export function archiveAgentWorkspace(id: string): AgentWorkspace {
+  const index = readIndex()
+  const workspace = index.workspaces.find((item) => item.id === id)
+  if (!workspace) throw new Error(`项目不存在: ${id}`)
+  assertWorkspaceArchivable(workspace)
+  if (workspace.archivedAt) return workspace
+
+  const now = Date.now()
+  workspace.archivedAt = now
+  workspace.updatedAt = now
+  writeIndex(index)
+  console.log(`[Agent 工作区] 已归档项目: ${workspace.name} (${workspace.slug})`)
+  return workspace
+}
+
+/** 恢复归档项目；目录与会话保持不变。 */
+export function restoreAgentWorkspace(id: string): AgentWorkspace {
+  const index = readIndex()
+  const workspace = index.workspaces.find((item) => item.id === id)
+  if (!workspace) throw new Error(`项目不存在: ${id}`)
+  if (!workspace.archivedAt) return workspace
+
+  delete workspace.archivedAt
+  workspace.updatedAt = Date.now()
+  writeIndex(index)
+  console.log(`[Agent 工作区] 已恢复项目: ${workspace.name} (${workspace.slug})`)
+  return workspace
+}
+
 /** 删除工作区索引条目及其本地目录 */
 export function deleteAgentWorkspace(id: string): void {
   const index = readIndex()
@@ -437,9 +525,7 @@ export function deleteAgentWorkspace(id: string): void {
   }
 
   const target = index.workspaces[idx]!
-  if (target.slug === 'default') {
-    throw new Error('默认项目不能删除')
-  }
+  assertWorkspaceDeletable(target)
   if (index.workspaces.length <= 1) {
     throw new Error('至少需要保留一个项目')
   }
@@ -480,6 +566,7 @@ export function ensureDefaultWorkspace(): AgentWorkspace {
       id: randomUUID(),
       name: '默认项目',
       slug: 'default',
+      kind: 'project',
       createdAt: now,
       updatedAt: now,
     }

@@ -21,6 +21,7 @@ import { getDecryptedCredentials, saveWeChatCredentials, clearWeChatCredentials,
 import { getWeChatBindingsPath, getWeChatSyncPath } from './config-paths'
 import { BridgeCommandHandler, type BridgeAttachment } from './bridge-command-handler'
 import { createJsonBridgeChatBindingStore } from './bridge-binding-store'
+import { registerBridgeOutbound } from './bridge-outbound-registry'
 import { inferImageMediaType, saveImageToSession, saveFileToSession, inferExtension, MAX_IMAGE_SIZE } from './bridge-attachment-utils'
 import { getAgentWorkspace } from './agent-workspace-manager'
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
@@ -400,19 +401,12 @@ class WeChatBridge {
   /** 通用命令处理器（命令路由 + Agent 消息路由 + EventBus 监听） */
   private commandHandler = new BridgeCommandHandler({
     platformName: '微信',
+    platformId: 'wechat',
     adapter: {
       sendText: async (chatId: string, text: string, meta?: unknown) => {
         if (!this.client) return
         const ctx = meta as { contextToken?: string } | undefined
-        const contextToken = ctx?.contextToken ?? ''
-        // 微信单条消息有长度限制，超长分段
-        const MAX_LEN = 4000
-        const chunks = text.length <= MAX_LEN
-          ? [text]
-          : text.match(new RegExp(`.{1,${MAX_LEN}}`, 'gs')) ?? [text]
-        for (const chunk of chunks) {
-          await this.client.sendText(chatId, chunk, contextToken)
-        }
+        await this.sendTextChunked(chatId, text, ctx?.contextToken ?? '')
       },
     },
     getDefaultWorkspaceId: () => getWeChatConfig().defaultWorkspaceId,
@@ -420,6 +414,18 @@ class WeChatBridge {
     transformAgentInput: appendWeChatAgentSourceMarker,
     onWorkspaceSwitched: (workspaceId) => updateWeChatDefaultWorkspace(workspaceId),
   })
+
+  /** 统一的微信文本发送：超长分段；供命令回复与管家中继共用。 */
+  private async sendTextChunked(chatId: string, text: string, contextToken: string): Promise<void> {
+    if (!this.client) throw new Error('微信未连接')
+    const MAX_LEN = 4000
+    const chunks = text.length <= MAX_LEN
+      ? [text]
+      : text.match(new RegExp(`.{1,${MAX_LEN}}`, 'gs')) ?? [text]
+    for (const chunk of chunks) {
+      await this.client.sendText(chatId, chunk, contextToken)
+    }
+  }
 
   /** 获取当前状态 */
   getStatus(): WeChatBridgeState {
@@ -479,6 +485,10 @@ class WeChatBridge {
     if (!creds) {
       throw new Error('没有已保存的微信凭证，请先扫码登录')
     }
+    registerBridgeOutbound('wechat', async (chatId, text, meta) => {
+      const ctx = meta as { contextToken?: string } | undefined
+      await this.sendTextChunked(chatId, text, ctx?.contextToken ?? '')
+    })
     await this.startPolling(creds)
   }
 

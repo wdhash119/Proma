@@ -10,7 +10,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { release as osRelease, tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, QUICK_TASK_IPC_CHANNELS, VOICE_DICTATION_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS, DATA_ROOT_IPC_CHANNELS } from '../types'
 import type {
   QuickTaskSubmitInput,
@@ -302,6 +302,8 @@ import {
 } from './lib/agent-session-manager'
 import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
 import { permissionService } from './lib/agent-permission-service'
+import { disableSteward, enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
+import { onStewardProjectsChanged } from './lib/steward-events'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
 import { askUserService } from './lib/agent-ask-user-service'
 import { exitPlanService } from './lib/agent-exit-plan-service'
@@ -323,6 +325,8 @@ import {
   relinkAgentWorkspaceProjectRoot,
   restoreAgentWorkspaceProjectRoot,
   deleteAgentWorkspace,
+  archiveAgentWorkspace,
+  restoreAgentWorkspace,
   reorderAgentWorkspaces,
   ensureDefaultWorkspace,
   getWorkspaceMcpConfig,
@@ -2777,6 +2781,9 @@ export function registerIpcHandlers(): void {
       if (deletingWorkspace.slug === 'default') {
         throw new Error('默认项目不能删除')
       }
+      if (deletingWorkspace.kind === 'steward') {
+        throw new Error('管家工作区不能删除')
+      }
       if (listAgentWorkspaces().length <= 1) {
         throw new Error('至少需要保留一个项目')
       }
@@ -2834,6 +2841,83 @@ export function registerIpcHandlers(): void {
       return reorderAgentWorkspaces(orderedIds)
     }
   )
+
+  // ===== 管家（Steward） =====
+
+  const broadcastStewardChanged = (): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(STEWARD_IPC_CHANNELS.CHANGED)
+    }
+  }
+
+  ipcMain.handle(
+    STEWARD_IPC_CHANNELS.GET_CONFIG,
+    async (): Promise<import('@proma/shared').StewardConfig> => getStewardConfig()
+  )
+
+  // 启用管家：创建工作区并复用或新建首个会话。工作区本身不可删除，停用只关闭功能。
+  ipcMain.handle(
+    STEWARD_IPC_CHANNELS.ENABLE,
+    async (_, channelId?: string, modelId?: string): Promise<import('@proma/shared').StewardEnableResult> => {
+      const { config, workspace } = await enableSteward()
+      const existingSession = listAgentSessions()
+        .filter((session) => session.workspaceId === workspace.id && !session.archived && !session.isDraft)
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+      const session = existingSession ?? createAgentSession(workspace.name, channelId, workspace.id, modelId)
+      broadcastStewardChanged()
+      return { config, workspace, session }
+    }
+  )
+
+  ipcMain.handle(
+    STEWARD_IPC_CHANNELS.DISABLE,
+    async (): Promise<import('@proma/shared').StewardConfig> => {
+      const config = disableSteward()
+      broadcastStewardChanged()
+      return config
+    }
+  )
+
+  ipcMain.handle(
+    STEWARD_IPC_CHANNELS.UPDATE_CONFIG,
+    async (_, input: import('@proma/shared').StewardUpdateConfigInput): Promise<import('@proma/shared').StewardConfig> => {
+      const config = updateStewardConfig(input)
+      broadcastStewardChanged()
+      return config
+    }
+  )
+
+  const broadcastProjectsChanged = (): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(STEWARD_PROJECT_IPC_CHANNELS.CHANGED)
+    }
+  }
+  onStewardProjectsChanged(broadcastProjectsChanged)
+
+  ipcMain.handle(
+    STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE,
+    async (_, workspaceId: string): Promise<AgentWorkspace> => archiveAgentWorkspace(workspaceId)
+  )
+
+  ipcMain.handle(
+    STEWARD_PROJECT_IPC_CHANNELS.RESTORE,
+    async (_, workspaceId: string): Promise<AgentWorkspace> => restoreAgentWorkspace(workspaceId)
+  )
+
+  ipcMain.handle(
+    STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION,
+    async (_, sessionId: string, targetWorkspaceId: string): Promise<AgentSessionMeta> => {
+      return moveSessionToWorkspace(sessionId, targetWorkspaceId)
+    }
+  )
+
+  ipcMain.handle(
+    STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION,
+    async (_, sessionId: string, archived: boolean): Promise<AgentSessionMeta> => {
+      return updateAgentSessionMeta(sessionId, { archived })
+    }
+  )
+
 
   // ===== 工作区能力（MCP + Skill） =====
 

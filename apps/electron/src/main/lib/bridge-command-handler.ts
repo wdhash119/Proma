@@ -19,6 +19,7 @@ import {
 } from './agent-workspace-manager'
 import { runAgentHeadless, agentEventBus, stopAgent, isAgentSessionActive } from './agent-service'
 import { getSettings } from './settings-service'
+import { setBridgeSessionOrigin } from './bridge-origin-registry'
 import { buildAttachedFilesBlock, buildSessionFileTree, buildFileTree } from './bridge-attachment-utils'
 import {
   listSwitchableChannels,
@@ -54,6 +55,8 @@ export interface BridgeAttachment {
 interface BridgeCommandHandlerConfig {
   /** 平台名称，用于日志（如 '微信', '钉钉'） */
   platformName: string
+  /** 平台标识；用于把转发结果发回来源聊天。 */
+  platformId?: 'wechat' | 'feishu' | 'dingtalk' | 'slack'
   /** 平台适配器 */
   adapter: BridgePlatformAdapter
   /** 获取默认工作区 ID */
@@ -761,6 +764,16 @@ export class BridgeCommandHandler {
     if (!binding) {
       await this.send(chatId, '当前项目已不可用，请在 Proma 中重新选择项目后再试。', contextData)
       return
+    }
+
+    // 记录会话来源：管家转发完成时据此把结果送回原聊天。
+    if (this.config.platformId) {
+      const contextToken = (contextData as { contextToken?: string } | undefined)?.contextToken
+      setBridgeSessionOrigin(binding.sessionId, {
+        platform: this.config.platformId,
+        chatId,
+        contextToken,
+      })
     }
 
     // 初始化回复缓冲

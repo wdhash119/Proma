@@ -1877,6 +1877,27 @@ export function useGlobalAgentListeners(): void {
       }
     )
 
+    // 管家归档/恢复项目或移动会话后，项目与会话归属可能同时变化。
+    const cleanupStewardProjects = window.electronAPI.onStewardProjectsChanged(() => {
+      window.electronAPI
+        .listAgentSessions()
+        .then((sessions) => store.set(agentSessionsAtom, (prev) => mergeFetchedAgentSessions(prev, sessions)))
+        .catch(console.error)
+      window.electronAPI
+        .listAgentWorkspaces()
+        .then((workspaces) => {
+          store.set(agentWorkspacesAtom, workspaces)
+          // 当前项目被归档后不能继续停留在不可见项目上，回落到第一个未归档项目。
+          const currentId = store.get(currentAgentWorkspaceIdAtom)
+          const current = workspaces.find((workspace) => workspace.id === currentId)
+          if (!current || current.archivedAt) {
+            const fallback = workspaces.find((workspace) => !workspace.archivedAt)
+            if (fallback) store.set(currentAgentWorkspaceIdAtom, fallback.id)
+          }
+        })
+        .catch(console.error)
+    })
+
     // ===== 4. 标题更新 =====
     const cleanupTitleUpdated = window.electronAPI.onAgentTitleUpdated(({ sessionId, title }) => {
       // 先使用事件 payload 立即同步标签页，避免依赖会话列表旧快照比较。
@@ -2021,6 +2042,7 @@ export function useGlobalAgentListeners(): void {
       cleanupError()
       cleanupTitleUpdated()
       cleanupActiveWorktreeUpdated()
+      cleanupStewardProjects()
       cleanupWatchedFileChanges()
       cleanupQueuedMessageStatus()
       clearInterval(pruneTimer)

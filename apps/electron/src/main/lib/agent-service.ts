@@ -46,6 +46,7 @@ import { getAgentSessionMeta, markAgentSessionDeleting, updateAgentSessionMeta }
 import { resolveLiveCompactEnabled } from './live-compact-settings'
 import { getSettings } from './settings-service'
 import { setAgentStopper, setHeadlessAgentRunner } from './agent-headless-runner-registry'
+import { setActiveSessionIdProvider } from './agent-active-session-registry'
 import { getHeadlessAgentRunTarget } from './agent-headless-run-target'
 import { sendAgentStreamComplete } from './agent-completion-payload'
 import { AgentStreamForwarder } from './agent-stream-forwarder'
@@ -567,6 +568,7 @@ export async function stopAgentAndDrain(sessionId: string): Promise<void> {
 
 setHeadlessAgentRunner(runAgentHeadless)
 setAgentStopper(stopAgent)
+setActiveSessionIdProvider(() => orchestrator.listActiveSessionSnapshots().map((snapshot) => snapshot.sessionId))
 
 /**
  * 快照回退：回退到指定消息点，恢复文件 + 截断对话

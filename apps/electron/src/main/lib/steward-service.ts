@@ -1,0 +1,261 @@
+/**
+ * 管家服务。
+ *
+ * 职责边界：
+ * - 配置与台账存放在 ~/.proma/steward/，独立于管家工作区目录；
+ * - P0 只提供配置读写与跨项目只读摘要，不执行任何写项目 / 写会话操作；
+ * - 消息正文必须由调用方显式请求，且只能按会话读取，避免"全知"式上下文膨胀。
+ */
+
+import { mkdirSync } from 'node:fs'
+import type {
+  AgentMessage,
+  AgentSessionMeta,
+  AgentWorkspace,
+  StewardConfig,
+  StewardProjectSummary,
+  StewardSessionSummary,
+  StewardSessionSource,
+  StewardUpdateConfigInput,
+} from '@proma/shared'
+import { getStewardConfigPath, getStewardDir } from './config-paths'
+import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
+import {
+  ensureStewardWorkspace,
+  getStewardWorkspace,
+  listAgentWorkspacesWithProjectRootStatus,
+} from './agent-workspace-manager'
+import { getAgentSessionMessages, listAgentSessions } from './agent-session-manager'
+import { listActiveSessionIds } from './agent-active-session-registry'
+import { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
+export { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
+
+const RECENT_WINDOW_MS = 7 * 86_400_000
+const DEFAULT_SESSION_LIMIT = 20
+const MAX_SESSION_LIMIT = 100
+const DEFAULT_MESSAGE_LIMIT = 10
+const MAX_MESSAGE_LIMIT = 50
+const MAX_MESSAGE_CHARS = 1_200
+
+export interface StewardProjectDetail {
+  project: StewardProjectSummary
+  /** 仅在显式指定 sessionId 时返回。 */
+  messages?: Array<{
+    sessionId: string
+    sessionTitle: string
+    items: Array<{ id: string; role: AgentMessage['role']; createdAt: number; content: string }>
+    truncated: boolean
+  }>
+}
+
+/** 读取管家配置；文件缺失或损坏时回落到默认配置，不静默启用。 */
+export function getStewardConfig(): StewardConfig {
+  const raw = readJsonFileSafe<Partial<StewardConfig>>(getStewardConfigPath())
+  return normalizeStewardConfig(raw)
+}
+
+function writeStewardConfig(config: StewardConfig): StewardConfig {
+  mkdirSync(getStewardDir(), { recursive: true })
+  writeJsonFileAtomic(getStewardConfigPath(), config)
+  return config
+}
+
+/** 启用管家：创建（或复用）管家工作区，并记录其工作区 ID。 */
+export async function enableSteward(): Promise<{ config: StewardConfig; workspace: AgentWorkspace }> {
+  const workspace = await ensureStewardWorkspace()
+  const current = getStewardConfig()
+  const next = writeStewardConfig({
+    ...current,
+    enabled: true,
+    workspaceId: workspace.id,
+    updatedAt: Date.now(),
+  })
+  console.log(`[管家] 已启用，工作区: ${workspace.name} (${workspace.id})`)
+  return { config: next, workspace }
+}
+
+/** 停用管家：只关闭功能，保留工作区、记忆与台账。 */
+export function disableSteward(): StewardConfig {
+  const current = getStewardConfig()
+  return writeStewardConfig({
+    ...current,
+    enabled: false,
+    updatedAt: Date.now(),
+  })
+}
+
+/** 更新管辖范围、验收策略与远程边界。 */
+export function updateStewardConfig(input: StewardUpdateConfigInput): StewardConfig {
+  const current = getStewardConfig()
+  const next = normalizeStewardConfig({
+    ...current,
+    scope: input.scope ?? current.scope,
+    workspaceIds: input.workspaceIds ?? current.workspaceIds,
+    reviewPolicy: input.reviewPolicy ?? current.reviewPolicy,
+    remote: {
+      directMessageOnly: input.remote?.directMessageOnly ?? current.remote.directMessageOnly,
+      allowedSenderIds: input.remote?.allowedSenderIds ?? current.remote.allowedSenderIds,
+    },
+    updatedAt: Date.now(),
+  })
+  return writeStewardConfig(next)
+}
+
+/** 管家当前是否已启用且工作区仍然存在。 */
+export function isStewardAvailable(): boolean {
+  const config = getStewardConfig()
+  return config.enabled && Boolean(getStewardWorkspace())
+}
+
+function resolveSessionSource(session: AgentSessionMeta): { source: StewardSessionSource; sourceId?: string } {
+  if (session.sourceAutomationId) {
+    return { source: 'automation', sourceId: session.sourceAutomationId }
+  }
+  if (session.sourceDelegationId) {
+    return { source: 'delegation', sourceId: session.parentSessionId ?? session.rootSessionId }
+  }
+  return { source: 'user' }
+}
+
+function summarizeSession(meta: AgentSessionMeta, activeSessionIds: ReadonlySet<string>): StewardSessionSummary {
+  const { source, sourceId } = resolveSessionSource(meta)
+  return {
+    id: meta.id,
+    title: meta.title,
+    createdAt: meta.createdAt,
+    updatedAt: meta.updatedAt,
+    archived: meta.archived === true,
+    running: activeSessionIds.has(meta.id),
+    source,
+    sourceId,
+  }
+}
+
+function clampLimit(value: number | undefined, fallback: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(Math.max(Math.trunc(value), 1), max)
+}
+
+/**
+ * 汇总管辖范围内的项目。
+ *
+ * 默认不读取会话正文；`includeSessions` 只返回会话元数据。
+ */
+export async function listStewardProjectSummaries(options: {
+  includeSessions?: boolean
+  sessionLimit?: number
+  includeArchived?: boolean
+} = {}): Promise<StewardProjectSummary[]> {
+  const config = getStewardConfig()
+  if (!config.enabled) return []
+
+  const workspaces = await listAgentWorkspacesWithProjectRootStatus()
+  const sessions = listAgentSessions()
+  const activeSessionIds = new Set(listActiveSessionIds())
+  const now = Date.now()
+  const sessionLimit = clampLimit(options.sessionLimit, DEFAULT_SESSION_LIMIT, MAX_SESSION_LIMIT)
+
+  const sessionsByWorkspace = new Map<string, AgentSessionMeta[]>()
+  for (const session of sessions) {
+    if (!session.workspaceId) continue
+    const list = sessionsByWorkspace.get(session.workspaceId)
+    if (list) list.push(session)
+    else sessionsByWorkspace.set(session.workspaceId, [session])
+  }
+
+  return workspaces
+    .filter((workspace) => isWorkspaceInScope(workspace, config))
+    .filter((workspace) => options.includeArchived === true || !workspace.archivedAt)
+    .map((workspace) => {
+      const ownSessions = (sessionsByWorkspace.get(workspace.id) ?? [])
+        .slice()
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+      const recentSessionCount = ownSessions.filter((session) => now - session.updatedAt <= RECENT_WINDOW_MS).length
+      const runningSessionCount = ownSessions.filter((session) => activeSessionIds.has(session.id)).length
+      const lastActivityAt = ownSessions.reduce<number | undefined>(
+        (latest, session) => (latest === undefined || session.updatedAt > latest ? session.updatedAt : latest),
+        undefined,
+      )
+      const summary: StewardProjectSummary = {
+        id: workspace.id,
+        name: workspace.name,
+        slug: workspace.slug,
+        kind: workspace.kind === 'steward' ? 'steward' : 'project',
+        archived: Boolean(workspace.archivedAt),
+        projectRootStatus: workspace.projectRootStatus,
+        sessionCount: ownSessions.length,
+        recentSessionCount,
+        runningSessionCount,
+        lastActivityAt,
+      }
+      if (options.includeSessions) {
+        summary.sessions = ownSessions.slice(0, sessionLimit).map((session) => summarizeSession(session, activeSessionIds))
+      }
+      return summary
+    })
+}
+
+/**
+ * 读取单个项目详情。
+ *
+ * 只有显式传入 sessionId 时才读取该会话的消息正文；正文会按字符上限截断。
+ * 未授权（不在 scope）、不存在或指向管家自身时返回 null。
+ */
+export async function getStewardProjectDetail(
+  workspaceId: string,
+  options: {
+    includeSessions?: boolean
+    sessionLimit?: number
+    sessionId?: string
+    messageLimit?: number
+  } = {},
+): Promise<StewardProjectDetail | null> {
+  const config = getStewardConfig()
+  if (!config.enabled) return null
+
+  const workspaces = await listAgentWorkspacesWithProjectRootStatus()
+  const workspace = workspaces.find((item) => item.id === workspaceId)
+  if (!workspace || !isWorkspaceInScope(workspace, config)) return null
+
+  const summaries = await listStewardProjectSummaries({
+    includeSessions: options.includeSessions !== false,
+    sessionLimit: options.sessionLimit,
+  })
+  const project = summaries.find((item) => item.id === workspaceId)
+  if (!project) return null
+
+  if (!options.sessionId) return { project }
+
+  const session = listAgentSessions().find((item) => item.id === options.sessionId)
+  if (!session || session.workspaceId !== workspaceId) {
+    throw new Error(`会话不属于该项目: ${options.sessionId}`)
+  }
+
+  const messageLimit = clampLimit(options.messageLimit, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT)
+  const allMessages = getAgentSessionMessages(session.id)
+  const tail = allMessages.slice(-messageLimit)
+  const items = tail.map((message) => ({
+    id: message.id,
+    role: message.role,
+    createdAt: message.createdAt,
+    content: message.content.length > MAX_MESSAGE_CHARS
+      ? `${message.content.slice(0, MAX_MESSAGE_CHARS)}…`
+      : message.content,
+  }))
+
+  return {
+    project,
+    messages: [{
+      sessionId: session.id,
+      sessionTitle: session.title,
+      items,
+      truncated: allMessages.length > tail.length,
+    }],
+  }
+}
+
+/** 供工具层判断：当前工作区是否是管家。 */
+export function isStewardWorkspaceId(workspaceId: string | undefined): boolean {
+  if (!workspaceId) return false
+  return getStewardWorkspace()?.id === workspaceId
+}

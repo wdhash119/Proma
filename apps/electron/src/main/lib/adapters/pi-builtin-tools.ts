@@ -48,6 +48,7 @@ import { buildPromaSelfTools } from './pi-proma-self-tools'
 import { buildInstructionMigrationTools, resolveInstructionContext } from './pi-instruction-migration-tools'
 import { buildMemoryExtraTools } from './pi-memory-extra-tools'
 import { buildComputerUseTools } from './pi-computer-use-tools'
+import { buildStewardTools } from './pi-steward-tools'
 import { getWorktreeRepos, getAgentWorkspace, listAgentWorkspaces, listAgentWorkspacesWithProjectRootStatus } from '../agent-workspace-manager'
 import { resolveAutomationWorkspace, summarizeAutomationWorkspace } from './automation-workspace'
 import { downloadInstaller, launchInstaller } from '../installer-downloader'
@@ -1705,6 +1706,14 @@ export async function buildPiBuiltinTools(
     } catch (error) {
       console.error('[Pi 桥接] 注入 collaboration 工具失败:', error)
     }
+  }
+
+  // 管家工具只在 kind='steward' 的工作区注入；普通项目、委派子会话与自动任务不可见。
+  // 工具内部还会再校验一次工作区身份，避免仅靠注入阶段过滤。
+  try {
+    tools.push(...(buildStewardTools(sdk, { sessionId: ctx.sessionId, workspaceId: ctx.workspaceId, channelId: ctx.channelId, modelId: ctx.modelId, triggeredBy: ctx.triggeredBy }) as ToolDefinition[]))
+  } catch (error) {
+    console.error('[Pi 桥接] 注入管家工具失败:', error)
   }
 
   // 未配置 Windows Shell 时，按需提供 Git Bash 安装工具；实际下载与拉起安装器仍经过 Agent 权限确认。

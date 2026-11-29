@@ -118,12 +118,20 @@ export type StewardRelayStatus = 'running' | 'completed' | 'failed' | 'cancelled
 
 export type StewardRelayPlatform = 'wechat' | 'feishu' | 'dingtalk' | 'slack'
 
+/**
+ * 中继来源快照。
+ *
+ * 记录创建时固化，之后回传只读快照，不再查询运行时来源注册表：
+ * 同一会话可能被不同聊天复用，事后读取会把结果发错聊天。
+ */
 export interface StewardRelayOrigin {
   /** 发起转发的管家会话。 */
   sessionId: string
   /** 来源 IM；桌面会话为空。 */
   platform?: StewardRelayPlatform
   chatId?: string
+  /** 平台回复上下文（如微信 iLink contextToken）；随快照一起固化。 */
+  contextToken?: string
 }
 
 export interface StewardRelay {
@@ -136,10 +144,16 @@ export interface StewardRelay {
   /** 用户原始消息。 */
   message: string
   status: StewardRelayStatus
-  /** 目标会话最终 assistant 回复的摘要。 */
+  /** 本轮执行开始时间；用于只认本轮新产生的 assistant 文本。 */
+  startedAt?: number
+  /** 执行所属的进程实例标识；重启后据此识别遗留的 running。 */
+  runOwnerId?: string
+  /** 目标会话本轮最终 assistant 回复的摘要。 */
   resultSummary?: string
-  /** 失败原因。 */
+  /** 失败或取消原因。 */
   error?: string
+  /** 回传来源聊天失败的可见原因；成功回传时为空。 */
+  deliveryError?: string
   createdAt: number
   updatedAt: number
   completedAt?: number

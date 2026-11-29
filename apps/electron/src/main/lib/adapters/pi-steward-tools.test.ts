@@ -56,6 +56,7 @@ type StewardService = typeof import('../steward-service')
 type SessionManager = typeof import('../agent-session-manager')
 type ConfigPaths = typeof import('../config-paths')
 type ActiveSessionRegistry = typeof import('../agent-active-session-registry')
+type HeadlessRunnerRegistry = typeof import('../agent-headless-runner-registry')
 
 let tools: StewardToolsModule
 let manager: WorkspaceManager
@@ -63,6 +64,7 @@ let steward: StewardService
 let sessions: SessionManager
 let configPaths: ConfigPaths
 let registry: ActiveSessionRegistry
+let headlessRegistry: HeadlessRunnerRegistry
 
 interface ToolContextInput {
   sessionId?: string
@@ -84,6 +86,7 @@ beforeAll(async () => {
   steward = await import('../steward-service')
   sessions = await import('../agent-session-manager')
   registry = await import('../agent-active-session-registry')
+  headlessRegistry = await import('../agent-headless-runner-registry')
 })
 
 beforeEach(() => {
@@ -94,6 +97,8 @@ beforeEach(() => {
   configPaths.resetConfigDirCacheForTests()
   busySessionIds.clear()
   registry.setBusySessionIdProvider(() => [...busySessionIds])
+  // 空转 runner：中继保持 running，避免未注册 runner 的异步失败落库干扰用例。
+  headlessRegistry.setHeadlessAgentRunner(async () => {})
 })
 
 afterEach(() => {
@@ -325,5 +330,54 @@ describe('IPC 授权', () => {
     expect(() => tools.moveManagedSession(sessionA.id, projectA.id)).toThrow('会话正在执行')
     expect(() => tools.setManagedSessionArchived(sessionA.id, true)).toThrow('会话正在执行')
     expect(sessions.getAgentSessionMeta(sessionA.id)?.archived).toBeFalsy()
+  })
+})
+
+describe('steward_route 模型覆盖', () => {
+  interface RouteResult {
+    details: { relay: { modelId?: string; channelId?: string }; note: string }
+  }
+
+  test('Given 明确指定模型 When 转发 Then 中继用指定模型且渠道仍继承管家', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap({ ...ctx, modelId: 'steward-model' })
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+      modelId: 'requested-model',
+    }) as RouteResult
+    expect(result.details.relay.modelId).toBe('requested-model')
+    expect(result.details.relay.channelId).toBe('test-channel')
+  })
+
+  test('Given 未指定模型 When 转发 Then 继承管家会话模型（既有行为不变）', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap({ ...ctx, modelId: 'steward-model' })
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+    }) as RouteResult
+    expect(result.details.relay.modelId).toBe('steward-model')
+  })
+
+  test('Given modelId 为空白 When 转发 Then 视同未指定并回退管家模型', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap({ ...ctx, modelId: 'steward-model' })
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+      modelId: '   ',
+    }) as RouteResult
+    expect(result.details.relay.modelId).toBe('steward-model')
+  })
+
+  test('Given 管家会话未显式选模型 When 未指定转发 Then 模型保持为空', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+    }) as RouteResult
+    expect(result.details.relay.modelId).toBeUndefined()
   })
 })

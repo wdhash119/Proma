@@ -91,7 +91,7 @@ interface RunCompleteOptions {
 }
 
 interface RunnerCall {
-  input: { sessionId: string; startedAt?: number }
+  input: { sessionId: string; startedAt?: number; channelId: string; modelId?: string }
   callbacks: {
     onError: (error: string) => void
     onComplete: (messages?: AgentMessage[], opts?: RunCompleteOptions) => void
@@ -114,7 +114,7 @@ beforeAll(async () => {
 
   registry.setHeadlessAgentRunner(async (input, callbacks) => {
     runnerCalls.push({
-      input: { sessionId: input.sessionId, startedAt: input.startedAt },
+      input: { sessionId: input.sessionId, startedAt: input.startedAt, channelId: input.channelId, modelId: input.modelId },
       callbacks,
     })
   })
@@ -229,6 +229,24 @@ describe('管家中继', () => {
       steward.updateStewardConfig({ scope: 'all' })
       manager.archiveAgentWorkspace(project.id)
       expect(() => createRelay(project.id)).toThrow('目标项目已归档')
+    })
+  })
+
+  describe('执行模型传递', () => {
+    test('Given 显式传入模型 When 创建中继 Then runner 输入与记录都用该模型', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId, { modelId: 'requested-model' })
+      expect(relay.modelId).toBe('requested-model')
+      expect(relay.channelId).toBe('test-channel')
+      expect(runnerCalls[0]?.input.modelId).toBe('requested-model')
+      expect(runnerCalls[0]?.input.channelId).toBe('test-channel')
+    })
+
+    test('Given 未传模型 When 创建中继 Then 模型保持为空由调用方上下文决定', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      expect(relay.modelId).toBeUndefined()
+      expect(runnerCalls[0]?.input.modelId).toBeUndefined()
     })
   })
 

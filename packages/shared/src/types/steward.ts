@@ -143,6 +143,10 @@ export interface StewardRelay {
   origin: StewardRelayOrigin
   /** 用户原始消息。 */
   message: string
+  /** 本轮执行渠道；创建时固化，继承管家会话渠道。 */
+  channelId?: string
+  /** 本轮执行模型；创建时固化。默认继承管家会话模型，可被 steward_route 的 modelId 覆盖。 */
+  modelId?: string
   status: StewardRelayStatus
   /** 本轮执行开始时间；用于只认本轮新产生的 assistant 文本。 */
   startedAt?: number

@@ -424,6 +424,9 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
       contextToken: origin?.contextToken,
     },
     message,
+    // 固化本轮执行渠道/模型，供事后核实（目标会话 meta 不会被回写）。
+    channelId: input.channelId,
+    modelId: input.modelId,
     status: 'running',
     startedAt: now,
     runOwnerId: RUN_OWNER_ID,

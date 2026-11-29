@@ -291,23 +291,26 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     defineTool({
       name: 'steward_route',
       label: '转发消息',
-      description: '把用户消息转发到指定项目里最近活跃的普通会话；没有可用会话时新建。立即返回 relayId，执行是异步的。用于用户不想自己切换项目/会话的场景。调用前必须确认目标项目；只有用户明确指定会话时才传 sessionId。',
+      description: '把用户消息转发到指定项目里最近活跃的普通会话；没有可用会话时新建。立即返回 relayId，执行是异步的。用于用户不想自己切换项目/会话的场景。调用前必须确认目标项目；只有用户明确指定会话时才传 sessionId，明确指定执行模型时才传 modelId。',
       parameters: Type.Object({
         message: Type.String({ minLength: 1, description: '要转发的完整消息；保留用户原意，不要自行扩写任务范围。' }),
         workspaceId: Type.String({ minLength: 1, description: '目标项目 ID；先用 steward_list_projects 查询。' }),
         sessionId: Type.Optional(Type.String({ description: '可选：明确指定目标会话；省略时复用该项目最近活跃会话。' })),
+        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，须在管家会话当前渠道可用；省略时继承管家会话的模型。只有用户明确指定模型时才传。' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         if (!ctx.channelId) throw new Error('当前会话缺少渠道 ID，无法转发')
         const input = params as Record<string, unknown>
+        const requestedModelId = typeof input.modelId === 'string' && input.modelId.trim() ? input.modelId.trim() : undefined
         const relay = createStewardRelay({
           workspaceId: String(input.workspaceId ?? ''),
           message: String(input.message ?? ''),
           sessionId: typeof input.sessionId === 'string' && input.sessionId.trim() ? input.sessionId.trim() : undefined,
           originSessionId: ctx.sessionId ?? '',
           channelId: ctx.channelId,
-          modelId: ctx.modelId,
+          // 显式指定模型时优先使用；未指定则维持继承管家会话模型的既有行为。
+          modelId: requestedModelId ?? ctx.modelId,
         })
         return jsonToolResult({
           relay,

@@ -56,7 +56,16 @@ export interface BridgeMessageSource {
 }
 
 /** 管家拒绝非授权来源时使用的固定回复，不透露白名单、启用状态等内部信息。 */
-const STEWARD_REMOTE_DENIED_REPLY = '⛔ 管家不接受来自该来源的消息。'
+/** 拒答回复：附上发送者自己的 ID，便于所有者在管家设置中把自己加入白名单。 */
+function stewardRemoteDeniedReply(source?: BridgeMessageSource): string {
+  const base = '⛔ 管家不接受来自该来源的消息。'
+  const senderId = source?.senderId?.trim()
+  if (!senderId) return `${base}\n无法识别你的发送者 ID，远程指挥管家不可用。`
+  return `${base}\n你的发送者 ID：${senderId}\n在侧栏管家项目右键「管家远程设置」白名单中添加该 ID 后重试。`
+}
+
+/** /ls 每个项目最多展示的会话数；/switch 的序号与展示行一一对应。 */
+const MAX_SESSIONS_PER_WORKSPACE = 5
 
 /** 已保存到磁盘的附件引用，由各 Bridge 预处理后传入 handler */
 export interface BridgeAttachment {
@@ -139,18 +148,20 @@ export class BridgeCommandHandler {
     attachments?: BridgeAttachment[],
     source?: BridgeMessageSource,
   ): Promise<void> {
-    // 消息会落到管家工作区时，只有精确白名单内的私聊发送者才允许继续。
+    // 授权看「发送者身份」，拦截看「目标是否会落到管家」。
+    // 两者必须分开：绑定在普通项目的白名单发送者仍然可以列出并切换到管家会话，
+    // 否则一旦切到其它项目就再也回不到管家。
+    const stewardAccessAllowed = this.isStewardRemoteAllowed(source)
     const stewardTargeted = this.isStewardTarget(chatId)
-    const stewardAllowed = stewardTargeted ? this.isStewardRemoteAllowed(source) : false
-    if (stewardTargeted && !stewardAllowed) {
+    if (stewardTargeted && !stewardAccessAllowed) {
       this.log(`拒绝非授权来源访问管家工作区: ${chatId.slice(0, 8)}...`)
-      await this.send(chatId, STEWARD_REMOTE_DENIED_REPLY, contextData)
+      await this.send(chatId, stewardRemoteDeniedReply(source), contextData)
       return
     }
 
     if (text.trimStart().startsWith('/')) {
       // 命令消息不携带附件（附件由 Bridge 缓冲，等普通消息触发）
-      await this.handleCommand(chatId, text, contextData, stewardAllowed)
+      await this.handleCommand(chatId, text, contextData, stewardAccessAllowed, source)
     } else {
       await this.handleUserMessage(chatId, text, contextData, attachments)
     }
@@ -324,10 +335,30 @@ export class BridgeCommandHandler {
     return allowSteward ? workspaces : workspaces.filter((workspace) => !this.isStewardWorkspace(workspace.id))
   }
 
-  /** 对 Bridge 可见的会话：未授权的来源看不到管家会话，/list 与 /switch 必须同源。 */
+  /** 对 Bridge 可见的会话：草稿与已归档不展示（与侧栏一致）；未授权来源看不到管家会话。 */
   private listBridgeSessions(allowSteward = false): AgentSessionMeta[] {
-    const sessions = listAgentSessions()
+    const sessions = listAgentSessions().filter((session) => !session.isDraft && !session.archived)
     return allowSteward ? sessions : sessions.filter((session) => !this.isStewardWorkspace(session.workspaceId))
+  }
+
+  /**
+   * /ls 与 /switch 共用的展示顺序：按项目分组、每组最多 5 条、未分配项目殿后。
+   * 序号就是数组下标 + 1，保证用户看到的编号一定能切换，不会指向被截断隐藏的会话。
+   */
+  private listDisplaySessions(stewardAccessAllowed: boolean): AgentSessionMeta[] {
+    const sessions = this.listBridgeSessions(stewardAccessAllowed)
+    const workspaces = this.listBridgeWorkspaces(stewardAccessAllowed)
+    const rows: AgentSessionMeta[] = []
+    for (const workspace of workspaces) {
+      rows.push(...sessions
+        .filter((session) => session.workspaceId === workspace.id)
+        .slice(0, MAX_SESSIONS_PER_WORKSPACE))
+    }
+    const workspaceIds = new Set(workspaces.map((workspace) => workspace.id))
+    rows.push(...sessions
+      .filter((session) => !session.workspaceId || !workspaceIds.has(session.workspaceId))
+      .slice(0, MAX_SESSIONS_PER_WORKSPACE))
+    return rows
   }
 
   private isBindingValid(binding: BridgeChatBinding): boolean {
@@ -364,7 +395,8 @@ export class BridgeCommandHandler {
     chatId: string,
     text: string,
     contextData?: unknown,
-    stewardAllowed = false,
+    stewardAccessAllowed = false,
+    source?: BridgeMessageSource,
   ): Promise<void> {
     const [command, ...args] = text.split(/\s+/)
     const arg = args.join(' ').trim()
@@ -382,7 +414,7 @@ export class BridgeCommandHandler {
 
       case '/list':
       case '/ls':
-        await this.handleListCommand(chatId, contextData, stewardAllowed)
+        await this.handleListCommand(chatId, contextData, stewardAccessAllowed, source)
         break
 
       case '/stop':
@@ -396,12 +428,12 @@ export class BridgeCommandHandler {
           await this.send(chatId, '用法: /switch <序号>（先用 /list 查看）', contextData)
           return
         }
-        await this.handleSwitchCommand(chatId, arg, contextData, stewardAllowed)
+        await this.handleSwitchCommand(chatId, arg, contextData, stewardAccessAllowed)
         break
 
       case '/workspace':
       case '/ws':
-        await this.handleWorkspaceCommand(chatId, arg || undefined, contextData, stewardAllowed)
+        await this.handleWorkspaceCommand(chatId, arg || undefined, contextData, stewardAccessAllowed)
         break
 
       case '/now':
@@ -480,54 +512,43 @@ export class BridgeCommandHandler {
   private async handleListCommand(
     chatId: string,
     contextData?: unknown,
-    stewardAllowed = false,
+    stewardAccessAllowed = false,
+    source?: BridgeMessageSource,
   ): Promise<void> {
-    const sessions = this.listBridgeSessions(stewardAllowed)
-    const workspaces = this.listBridgeWorkspaces(stewardAllowed)
+    const rows = this.listDisplaySessions(stewardAccessAllowed)
+    const workspaces = this.listBridgeWorkspaces(stewardAccessAllowed)
     const binding = this.chatBindings.get(chatId)
 
-    if (sessions.length === 0) {
+    if (rows.length === 0) {
       await this.send(chatId, '暂无会话。发送消息将自动创建，或使用 /new 创建。', contextData)
       return
     }
 
-    const MAX_PER_WS = 5
+    const nameById = new Map(workspaces.map((workspace) => [workspace.id, workspace.name]))
     const lines: string[] = ['📋 会话列表:']
-
-    // 按工作区分组
-    for (const ws of workspaces) {
-      const wsSessions = sessions
-        .filter((s) => s.workspaceId === ws.id)
-        .slice(0, MAX_PER_WS)
-
-      if (wsSessions.length === 0) continue
-
-      lines.push('')
-      lines.push(`【${ws.name}】`)
-      for (const s of wsSessions) {
-        const globalIdx = sessions.indexOf(s) + 1
-        const marker = binding?.sessionId === s.id ? ' ← 当前' : ''
-        lines.push(`  ${globalIdx}. ${s.title} (${s.id.slice(0, 8)})${marker}`)
+    let lastGroup: string | null = null
+    rows.forEach((session, index) => {
+      const groupName = (session.workspaceId && nameById.get(session.workspaceId)) || '未分配项目'
+      if (groupName !== lastGroup) {
+        lines.push('')
+        lines.push(`【${groupName}】`)
+        lastGroup = groupName
       }
-    }
-
-    // 未归属工作区的会话
-    const orphans = sessions
-      .filter((s) => !s.workspaceId || !workspaces.some((w) => w.id === s.workspaceId))
-      .slice(0, MAX_PER_WS)
-
-    if (orphans.length > 0) {
-      lines.push('')
-      lines.push('【未分配项目】')
-      for (const s of orphans) {
-        const globalIdx = sessions.indexOf(s) + 1
-        const marker = binding?.sessionId === s.id ? ' ← 当前' : ''
-        lines.push(`  ${globalIdx}. ${s.title} (${s.id.slice(0, 8)})${marker}`)
-      }
-    }
+      const marker = binding?.sessionId === session.id ? ' ← 当前' : ''
+      lines.push(`  ${index + 1}. ${session.title} (${session.id.slice(0, 8)})${marker}`)
+    })
 
     lines.push('')
-    lines.push('使用 /switch <序号> 切换会话')
+    lines.push(`每个项目最多显示 ${MAX_SESSIONS_PER_WORKSPACE} 条最近会话；使用 /switch <序号> 切换会话`)
+
+    // 未授权来源看不到管家内容：直接告知自己的发送者 ID 与授权入口，避免无从配置。
+    if (!stewardAccessAllowed && this.getStewardWorkspaceId()) {
+      const senderId = source?.senderId?.trim()
+      lines.push('')
+      lines.push(senderId
+        ? `🔒 管家内容已隐藏：你的发送者 ID ${senderId} 不在白名单。在侧栏管家项目右键「管家远程设置」中添加后可见。`
+        : '🔒 管家内容已隐藏：无法识别你的发送者 ID，远程指挥管家不可用。')
+    }
 
     await this.send(chatId, lines.join('\n'), contextData)
   }
@@ -546,15 +567,18 @@ export class BridgeCommandHandler {
     chatId: string,
     arg: string,
     contextData?: unknown,
-    stewardAllowed = false,
+    stewardAccessAllowed = false,
   ): Promise<void> {
-    const sessions = this.listBridgeSessions(stewardAllowed)
+    const sessions = this.listBridgeSessions(stewardAccessAllowed)
+    const displayRows = this.listDisplaySessions(stewardAccessAllowed)
     const settings = getSettings()
 
-    // 支持序号和 ID 前缀两种匹配
+    // 序号与 /ls 展示行一一对应；纯数字绝不回退 ID 前缀匹配，避免越界序号误中 UUID 巧合前缀。
+    // 非数字参数仍可按 ID 前缀匹配任何可见会话（含被截断隐藏的）。
+    const isNumeric = /^\d+$/.test(arg)
     const index = Number(arg)
-    const match = Number.isInteger(index) && index >= 1 && index <= sessions.length
-      ? sessions[index - 1]
+    const match = isNumeric
+      ? (index >= 1 && index <= displayRows.length ? displayRows[index - 1] : undefined)
       : sessions.find((s) => s.id.startsWith(arg))
 
     if (!match) {
@@ -586,9 +610,9 @@ export class BridgeCommandHandler {
     chatId: string,
     arg?: string,
     contextData?: unknown,
-    stewardAllowed = false,
+    stewardAccessAllowed = false,
   ): Promise<void> {
-    const workspaces = this.listBridgeWorkspaces(stewardAllowed)
+    const workspaces = this.listBridgeWorkspaces(stewardAccessAllowed)
     const binding = this.chatBindings.get(chatId)
     const currentWorkspaceId = binding?.workspaceId
 
@@ -633,9 +657,9 @@ export class BridgeCommandHandler {
     // 通知平台持久化
     this.config.onWorkspaceSwitched?.(match.id)
 
-    // 列出该工作区下最近会话
-    const sessions = this.listBridgeSessions(stewardAllowed)
-    const recentSessions = sessions
+    // 列出该工作区下最近会话；编号与 /ls、/switch 共用同一套展示行。
+    const displayRows = this.listDisplaySessions(stewardAccessAllowed)
+    const recentSessions = displayRows
       .filter((s) => s.workspaceId === match.id)
       .slice(0, 5)
 
@@ -644,8 +668,8 @@ export class BridgeCommandHandler {
       lines.push('')
       lines.push('最近会话:')
       recentSessions.forEach((s) => {
-        const globalIdx = sessions.indexOf(s) + 1
-        lines.push(`  ${globalIdx}. ${s.title} (${s.id.slice(0, 8)})`)
+        const displayIdx = displayRows.indexOf(s) + 1
+        lines.push(`  ${displayIdx}. ${s.title} (${s.id.slice(0, 8)})`)
       })
       lines.push('')
       lines.push('使用 /switch <序号> 切换，或发送消息自动创建新会话')

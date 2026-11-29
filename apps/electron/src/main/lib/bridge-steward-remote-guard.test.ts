@@ -72,8 +72,8 @@ let sessionManager: SessionManager
 let settingsService: SettingsService
 let configPaths: ConfigPaths
 
-/** 固定拒答：入口守卫对外只能用这一句，不透露白名单与启用状态。 */
-const DENIED_REPLY = '⛔ 管家不接受来自该来源的消息。'
+/** 拒答首行固定；附加行只回显发送者自己的 ID 与授权入口，不透露白名单内容。 */
+const DENIED_PREFIX = '⛔ 管家不接受来自该来源的消息'
 
 function createHandler(options: {
   sent: string[]
@@ -169,7 +169,7 @@ describe('管家远程访问：非授权来源', () => {
       directMessage: true,
     })
 
-    expect(sent).toEqual([DENIED_REPLY])
+    expect(sent).toHaveLength(1); expect(sent[0]).toContain(DENIED_PREFIX)
     expect(sessionManager.listAgentSessions().length).toBe(before)
   })
 
@@ -183,7 +183,7 @@ describe('管家远程访问：非授权来源', () => {
       directMessage: false,
     })
 
-    expect(sent).toEqual([DENIED_REPLY])
+    expect(sent).toHaveLength(1); expect(sent[0]).toContain(DENIED_PREFIX)
   })
 
   test('平台没有提供来源身份时按未知发送者拒绝', async () => {
@@ -193,7 +193,7 @@ describe('管家远程访问：非授权来源', () => {
 
     await handler.handleIncomingMessage('chat-unknown', '你好')
 
-    expect(sent).toEqual([DENIED_REPLY])
+    expect(sent).toHaveLength(1); expect(sent[0]).toContain(DENIED_PREFIX)
   })
 
   test('白名单为空时不做任何放行，即使发送者 ID 曾经出现过', async () => {
@@ -206,7 +206,7 @@ describe('管家远程访问：非授权来源', () => {
       directMessage: true,
     })
 
-    expect(sent).toEqual([DENIED_REPLY])
+    expect(sent).toHaveLength(1); expect(sent[0]).toContain(DENIED_PREFIX)
   })
 
   test('白名单只做精确匹配：前缀或加空格都不算命中', async () => {
@@ -219,7 +219,7 @@ describe('管家远程访问：非授权来源', () => {
       directMessage: true,
     })
 
-    expect(sent).toEqual([DENIED_REPLY])
+    expect(sent).toHaveLength(1); expect(sent[0]).toContain(DENIED_PREFIX)
   })
 
   test('管家停用后即使来源在白名单内也拒绝', async () => {
@@ -233,7 +233,7 @@ describe('管家远程访问：非授权来源', () => {
       directMessage: true,
     })
 
-    expect(sent).toEqual([DENIED_REPLY])
+    expect(sent).toHaveLength(1); expect(sent[0]).toContain(DENIED_PREFIX)
   })
 
   test('命令与普通消息共用同一道守卫：/new /list /switch /workspace /model 都无法执行', async () => {
@@ -251,7 +251,7 @@ describe('管家远程访问：非授权来源', () => {
       })
     }
 
-    expect(sent).toEqual(Array.from({ length: 8 }, () => DENIED_REPLY))
+    expect(sent).toHaveLength(8); expect(sent.every((m) => m.includes(DENIED_PREFIX))).toBe(true)
     // 未授权来源既没有新建会话，也没有把现有绑定指向任何项目。
     expect(sessionManager.listAgentSessions().length).toBe(before)
     expect(handler.getBinding('chat-stranger')).toBeUndefined()
@@ -271,7 +271,7 @@ describe('管家远程访问：精确白名单放行', () => {
     })
 
     expect(sent).toHaveLength(1)
-    expect(sent[0]).not.toBe(DENIED_REPLY)
+    expect(sent[0]).not.toContain(DENIED_PREFIX)
     expect(sent[0]).toContain('/new')
   })
 
@@ -286,7 +286,7 @@ describe('管家远程访问：精确白名单放行', () => {
     })
 
     expect(sent).toHaveLength(1)
-    expect(sent[0]).not.toBe(DENIED_REPLY)
+    expect(sent[0]).not.toContain(DENIED_PREFIX)
   })
 
   test('非管家目标的工作区不受管家白名单影响', async () => {
@@ -301,7 +301,7 @@ describe('管家远程访问：精确白名单放行', () => {
     })
 
     expect(sent).toHaveLength(1)
-    expect(sent[0]).not.toBe(DENIED_REPLY)
+    expect(sent[0]).not.toContain(DENIED_PREFIX)
   })
 })
 
@@ -358,7 +358,7 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
     })
     const listReply = sent.at(-1) ?? ''
     expect(listReply).toContain('普通会话')
-    expect(listReply).not.toContain('管家会话')
+    expect(listReply).not.toMatch(/\d+\. 管家会话/)
 
     await handler.handleIncomingMessage('chat-list', '/switch 2', undefined, undefined, {
       senderId: 'stranger-1',
@@ -373,5 +373,129 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
       directMessage: true,
     })
     expect(handler.getBinding('chat-list')?.sessionId).toBe(projectSession.id)
+  })
+
+  test('Given 草稿与已归档会话 When /ls Then 不展示幽灵会话', async () => {
+    const project = await workspaceManager.createAgentWorkspace('普通项目')
+    sessionManager.createAgentSession('正常会话', 'test-channel', project.id)
+    sessionManager.createAgentSession('草稿会话', 'test-channel', project.id, undefined, undefined, undefined, true)
+    const archived = sessionManager.createAgentSession('归档会话', 'test-channel', project.id)
+    sessionManager.updateAgentSessionMeta(archived.id, { archived: true })
+    const sent: string[] = []
+    const handler = createHandler({ sent, defaultWorkspaceId: project.id })
+
+    await handler.handleIncomingMessage('chat-ghost', '/ls', undefined, undefined, {
+      senderId: 'owner-1',
+      directMessage: true,
+    })
+    const reply = sent.at(-1) ?? ''
+    expect(reply).toContain('正常会话')
+    expect(reply).not.toContain('草稿会话')
+    expect(reply).not.toContain('归档会话')
+  })
+
+  test('Given 项目会话超过展示上限 When /ls 与 /switch Then 编号连续且与展示行一致', async () => {
+    const project = await workspaceManager.createAgentWorkspace('普通项目')
+    Array.from({ length: 7 }, (_, i) =>
+      sessionManager.createAgentSession(`会话${i + 1}`, 'test-channel', project.id))
+    const sent: string[] = []
+    const handler = createHandler({ sent, defaultWorkspaceId: project.id })
+
+    await handler.handleIncomingMessage('chat-num', '/ls', undefined, undefined, {
+      senderId: 'owner-1',
+      directMessage: true,
+    })
+    const reply = sent.at(-1) ?? ''
+    // 同一毫秒创建的会话 updatedAt 相同、排序不定；契约只断言「编号连续且与展示行一一对应」。
+    const rows = [...reply.matchAll(/^  (\d+)\. .* \(([0-9a-f]{8})\)/gm)]
+    expect(rows.map((m) => Number(m[1]))).toEqual([1, 2, 3, 4, 5])
+
+    for (const [, num, prefix] of rows) {
+      await handler.handleIncomingMessage('chat-num', `/switch ${num}`, undefined, undefined, {
+        senderId: 'owner-1',
+        directMessage: true,
+      })
+      expect(handler.getBinding('chat-num')?.sessionId.startsWith(prefix!)).toBe(true)
+    }
+
+    await handler.handleIncomingMessage('chat-num', '/switch 6', undefined, undefined, {
+      senderId: 'owner-1',
+      directMessage: true,
+    })
+    expect(sent.at(-1)).toContain('未找到会话')
+  })
+
+  test('Given 未授权来源 When /ls Then 尾部告知自己的发送者 ID 与授权入口', async () => {
+    await setupSteward()
+    const project = await workspaceManager.createAgentWorkspace('普通项目')
+    sessionManager.createAgentSession('普通会话', 'test-channel', project.id)
+    const sent: string[] = []
+    const handler = createHandler({ sent, defaultWorkspaceId: project.id })
+
+    await handler.handleIncomingMessage('chat-hint', '/ls', undefined, undefined, {
+      senderId: 'stranger-9',
+      directMessage: true,
+    })
+    const reply = sent.at(-1) ?? ''
+    expect(reply).toContain('stranger-9')
+    expect(reply).toContain('管家远程设置')
+  })
+
+  test('Given 白名单发送者绑定在普通项目 When /ls 与 /switch Then 能看到并切到管家会话', async () => {
+    const stewardId = await setupSteward()
+    const stewardSession = sessionManager.createAgentSession('管家功能探索', 'test-channel', stewardId)
+    const project = await workspaceManager.createAgentWorkspace('普通项目')
+    sessionManager.createAgentSession('普通会话', 'test-channel', project.id)
+    const sent: string[] = []
+    const handler = createHandler({ sent, defaultWorkspaceId: project.id })
+
+    await handler.handleIncomingMessage('chat-owner', '/ls', undefined, undefined, {
+      senderId: 'owner-1',
+      directMessage: true,
+    })
+    const reply = sent.at(-1) ?? ''
+    // 授权后不再提示隐藏；管家会话按展示序号可见。
+    expect(reply).not.toContain('管家内容已隐藏')
+    const stewardRow = reply
+      .split('\n')
+      .map((line) => /^  (\d+)\. (.+?) \([0-9a-f]{8}\)/.exec(line))
+      .find((match) => match?.[2] === '管家功能探索')
+    expect(stewardRow).not.toBeUndefined()
+
+    // 用展示序号切过去后，绑定落到管家会话，后续消息才走管家权限。
+    await handler.handleIncomingMessage('chat-owner', `/switch ${stewardRow![1]}`, undefined, undefined, {
+      senderId: 'owner-1',
+      directMessage: true,
+    })
+    expect(handler.getBinding('chat-owner')?.sessionId).toBe(stewardSession.id)
+  })
+
+  test('Given 白名单发送者 When /ls Then 不显示管家隐藏提示', async () => {
+    await setupSteward()
+    const project = await workspaceManager.createAgentWorkspace('普通项目')
+    sessionManager.createAgentSession('普通会话', 'test-channel', project.id)
+    const sent: string[] = []
+    const handler = createHandler({ sent, defaultWorkspaceId: project.id })
+
+    await handler.handleIncomingMessage('chat-owner-2', '/ls', undefined, undefined, {
+      senderId: 'owner-1',
+      directMessage: true,
+    })
+    expect(sent.at(-1) ?? '').not.toContain('管家内容已隐藏')
+  })
+
+  test('Given 未授权来源直发管家 When 拒答 Then 回显发送者自己的 ID', async () => {
+    const stewardId = await setupSteward()
+    const sent: string[] = []
+    const handler = createHandler({ sent, defaultWorkspaceId: stewardId })
+
+    await handler.handleIncomingMessage('chat-echo', '你好', undefined, undefined, {
+      senderId: 'stranger-9',
+      directMessage: true,
+    })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain(DENIED_PREFIX)
+    expect(sent[0]).toContain('stranger-9')
+    expect(sent[0]).toContain('管家远程设置')
   })
 })

@@ -35,6 +35,9 @@
     "jotai-family": "^1.1.0"
   },
   "overrides": {
+    "@hono/node-server": "2.1.11",
+    "shell-quote": "1.11.0",
+    "postcss-selector-parser": "6.1.5",
     "ip-address": "10.7.7",
     "seroval": "1.8.2",
     "seroval-plugins": "1.8.0",

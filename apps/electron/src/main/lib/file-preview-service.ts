@@ -153,7 +153,8 @@ function escapeHtml(value: string): string {
 }
 
 function parseXml(xml: string): Document {
-  return new DOMParser().parseFromString(xml, 'application/xml')
+  // xmldom 的 Document 类型与 DOM lib 的结构定义不同，但运行时提供预览所需的标准 DOM 接口。
+  return new DOMParser().parseFromString(xml, 'application/xml') as unknown as Document
 }
 
 function getElementsByLocalName(root: Node, localName: string): Element[] {

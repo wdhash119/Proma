@@ -22,7 +22,7 @@ function withHtmlDocument<T>(run: () => T): T {
           tagName: 'DIV',
           getAttribute: () => null,
           set innerHTML(html: string) {
-            root = parser.parseFromString(`<div>${html}</div>`, 'text/html').documentElement
+            root = parser.parseFromString(`<div>${html}</div>`, 'text/html').documentElement as unknown as Element
           },
           get childNodes() {
             return root?.childNodes ?? []

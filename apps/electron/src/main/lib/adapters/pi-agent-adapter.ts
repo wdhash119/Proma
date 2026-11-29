@@ -109,7 +109,8 @@ import {
 } from './pi-provider-response-observer'
 import { createLiveCompactExtension } from './pi-live-compact-extension'
 import type { LiveCompactCutRecord } from './pi-live-compact-extension'
-import { loadLiveCompactAlgorithm } from './live-compact-algorithm-loader'
+import { loadLiveCompactAlgorithm, validateAlgorithmShape } from './live-compact-algorithm-loader'
+import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 import {
   closePiRequestProxyDispatcher,
@@ -1434,24 +1435,119 @@ function installRuntimeGuardHooks(session: AgentSession, guard: AgentRuntimeGuar
   }
 }
 
+/** Live Compact 算法模块加载入口；测试注入以模拟打包失败或导出缺件。 */
+export type LiveCompactAlgorithmModuleLoader = () => Promise<unknown>
+
+/** 本轮 Live Compact 的实际运行态（请求开关 ≠ 算法就绪）。 */
+export interface LiveCompactRun {
+  /** 算法确实导入成功且通过形状闸时才有值；undefined 表示本会话不启用 Live Compact。 */
+  algorithm?: LiveCompactAlgorithm
+  /** 本轮初始的原生压缩保留线：只有算法可用时才取 Live Compact 停手线。 */
+  reserveTokens: number
+}
+
+/**
+ * 原生压缩保留线的单点决策。
+ *
+ * 只有「算法已加载」且「会话开关打开」两个条件同时成立，才把原生线推迟到 Live Compact
+ * 停手线（bigGate，约 90%）；否则一律走 `calculatePiAutoCompactionReserveTokens`（约 80%）。
+ * 首轮初始化与运行中 toggle 共用这里，避免把请求开关误当成算法已加载。
+ */
+export function resolveLiveCompactReserveTokens(input: {
+  algorithmLoaded: boolean
+  enabled: boolean
+  contextWindow: number
+  bigGateTokens?: number
+}): number {
+  return input.algorithmLoaded && input.enabled
+    ? calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow, input.bigGateTokens)
+    : calculatePiAutoCompactionReserveTokens(input.contextWindow)
+}
+
+/**
+ * 构造会话开关切换时的原生压缩保留线写入口。
+ *
+ * 运行中 disable / re-enable 只改“开关”这一维，算法是否就绪沿用本轮加载结果；
+ * 加载失败时这里永远写回 80% 线，不会因为用户重新打开开关而误接 90% 停手线。
+ */
+export function createNativeCompactionReserveUpdater(input: {
+  algorithmLoaded: boolean
+  contextWindow: number
+  bigGateTokens?: number
+  apply: (reserveTokens: number) => void
+}): (enabled: boolean) => void {
+  return (enabled) => {
+    input.apply(resolveLiveCompactReserveTokens({
+      algorithmLoaded: input.algorithmLoaded,
+      enabled,
+      contextWindow: input.contextWindow,
+      bigGateTokens: input.bigGateTokens,
+    }))
+  }
+}
+
+/**
+ * 按需加载 bundled 算法，失败一律降级为 undefined（本会话不启用）。
+ *
+ * 形状闸在这里再跑一遍：注入的加载器可能绕过 `loadLiveCompactAlgorithm` 自己的校验，
+ * 只有真正过了闸的算法才允许接管上下文改写。
+ */
+async function loadLiveCompactAlgorithmForQuery(
+  loadModule: LiveCompactAlgorithmModuleLoader,
+): Promise<LiveCompactAlgorithm | undefined> {
+  try {
+    const validation = validateAlgorithmShape(await loadModule())
+    if ('missing' in validation) {
+      console.warn(`[Live Compact] 内置算法缺少必需导出，本会话不启用: ${validation.missing.join(', ')}`)
+      return undefined
+    }
+    return validation.algorithm
+  } catch (error) {
+    console.warn('[Live Compact] 算法加载失败，本会话不启用:', error)
+    return undefined
+  }
+}
+
+/**
+ * 解析本轮 Live Compact 的加载状态与初始保留线。
+ *
+ * - 请求开关只决定“要不要尝试加载”，绝不等于“算法已就绪”；
+ * - 加载 reject、导出缺件都收敛成 algorithm=undefined，原生线保持 80%；
+ * - 未请求时不加载模块，与从前“默认关闭零开销”一致。
+ */
+export async function resolveLiveCompactRun(
+  request: { requested: boolean; contextWindow: number; bigGateTokens?: number },
+  loadModule: LiveCompactAlgorithmModuleLoader = loadLiveCompactAlgorithm,
+): Promise<LiveCompactRun> {
+  const algorithm = request.requested ? await loadLiveCompactAlgorithmForQuery(loadModule) : undefined
+  return {
+    algorithm,
+    reserveTokens: resolveLiveCompactReserveTokens({
+      algorithmLoaded: algorithm !== undefined,
+      enabled: request.requested,
+      contextWindow: request.contextWindow,
+      bigGateTokens: request.bigGateTokens,
+    }),
+  }
+}
+
 /**
  * 组装 Live Compact 的第五个 extension factory。
  *
- * 只在查询输入已解析为启用时调用（关闭时整个函数不会被走到）：
- * - 算法只加载随 App 发版的 bundled 算法（`@proma/live-compact`），不再有覆盖层；
- * - 任何加载异常都降级为“本会话不启用”：Live Compact 是可选的上下文优化，
- *   不能让它把用户正常会话的 turn 弄挂。
- * - `isEnabled` 读 active 会话上的可变 ref，P4 的中途切换改 ref 即可于下一轮生效。
+ * 算法未就绪（未请求或加载失败）时直接返回空数组：Live Compact 是可选的上下文优化，
+ * 宁可本会话不启用，也不能带着 90% 停手线配一个空工厂把上下文顶到溢出。
+ * `isEnabled` 读 active 会话上的可变 ref，P4 的中途切换改 ref 即可于下一轮生效。
  */
-async function createLiveCompactExtensionFactories(
-  liveCompact: LiveCompactQueryInput,
+export function buildLiveCompactExtensionFactories(
+  algorithm: LiveCompactAlgorithm | undefined,
+  liveCompact: LiveCompactQueryInput | undefined,
+  session: { liveCompact?: LiveCompactEnabledRef; updateNativeCompactionReserve?: (enabled: boolean) => void },
   sessionId: string,
-  active: ActivePiSession,
   emitCutNotice?: (record: LiveCompactCutRecord) => void,
-): Promise<Array<(pi: ExtensionAPI) => void>> {
+): Array<(pi: ExtensionAPI) => void> {
+  if (!algorithm || !liveCompact) return []
+  const enabledRef = applyLiveCompactEnabled(session, liveCompact.enabled)
   try {
-    const algorithm = await loadLiveCompactAlgorithm()
-    const enabledRef = applyLiveCompactEnabled(active, liveCompact.enabled)
     return [
       createLiveCompactExtension({
         isEnabled: () => enabledRef.enabled,
@@ -1473,7 +1569,10 @@ async function createLiveCompactExtensionFactories(
       }),
     ]
   } catch (error) {
-    console.warn('[Live Compact] 算法加载失败，本会话不启用:', error)
+    // 工厂组装失败与加载失败同等对待：关掉开关引用，并把原生线退回 80%。
+    console.warn('[Live Compact] extension 组装失败，本会话不启用:', error)
+    enabledRef.enabled = false
+    session.updateNativeCompactionReserve?.(false)
     return []
   }
 }
@@ -1571,9 +1670,15 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       const useToolSearch = deferrableMcpNames.size > 0
       const piContextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW
       const liveCompactBigGateTokens = input.liveCompact?.thresholds.bigGateTokens
-      const autoCompactionReserveTokens = input.liveCompact?.enabled === true
-        ? calculatePiAutoCompactionReserveTokensWithLiveCompact(piContextWindow, liveCompactBigGateTokens)
-        : calculatePiAutoCompactionReserveTokens(piContextWindow)
+      // 先拿真实加载结果，再决定原生压缩保留线：请求开关本身不构成“算法就绪”。
+      const liveCompactRun = await resolveLiveCompactRun({
+        requested: input.liveCompact?.enabled === true,
+        contextWindow: piContextWindow,
+        bigGateTokens: liveCompactBigGateTokens,
+      })
+      // 加载失败时把共享开关引用归零：本会话没有可用的 Live Compact，不能对外表现为“已启用”。
+      if (!liveCompactRun.algorithm) applyLiveCompactEnabled(active, false)
+      const autoCompactionReserveTokens = liveCompactRun.reserveTokens
       let compactContextRequested = false
       let pendingCompactionContinuation: string | undefined
       let automaticCompactionContinuations = 0
@@ -1615,8 +1720,8 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         // 使用 Pi SDK 原生压缩策略：
         // - 手动压缩由 session.compact() 触发；
         // - 未启用 Live Compact 时，自动压缩在上下文达到模型窗口约 80% 时触发；
-        // - Live Compact 生效时，原生阈值直接取本会话实际 bigGateTokens，仅在 Live Compact
-        //   让位后兜底；overflow 恢复始终保持启用。
+        // - Live Compact 算法加载成功且开关打开时，原生阈值才取本会话实际 bigGateTokens，
+        //   仅在 Live Compact 让位后兜底；算法缺失时保持 80% 安全线。overflow 恢复始终保持启用。
         compaction: { enabled: true, reserveTokens: autoCompactionReserveTokens },
         // Pi 原生 retry 通过 agent.continue() 在同一 transcript 中恢复，能保留已完成的
         // tool_result；不能用外层重投原始 prompt 替代，否则会重复执行副作用工具。
@@ -1630,15 +1735,14 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         cacheWarming: 'off',
         ...buildPiRemoteConnectionSettings(input),
       })
-      const liveCompactFactoryLoaded = input.liveCompact?.enabled === true
-      active.updateNativeCompactionReserve = (enabled) => {
-        // 本轮从关闭状态启动时没有工厂；此时打开会话开关也不能单独推迟原生线。
-        const useLiveCompactOrder = liveCompactFactoryLoaded && enabled
-        const reserveTokens = useLiveCompactOrder
-          ? calculatePiAutoCompactionReserveTokensWithLiveCompact(piContextWindow, liveCompactBigGateTokens)
-          : calculatePiAutoCompactionReserveTokens(piContextWindow)
-        settingsManager.applyOverrides({ compaction: { reserveTokens } })
-      }
+      // 只有本轮算法真的加载成功，会话开关才允许推迟原生线；
+      // 加载失败（或本轮未请求）时 disable / re-enable 都留在原生 80% 线。
+      active.updateNativeCompactionReserve = createNativeCompactionReserveUpdater({
+        algorithmLoaded: liveCompactRun.algorithm !== undefined,
+        contextWindow: piContextWindow,
+        bigGateTokens: liveCompactBigGateTokens,
+        apply: (reserveTokens) => settingsManager.applyOverrides({ compaction: { reserveTokens } }),
+      })
       const openAIReasoningProfile = (input.provider === 'openai-codex' || input.provider === 'xai' || input.provider === 'openai-responses')
         ? resolveReasoningProfile({
           modelId: input.model,
@@ -1679,10 +1783,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         ...(input.provider === 'openai-codex' && input.codexFastMode
           ? [createCodexFastModeExtension({ fastMode: true })]
           : []),
-        // 第五个工厂：Live Compact。默认关闭时 input.liveCompact 为 undefined，
-        // 这里不加载算法、不注册 spine_recall、不注入任何提示，行为与从前完全一致。
-        ...(input.liveCompact?.enabled
-          ? await createLiveCompactExtensionFactories(input.liveCompact, input.sessionId, active, (record) => {
+        // 第五个工厂：Live Compact。默认关闭或算法加载失败时 algorithm 为 undefined，
+        // 这里不注册 spine_recall、不注入任何提示，行为与从前默认关闭时完全一致。
+        ...(liveCompactRun.algorithm
+          ? buildLiveCompactExtensionFactories(liveCompactRun.algorithm, input.liveCompact, active, input.sessionId, (record) => {
               // 切割事件始终发射并持久化；渲染层按「显示压缩事件」开关决定是否展示。
               queue.push({
                 type: 'system',

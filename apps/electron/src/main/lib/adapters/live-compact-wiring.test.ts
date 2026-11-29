@@ -150,11 +150,18 @@ describe('Live Compact 接线契约（源码级）', () => {
 
   test('Given Pi adapter When Live Compact effective 开关变化 Then 原生 reserve 按会话分支且关闭时不变', () => {
     const source = read('pi-agent-adapter.ts')
-    expect(source).toContain('input.liveCompact?.enabled === true')
-    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(piContextWindow, liveCompactBigGateTokens)')
-    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(piContextWindow)')
-    expect(source).toContain('const useLiveCompactOrder = liveCompactFactoryLoaded && enabled')
-    expect(source).toContain('settingsManager.applyOverrides({ compaction: { reserveTokens } })')
+    // 请求开关只决定“要不要尝试加载”，不直接决定保留线。
+    expect(source).toContain('requested: input.liveCompact?.enabled === true,')
+    expect(source).toContain('const liveCompactRun = await resolveLiveCompactRun({')
+    expect(source).toContain('const autoCompactionReserveTokens = liveCompactRun.reserveTokens')
+    // 单点决策：算法已加载 + 开关打开才拿停手线，否则回原生 80% 线。
+    expect(source).toContain('return input.algorithmLoaded && input.enabled')
+    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow, input.bigGateTokens)')
+    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(input.contextWindow)')
+    expect(source).toContain('algorithmLoaded: liveCompactRun.algorithm !== undefined')
+    // 加载失败时不能留着“已启用”的开关引用，否则对外状态与真实运行态不符。
+    expect(source).toContain('if (!liveCompactRun.algorithm) applyLiveCompactEnabled(active, false)')
+    expect(source).toContain('settingsManager.applyOverrides({')
     expect(source).toContain('active.updateNativeCompactionReserve?.(enabled)')
   })
 
@@ -167,13 +174,15 @@ describe('Live Compact 接线契约（源码级）', () => {
 
   test('Given Pi adapter When 组装 extensions Then 条件加入第五个工厂且 isEnabled 读可变 ref', () => {
     const source = read('pi-agent-adapter.ts')
-    expect(source).toContain('...(input.liveCompact?.enabled')
-    expect(source).toContain('? await createLiveCompactExtensionFactories(input.liveCompact, input.sessionId, active, (record) => {')
+    expect(source).toContain('...(liveCompactRun.algorithm')
+    expect(source).toContain('? buildLiveCompactExtensionFactories(liveCompactRun.algorithm, input.liveCompact, active, input.sessionId, (record) => {')
     expect(source).toContain('createLiveCompactExtension({')
     expect(source).toContain('isEnabled: () => enabledRef.enabled')
     // 保护开关随查询输入白名单显式透传（Live Compact 字段逐项传入，不整体展开）。
     expect(source).toContain('protectCurrentTurn: liveCompact.protectCurrentTurn')
-    expect(source).toContain('loadLiveCompactAlgorithm()')
+    // 算法只经 bundled 加载器取得，且加载后还要过形状闸。
+    expect(source).toContain('= loadLiveCompactAlgorithm')
+    expect(source).toContain('validateAlgorithmShape(await loadModule())')
     // cut 事件的结构化日志出口（保留）。
     expect(source).toContain("console.log('[live-compact] ' + JSON.stringify(record))")
     // 切割事件另推成会话流 system 消息（spine_cut），发射不受渲染层开关影响。

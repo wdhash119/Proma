@@ -385,6 +385,17 @@ describe('Live Compact 设置页：阈值设置', () => {
     expect(settings).toContain('当前进行中的那一轮不受影响')
     expect(settings).not.toContain('需要新建会话')
   })
+
+  test('Given 紧急线与停手线提示 When 检查 Then 默认 80% 只描述为“关闭时官方线”，开启后由停手线接手', () => {
+    const help = sliceBetween(settings, 'const LINE_HELP', 'function describeOriginRow')
+    // 关闭状态：官方压缩在 80% 窗口；开启后不再是 80%。
+    expect(help).toContain('关闭 Live Compact 时官方压缩在 80% 窗口')
+    expect(help).toContain('开启后改为按停手线接手')
+    // 停手线同时就是接管线，不能再写成“高于官方 80% 线”。
+    expect(help).toContain('这条线同时就是官方自动压缩的接管线')
+    expect(help).not.toContain('高于紧急线与官方 80% 线')
+    expect(help).not.toContain('低于 Pi 官方自动压缩的 80% 窗口')
+  })
 })
 
 describe('Live Compact 设置页：算法更新与问号提示原语', () => {

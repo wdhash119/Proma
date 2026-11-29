@@ -291,6 +291,7 @@ import {
   listArchivedAgentSessions,
   countArchivedAgentSessions,
   createAgentSession,
+  createAgentSessionLikeSource,
   getAgentSessionMeta,
   getAgentSessionSDKMessages,
   updateAgentSessionMeta,
@@ -2211,6 +2212,26 @@ export function registerIpcHandlers(): void {
     async (_, title?: string, channelId?: string, workspaceId?: string, modelId?: string, isDraft?: boolean): Promise<AgentSessionMeta> => {
       if (isDraft !== undefined && typeof isDraft !== 'boolean') throw new Error('Agent 草稿状态非法')
       const session = createAgentSession(title, channelId, workspaceId, modelId, undefined, undefined, isDraft)
+      feishuBridgeManager.ensureSessionMirror(session).catch((error) => {
+        console.error('[飞书 Session 镜像] 新会话建群失败:', error)
+      })
+      return session
+    }
+  )
+
+  // 以源会话的会话级设定为模板创建空会话（「从此处重新问」首条消息场景）
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.CREATE_SESSION_LIKE_SOURCE,
+    async (
+      _,
+      sourceSessionId: string,
+      title?: string,
+      channelId?: string,
+      workspaceId?: string,
+      modelId?: string,
+    ): Promise<AgentSessionMeta> => {
+      if (!sourceSessionId) throw new Error('缺少源会话 ID')
+      const session = createAgentSessionLikeSource(sourceSessionId, title, channelId, workspaceId, modelId)
       feishuBridgeManager.ensureSessionMirror(session).catch((error) => {
         console.error('[飞书 Session 镜像] 新会话建群失败:', error)
       })

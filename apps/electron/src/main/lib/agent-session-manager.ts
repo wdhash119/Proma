@@ -494,6 +494,52 @@ export function createAgentSession(
 }
 
 /**
+ * 以源会话的会话级设定为模板创建空会话。
+ *
+ * 「从此处重新问」在首条 user 消息上没有 Pi 锚点，只能新建空会话；但同一个入口在
+ * 有锚点时走 `forkAgentSession`，会继承源会话的人设、委派策略、cwd 模式与工作台布局
+ * （见 forkAgentSession 中的继承逻辑）。为了让两个入口表现一致，新建路径也必须继承
+ * 这些设置，否则同一操作会因为消息位置不同而产生不同的会话形态。
+ *
+ * 未显式传入的参数一律沿用源会话（标题带 `(重新问)` 后缀与 fork 语义对齐）。
+ */
+export function createAgentSessionLikeSource(
+  sourceSessionId: string,
+  title?: string,
+  channelId?: string,
+  workspaceId?: string,
+  modelId?: string,
+): AgentSessionMeta {
+  const source = getAgentSessionMeta(sourceSessionId)
+  if (!source) throw new Error('Agent 会话不存在')
+
+  const targetWorkspaceId = workspaceId ?? source.workspaceId
+  // cwd 模式与工作台布局只在有工作区时生效，直接沿用源会话已解析的取值。
+  const cwdMode = source.workspaceId ? getAgentCwdMode(source) : undefined
+  const workbenchLayout = source.workspaceId ? getSessionWorkbenchLayout(source) : undefined
+  const meta = createAgentSession(
+    title ?? `${source.title} (重新问)`,
+    channelId ?? source.channelId,
+    targetWorkspaceId,
+    modelId ?? source.modelId,
+    cwdMode,
+    workbenchLayout,
+  )
+
+  // 人设与委派策略是会话级用户设定：fork 会继承，新建分支也必须继承。
+  const inheritedSettings = {
+    ...(source.personaId ? { personaId: source.personaId } : {}),
+    ...(source.delegationPolicy ? { delegationPolicy: source.delegationPolicy } : {}),
+  }
+  if (Object.keys(inheritedSettings).length === 0) return meta
+
+  updateAgentSessionMeta(meta.id, inheritedSettings)
+  // 返回给 renderer 的 meta 也要带上继承字段，避免侧栏/输入框读到旧值。
+  Object.assign(meta, inheritedSettings)
+  return meta
+}
+
+/**
  * 读取会话的所有消息
  */
 export function getAgentSessionMessages(id: string): AgentMessage[] {
@@ -892,8 +938,10 @@ async function forkPiAgentSession(sourceMeta: AgentSessionMeta, input: ForkSessi
   const sourceActiveWorktree = getActiveWorktreePath(sourceMeta) ? sourceMeta.activeWorktree : undefined
   const sourceDir = resolveAgentCwd(workspace, sourceMeta.id, sourceCwdMode, sourceActiveWorktree)
   const sourceWorkbenchDir = resolveAgentWorkbenchDir(workspace, sourceMeta.id)
+  // 标题后缀区分用途：retry = 从此处重新问；其余（explore 或未指定）保持既有 fork 语义。
+  const forkTitleSuffix = input.forkKind === 'retry' ? '(重新问)' : '(fork)'
   const newMeta = createAgentSession(
-    `${sourceMeta.title} (fork)`,
+    `${sourceMeta.title} ${forkTitleSuffix}`,
     sourceMeta.channelId,
     sourceMeta.workspaceId,
     forkModelId,

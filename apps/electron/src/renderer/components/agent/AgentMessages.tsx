@@ -42,7 +42,7 @@ import {
 import { toTranscript } from '@proma/session-core'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { AssistantLogo, MessageGroupRenderer, getGroupId, getGroupPreview, extractUserText, type MessageGroup } from './SDKMessageRenderer'
+import { AssistantLogo, MessageGroupRenderer, getGroupId, getGroupPreview, extractUserText, type MessageGroup, type RetryInBranchSource } from './SDKMessageRenderer'
 import { buildLiveGroupSet } from './live-group-set'
 import { AgentBrowserLinkProvider } from '@/components/browser/AgentBrowserLinkProvider'
 import { AgentHistorySelectionLayer } from './AgentHistorySelectionLayer'
@@ -53,8 +53,6 @@ import type { AgentEventUsage, RetryAttempt, SDKAssistantMessage, SDKMessage, SD
 import { getSDKCompactStatus } from '@proma/shared'
 import { agentLiveMessagesAtomFamily, agentSessionStreamingStateAtomFamily, liveCompactShowEventsAtom, type AgentStreamState } from '@/atoms/agent-atoms'
 import type { QuotedSelection } from '@/atoms/preview-atoms'
-
-const EMPTY_SDK_MESSAGES: SDKMessage[] = []
 
 function stableStringify(value: unknown): string {
   if (value == null || typeof value !== 'object') return JSON.stringify(value) ?? String(value)
@@ -231,6 +229,8 @@ interface AgentMessagesProps {
   stoppedByUser?: boolean
   onRetry?: () => void
   onRetryInNewSession?: () => void
+  /** 从此处重新问：以该条 user 消息之前的上下文新建分支会话并预填原问题 */
+  onRetryInBranch?: (anchorUuid: string | undefined, questionText: string, source: RetryInBranchSource) => void
   onRelinkProjectRoot?: () => void
   onRestoreProjectRoot?: () => void
   onFork?: (upToMessageUuid: string) => void
@@ -353,7 +353,7 @@ function RetryingNotice({ retrying }: { retrying: NonNullable<AgentStreamState['
     const suffix = `第 ${retrying.currentAttempt}/${retrying.maxAttempts} 次继续当前回答`
     switch (retrying.phase) {
       case 'scheduled':
-        return countdown > 0 ? `网络暂时中断，${countdown} 秒后开始${suffix}` : `网络暂时中断，即将开始${suffix}`
+        return countdown > 0 ? `网络暂时中断，${countdown} 秒后开始${suffix}` : `网络暂时中断，正在尝试${suffix}`
       case 'running':
         return `正在${suffix}…`
       case 'succeeded':
@@ -420,7 +420,7 @@ function RetryingNotice({ retrying }: { retrying: NonNullable<AgentStreamState['
           {retrying.phase === 'scheduled' && (
             <div className="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 pl-6 tabular-nums">
               <RotateCw className="size-3 animate-spin" />
-              <span>{countdown > 0 ? `等待 ${countdown} 秒后开始第 ${retrying.currentAttempt} 次继续当前回答` : `即将开始第 ${retrying.currentAttempt} 次继续当前回答`}</span>
+              <span>{countdown > 0 ? `等待 ${countdown} 秒后开始第 ${retrying.currentAttempt} 次继续当前回答` : `正在尝试第 ${retrying.currentAttempt} 次继续当前回答`}</span>
             </div>
           )}
           {retrying.phase === 'running' && (
@@ -619,6 +619,8 @@ interface AgentTranscriptHistoryProps {
   onCreateTodo?: (text: string) => void
   onRetry?: () => void
   onRetryInNewSession?: () => void
+  /** 从此处重新问：以该条 user 消息之前的上下文新建分支会话并预填原问题 */
+  onRetryInBranch?: (anchorUuid: string | undefined, questionText: string, source: RetryInBranchSource) => void
   onRelinkProjectRoot?: () => void
   onRestoreProjectRoot?: () => void
   onCompact?: () => void
@@ -664,6 +666,7 @@ function areTranscriptRowsEqual(
     || previous.onCreateTodo !== next.onCreateTodo
     || previous.onRetry !== next.onRetry
     || previous.onRetryInNewSession !== next.onRetryInNewSession
+    || previous.onRetryInBranch !== next.onRetryInBranch
     || previous.onRelinkProjectRoot !== next.onRelinkProjectRoot
     || previous.onRestoreProjectRoot !== next.onRestoreProjectRoot
     || previous.onCompact !== next.onCompact
@@ -689,6 +692,7 @@ const AgentTranscriptRows = React.memo(function AgentTranscriptRows({
   onCreateTodo,
   onRetry,
   onRetryInNewSession,
+  onRetryInBranch,
   onRelinkProjectRoot,
   onRestoreProjectRoot,
   onCompact,
@@ -714,7 +718,7 @@ const AgentTranscriptRows = React.memo(function AgentTranscriptRows({
           <div key={groupId} className="w-full pb-1">
             <MessageGroupRenderer
               group={group}
-              allMessages={group.type === 'assistant-turn' ? allMessages : EMPTY_SDK_MESSAGES}
+              allMessages={allMessages}
               externalMetadataSignature={group.type === 'assistant-turn' ? taskNotificationSignature : ''}
               basePath={sessionPath || undefined}
               onFork={shouldDisableActions ? undefined : onFork}
@@ -723,6 +727,7 @@ const AgentTranscriptRows = React.memo(function AgentTranscriptRows({
               onCreateTodo={shouldDisableActions ? undefined : onCreateTodo}
               onRetry={shouldDisableActions ? undefined : onRetry}
               onRetryInNewSession={shouldDisableActions ? undefined : onRetryInNewSession}
+              onRetryInBranch={shouldDisableActions ? undefined : onRetryInBranch}
               onRelinkProjectRoot={shouldDisableActions ? undefined : onRelinkProjectRoot}
               onRestoreProjectRoot={shouldDisableActions ? undefined : onRestoreProjectRoot}
               onCompact={shouldDisableActions ? undefined : onCompact}
@@ -758,6 +763,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
   onCreateTodo,
   onRetry,
   onRetryInNewSession,
+  onRetryInBranch,
   onRelinkProjectRoot,
   onRestoreProjectRoot,
   onCompact,
@@ -847,6 +853,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
         onCreateTodo={onCreateTodo}
         onRetry={onRetry}
         onRetryInNewSession={onRetryInNewSession}
+        onRetryInBranch={onRetryInBranch}
         onRelinkProjectRoot={onRelinkProjectRoot}
         onRestoreProjectRoot={onRestoreProjectRoot}
         onCompact={onCompact}
@@ -868,6 +875,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
           onCreateTodo={onCreateTodo}
           onRetry={onRetry}
           onRetryInNewSession={onRetryInNewSession}
+          onRetryInBranch={onRetryInBranch}
           onRelinkProjectRoot={onRelinkProjectRoot}
           onRestoreProjectRoot={onRestoreProjectRoot}
           onCompact={onCompact}
@@ -887,6 +895,7 @@ export const AgentMessages = React.memo(function AgentMessages({
   stoppedByUser,
   onRetry,
   onRetryInNewSession,
+  onRetryInBranch,
   onRelinkProjectRoot,
   onRestoreProjectRoot,
   onFork,
@@ -1214,6 +1223,7 @@ export const AgentMessages = React.memo(function AgentMessages({
                 onCreateTodo={onCreateTodo}
                 onRetry={onRetry}
                 onRetryInNewSession={onRetryInNewSession}
+                onRetryInBranch={onRetryInBranch}
                 onRelinkProjectRoot={onRelinkProjectRoot}
                 onRestoreProjectRoot={onRestoreProjectRoot}
                 onCompact={onCompact}

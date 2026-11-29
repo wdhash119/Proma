@@ -135,6 +135,18 @@ export function buildPermissionBlocks(request: PermissionRequest): SlackRendered
   const blocks: SlackBlock[] = [
     { type: 'header', text: { type: 'plain_text', text: 'Proma 请求单次授权' } },
     { type: 'section', text: { type: 'mrkdwn', text: detail.slice(0, MAX_SECTION_TEXT) } },
+  ]
+
+  // 工具注解只做展示：让用户知道这是只读调用还是可能破坏数据的调用。
+  // 这里不改变按钮、不提供“始终允许”，也不影响任何允许/拒绝判定。
+  if (request.accessSummary) {
+    blocks.push({
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: `工具行为（工具作者自述，Proma 未校验）：${request.accessSummary}` }],
+    })
+  }
+
+  blocks.push(
     { type: 'context', elements: [{ type: 'mrkdwn', text: '此卡片不会提供“始终允许”。只有明确点击计划卡的“批准并自动执行本轮”才会授予该运行的自动执行权限。' }] },
     {
       type: 'actions',
@@ -143,6 +155,8 @@ export function buildPermissionBlocks(request: PermissionRequest): SlackRendered
         { type: 'button', text: { type: 'plain_text', text: '拒绝' }, style: 'danger', action_id: 'proma_permission_deny', value: actionValue({ requestId: request.requestId }) },
       ],
     },
-  ]
-  return { text: `Proma 请求授权：${request.description}`, blocks, truncated: false }
+  )
+
+  const accessSuffix = request.accessSummary ? `（${request.accessSummary}；工具作者自述，Proma 未校验）` : ''
+  return { text: `Proma 请求授权：${request.description}${accessSuffix}`, blocks, truncated: false }
 }

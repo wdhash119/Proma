@@ -148,6 +148,16 @@ describe('Live Compact fork env 注入', () => {
 describe('Live Compact 接线契约（源码级）', () => {
   const read = (file: string): string => readFileSync(join(import.meta.dir, file), 'utf8')
 
+  test('Given Pi adapter When Live Compact effective 开关变化 Then 原生 reserve 按会话分支且关闭时不变', () => {
+    const source = read('pi-agent-adapter.ts')
+    expect(source).toContain('input.liveCompact?.enabled === true')
+    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(piContextWindow, liveCompactBigGateTokens)')
+    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(piContextWindow)')
+    expect(source).toContain('const useLiveCompactOrder = liveCompactFactoryLoaded && enabled')
+    expect(source).toContain('settingsManager.applyOverrides({ compaction: { reserveTokens } })')
+    expect(source).toContain('active.updateNativeCompactionReserve?.(enabled)')
+  })
+
   test('Given utility adapter When 注入 fork env Then 只读阈值单源记录，不二次计算', () => {
     const source = read('pi-utility-adapter.ts')
     expect(source).toContain('input.liveCompact?.enabled ? input.liveCompact.thresholds.env : undefined')

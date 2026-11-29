@@ -1491,6 +1491,9 @@ export class AgentOrchestrator {
           maxBudgetUsd: appSettings.agentMaxBudgetUsd,
         }),
         ...(piCustomTools.length > 0 && { customTools: piCustomTools as PiAgentQueryOptions['customTools'] }),
+        // 只把真正的用户 MCP 工具名传给 adapter 做 deferred 白名单；
+        // 内置 planning/automation 产品工具（piBuiltinTools）虽用 mcp__ 前缀但不裁剪。
+        ...(piMcpTools.length > 0 && { mcpToolNames: (piMcpTools as ToolDefinition[]).map((tool) => tool.name) }),
         onSessionId: handleSessionId,
         onPiEntryBindings: (bindings) => {
           const latest = getAgentSessionMeta(sessionId)

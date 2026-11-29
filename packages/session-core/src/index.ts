@@ -27,6 +27,9 @@ export {
   type AssistantTurn,
 } from './group'
 
+// 「从此处重新问」的 fork 锚点解析（目标 user 消息 → 之前最后一条主线 assistant）
+export { findRetryAnchorUuid } from './anchor'
+
 // <think> 标签归一
 export {
   normalizeThinkTagsInContentBlocks,

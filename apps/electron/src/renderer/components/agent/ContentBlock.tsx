@@ -10,6 +10,7 @@
 import * as React from 'react'
 import {
   ChevronRight,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   XCircle,
@@ -22,6 +23,7 @@ import { MessageResponse } from '@/components/ai-elements/message'
 import { getToolIcon, extractFilePath } from './tool-utils'
 import { getToolPhrase, getToolResultSummary, shouldShowToolKindLabel } from './tool-phrase'
 import { ToolResultRenderer } from './tool-result-renderers'
+import { readBashFullOutputError, shouldShowShellFullOutputError } from './tool-result-renderers/bash-full-output'
 import { PreviewOpenButton } from './tool-result-renderers/preview-open-button'
 import { formatDuration } from './AgentMessages'
 import { useSmoothStream } from '@proma/ui'
@@ -41,6 +43,8 @@ import type {
 interface ToolResultData {
   result?: string
   isError?: boolean
+  /** 输出截断且完整输出未能落盘时的原因；仅当该消息只携带一个 tool_result 时才归属于它 */
+  fullOutputError?: string
 }
 
 /** 在 allMessages 中查找匹配 toolUseId 的工具结果 */
@@ -52,21 +56,24 @@ function useToolResult(toolUseId: string, allMessages: SDKMessage[]): ToolResult
       const contentBlocks = userMsg.message?.content
       if (!Array.isArray(contentBlocks)) continue
 
-      for (const block of contentBlocks) {
-        if (block.type === 'tool_result') {
-          const resultBlock = block as SDKToolResultBlock
-          if (resultBlock.tool_use_id === toolUseId) {
-            let result: string | undefined
-            if (typeof resultBlock.content === 'string') {
-              result = resultBlock.content
-            } else if (Array.isArray(resultBlock.content)) {
-              result = (resultBlock.content as Array<{ type: string; text?: string }>)
-                .filter((c) => c.type === 'text' && typeof c.text === 'string')
-                .map((c) => c.text)
-                .join('\n')
-            }
-            return { result, isError: resultBlock.is_error }
+      const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
+      for (const block of toolResultBlocks) {
+        const resultBlock = block as SDKToolResultBlock
+        if (resultBlock.tool_use_id === toolUseId) {
+          let result: string | undefined
+          if (typeof resultBlock.content === 'string') {
+            result = resultBlock.content
+          } else if (Array.isArray(resultBlock.content)) {
+            result = (resultBlock.content as Array<{ type: string; text?: string }>)
+              .filter((c) => c.type === 'text' && typeof c.text === 'string')
+              .map((c) => c.text)
+              .join('\n')
           }
+          // 一条消息里带多个 tool_result 时，tool_use_result 无法确定属于哪一个，宁可不猜。
+          const fullOutputError = toolResultBlocks.length === 1
+            ? readBashFullOutputError(userMsg.tool_use_result)
+            : undefined
+          return { result, isError: resultBlock.is_error, fullOutputError }
         }
       }
     }
@@ -274,10 +281,13 @@ interface ToolUseBlockProps {
 
 function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed = false, childBlocks, basePath, isStreaming }: ToolUseBlockProps): React.ReactElement {
   const [expanded, setExpanded] = React.useState(false)
+  const [resultFullyExpanded, setResultFullyExpanded] = React.useState(false)
   const toolResult = useToolResult(block.id, allMessages)
   const resultText = toolResult?.result
   const isError = toolResult?.isError === true
   const shouldShowResult = !!resultText
+  const showFullOutputError = (block.name === 'Bash' || block.name === 'PowerShell')
+    && shouldShowShellFullOutputError(resultText, toolResult?.fullOutputError, expanded, resultFullyExpanded)
   const isAgentTool = block.name === 'Agent' || block.name === 'Task'
   const hasChildren = isAgentTool && childBlocks && childBlocks.length > 0
   const subAgentMeta = useSubAgentMeta(block.id, allMessages)
@@ -412,7 +422,10 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
         <button
           type="button"
           className="group flex w-full min-w-0 items-center gap-2 rounded-md py-1 text-left transition-[background-color,opacity] hover:bg-muted/40 hover:opacity-90"
-          onClick={() => setExpanded(!expanded)}
+          onClick={() => {
+            setResultFullyExpanded(false)
+            setExpanded(!expanded)
+          }}
         >
           {!isCompleted && isStreaming ? (
             <Loader2 className="size-3.5 shrink-0 animate-spin text-primary/60" />
@@ -465,6 +478,15 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
           )}
         </button>
 
+      {showFullOutputError && (
+        <div className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+          <AlertTriangle className="mt-0.5 size-3 shrink-0" />
+          <span className="min-w-0 break-words">
+            输出已被截断，完整输出未能保存：{toolResult?.fullOutputError}
+          </span>
+        </div>
+      )}
+
       {shouldShowResult && resultText && expanded && (
         <div className={cn(
           'ml-5.5 mt-1 mb-2 pl-3 border-l-2 border-border/30',
@@ -476,6 +498,7 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
             result={resultText}
             isError={isError}
             basePath={basePath}
+            onExpandedChange={setResultFullyExpanded}
           />
         </div>
       )}

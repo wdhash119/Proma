@@ -10,7 +10,7 @@ import {
   THINKING_SIGNATURE_ERROR_TITLE,
   isThinkingSignatureError as matchesThinkingSignatureError,
 } from '@proma/shared'
-import { TRANSIENT_NETWORK_PATTERN, isMalformedResponseError } from './error-patterns'
+import { TRANSIENT_NETWORK_PATTERN, isAbortError, isMalformedResponseError, isQuotaExhaustedError } from './error-patterns'
 
 // Agent 错误消息友好化
 // ============================================================================
@@ -195,6 +195,36 @@ export function mapAgentErrorToTypedError(
   // 瞬时网络错误（terminated / ECONNRESET / socket hang up 等）：
   // assistant.error 路径下，Pi adapter 常把这类错误标记为 errorType='unknown'，
   // 这里从 detailedMessage / originalError 兜底匹配，归类为可重试的 network_error。
+  const mappedEntry = errorMap[errorCode]
+  // 只覆盖「没有更具体判定」的错误：显式不可重试的映射（账单/参数/上下文过长）优先。
+  const allowsGenericOverride = !mappedEntry || mappedEntry.canRetry
+
+  // 文本无法区分用户取消与 provider 内部中止，因此标题保持中性；canRetry 只表示自动重试，
+  // 手动“重试”动作仍保留给 provider 侧异常中止的恢复。
+  if (allowsGenericOverride && isAbortError(detailedMessage, originalError)) {
+    return {
+      code: 'unknown_error',
+      title: '请求已中止',
+      message: '请求在收到完整响应前中止。本次未自动重试；如非主动停止，可手动重试。',
+      actions: [{ key: 'r', label: '重试', action: 'retry' }],
+      canRetry: false,
+      originalError,
+    }
+  }
+
+  // 配额/账单额度耗尽：与 Pi 的 NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN 对齐。
+  // 这是账户级限制，几秒内重试不会恢复；给出账单类终态且不提供重试动作。
+  if (allowsGenericOverride && isQuotaExhaustedError(detailedMessage, originalError)) {
+    return {
+      code: 'billing_error',
+      title: '额度已用尽',
+      message: '当前渠道的配额或账单额度已用尽，重试不会自动恢复，请检查账单或切换渠道',
+      actions: [{ key: 's', label: '设置', action: 'settings' }],
+      canRetry: false,
+      originalError,
+    }
+  }
+
   const looksLikeNetwork =
     (!errorMap[errorCode]) &&
     (TRANSIENT_NETWORK_PATTERN.test(detailedMessage ?? '') || TRANSIENT_NETWORK_PATTERN.test(originalError ?? ''))
@@ -217,7 +247,7 @@ export function mapAgentErrorToTypedError(
   // 网关返回 HTML 错误页 / SSE 流截断 / 代理注入脏数据导致 SDK 解析非 JSON 体失败，
   // Pi adapter 常标记为 errorType='unknown'。归类为可重试的 service_error（已在重试白名单内）。
   const looksLikeMalformedResponse =
-    (!errorMap[errorCode]) &&
+    (!errorMap[errorCode] || errorCode === 'service_error') &&
     isMalformedResponseError(detailedMessage, originalError)
   if (looksLikeMalformedResponse) {
     return {

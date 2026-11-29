@@ -22,12 +22,13 @@ interface ToolResultRendererProps {
   result: string
   isError: boolean
   basePath?: string
+  onExpandedChange?: (expanded: boolean) => void
 }
 
-export function ToolResultRenderer({ toolName, input, result, isError, basePath }: ToolResultRendererProps): React.ReactElement {
+export function ToolResultRenderer({ toolName, input, result, isError, basePath, onExpandedChange }: ToolResultRendererProps): React.ReactElement {
   switch (toolName) {
     case 'Bash':
-      return <BashResultRenderer result={result} isError={isError} input={input} />
+      return <BashResultRenderer result={result} isError={isError} input={input} onExpandedChange={onExpandedChange} />
     case 'Read':
       return <ReadResultRenderer result={result} isError={isError} input={input} />
     case 'Edit':
@@ -43,7 +44,13 @@ export function ToolResultRenderer({ toolName, input, result, isError, basePath 
     case 'WebFetch':
       return <WebFetchResultRenderer result={result} isError={isError} />
     default:
-      return <DefaultResultRenderer result={result} isError={isError} />
+      return (
+        <DefaultResultRenderer
+          result={result}
+          isError={isError}
+          onExpandedChange={toolName === 'PowerShell' ? onExpandedChange : undefined}
+        />
+      )
   }
 }
 

@@ -10,6 +10,7 @@ import { CollapsibleResult } from './collapsible-result'
 interface DefaultResultRendererProps {
   result: string
   isError: boolean
+  onExpandedChange?: (expanded: boolean) => void
 }
 
 /** 尝试将结果解析为 key-value 对 */
@@ -29,13 +30,18 @@ function tryParseKeyValue(text: string): Array<{ key: string; value: string }> |
   return null
 }
 
-export function DefaultResultRenderer({ result, isError }: DefaultResultRendererProps): React.ReactElement {
+export function DefaultResultRenderer({ result, isError, onExpandedChange }: DefaultResultRendererProps): React.ReactElement {
   if (isError) {
-    return (
+    const renderError = (text: string): React.ReactElement => (
       <pre className="rounded-md p-3 text-[12px] font-mono text-destructive/80 bg-destructive/5 whitespace-pre-wrap break-all overflow-x-auto">
-        {result}
+        {text}
       </pre>
     )
+    // PowerShell 通过回调接入 shell 警示去重；其他默认工具保持原来的错误直出。
+    if (onExpandedChange) {
+      return <CollapsibleResult content={result} renderContent={renderError} onExpandedChange={onExpandedChange} />
+    }
+    return renderError(result)
   }
 
   const keyValues = React.useMemo(() => tryParseKeyValue(result), [result])
@@ -66,6 +72,7 @@ export function DefaultResultRenderer({ result, isError }: DefaultResultRenderer
   return (
     <CollapsibleResult
       content={result}
+      onExpandedChange={onExpandedChange}
       renderContent={(text) => (
         <pre className="rounded-md p-3 text-[12px] font-mono text-foreground/60 bg-muted/30 whitespace-pre-wrap break-all overflow-x-auto max-h-[400px] overflow-y-auto">
           {text}

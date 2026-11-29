@@ -29,6 +29,7 @@ import type {
 } from '@proma/shared'
 import {
   calculatePiAutoCompactionReserveTokens,
+  calculatePiAutoCompactionReserveTokensWithLiveCompact,
   inferReasoningTransport,
   isCodexFastModeSupportedModel,
   normalizeProjectInstructionSessionState,
@@ -36,7 +37,6 @@ import {
   createSkillActivationFromPath,
 } from '@proma/shared'
 import type { CanUseToolOptions, PermissionResult } from '../agent-permission-service'
-import { isPromptTooLongError } from '../agent-error-utils'
 import { getUserAgentsSkillsDir } from '../config-paths'
 import { isDisabledUserGlobalSkill } from '../user-global-skill-filter'
 
@@ -98,6 +98,15 @@ import { normalizePiToolResultDetails, serializePiToolResultPayload } from './pi
 import { createVisionRelayReadToolDefinition } from './pi-vision-relay-read'
 import { inspectImageWithVisionRelay } from '../vision-relay-service'
 import { createPiRetryTerminalGate, mapPiNativeRetryEvent } from './pi-retry-control'
+import { deferMcpToolsForToolSearch, stripMcpToolSearchFields } from './pi-mcp-tools'
+import { createPiToolSearchActivationExtension } from './pi-tool-search-extension'
+import { shouldTreatCurrentTurnResultAsOverflow, type PiContextOverflowMatcher } from './pi-context-overflow'
+import { createPiModelConfigWarningReporter } from './pi-model-config-diagnostics'
+import {
+  createProviderResponseObserverExtension,
+  createProviderResponseTracker,
+  withProviderResponseObservation,
+} from './pi-provider-response-observer'
 import { createLiveCompactExtension } from './pi-live-compact-extension'
 import type { LiveCompactCutRecord } from './pi-live-compact-extension'
 import { resolveLiveCompactAlgorithm } from './live-compact-algorithm-loader'
@@ -164,6 +173,12 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
   piAgentDir: string
   piSessionDir: string
   customTools?: ToolDefinition[]
+  /**
+   * 用户配置的 MCP 服务器工具名（来自 buildPiMcpTools），是允许 deferred 声明的白名单。
+   * 内置 planning/automation 产品工具也用 mcp__ 前缀但绝不裁剪，故不能靠前缀猜，
+   * 必须由 orchestrator 显式传入真正的用户 MCP 工具名。缺省/空 = 不启用按需声明。
+   */
+  mcpToolNames?: readonly string[]
   onSessionId?: (sdkSessionId: string, sessionFile?: string) => void
   /** Pi final assistant UI UUID → 持久树状 session entry ID。 */
   onPiEntryBindings?: (bindings: Record<string, string>) => void
@@ -256,6 +271,8 @@ interface ActivePiSession {
    * 运行中切换只改这里（工厂每轮 turn_end 现读），不需要重建会话或热换 extension。
    */
   liveCompact?: LiveCompactEnabledRef
+  /** 本轮加载了 Live Compact 工厂时，开关切换同步调整 Pi 原生 reserve。 */
+  updateNativeCompactionReserve?: (enabled: boolean) => void
 }
 
 /** Live Compact 开关引用；与 Pi extension 共享同一个对象，写入即生效于下一轮。 */
@@ -767,6 +784,7 @@ function wrapToolWithPermission<TParams extends TSchema, TDetails, TState>(
           toolUseID: toolCallId,
           displayName: definition.label,
           description: definition.description,
+          annotations: definition.annotations,
         })
         if (permission.behavior === 'deny') {
           throw new Error(permission.message)
@@ -841,32 +859,17 @@ function shouldBlockToolForAskUserQuestion(toolNames: string[], toolName: string
  * lifecycle reaches a terminal state, otherwise the outer orchestrator can
  * dispose the session before Pi calls `agent.continue()`.
  */
-function isPiContextOverflow(message: AssistantMessage, contextWindow: number | undefined): boolean {
-  if (message.stopReason === 'error' && isPromptTooLongError(message.errorMessage)) return true
-
-  if (contextWindow && message.stopReason === 'length' && message.usage?.output === 0) {
-    const inputTokens = (message.usage.input ?? 0) + (message.usage.cacheRead ?? 0)
-    return inputTokens >= contextWindow * 0.99
-  }
-
-  return false
-}
-
-function shouldDeferPiOverflowTerminalMessage(
-  message: AssistantMessage,
-  contextWindow: number | undefined,
-): boolean {
-  return message.stopReason !== 'stop' && isPiContextOverflow(message, contextWindow)
-}
-
 function shouldDeferPiOverflowTerminalError(
   message: AssistantMessage | undefined,
   contextWindow: number | undefined,
   willRetry: boolean,
   abortRequested: boolean,
+  matchUpstream: PiContextOverflowMatcher,
 ): boolean {
-  return !willRetry && !abortRequested && !!message && shouldDeferPiOverflowTerminalMessage(message, contextWindow)
+  return !willRetry && !abortRequested && !!message && shouldTreatCurrentTurnResultAsOverflow(message, contextWindow, matchUpstream)
 }
+
+const reportPiModelConfigWarning = createPiModelConfigWarningReporter()
 
 function installCurrentSessionCompactionHooks(session: AgentSession): void {
   const previousBeforeToolCall = session.agent.beforeToolCall
@@ -1543,6 +1546,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         httpIdleTimeoutMs: input.httpIdleTimeoutMs,
       })
       const sdk = await import('@earendil-works/pi-coding-agent')
+      // 上游溢出匹配器经动态 import 取得后注入判定函数：pi 包 exports 仅暴露 import 条件，
+      // 静态值导入会在 CJS bundle 里变成 require 而报 ERR_PACKAGE_PATH_NOT_EXPORTED。
+      const { isContextOverflow } = await import('@earendil-works/pi-ai')
       const piAi = input.codexFastMode && input.provider === 'openai-codex'
         ? await import('@earendil-works/pi-ai/compat')
         : undefined
@@ -1558,9 +1564,22 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         ? sdk.SessionManager.open(sessionFile, input.piSessionDir, cwd)
         : sdk.SessionManager.create(cwd, input.piSessionDir)
       const { modelRuntime, model } = await buildModel(sdk, input)
-      const autoCompactionReserveTokens = calculatePiAutoCompactionReserveTokens(
-        model.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-      )
+      reportPiModelConfigWarning(modelRuntime)
+      // 阶段三 #11：mid-convo system 注入按已解析模型 compat 单点判定，整会话稳定；
+      // 自建渠道 compat 不含该字段，恒为 false，走现有注入路径。
+      const modelCompat = model.compat as { supportsMidConvoSystemMessages?: boolean } | undefined
+      const supportsMidConvoSystemMessages = modelCompat?.supportsMidConvoSystemMessages === true
+      // 阶段三 #9 Layer 2：tool_search 检索对任意模型可用——SDK 源码确认 deferred 排除与
+      // setActiveTools 激活均不受 compat 门控，supportsToolSearch 只优化 provider 层增量声明。
+      // 仅当会话配了用户 MCP 工具（orchestrator 显式传入的白名单）才启用 deferred + 检索回退；
+      // 内置 planning/automation 产品工具虽用 mcp__ 前缀但永不裁剪，无用户 MCP 的会话零变化。
+      const deferrableMcpNames = new Set(input.mcpToolNames ?? [])
+      const useToolSearch = deferrableMcpNames.size > 0
+      const piContextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW
+      const liveCompactBigGateTokens = input.liveCompact?.thresholds.bigGateTokens
+      const autoCompactionReserveTokens = input.liveCompact?.enabled === true
+        ? calculatePiAutoCompactionReserveTokensWithLiveCompact(piContextWindow, liveCompactBigGateTokens)
+        : calculatePiAutoCompactionReserveTokens(piContextWindow)
       let compactContextRequested = false
       let pendingCompactionContinuation: string | undefined
       let automaticCompactionContinuations = 0
@@ -1581,13 +1600,29 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           input.visionRelayRead,
         ),
         ...buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId),
-        ...wrapCustomToolDefinitions(input.customTools, input.canUseTool),
+        ...wrapCustomToolDefinitions(
+          input.customTools === undefined
+            ? undefined
+            : useToolSearch
+              ? deferMcpToolsForToolSearch(input.customTools, deferrableMcpNames)
+              : stripMcpToolSearchFields(input.customTools),
+          input.canUseTool,
+        ),
       ]
+
+      if (useToolSearch) {
+        const deferredMcpCount = (input.customTools ?? []).filter((tool) => deferrableMcpNames.has(tool.name)).length
+        if (deferredMcpCount > 0) {
+          console.log(`[Pi MCP] ${deferredMcpCount} 个 MCP 工具已按需声明（deferred），由 tool_search 检索激活`)
+        }
+      }
 
       const settingsManager = sdk.SettingsManager.inMemory({
         // 使用 Pi SDK 原生压缩策略：
         // - 手动压缩由 session.compact() 触发；
-        // - 自动压缩在上下文达到模型窗口的约 80% 时触发；Pi 以 reserveTokens 表示预留空间。
+        // - 未启用 Live Compact 时，自动压缩在上下文达到模型窗口约 80% 时触发；
+        // - Live Compact 生效时，原生阈值直接取本会话实际 bigGateTokens，仅在 Live Compact
+        //   让位后兜底；overflow 恢复始终保持启用。
         compaction: { enabled: true, reserveTokens: autoCompactionReserveTokens },
         // Pi 原生 retry 通过 agent.continue() 在同一 transcript 中恢复，能保留已完成的
         // tool_result；不能用外层重投原始 prompt 替代，否则会重复执行副作用工具。
@@ -1601,6 +1636,15 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         cacheWarming: 'off',
         ...buildPiRemoteConnectionSettings(input),
       })
+      const liveCompactFactoryLoaded = input.liveCompact?.enabled === true
+      active.updateNativeCompactionReserve = (enabled) => {
+        // 本轮从关闭状态启动时没有工厂；此时打开会话开关也不能单独推迟原生线。
+        const useLiveCompactOrder = liveCompactFactoryLoaded && enabled
+        const reserveTokens = useLiveCompactOrder
+          ? calculatePiAutoCompactionReserveTokensWithLiveCompact(piContextWindow, liveCompactBigGateTokens)
+          : calculatePiAutoCompactionReserveTokens(piContextWindow)
+        settingsManager.applyOverrides({ compaction: { reserveTokens } })
+      }
       const openAIReasoningProfile = (input.provider === 'openai-codex' || input.provider === 'xai' || input.provider === 'openai-responses')
         ? resolveReasoningProfile({
           modelId: input.model,
@@ -1619,9 +1663,11 @@ export class PiAgentAdapter implements AgentProviderAdapter {
             cwd,
             initialSources: input.projectInstructionScope.initialSources,
             resumeState: input.projectInstructionScope.resumeState,
+            supportsMidConvoSystemMessages,
             onStateChange: () => persistProjectInstructionState(),
           })
         : undefined
+      const providerResponses = createProviderResponseTracker()
       const extensionFactories = [
         ...(projectInstructionScope ? [projectInstructionScope.createExtension()] : []),
         ...(openAIReasoningProfile
@@ -1653,6 +1699,18 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 spineDrain: record.drain,
               } as unknown as SDKMessage)
             })
+          : []),
+        // 第六个工厂：provider 响应纯观测，仅向现有 retry UI 补充确定信息。
+        createProviderResponseObserverExtension({
+          runStartedAt: retryRunStartedAt,
+          onObservation: providerResponses.record,
+          onObserverError: (error) => console.warn('[Pi SDK] Provider 响应观测失败:', error),
+        }),
+        // 第七组工厂：会话配了 MCP 工具即启用按需声明（任意模型，tool_search 检索回退）。
+        // 先注册 tool_search（inactive），再由激活扩展把它加进 active；
+        // 无 MCP 的会话不注册、不 defer，行为与升级前完全一致。
+        ...(useToolSearch
+          ? [sdk.createToolSearchExtension(), createPiToolSearchActivationExtension()]
           : []),
       ]
       const resourceLoader = new sdk.DefaultResourceLoader({
@@ -1799,6 +1857,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       unsubscribe = session.subscribe((event: AgentSessionEvent) => {
         try {
           switch (event.type) {
+            case 'agent_start':
+              // 每个新 agent loop 都从空观测开始，避免上一段的 429 被贴到后续无关错误。
+              providerResponses.reset()
+              break
             case 'message_start': {
               const prompt = getPiUserMessageText(event.message)
               if (!prompt) break
@@ -1836,7 +1898,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 ...(assistantUuid && { uuid: assistantUuid }),
               })
               const shouldDeferNativeOverflow = isAssistant
-                && shouldDeferPiOverflowTerminalMessage(event.message as AssistantMessage, model.contextWindow)
+                && shouldTreatCurrentTurnResultAsOverflow(event.message as AssistantMessage, model.contextWindow, isContextOverflow)
               const shouldDeferAssistantTerminal = isAssistant && (
                 (event.message as AssistantMessage).stopReason === 'error' || shouldDeferNativeOverflow
               )
@@ -1875,6 +1937,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 model.contextWindow,
                 event.willRetry,
                 active.abortRequested,
+                isContextOverflow,
               )
               // Pi 在 agent_end 后才会检测 overflow 并压缩。此时若先将错误交给
               // orchestrator，会触发外层恢复或清理，打断同 transcript 的 continue。
@@ -1904,11 +1967,21 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 compactContextRequested,
               )
               break
-            case 'auto_retry_start':
+            case 'auto_retry_start': {
+              const providerResponse = providerResponses.consume()
+              for (const retry of mapPiNativeRetryEvent(event, { runStartedAt: retryRunStartedAt, maxAttempts: PI_NATIVE_MAX_RETRIES })) {
+                input.onRetry?.(withProviderResponseObservation(retry, providerResponse))
+              }
+              break
+            }
             case 'auto_retry_end':
-              for (const retry of mapPiNativeRetryEvent(event, { runStartedAt: retryRunStartedAt })) input.onRetry?.(retry)
+              providerResponses.reset()
+              for (const retry of mapPiNativeRetryEvent(event, { runStartedAt: retryRunStartedAt, maxAttempts: PI_NATIVE_MAX_RETRIES })) input.onRetry?.(retry)
               break
             case 'tool_execution_update':
+              // 嵌套调用（ctx.executeTool）的进度事件带 parentToolCallId，前端没有对应
+              // tool_use 块，透传只会产生找不到归属的噪声，这里直接丢弃。
+              if ('parentToolCallId' in event && event.parentToolCallId) break
               queue.push({
                 type: 'tool_progress',
                 session_id: session.sessionId,
@@ -2252,6 +2325,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
     const active = this.activeSessions.get(sessionId)
     if (!active?.liveCompact) return
     active.liveCompact.enabled = enabled
+    active.updateNativeCompactionReserve?.(enabled)
     console.log(`[Live Compact] 会话开关已刷新: sessionId=${sessionId}, enabled=${enabled}`)
   }
 

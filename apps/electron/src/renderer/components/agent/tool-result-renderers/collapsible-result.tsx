@@ -11,6 +11,21 @@ import * as React from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
+export const DEFAULT_COLLAPSIBLE_THRESHOLD = 3_000
+export const DEFAULT_COLLAPSIBLE_PREVIEW_LINES = 15
+
+/** 与默认折叠视图一致的实际可见文本，供结果提示去重，避免引用折叠区外的正文。 */
+export function getCollapsiblePreviewContent(
+  content: string,
+  threshold = DEFAULT_COLLAPSIBLE_THRESHOLD,
+  previewLines = DEFAULT_COLLAPSIBLE_PREVIEW_LINES,
+): string {
+  if (content.length <= threshold) return content
+  const lines = content.split('\n')
+  if (lines.length <= previewLines) return content
+  return lines.slice(0, previewLines).join('\n')
+}
+
 interface CollapsibleResultProps {
   /** 内容文本 */
   content: string
@@ -22,25 +37,26 @@ interface CollapsibleResultProps {
   renderContent: (text: string) => React.ReactNode
   /** 外层 className */
   className?: string
+  /** 可选：向工具行同步内层展开状态，供结果外警示去重。 */
+  onExpandedChange?: (expanded: boolean) => void
 }
 
 export function CollapsibleResult({
   content,
-  threshold = 3000,
-  previewLines = 15,
+  threshold = DEFAULT_COLLAPSIBLE_THRESHOLD,
+  previewLines = DEFAULT_COLLAPSIBLE_PREVIEW_LINES,
   renderContent,
   className,
+  onExpandedChange,
 }: CollapsibleResultProps): React.ReactElement {
   const safeContent = content ?? ''
   const [expanded, setExpanded] = React.useState(false)
   const needsCollapse = safeContent.length > threshold
 
   const displayContent = React.useMemo(() => {
-    if (!needsCollapse || expanded) return safeContent
-    const lines = safeContent.split('\n')
-    if (lines.length <= previewLines) return safeContent
-    return lines.slice(0, previewLines).join('\n')
-  }, [safeContent, needsCollapse, expanded, previewLines])
+    if (expanded) return safeContent
+    return getCollapsiblePreviewContent(safeContent, threshold, previewLines)
+  }, [safeContent, expanded, threshold, previewLines])
 
   return (
     <div className={cn('relative', className)}>
@@ -49,7 +65,11 @@ export function CollapsibleResult({
       {needsCollapse && (
         <button
           type="button"
-          onClick={() => setExpanded(!expanded)}
+          onClick={() => {
+            const next = !expanded
+            setExpanded(next)
+            onExpandedChange?.(next)
+          }}
           className="mt-2 flex items-center gap-1 text-[11px] text-foreground/35 transition-colors hover:text-foreground/55"
         >
           {expanded ? (

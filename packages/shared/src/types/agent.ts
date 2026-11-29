@@ -1536,6 +1536,12 @@ export interface ForkSessionInput {
   modelId?: string
   /** 标记为 Pi `/tree` 探索分支，并持久化其在主线中的来源，供关闭后重新打开。 */
   explorationSourceLabel?: string
+  /**
+   * 分叉用途。
+   * - `explore`：从某条回复继续探索（缺省行为，标题后缀 `(fork)`）
+   * - `retry`：从此处重新问（新建分支会话，原对话不变，标题后缀 `(重新问)`）
+   */
+  forkKind?: 'explore' | 'retry'
 }
 
 /** 快照回退输入（同一会话内回退到指定点） */
@@ -1849,6 +1855,26 @@ export function migratePermissionMode(mode: string): PromaPermissionMode {
 /** 危险等级 */
 export type DangerLevel = 'safe' | 'normal' | 'dangerous'
 
+/**
+ * 工具自带的行为注解（对应 MCP `Tool.annotations` 与 Pi `ToolDefinition.annotations`）。
+ *
+ * 这些提示由工具作者自行声明，Proma 不做校验；它们只用于在权限提示中区分
+ * 只读与破坏性操作，**不参与** allow / deny / 白名单 / 权限模式的任何判定。
+ */
+export interface ToolAnnotationHints {
+  /** 工具不修改其环境（MCP readOnlyHint）。 */
+  readOnlyHint?: boolean
+  /** 工具可能删除或覆盖数据，而非只新增（MCP destructiveHint）。 */
+  destructiveHint?: boolean
+  /** 用相同参数重复调用没有额外影响（MCP idempotentHint）。 */
+  idempotentHint?: boolean
+  /** 工具访问外部开放世界，如互联网（MCP openWorldHint）。 */
+  openWorldHint?: boolean
+}
+
+/** 由工具注解推导出的访问类别，仅用于展示。 */
+export type ToolAccessKind = 'read-only' | 'destructive' | 'modifying'
+
 /** 权限请求（主进程 → 渲染进程） */
 export interface PermissionRequest {
   /** 请求唯一 ID */
@@ -1879,6 +1905,16 @@ export interface PermissionRequest {
   sdkTitle?: string
   /** SDK 提供的详细描述，如 "Claude wants to write 200 lines to /path/to/file.ts" */
   sdkDescription?: string
+  /**
+   * 工具自带的行为注解（MCP / Pi）。仅供权限提示展示，不参与审批判定；
+   * 旧会话或未注解工具没有该字段。
+   */
+  toolAnnotations?: ToolAnnotationHints
+  /**
+   * 由 toolAnnotations 推导出的展示文案（如 "工具声明为只读操作"）。
+   * 无注解或注解不足以判断访问类别时为 undefined。
+   */
+  accessSummary?: string
 }
 
 // ===== IPC 通道常量 =====
@@ -1898,6 +1934,8 @@ export const AGENT_IPC_CHANNELS = {
   COUNT_ARCHIVED_SESSIONS: 'agent:count-archived-sessions',
   /** 创建会话 */
   CREATE_SESSION: 'agent:create-session',
+  /** 以源会话的会话级设定（人设/委派策略/cwd 模式/工作台布局）为模板创建空会话 */
+  CREATE_SESSION_LIKE_SOURCE: 'agent:create-session-like-source',
   /** 获取当前主进程仍在执行的 Agent 会话快照 */
   ACTIVE_SESSIONS_SNAPSHOT: 'agent:active-sessions-snapshot',
   /** 获取指定会话中仍由主进程持有的 deferred queue 快照。 */

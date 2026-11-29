@@ -1,7 +1,7 @@
 ---
 name: executing-plans
 description: Use when you have a written implementation plan to execute in a separate session with review checkpoints
-version: "1.0.1"
+version: "1.0.2"
 ---
 # Executing Plans
 
@@ -19,7 +19,7 @@ Load plan, review critically, execute tasks in batches, report for review betwee
 1. Read plan file
 2. Review critically - identify any questions or concerns about the plan
 3. If concerns: Raise them with your human partner before starting
-4. If no concerns: Create TodoWrite and proceed
+4. If no concerns: create plan items with the planning MCP tools (`create_todo` / `update_todo`) and proceed
 
 ### Step 2: Execute Batch
 **Default: First 3 tasks**
@@ -45,9 +45,8 @@ Based on feedback:
 ### Step 5: Complete Development
 
 After all tasks complete and verified:
-- Announce: "I'm using the finishing-a-development-branch skill to complete this work."
-- **REQUIRED SUB-SKILL:** Use superpowers:finishing-a-development-branch
-- Follow that skill to verify tests, present options, execute choice
+- Announce: "I'm finishing this branch."
+- Follow the project rules: run the relevant tests, review `git diff`, commit on a branch, and open a PR if requested. Proma does not require a separate finishing skill.
 
 ## When to Stop and Ask for Help
 
@@ -78,7 +77,7 @@ After all tasks complete and verified:
 
 ## Integration
 
-**Required workflow skills:**
-- **superpowers:using-git-worktrees** - REQUIRED: Set up isolated workspace before starting
-- **superpowers:writing-plans** - Creates the plan this skill executes
-- **superpowers:finishing-a-development-branch** - Complete development after all tasks
+**Related skills:**
+- `writing-plans` - creates the plan this skill executes
+- `agent-collaboration` - delegates independent tasks when parallel work helps
+- Project Git rules - use a worktree or branch as required by the project `AGENTS.md`

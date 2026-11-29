@@ -2,7 +2,7 @@
 name: agent-collaboration
 description: Proma 协作子 Agent Skill。当需要并行探索多个方向（多样性探索）、对抗性审查验证已有方案、或多个长耗时独立任务需要真实可见的子会话时触发。用于判断是否以及如何调用 Proma 内置 collaboration 工具创建协作子会话。简单搜索、短调研、单文件修改、一次性代码审查由父会话直接使用普通工具完成。
 group: proma
-version: "1.2.0"
+version: "1.2.3"
 ---
 
 # Proma Agent Collaboration
@@ -14,12 +14,14 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 可用工具：
 
 - `collaboration.list_available_agent_models`：查看父会话当前渠道下可用于协作子 Agent 的模型。
-- `collaboration.delegate_agent`：创建单个真实子会话；可选传入 `thinkingLevel`（`off/minimal/low/medium/high/xhigh/max`）为子会话设置思考强度。**返回只代表启动成功，不代表子任务完成**。记下返回的 `delegationId`，后续凡是需要该子任务结果才能回复、决策或交付，都必须调用 `collaboration.wait_for_delegations` 收敛；只有完全独立的主线可以先继续。
-- `collaboration.delegate_agents`：批量创建真实子会话，适合已经明确分片的大型并行任务；每个 `items[]` 可独立指定 `thinkingLevel`。**批量创建成功也不等于批次完成**。保存返回的全部 `delegationIds`，需要完整批次结果时必须用 `wait_for_delegations(mode=all)`。
+- `collaboration.delegate_agent`：创建单个真实子会话；可选传入 `title`、`role`（explore / research / implement / review / custom）、`expectedOutput`，以及 `thinkingLevel`（`off/minimal/low/medium/high/xhigh/max`）为子会话设置思考强度与产出约束。**返回只代表启动成功，不代表子任务完成**。记下返回的 `delegationId`，后续凡是需要该子任务结果才能回复、决策或交付，都必须调用 `collaboration.wait_for_delegations` 收敛；只有完全独立的主线可以先继续。
+- `collaboration.delegate_agents`：批量创建真实子会话，适合已经明确分片的大型并行任务；每个 `items[]` 可独立指定 `title`、`role`、`expectedOutput` 与 `thinkingLevel`。**批量创建成功也不等于批次完成**。保存返回的全部 `delegationIds`，需要完整批次结果时必须用 `wait_for_delegations(mode=all)`。
 - `collaboration.wait_for_delegations`：父会话的结果收敛屏障。只要当前回复、下一步判断或交付依赖已委派任务，父会话必须在回复前调用；不能仅凭 delegate 工具返回就结束本轮或声称任务完成。`mode=any` 只用于明确接受部分结果的场景，完整交付使用 `mode=all`。
 
 - `collaboration.list_delegations`：查看当前父会话创建的子会话状态。
 - `collaboration.get_delegation_results`：按委派 ID 读取一个或多个子会话结果摘要。
+- `collaboration.answer_delegation_question`：代答子会话的阻塞问题或权限请求；从 `pendingBlockedEvents` 取得 `blockedEventId` 后使用。
+- `collaboration.continue_delegation`：向已完成、失败、取消或中断的子会话追加指令；子会话保留完整上下文继续执行。
 - `collaboration.set_delegation_thinking_level`：父 Agent 按委派 ID 修改自己创建的子会话思考强度。当前已经运行的 turn 不会中途切换，新强度从下一轮或续跑开始生效。
 - `collaboration.stop_delegation` / `collaboration.stop_delegations`：停止一个或一批子会话。
 
@@ -68,11 +70,11 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 - 不要把“最多 50 个”当成默认值；只有任务天然可分片、每片都有独立产出、成本和权限可控时，才扩到几十个。
 - 小型并行任务优先拆 2-8 个子会话；大型扫描、批量审查、跨模块调研可以使用 `delegate_agents` 批量创建。
 - 每个子任务必须独立、自包含、可完成。
-- 委派说明里写清楚目标、范围、禁止事项、预期输出。
+- 父会话根据用户授权与具体任务，写清目标、范围、是否允许修改及需要的输出；子会话模板不预设只读、禁止修改或固定输出格式。实现任务可以在获授权的范围内修改，审查与调研是否只读由父会话明确指定。
 - 如需让不同子会话使用同一渠道下的不同模型，先调用 `list_available_agent_models` 查看可用模型，再为 `delegate_agent` 或 `delegate_agents.items[]` 传 `modelId`；不传则继承父会话当前模型。
 - 如需控制计算成本或任务深度，为 `delegate_agent` 或每个 `delegate_agents.items[]` 传 `thinkingLevel`。不传时保持 Proma 新会话默认值；模型不支持请求档位时，运行时会归一化为该模型可用的最近档位。
 - 修改已存在子会话的强度时调用 `set_delegation_thinking_level`。该操作只影响下一轮/续跑，不会重启或篡改正在执行的当前 turn。
-- 权限模式不要高于父会话；高风险修改优先让子会话只调研或审查。
+- 子会话沿用父会话的权限与目录边界；高风险修改优先让子会话只调研或审查。
 - 子会话不能继续创建子会话。
 
 ### 对抗式协作模式
@@ -81,7 +83,7 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 1. 父 Agent 完成方案（实现、设计或分析），方案复杂度达到一定程度时考虑对抗式审查
 2. 创建子 Agent，**不透露自己方案的具体内部实现思路**，只说明审查目标和产出
 3. 子 Agent 以独立视角审查：挑战假设、寻找盲区、评估风险和边缘情况
-4. 子 Agent 只返回审查报告，**不修改文件**
+4. 父 Agent 根据审查目标明确是否仅返回报告、不修改文件
 5. 父 Agent 逐条评估审查结论，决定采纳、调整还是忽略
 
 **触发条件**：
@@ -90,9 +92,9 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 - 方案有一定复杂度，目测可能有未覆盖的边缘情况
 
 **约束**：
-- 子 Agent 只审查不修改——所有文件变更由父 Agent 执行
+- 如需独立只读审查，由父 Agent 在委派说明中明确禁止修改；需要子 Agent 执行修改时则写明授权范围
 - 对抗式审查子 Agent 的建议级别：子 Agent 提出具体修改建议，父 Agent 判断是否采用
-- 简单代码风格/格式问题不需要对抗式审查，用 `/code-review` 或 `/simplify` 即可
+- 简单代码风格/格式问题不需要对抗式审查，由父 Agent 直接检查即可
 
 ### 多样性探索模式
 
@@ -100,7 +102,7 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 1. 父 Agent 识别出 2-3 个合理方向（不同架构、算法或技术路径）
 2. 为每个方向派一个子 Agent，各自独立深度探索——方向少用 `delegate_agent`，方向清晰时用 `delegate_agents` 批量创建
 3. 方向之间不相互干扰，每个子 Agent 聚焦自己的路径
-4. 子 Agent 只调研不修改——产出方案报告（优缺点、风险、实施路径、推荐与否）
+4. 父 Agent 根据探索目标指定各子任务是否只读，以及方案报告或其他预期产出
 5. 父 Agent 汇总所有方向结果，做对比分析呈现给用户
 
 **触发条件**：
@@ -109,12 +111,14 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 - 父 Agent 意识到自己的初始偏好可能影响客观判断
 
 **注意**：
-- 多样性探索是"调研驱动"，不是"实现竞争"——子 Agent 只做分析
+- 多样性探索可用于调研或实现比较；父 Agent 应明确各子会话的修改范围，并避免并发覆盖。
 - 收到所有方向结果后，父 Agent 先对比分析，再向用户呈现选项供决策
 
 - **委派后的强制收敛规则**：`delegate_agent` / `delegate_agents` 是异步启动工具，不会把结果自动注入父会话，也不表示子任务已经完成。每次委派后先保留返回的 ID；如果父会话没有可独立推进的工作，下一步应立即调用 `wait_for_delegations`。如果还有独立主线，可以先继续，但在生成依赖子会话结果的最终回复、方案、判断或交付前，必须等待并读取结果。
 - **默认等待全部**：需要把多个子会话整合成一个完整答案时，显式传入全部 `delegationIds` 并使用 `mode=all`。不要用 `mode=any` 代替全部等待；它只适合用户明确接受“先返回最早完成的 N 个结果”的场景。
 - **超时不等于完成**：`wait_for_delegations` 返回 `status=timeout` 或 `runningCount>0` 时，父会话必须如实说明仍有未完成委派；可以继续等待、查询/处理阻塞事件，或在用户允许时停止，不得把未完成子任务当作已汇总结果，也不得无依据补全其结论。
+- **阻塞事件**：子会话可能因 `AskUserQuestion` 或权限请求停留在 `pendingBlockedEvents`。父会话应读取事件，用 `answer_delegation_question` 代答或处理权限，再继续等待；不要忽略阻塞直接宣称完成。
+- **续跑**：已结束、失败、取消或中断的子会话如需追加指令，使用 `continue_delegation`；它保留完整上下文继续执行。
 - **批量部分失败**：`delegate_agents` 返回 `failures` 时，等待成功创建的委派前，父会话应检查失败项；最终交付中说明缺失方向，必要时先修复委派或调整范围。
 
 ## 推荐工作流

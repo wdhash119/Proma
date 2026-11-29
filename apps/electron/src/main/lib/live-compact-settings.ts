@@ -76,7 +76,7 @@ export interface LiveCompactQueryInput {
    */
   protectCurrentTurn: boolean
   /**
-   * 覆盖层清单（`<configDir>/live-compact/active.json`）所在配置目录。
+   * Live Compact 的事件日志与 recall sidecar 所在配置目录。
    * utility 进程自己去猜配置目录会踩 PROMA_DEV 与打包态的差异，
    * 所以由已知确切路径的主进程显式传入。
    */

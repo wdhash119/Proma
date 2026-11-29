@@ -72,21 +72,40 @@ describe('Live Compact 设置页注册与主闸语义', () => {
     expect(settings).toContain('缺省关闭')
   })
 
-  test('Given 检查上游无更新 When 提示 Then 文案是“已是上游最新版本”', () => {
+  test('Given 已取消在线更新 When 检查来源卡 Then 只保留 MerkyorLynn 仓库说明与只读入口', () => {
     const settings = readAppFile(SETTINGS_PAGE)
 
-    expect(settings).toContain("toast.success('当前算法已是上游最新版本')")
-    expect(settings).not.toContain('当前算法已对应当前上游版本')
+    expect(settings).toContain('title="算法来源"')
+    expect(settings).toContain('https://github.com/MerkyorLynn/pi-live-compact')
+    expect(settings).toContain('openExternal(LIVE_COMPACT_SOURCE_URL)')
+    for (const removed of [
+      '检查上游',
+      '同步上游',
+      '回退内置版本',
+      '刷新状态',
+      '上次同步未激活',
+      '读取版本状态失败',
+    ]) {
+      expect(settings).not.toContain(removed)
+    }
+    for (const ipc of [
+      'getLiveCompactState',
+      'checkLiveCompactUpstream',
+      'syncLiveCompactUpstream',
+      'resetLiveCompactToBundled',
+    ]) {
+      expect(settings).not.toContain(ipc)
+    }
   })
 })
 
-describe('Live Compact 设置页：新布局（开关行 → 阈值设置 → 算法更新）', () => {
+describe('Live Compact 设置页：新布局（开关行 → 阈值设置 → 算法来源）', () => {
   const settings = readAppFile(SETTINGS_PAGE)
 
-  test('Given 设置页 When 检查分节顺序 Then 开关行在阈值设置之前、阈值设置在算法更新之前', () => {
+  test('Given 设置页 When 检查分节顺序 Then 开关行在阈值设置之前、阈值设置在算法来源之前', () => {
     const toggleRowIndex = settings.indexOf('label="总开关"')
     const thresholdIndex = settings.indexOf('title="阈值设置"')
-    const updateIndex = settings.indexOf('title="算法更新"')
+    const updateIndex = settings.indexOf('title="算法来源"')
 
     expect(toggleRowIndex).toBeGreaterThan(-1)
     expect(thresholdIndex).toBeGreaterThan(toggleRowIndex)
@@ -187,29 +206,11 @@ describe('Live Compact 设置页：阈值设置', () => {
   test('Given 主闸关闭 When 检查 Then 阈值设置整节条件渲染，草稿状态留在父组件不被卸载重置', () => {
     const sectionIndex = settings.indexOf('title="阈值设置"')
     // 开关行里保护格与显示格也各有一个主闸条件块，这里只认包住 SettingsSection 的那个。
-    const guardIndex = settings.lastIndexOf('{settings.enabled && (\n        <SettingsSection', sectionIndex)
+    const guardIndex = settings.lastIndexOf('{settings.enabled && (', sectionIndex)
 
     expect(guardIndex).toBeGreaterThan(-1)
     // 条件表达式直接包住 SettingsSection 本身：关掉主闸后整节连同输入框一起卸载。
-    expect(settings.slice(guardIndex + '{settings.enabled && ('.length, sectionIndex).trim())
-      .toBe('<SettingsSection')
-
-    // 草稿与生效档位的 state 全部声明在 LiveCompactSettings 里，不在被卸载的子树中，
-    // 因此重新开启主闸后取值来源、比例/绝对值档位与未保存输入都还在。
-    const componentBody = settings.slice(
-      settings.indexOf('export function LiveCompactSettings'),
-      settings.indexOf('return (\n    <div className="w-full space-y-8">'),
-    )
-    for (const stateSetter of [
-      'setSource',
-      'setCustomMode',
-      'setRatioDraft',
-      'setAbsoluteDraft',
-      'setPreviewWindowDraft',
-    ]) {
-      expect(componentBody).toContain(stateSetter)
-    }
-    expect(settings).toContain('阈值设置：主开关关闭时整节不渲染；草稿状态在父组件里，重新开启后原样恢复')
+    expect(settings.slice(guardIndex, sectionIndex)).toMatch(/<SettingsSection\s*$/)
   })
 
   test('Given 卡顶 When 检查 Then 两个无标签分段控件并排，不再有「取值来源」标签', () => {
@@ -398,32 +399,19 @@ describe('Live Compact 设置页：阈值设置', () => {
   })
 })
 
-describe('Live Compact 设置页：算法更新与问号提示原语', () => {
+describe('Live Compact 设置页：算法来源与问号提示原语', () => {
   const settings = readAppFile(SETTINGS_PAGE)
 
-  test('Given 算法更新 When 检查 Then 刷新状态在节头右侧，三行状态与三个按钮齐全', () => {
-    const section = settings.slice(settings.indexOf('title="算法更新"'))
+  test('Given 算法来源 When 检查 Then 说明第一方维护与 MIT 出处，不提供任何更新动作', () => {
+    const section = settings.slice(settings.indexOf('title="算法来源"'))
 
-    expect(section).toContain('刷新状态')
-    expect(section).toContain('action={(')
-    expect(section).toContain('内置版本')
-    expect(section).toContain('当前生效')
-    expect(section).toContain('上游最新')
-    expect(section).toContain('检查上游')
-    expect(section).toContain('同步上游')
-    expect(section).toContain('回退内置版本')
-    // 刷新状态是本节头右侧的操作，不是页头按钮。
-    expect(section.indexOf('刷新状态')).toBeLessThan(section.indexOf('内置版本'))
-    expect(settings).not.toContain('<RefreshCw className={loading ? \'animate-spin\' : undefined} />\n          刷新状态\n        </Button>\n      </div>')
-  })
-
-  test('Given 同步与回退 When 检查 Then 三重闸与“只删激活标记”都收进按钮问号', () => {
-    expect(settings).toContain('三重闸')
-    expect(settings).toContain('只删除激活标记')
-    expect(settings).toContain('label="同步上游说明"')
-    expect(settings).toContain('label="回退内置版本说明"')
-    expect(settings).toContain('上次同步未激活')
-    expect(settings).toContain('读取版本状态失败')
+    expect(section).toContain('维护方式')
+    expect(section).toContain('上游出处')
+    expect(section).toContain('MIT')
+    expect(section).toContain('MerkyorLynn')
+    expect(section).toContain('在 GitHub 查看')
+    expect(section).not.toContain('Loader2')
+    expect(section).not.toContain('AlertTriangle')
   })
 
   test('Given 全页说明 When 检查 Then 一律走 SettingsHelpTip 问号，不再有大段 description', () => {

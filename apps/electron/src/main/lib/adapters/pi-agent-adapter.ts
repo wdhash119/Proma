@@ -109,7 +109,7 @@ import {
 } from './pi-provider-response-observer'
 import { createLiveCompactExtension } from './pi-live-compact-extension'
 import type { LiveCompactCutRecord } from './pi-live-compact-extension'
-import { resolveLiveCompactAlgorithm } from './live-compact-algorithm-loader'
+import { loadLiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 import {
   closePiRequestProxyDispatcher,
@@ -1438,8 +1438,7 @@ function installRuntimeGuardHooks(session: AgentSession, guard: AgentRuntimeGuar
  * 组装 Live Compact 的第五个 extension factory。
  *
  * 只在查询输入已解析为启用时调用（关闭时整个函数不会被走到）：
- * - 算法经 `resolveLiveCompactAlgorithm` 双路加载（bundled / 同步覆盖层），
- *   覆盖层损坏只告警并回落内置算法；
+ * - 算法只加载随 App 发版的 bundled 算法（`@proma/live-compact`），不再有覆盖层；
  * - 任何加载异常都降级为“本会话不启用”：Live Compact 是可选的上下文优化，
  *   不能让它把用户正常会话的 turn 弄挂。
  * - `isEnabled` 读 active 会话上的可变 ref，P4 的中途切换改 ref 即可于下一轮生效。
@@ -1451,18 +1450,13 @@ async function createLiveCompactExtensionFactories(
   emitCutNotice?: (record: LiveCompactCutRecord) => void,
 ): Promise<Array<(pi: ExtensionAPI) => void>> {
   try {
-    const resolved = await resolveLiveCompactAlgorithm(liveCompact.configDir, {
-      warn: (message) => console.warn(`[Live Compact] ${message}`),
-    })
-    if (resolved.source === 'override' && resolved.override) {
-      console.log(`[Live Compact] 使用同步覆盖层算法 ${resolved.override.version}（${resolved.override.sha.slice(0, 7)}）`)
-    }
+    const algorithm = await loadLiveCompactAlgorithm()
     const enabledRef = applyLiveCompactEnabled(active, liveCompact.enabled)
     return [
       createLiveCompactExtension({
         isEnabled: () => enabledRef.enabled,
         sessionId,
-        algorithm: resolved.algorithm,
+        algorithm,
         thresholds: liveCompact.thresholds,
         // 设置页的保护开关（缺省 true）随查询输入白名单透传，胶层据此门控当前轮护栏。
         protectCurrentTurn: liveCompact.protectCurrentTurn,
@@ -1473,7 +1467,7 @@ async function createLiveCompactExtensionFactories(
           console.log('[live-compact] ' + JSON.stringify(record))
           emitCutNotice?.(record)
         },
-        // 决策事件日志：与算法覆盖层清单同目录（`<configDir>/live-compact/events.jsonl`），
+        // 决策事件日志：与设置/会话数据同目录（`<configDir>/live-compact/events.jsonl`），
         // 用户在一个地方就能看全、清理时一并删掉；写盘失败由日志模块自己吞掉。
         eventsPath: join(liveCompact.configDir, 'live-compact', 'events.jsonl'),
       }),

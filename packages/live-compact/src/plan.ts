@@ -1,5 +1,5 @@
 // Card builder and cut planning ported from dsh-live-compact plan.js
-// (MIT, MerkyorLynn; synced through 1.1.11). Semantics follow the upstream
+// (MIT, MerkyorLynn; synced through 1.1.14). Semantics follow the upstream
 // file function by function; host plumbing is adapted to Pi in
 // select.ts / live-compact.ts. See PORTING.md.
 
@@ -22,8 +22,13 @@ const TOKEN = /`([^`]{2,80})`|\b([A-Z][A-Za-z0-9]+(?:[A-Z][a-z0-9]+)+)\b|\b([a-z
 const IDENT_VERB = /`[^`]{2,80}`[\s\S]{0,80}\b(?:move|place|clear|preserve|require|requires|keep)\b|\b(?:move|place|clear|preserve|require|requires|keep)\b[\s\S]{0,80}`[^`]{2,80}`/i;
 const ERROR_LINE = /^(?:Error:|Exception:|Traceback\b|FAILED\b|panic!)/;
 
+// 上游 1.1.13 的 CJK 字符类（issue #68）：汉字、谚文、平假名、片假名都按密排
+// 速率计。上游只改 thunder.js；Pi 侧按用户裁决把同一字符类用在主估算器上
+// （PORTING.md #49）。速率不变：CJK 每字 2/3 token，其余每 4 个 UTF-16 单元 1 token。
+const CJK_CHARACTER = /[\p{Script=Han}\p{Script=Hangul}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]/gu;
+
 export function estimateTokens(text: string): number {
-  const cjk = (text.match(/[一-鿿]/g) || []).length;
+  const cjk = (text.match(CJK_CHARACTER) || []).length;
   return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4);
 }
 

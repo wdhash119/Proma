@@ -80,4 +80,3 @@ export * from './vault'
 export * from './computer-use'
 
 // Live Compact 上游同步与设置页相关类型
-export * from './live-compact'

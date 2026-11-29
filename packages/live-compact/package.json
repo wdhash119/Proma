@@ -1,8 +1,8 @@
 {
   "name": "@proma/live-compact",
-  "version": "0.12.6",
+  "version": "0.13.0",
   "license": "MIT",
-  "description": "Live Compact 算法层：vendored 自 pi-live-compact 0.12.0（MIT，port 自 dsh-live-compact 1.1.12）",
+  "description": "Proma 第一方 Live Compact 算法层：源自 pi-live-compact 0.13.0 / dsh-live-compact 1.1.14（MIT，原作者 MerkyorLynn）",
   "type": "module",
   "private": true,
   "main": "./src/index.ts",
@@ -13,13 +13,11 @@
       "import": "./src/index.ts",
       "default": "./src/index.ts"
     },
-    "./package.json": "./package.json",
-    "./UPSTREAM.json": "./UPSTREAM.json"
+    "./package.json": "./package.json"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "check:upstream-drift": "bun scripts/check-upstream-drift.ts",
     "types:generate": "tsc --declaration --emitDeclarationOnly --noCheck --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --types node --skipLibCheck --rootDir src --outDir types src/index.ts && bun scripts/add-dts-banner.ts"
   },
   "devDependencies": {

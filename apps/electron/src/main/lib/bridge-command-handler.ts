@@ -7,18 +7,20 @@
  * 飞书 Bridge 使用独立的卡片消息格式，暂不接入此模块。
  */
 
-import type { AgentStreamPayload } from '@proma/shared'
+import type { AgentSessionMeta, AgentStreamPayload, AgentWorkspace } from '@proma/shared'
 import { getMainWindow } from './main-window-store'
 import { AGENT_IPC_CHANNELS } from '@proma/shared'
 import { createAgentSession, listAgentSessions, getAgentSessionMeta } from './agent-session-manager'
 import {
   listAgentWorkspacesByUpdatedAt,
   getAgentWorkspace,
+  getStewardWorkspace,
   getProjectFilesPath,
   getWorkspaceCapabilities,
 } from './agent-workspace-manager'
 import { runAgentHeadless, agentEventBus, stopAgent, isAgentSessionActive } from './agent-service'
 import { getSettings } from './settings-service'
+import { getStewardConfig } from './steward-service'
 import { setBridgeSessionOrigin } from './bridge-origin-registry'
 import { buildAttachedFilesBlock, buildSessionFileTree, buildFileTree } from './bridge-attachment-utils'
 import {
@@ -40,6 +42,21 @@ interface BridgePlatformAdapter {
   /** 发送纯文本回复。meta 是平台专属的上下文数据（如微信的 contextToken） */
   sendText(chatId: string, text: string, meta?: unknown): Promise<void>
 }
+
+/**
+ * 消息来源身份。
+ *
+ * 管家远程访问按此做 fail-closed 判定：字段缺失等价于「无法确认身份」，一律拒绝。
+ */
+export interface BridgeMessageSource {
+  /** 平台侧发送者 ID（微信 from_user_id、钉钉 senderId）。 */
+  senderId?: string
+  /** 是否一对一私聊；群聊必须显式为 false。 */
+  directMessage?: boolean
+}
+
+/** 管家拒绝非授权来源时使用的固定回复，不透露白名单、启用状态等内部信息。 */
+const STEWARD_REMOTE_DENIED_REPLY = '⛔ 管家不接受来自该来源的消息。'
 
 /** 已保存到磁盘的附件引用，由各 Bridge 预处理后传入 handler */
 export interface BridgeAttachment {
@@ -109,16 +126,31 @@ export class BridgeCommandHandler {
 
   // ===== 公开 API =====
 
-  /** 处理收到的消息（自动区分命令 vs 普通消息） */
+  /**
+   * 处理收到的消息（自动区分命令 vs 普通消息）。
+   *
+   * `source` 由各 Bridge 传入平台侧发送者身份，用于管家远程访问的 fail-closed 判定；
+   * 普通消息与所有命令都在入口统一校验，避免命令成为绕过通道。
+   */
   async handleIncomingMessage(
     chatId: string,
     text: string,
     contextData?: unknown,
     attachments?: BridgeAttachment[],
+    source?: BridgeMessageSource,
   ): Promise<void> {
+    // 消息会落到管家工作区时，只有精确白名单内的私聊发送者才允许继续。
+    const stewardTargeted = this.isStewardTarget(chatId)
+    const stewardAllowed = stewardTargeted ? this.isStewardRemoteAllowed(source) : false
+    if (stewardTargeted && !stewardAllowed) {
+      this.log(`拒绝非授权来源访问管家工作区: ${chatId.slice(0, 8)}...`)
+      await this.send(chatId, STEWARD_REMOTE_DENIED_REPLY, contextData)
+      return
+    }
+
     if (text.trimStart().startsWith('/')) {
       // 命令消息不携带附件（附件由 Bridge 缓冲，等普通消息触发）
-      await this.handleCommand(chatId, text, contextData)
+      await this.handleCommand(chatId, text, contextData, stewardAllowed)
     } else {
       await this.handleUserMessage(chatId, text, contextData, attachments)
     }
@@ -239,10 +271,63 @@ export class BridgeCommandHandler {
     this.config.bindingStore?.save(Array.from(this.chatBindings.values()))
   }
 
+  /** 显式配置优先；自动兜底永远排除管家工作区，避免 IM 消息静默进入管家。 */
   private resolveValidWorkspaceId(fallbackWorkspaceId?: string): string {
     const requestedWorkspaceId = this.config.getDefaultWorkspaceId?.() ?? fallbackWorkspaceId ?? ''
     if (requestedWorkspaceId && getAgentWorkspace(requestedWorkspaceId)) return requestedWorkspaceId
-    return listAgentWorkspacesByUpdatedAt()[0]?.id ?? ''
+    return this.listBridgeWorkspaces()[0]?.id ?? ''
+  }
+
+  /** 管家工作区 ID；管家未创建时返回 undefined。 */
+  private getStewardWorkspaceId(): string | undefined {
+    return getStewardWorkspace()?.id
+  }
+
+  private isStewardWorkspace(workspaceId: string | undefined): boolean {
+    const stewardWorkspaceId = this.getStewardWorkspaceId()
+    return Boolean(workspaceId) && stewardWorkspaceId === workspaceId
+  }
+
+  /**
+   * 该聊天的消息是否会落到管家工作区。
+   *
+   * 已有绑定优先（含历史遗留的管家绑定），其次平台显式默认配置；两者都不含
+   * 按更新时间自动挑选的兜底工作区，因为那边已排除管家。
+   */
+  private isStewardTarget(chatId: string): boolean {
+    if (!this.getStewardWorkspaceId()) return false
+    const binding = this.getValidBinding(chatId)
+    const targetWorkspaceId = binding?.workspaceId
+      ?? this.config.getDefaultWorkspaceId?.()
+      ?? getSettings().agentWorkspaceId
+      ?? ''
+    return this.isStewardWorkspace(targetWorkspaceId)
+  }
+
+  /**
+   * 管家远程访问放行判定（fail-closed）：
+   * 管家必须已启用；限定私聊时群聊一律拒绝；白名单为空或发送者无法识别时拒绝；
+   * 只有与白名单项完全相同（去首尾空白后逐字符相等）的发送者才放行。
+   */
+  private isStewardRemoteAllowed(source?: BridgeMessageSource): boolean {
+    const config = getStewardConfig()
+    if (!config.enabled) return false
+    if (config.remote.directMessageOnly && source?.directMessage !== true) return false
+    const senderId = source?.senderId?.trim() ?? ''
+    if (!senderId) return false
+    return config.remote.allowedSenderIds.some((allowedId) => allowedId.trim() === senderId)
+  }
+
+  /** 对 Bridge 可见的项目：未授权的来源看不到管家工作区。 */
+  private listBridgeWorkspaces(allowSteward = false): AgentWorkspace[] {
+    const workspaces = listAgentWorkspacesByUpdatedAt()
+    return allowSteward ? workspaces : workspaces.filter((workspace) => !this.isStewardWorkspace(workspace.id))
+  }
+
+  /** 对 Bridge 可见的会话：未授权的来源看不到管家会话，/list 与 /switch 必须同源。 */
+  private listBridgeSessions(allowSteward = false): AgentSessionMeta[] {
+    const sessions = listAgentSessions()
+    return allowSteward ? sessions : sessions.filter((session) => !this.isStewardWorkspace(session.workspaceId))
   }
 
   private isBindingValid(binding: BridgeChatBinding): boolean {
@@ -275,7 +360,12 @@ export class BridgeCommandHandler {
 
   // ===== 命令路由 =====
 
-  private async handleCommand(chatId: string, text: string, contextData?: unknown): Promise<void> {
+  private async handleCommand(
+    chatId: string,
+    text: string,
+    contextData?: unknown,
+    stewardAllowed = false,
+  ): Promise<void> {
     const [command, ...args] = text.split(/\s+/)
     const arg = args.join(' ').trim()
 
@@ -292,7 +382,7 @@ export class BridgeCommandHandler {
 
       case '/list':
       case '/ls':
-        await this.handleListCommand(chatId, contextData)
+        await this.handleListCommand(chatId, contextData, stewardAllowed)
         break
 
       case '/stop':
@@ -306,12 +396,12 @@ export class BridgeCommandHandler {
           await this.send(chatId, '用法: /switch <序号>（先用 /list 查看）', contextData)
           return
         }
-        await this.handleSwitchCommand(chatId, arg, contextData)
+        await this.handleSwitchCommand(chatId, arg, contextData, stewardAllowed)
         break
 
       case '/workspace':
       case '/ws':
-        await this.handleWorkspaceCommand(chatId, arg || undefined, contextData)
+        await this.handleWorkspaceCommand(chatId, arg || undefined, contextData, stewardAllowed)
         break
 
       case '/now':
@@ -387,9 +477,13 @@ export class BridgeCommandHandler {
     await this.send(chatId, `✅ 已创建 Agent 会话: ${session.title} (${session.id.slice(0, 8)})`, contextData)
   }
 
-  private async handleListCommand(chatId: string, contextData?: unknown): Promise<void> {
-    const sessions = listAgentSessions()
-    const workspaces = listAgentWorkspacesByUpdatedAt()
+  private async handleListCommand(
+    chatId: string,
+    contextData?: unknown,
+    stewardAllowed = false,
+  ): Promise<void> {
+    const sessions = this.listBridgeSessions(stewardAllowed)
+    const workspaces = this.listBridgeWorkspaces(stewardAllowed)
     const binding = this.chatBindings.get(chatId)
 
     if (sessions.length === 0) {
@@ -448,8 +542,13 @@ export class BridgeCommandHandler {
     await this.send(chatId, '✅ 已停止 Agent', contextData)
   }
 
-  private async handleSwitchCommand(chatId: string, arg: string, contextData?: unknown): Promise<void> {
-    const sessions = listAgentSessions()
+  private async handleSwitchCommand(
+    chatId: string,
+    arg: string,
+    contextData?: unknown,
+    stewardAllowed = false,
+  ): Promise<void> {
+    const sessions = this.listBridgeSessions(stewardAllowed)
     const settings = getSettings()
 
     // 支持序号和 ID 前缀两种匹配
@@ -483,8 +582,13 @@ export class BridgeCommandHandler {
     await this.send(chatId, `✅ 已切换到会话: ${match.title} (${match.id.slice(0, 8)})`, contextData)
   }
 
-  private async handleWorkspaceCommand(chatId: string, arg?: string, contextData?: unknown): Promise<void> {
-    const workspaces = listAgentWorkspacesByUpdatedAt()
+  private async handleWorkspaceCommand(
+    chatId: string,
+    arg?: string,
+    contextData?: unknown,
+    stewardAllowed = false,
+  ): Promise<void> {
+    const workspaces = this.listBridgeWorkspaces(stewardAllowed)
     const binding = this.chatBindings.get(chatId)
     const currentWorkspaceId = binding?.workspaceId
 
@@ -530,7 +634,7 @@ export class BridgeCommandHandler {
     this.config.onWorkspaceSwitched?.(match.id)
 
     // 列出该工作区下最近会话
-    const sessions = listAgentSessions()
+    const sessions = this.listBridgeSessions(stewardAllowed)
     const recentSessions = sessions
       .filter((s) => s.workspaceId === match.id)
       .slice(0, 5)

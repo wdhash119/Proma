@@ -304,6 +304,13 @@ import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFi
 import { permissionService } from './lib/agent-permission-service'
 import { disableSteward, enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
 import { onStewardProjectsChanged } from './lib/steward-events'
+import {
+  archiveManagedProject,
+  assertStewardOriginSession,
+  moveManagedSession,
+  restoreManagedProject,
+  setManagedSessionArchived,
+} from './lib/adapters/pi-steward-tools'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
 import { askUserService } from './lib/agent-ask-user-service'
 import { exitPlanService } from './lib/agent-exit-plan-service'
@@ -325,8 +332,6 @@ import {
   relinkAgentWorkspaceProjectRoot,
   restoreAgentWorkspaceProjectRoot,
   deleteAgentWorkspace,
-  archiveAgentWorkspace,
-  restoreAgentWorkspace,
   reorderAgentWorkspaces,
   ensureDefaultWorkspace,
   getWorkspaceMcpConfig,
@@ -2896,25 +2901,35 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(
     STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE,
-    async (_, workspaceId: string): Promise<AgentWorkspace> => archiveAgentWorkspace(workspaceId)
+    async (_, originSessionId: string, workspaceId: string): Promise<AgentWorkspace> => {
+      // 渲染进程不可信：先核对来源会话确实属于已启用的管家，再按管辖范围操作
+      assertStewardOriginSession(originSessionId)
+      return archiveManagedProject(workspaceId)
+    }
   )
 
   ipcMain.handle(
     STEWARD_PROJECT_IPC_CHANNELS.RESTORE,
-    async (_, workspaceId: string): Promise<AgentWorkspace> => restoreAgentWorkspace(workspaceId)
+    async (_, originSessionId: string, workspaceId: string): Promise<AgentWorkspace> => {
+      assertStewardOriginSession(originSessionId)
+      return restoreManagedProject(workspaceId)
+    }
   )
 
   ipcMain.handle(
     STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION,
-    async (_, sessionId: string, targetWorkspaceId: string): Promise<AgentSessionMeta> => {
-      return moveSessionToWorkspace(sessionId, targetWorkspaceId)
+    async (_, originSessionId: string, sessionId: string, targetWorkspaceId: string): Promise<AgentSessionMeta> => {
+      assertStewardOriginSession(originSessionId)
+      // 源项目 / 目标项目 / 执行中状态都在共享写操作里校验，与管家工具保持一致
+      return moveManagedSession(sessionId, targetWorkspaceId).session
     }
   )
 
   ipcMain.handle(
     STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION,
-    async (_, sessionId: string, archived: boolean): Promise<AgentSessionMeta> => {
-      return updateAgentSessionMeta(sessionId, { archived })
+    async (_, originSessionId: string, sessionId: string, archived: boolean): Promise<AgentSessionMeta> => {
+      assertStewardOriginSession(originSessionId)
+      return setManagedSessionArchived(sessionId, archived)
     }
   )
 

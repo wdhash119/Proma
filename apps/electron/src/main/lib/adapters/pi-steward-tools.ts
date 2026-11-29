@@ -1,11 +1,13 @@
 /**
- * 管家只读工具。
+ * 管家工具与管家写操作。
  *
- * 仅在管家工作区（kind='steward'）注入。P0 不提供任何写项目或写会话能力：
- * 工具集合本身即权限边界，普通项目与会话看不到这些工具。
+ * 仅在已启用的管家工作区（kind='steward'）注入，工具集合本身即权限边界。
+ * 这里同时导出 IPC 复用的写操作与权限断言：渲染进程传来的请求必须走同一套
+ * 「管家已启用 + 项目在管辖范围内 + 会话不在执行中」校验，不能各自实现一遍。
  */
 
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { AgentSessionMeta, AgentWorkspace } from '@proma/shared'
 import { Type } from 'typebox'
 import {
   getStewardConfig,
@@ -25,6 +27,7 @@ import {
 } from '../agent-session-manager'
 import { isWorkspaceInScope } from '../steward-policy'
 import { notifyStewardProjectsChanged } from '../steward-events'
+import { isAgentSessionBusy } from '../agent-active-session-registry'
 import {
   createStewardRelay,
   getStewardRelay,
@@ -54,15 +57,97 @@ function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
 }
 
 function canUseStewardTools(ctx: StewardToolsContext): boolean {
-  return ctx.triggeredBy !== 'delegation' && isStewardWorkspaceId(ctx.workspaceId)
+  return ctx.triggeredBy !== 'delegation' && isEnabledStewardWorkspace(ctx.workspaceId)
 }
 
-function resolveManagedWorkspace(workspaceId: string) {
+/**
+ * 工作区是否属于「已启用」的管家。
+ *
+ * 只看 kind 不够：停用后旧会话仍然带着原来的 workspaceId，必须同时要求配置
+ * 处于启用状态且指向同一个工作区，停用后所有管家工具立即失效。
+ */
+export function isEnabledStewardWorkspace(workspaceId: string | undefined): boolean {
+  if (!workspaceId) return false
+  const config = getStewardConfig()
+  return config.enabled && config.workspaceId === workspaceId && isStewardWorkspaceId(workspaceId)
+}
+
+/** 解析管辖范围内的项目；不存在、管家停用或超出 scope 都直接拒绝。 */
+export function resolveManagedWorkspace(workspaceId: string): AgentWorkspace {
+  const config = getStewardConfig()
+  if (!config.enabled) throw new Error('管家已停用，不能操作项目')
   const workspace = getAgentWorkspace(workspaceId)
   if (!workspace) throw new Error('项目不存在')
-  const config = getStewardConfig()
   if (!isWorkspaceInScope(workspace, config)) throw new Error('项目不在管家管辖范围内')
   return workspace
+}
+
+/** 执行中的会话不允许改名、移动或归档：写入前统一拦截。 */
+export function assertSessionNotBusy(sessionId: string, action: string): void {
+  if (isAgentSessionBusy(sessionId)) {
+    throw new Error(`会话正在执行，不能${action}；请先停止该会话或等待执行完成`)
+  }
+}
+
+/**
+ * 校验 IPC 来源会话：必须是已启用管家工作区里的会话。
+ *
+ * 渲染进程只是不可信的调用方，originSessionId 需要主进程重新核对归属。
+ */
+export function assertStewardOriginSession(originSessionId: unknown): AgentSessionMeta {
+  const sessionId = typeof originSessionId === 'string' ? originSessionId.trim() : ''
+  if (!sessionId) throw new Error('缺少来源会话，管家操作必须由管家会话发起')
+  const config = getStewardConfig()
+  if (!config.enabled) throw new Error('管家已停用，管家操作不可用')
+  if (!config.workspaceId || !isStewardWorkspaceId(config.workspaceId)) {
+    throw new Error('管家工作区不存在，管家操作不可用')
+  }
+  const session = getAgentSessionMeta(sessionId)
+  if (!session || session.workspaceId !== config.workspaceId) {
+    throw new Error('来源会话不属于已启用的管家')
+  }
+  return session
+}
+
+/** 归档管辖范围内的项目；IPC 与工具共用同一套校验。 */
+export function archiveManagedProject(workspaceId: string): AgentWorkspace {
+  const workspace = resolveManagedWorkspace(workspaceId)
+  return archiveAgentWorkspace(workspace.id)
+}
+
+/** 恢复管辖范围内的归档项目；IPC 与工具共用同一套校验。 */
+export function restoreManagedProject(workspaceId: string): AgentWorkspace {
+  const workspace = resolveManagedWorkspace(workspaceId)
+  return restoreAgentWorkspace(workspace.id)
+}
+
+/** 移动会话；源项目与目标项目都必须仍在管辖范围内，且会话不在执行中。 */
+export function moveManagedSession(
+  sessionId: unknown,
+  targetWorkspaceId: unknown,
+): { session: AgentSessionMeta; target: AgentWorkspace } {
+  const sourceId = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sourceId) throw new Error('sessionId 不能为空')
+  const session = getAgentSessionMeta(sourceId)
+  if (!session) throw new Error('会话不存在')
+  if (session.workspaceId) resolveManagedWorkspace(session.workspaceId)
+  const targetId = typeof targetWorkspaceId === 'string' ? targetWorkspaceId.trim() : ''
+  if (!targetId) throw new Error('targetWorkspaceId 不能为空')
+  const target = resolveManagedWorkspace(targetId)
+  if (target.archivedAt) throw new Error('目标项目已归档，不能接收会话')
+  assertSessionNotBusy(sourceId, '移动会话')
+  return { session: moveSessionToWorkspace(sourceId, target.id), target }
+}
+
+/** 归档或恢复会话；归档执行中的会话会破坏该会话的运行态，直接拒绝。 */
+export function setManagedSessionArchived(sessionId: unknown, archived: boolean): AgentSessionMeta {
+  const sourceId = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sourceId) throw new Error('sessionId 不能为空')
+  const session = getAgentSessionMeta(sourceId)
+  if (!session) throw new Error('会话不存在')
+  if (session.workspaceId) resolveManagedWorkspace(session.workspaceId)
+  if (archived) assertSessionNotBusy(sourceId, '归档正在执行的会话')
+  return updateAgentSessionMeta(sourceId, { archived })
 }
 
 function assertSteward(ctx: StewardToolsContext): void {
@@ -71,6 +156,9 @@ function assertSteward(ctx: StewardToolsContext): void {
   }
   if (!isStewardWorkspaceId(ctx.workspaceId)) {
     throw new Error('该工具只在管家工作区可用')
+  }
+  if (!isEnabledStewardWorkspace(ctx.workspaceId)) {
+    throw new Error('管家已停用，管家工具不再可用')
   }
 }
 
@@ -141,8 +229,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
-        const workspace = resolveManagedWorkspace(String(input.workspaceId ?? ''))
-        const archived = archiveAgentWorkspace(workspace.id)
+        const archived = archiveManagedProject(String(input.workspaceId ?? ''))
         notifyStewardProjectsChanged()
         return jsonToolResult({
           project: { id: archived.id, name: archived.name, archivedAt: archived.archivedAt },
@@ -161,8 +248,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
-        const workspace = resolveManagedWorkspace(String(input.workspaceId ?? ''))
-        const restored = restoreAgentWorkspace(workspace.id)
+        const restored = restoreManagedProject(String(input.workspaceId ?? ''))
         notifyStewardProjectsChanged()
         return jsonToolResult({ project: { id: restored.id, name: restored.name, archivedAt: restored.archivedAt ?? null } })
       },
@@ -179,13 +265,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
-        const sessionId = String(input.sessionId ?? '')
-        const session = getAgentSessionMeta(sessionId)
-        if (!session) throw new Error('会话不存在')
-        if (session.workspaceId) resolveManagedWorkspace(session.workspaceId)
-        const target = resolveManagedWorkspace(String(input.targetWorkspaceId ?? ''))
-        if (target.archivedAt) throw new Error('目标项目已归档，不能接收会话')
-        const moved = moveSessionToWorkspace(sessionId, target.id)
+        const { session: moved, target } = moveManagedSession(input.sessionId, input.targetWorkspaceId)
         notifyStewardProjectsChanged()
         return jsonToolResult({ session: { id: moved.id, title: moved.title, workspaceId: moved.workspaceId }, target: { id: target.id, name: target.name } })
       },
@@ -202,11 +282,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
-        const sessionId = String(input.sessionId ?? '')
-        const session = getAgentSessionMeta(sessionId)
-        if (!session) throw new Error('会话不存在')
-        if (session.workspaceId) resolveManagedWorkspace(session.workspaceId)
-        const updated = updateAgentSessionMeta(sessionId, { archived: input.archived !== false })
+        const updated = setManagedSessionArchived(input.sessionId, input.archived !== false)
         notifyStewardProjectsChanged()
         return jsonToolResult({ session: { id: updated.id, title: updated.title, archived: updated.archived === true } })
       },

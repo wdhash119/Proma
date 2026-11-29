@@ -13,8 +13,8 @@ describe('自操作可辨识性契约', () => {
     const sidebar = readAppFile('src/renderer/components/app-shell/LeftSidebar.tsx')
 
     // 两个按钮必须对称命名，否则 AX 树里收起按钮无名，Agent 只能靠位置猜。
-    expect(sidebar).toContain('aria-label="收起侧边栏"')
-    expect(sidebar).toContain('aria-label="展开侧边栏"')
+    expect(sidebar).toContain('aria-label="收起项目列表"')
+    expect(sidebar).toContain('aria-label="展开项目列表"')
   })
 
   test('Given 其它纯图标按钮 When 检查 Then 都带 aria-label', () => {

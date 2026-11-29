@@ -70,8 +70,8 @@ export const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
   },
   {
     id: 'toggle-sidebar',
-    name: '切换侧边栏',
-    description: '显示或隐藏左侧边栏',
+    name: '切换项目列表',
+    description: '显示或隐藏项目与会话列表',
     defaultMac: 'Cmd+B',
     defaultWin: 'Ctrl+Shift+E',
     category: 'app',
@@ -129,7 +129,7 @@ export const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
     category: 'navigation',
   },
 
-  // 编辑级（输入框格式化 — macOS 上 Cmd+B 被切换侧边栏占用，改用 Ctrl+B；Windows 上 Ctrl+B 直接加粗）
+  // 编辑级（输入框格式化 — macOS 上 Cmd+B 被切换项目列表占用，改用 Ctrl+B；Windows 上 Ctrl+B 直接加粗）
   {
     id: 'editor-bold',
     name: '加粗 / 取消加粗',

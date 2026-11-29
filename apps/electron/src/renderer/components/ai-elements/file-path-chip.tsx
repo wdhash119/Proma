@@ -69,6 +69,17 @@ function resolveFilePathEntry(filePath: string, bases: string[], sessionId?: str
   return promise
 }
 
+/**
+ * 按内容稳定路径数组。
+ *
+ * Markdown 每个 chunk 重渲染时，调用方常会新建 [basePath] 或 merged 数组；
+ * 若直接作为 effect 依赖，会让 Chip 每帧重置回 fallback 再异步升级，表现为闪烁。
+ */
+function useStablePathList(paths: readonly string[] | undefined): string[] {
+  const key = paths?.join('\u0000') ?? ''
+  return React.useMemo(() => (paths ? [...paths] : []), [key])
+}
+
 interface FilePathChipProps {
   /** 文件路径（绝对或相对，可能带行号后缀） */
   filePath: string
@@ -96,11 +107,9 @@ export function FilePathChip({ filePath, basePath, basePaths, sessionId, classNa
   const store = useStore()
   const openPreview = useOpenPreview()
 
-  const candidateBases = React.useMemo<string[]>(() => {
-    if (basePaths && basePaths.length > 0) return basePaths.filter(Boolean)
-    if (basePath) return [basePath]
-    return []
-  }, [basePath, basePaths])
+  const candidateBases = useStablePathList(
+    basePaths && basePaths.length > 0 ? basePaths.filter(Boolean) : basePath ? [basePath] : undefined,
+  )
 
   const displayPath = React.useMemo(() => getFilePathDisplayPath({
     originalPath: trimmedPath,
@@ -244,21 +253,28 @@ interface ResolvableFilePathChipProps extends FilePathChipProps {
  */
 export function ResolvableFilePathChip({ fallback, filePath, basePath, basePaths, sessionId, className }: ResolvableFilePathChipProps): React.ReactElement {
   const store = useStore()
-  const candidateBases = React.useMemo<string[]>(() => {
-    if (basePaths && basePaths.length > 0) return basePaths.filter(Boolean)
-    if (basePath) return [basePath]
-    return []
-  }, [basePath, basePaths])
+  const candidateBases = useStablePathList(
+    basePaths && basePaths.length > 0 ? basePaths.filter(Boolean) : basePath ? [basePath] : undefined,
+  )
   const cleanPath = React.useMemo(() => stripLineCol(filePath.trim()).path, [filePath])
   const resolvedSessionId = sessionId ?? store.get(currentAgentSessionIdAtom) ?? undefined
   const resolutionKey = React.useMemo(
     () => existsCacheKey(cleanPath, candidateBases, resolvedSessionId),
     [candidateBases, cleanPath, resolvedSessionId],
   )
-  const [resolvedKey, setResolvedKey] = React.useState<string | null>(null)
+  const [resolvedKey, setResolvedKey] = React.useState<string | null>(() => {
+    const cached = fileExistsCache.get(resolutionKey)
+    return cached?.exists ? resolutionKey : null
+  })
 
   React.useEffect(() => {
     let cancelled = false
+    // 已解析过的路径直接保持 Chip，避免每帧先回到 fallback 再升级。
+    const cached = fileExistsCache.get(resolutionKey)
+    if (cached) {
+      setResolvedKey(cached.exists ? resolutionKey : null)
+      return
+    }
     setResolvedKey(null)
     void resolveFilePathEntry(cleanPath, candidateBases, resolvedSessionId)
       .then((entry) => {

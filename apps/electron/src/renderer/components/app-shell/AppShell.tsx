@@ -37,6 +37,7 @@ const MIN_TODO_PANEL_WIDTH = 600
 // 两个 Pane 需要各自保留约 320px 内容区及中间分隔条。
 const MIN_SPLIT_PANEL_WIDTH = 720
 const EXPANDED_WORKSPACE_DEFAULT_VIEWPORT_RATIO = 2 / 5
+// 最左侧固定图标列宽度；展开时还要加上项目/会话面板宽度。
 const COLLAPSED_LEFT_SIDEBAR_WIDTH = 60
 
 function isExpandedWorkspaceTab(tab: string | undefined): boolean {
@@ -203,7 +204,7 @@ export function AppShell(): React.ReactElement {
   const rightPanelMinimumWidth = activeRightPanelSplit
     ? MIN_SPLIT_PANEL_WIDTH
     : ordinaryRightPanelMinimumWidth
-  const leftSidebarContentWidth = sidebarCollapsed ? COLLAPSED_LEFT_SIDEBAR_WIDTH : clampedLeftSidebarWidth
+  const leftSidebarContentWidth = COLLAPSED_LEFT_SIDEBAR_WIDTH + (sidebarCollapsed ? 0 : clampedLeftSidebarWidth)
   // 经典界面已移除，侧栏始终只占内容宽度与分隔线。
   const leftSidebarOccupiedWidth = leftSidebarContentWidth + 1
   // 右侧面板是完整的工作区：不论当前为文件、改动或扩展 Tab，继续向左拖拽时
@@ -295,7 +296,7 @@ export function AppShell(): React.ReactElement {
       const normalMaximumWidth = getRightPanelMaxWidth(viewportWidth, leftSidebarOccupiedWidth)
       const shouldCollapseSidebar = canAutoCollapseSidebarForRightPanel && requestedWidth > normalMaximumWidth
       const nextSidebarCollapsed = sidebarCollapsedDuringDrag || shouldCollapseSidebar
-      const nextLeftSidebarContentWidth = nextSidebarCollapsed ? COLLAPSED_LEFT_SIDEBAR_WIDTH : clampedLeftSidebarWidth
+      const nextLeftSidebarContentWidth = COLLAPSED_LEFT_SIDEBAR_WIDTH + (nextSidebarCollapsed ? 0 : clampedLeftSidebarWidth)
       const nextLeftSidebarOccupiedWidth = nextLeftSidebarContentWidth + 1
       const allowFullAvailableWidth = nextSidebarCollapsed && (
         activeRightPanelSplit !== null || isExpandedRightWorkspace || rightPanelLayout.hasOpenedWideWorkspace

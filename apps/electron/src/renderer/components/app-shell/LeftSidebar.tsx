@@ -11,7 +11,7 @@
 import * as React from 'react'
 import { useAtom, useSetAtom, useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck } from 'lucide-react'
+import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Plug, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 import { SearchDialog } from './SearchDialog'
@@ -91,9 +91,6 @@ import { useCreateSession } from '@/hooks/useCreateSession'
 import { useOpenSession } from '@/hooks/useOpenSession'
 import { useSyncActiveTabSideEffects } from '@/hooks/useSyncActiveTabSideEffects'
 import { productivityToolsAtom, sessionHoverPreviewEnabledAtom } from '@/atoms/ui-preferences'
-import { CollapsedWorkspacePopover } from '@/components/agent/CollapsedWorkspacePopover'
-import { CollapsedToolsPopover, type CollapsedToolItem } from '@/components/agent/CollapsedToolsPopover'
-import { CollapsedSessionRail, type RailRecentItem } from '@/components/agent/CollapsedSessionRail'
 import { ObsidianIcon } from '@/components/obsidian/obsidian-brand'
 import { VirtualSidebarList, type VirtualSidebarRow } from '@/components/ui/virtual-sidebar-list'
 import { SidebarScrollBoundary } from '@/components/ui/sidebar-scroll-boundary'
@@ -110,8 +107,6 @@ import { rememberStopGenerationTarget } from '@/lib/stop-generation-target'
 import { markSessionCompletionViewed } from '@/lib/agent-completion-presence'
 import {
   buildAgentSessionTrees,
-  getCollapsedAgentRailTreeStatus,
-  getCollapsedAgentRailTrees,
   isDelegatedChildSession,
   sortDelegatedChildSessions,
   type AgentSessionTreeItem,
@@ -239,36 +234,99 @@ function SidebarUpdateButton({
   )
 }
 
-interface WorkspaceComponentSidebarEntryProps {
+interface SidebarRailButtonProps {
   label: string
   icon: React.ReactNode
-  active: boolean
-  onClick: () => void
+  active?: boolean
   badge?: React.ReactNode
+  dot?: React.ReactNode
+  onClick: () => void
+  tooltip?: React.ReactNode
+  className?: string
 }
 
-/** 左侧项目级组件的单行入口；每项只打开一个对应的右侧 Tab。 */
-function WorkspaceComponentSidebarEntry({ label, icon, active, onClick, badge }: WorkspaceComponentSidebarEntryProps): React.ReactElement {
+/** 最左侧固定图标列的单个入口。 */
+function SidebarRailButton({
+  label,
+  icon,
+  active = false,
+  badge,
+  dot,
+  onClick,
+  tooltip,
+  className,
+}: SidebarRailButtonProps): React.ReactElement {
   return (
-    <button
-      type="button"
-      aria-label={label}
-      onClick={onClick}
-      className={cn(
-        'group flex w-full items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors duration-100 titlebar-no-drag',
-        active
-          ? 'bg-accent-foreground/[0.10] text-[hsl(var(--sidebar-primary-foreground))] shadow-[0_1px_2px_0_rgba(0,0,0,0.05)]'
-          : 'text-[hsl(var(--sidebar-primary-foreground))] hover:bg-accent-foreground/[0.08] hover:text-[hsl(var(--sidebar-primary-foreground))]',
-      )}
-    >
-      <span className="flex min-w-0 items-center gap-3">
-        <span className={cn('flex size-[18px] shrink-0 items-center justify-center', active ? 'text-accent-foreground' : 'text-[hsl(var(--sidebar-primary-foreground))]')}>
-          {icon}
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          aria-current={active ? 'page' : undefined}
+          onClick={onClick}
+          className={cn(
+            'group relative flex size-10 items-center justify-center p-1 titlebar-no-drag focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            className,
+          )}
+        >
+          <span
+            className={cn(
+              'flex size-8 items-center justify-center rounded-[10px] transition-[background-color,color,box-shadow] duration-150',
+              active
+                ? 'bg-primary/10 text-foreground shadow-[0_1px_2px_0_rgba(0,0,0,0.05)]'
+                : 'text-foreground/55 group-hover:bg-foreground/[0.07] group-hover:text-foreground',
+            )}
+          >
+            {icon}
+          </span>
+          {badge}
+          {dot}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="right">{tooltip ?? label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** 侧栏折叠入口始终固定在图标列顶部，aria-label 按状态显式命名。 */
+function CollapseSidebarButton({
+  collapsed,
+  onClick,
+}: {
+  collapsed: boolean
+  onClick: () => void
+}): React.ReactElement {
+  const buttonClassName = 'sidebar-collapse-button group relative flex size-10 items-center justify-center p-1 titlebar-no-drag focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+  const icon = (
+    <span className="flex size-8 items-center justify-center rounded-[10px] text-foreground/55 transition-[background-color,color,box-shadow] duration-150 group-hover:bg-foreground/[0.07] group-hover:text-foreground">
+      {collapsed ? <PanelRight size={16} /> : <PanelLeft size={16} />}
+    </span>
+  )
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {collapsed ? (
+          <button type="button" aria-label="展开项目列表" onClick={onClick} className={buttonClassName}>
+            {icon}
+          </button>
+        ) : (
+          <button type="button" aria-label="收起项目列表" onClick={onClick} className={buttonClassName}>
+            {icon}
+          </button>
+        )}
+      </TooltipTrigger>
+      <TooltipContent side="right">
+        <span className="flex items-center gap-2">
+          <span>{collapsed ? '展开项目列表' : '收起项目列表'}</span>
+          <ShortcutKeycaps
+            shortcutId="toggle-sidebar"
+            keycapClassName="h-5 min-w-5 px-1 text-[11px]"
+            separatorClassName="text-[10px]"
+          />
         </span>
-        <span className="truncate">{label}</span>
-      </span>
-      {badge && <span className="ml-2 flex shrink-0 items-center">{badge}</span>}
-    </button>
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -333,6 +391,9 @@ const SIDEBAR_DRAG_STRIP_HEIGHT = {
   expandedMac: 30,
 } as const
 
+/** 最左侧固定图标列宽度；项目/会话面板另算。 */
+const SIDEBAR_RAIL_WIDTH = 60
+
 interface QuickSwitchTarget {
   id: string
   title: string
@@ -393,15 +454,6 @@ function SessionQuickSwitchKeycap(): React.ReactElement {
   )
 }
 
-function getRailInitial(title: string): string {
-  return title.trim().slice(0, 1).toUpperCase() || '·'
-}
-
-/**
- * 是否为「应从项目会话列表隐藏」的自动任务会话：
- * 来自定时任务（sourceAutomationId）且未被置顶。
- * 这类会话的"家"是「自动任务」视图，始终不出现在普通项目列表。
- */
 function isHiddenAutomationSession(session: AgentSessionMeta): boolean {
   return !!session.sourceAutomationId && !session.pinned
 }
@@ -524,8 +576,8 @@ function deleteSetEntry<T>(prev: Set<T>, value: T): Set<T> {
 export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.ReactElement {
   const [activeView, setActiveView] = useAtom(activeViewAtom)
   const setAutomationForm = useSetAtom(automationFormAtom)
-  const setPlanningTab = useSetAtom(planningTabAtom)
-  const setAgentSkillsTab = useSetAtom(agentSkillsTabAtom)
+  const [planningTab, setPlanningTab] = useAtom(planningTabAtom)
+  const [agentSkillsTab, setAgentSkillsTab] = useAtom(agentSkillsTabAtom)
   const openWorkspaceComponent = useSetAtom(openWorkspaceComponentAtom)
   const automations = useAtomValue(automationsAtom)
   const setAutomations = useSetAtom(automationsAtom)
@@ -603,7 +655,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     [activeRightWorkspaceTab],
   )
   const agentIndicatorMap = useAtomValue(agentSessionIndicatorMapAtom)
-  const unviewedCompletedSessionIds = useAtomValue(unviewedCompletedSessionIdsAtom)
   const setUnviewedCompleted = useSetAtom(unviewedCompletedSessionIdsAtom)
   const setUnviewedDelegatedCompleted = useSetAtom(unviewedCompletedDelegatedSessionIdsAtom)
   const agentChannelId = useAtomValue(agentChannelIdAtom)
@@ -902,18 +953,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     openWorkspaceComponent(component)
   }, [currentAgentSessionId, openWorkspaceComponent, setActiveView, setAgentSkillsTab])
 
-  /** MCP/Skills 为同一低频管理入口；在右侧工作区中一次展开两个独立 Tab，保留 Skills 为当前焦点。 */
-  const handleOpenMcpSkillsComponents = React.useCallback((): void => {
-    if (!currentAgentSessionId) {
-      setAgentSkillsTab('skills')
-      setActiveView('agent-skills')
-      return
-    }
-    setActiveView('conversations')
-    openWorkspaceComponent('mcp')
-    openWorkspaceComponent('skills')
-  }, [currentAgentSessionId, openWorkspaceComponent, setActiveView, setAgentSkillsTab])
-
   /** 请求删除对话（弹出确认框） */
   const handleRequestDelete = React.useCallback((id: string): void => {
     setPendingDeleteId(id)
@@ -1048,32 +1087,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       console.error('[侧边栏] 创建 Agent 会话失败:', error)
     }
   }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap])
-
-  /** 首次启用管家：创建工作区并打开首个会话；已启用时幂等复用。 */
-  const handleEnableSteward = React.useCallback(async (): Promise<void> => {
-    try {
-      const result = await window.electronAPI.enableSteward(
-        agentChannelId || undefined,
-        agentModelId || undefined,
-      )
-      setWorkspaces((prev) => [
-        result.workspace,
-        ...prev.filter((workspace) => workspace.id !== result.workspace.id),
-      ])
-      setAgentSessions((prev) => [
-        result.session,
-        ...prev.filter((session) => session.id !== result.session.id),
-      ])
-      setCollapsedWorkspaceIds((prev) => deleteSetEntry(prev, result.workspace.id))
-      setCurrentWorkspaceId(result.workspace.id)
-      setCurrentAgentSessionId(result.session.id)
-      openSession('agent', result.session.id, result.session.title)
-      setActiveView('conversations')
-    } catch (error) {
-      console.error('[侧边栏] 启用管家失败:', error)
-      toast.error('启用管家失败，请重试')
-    }
-  }, [agentChannelId, agentModelId, openSession, setActiveView, setAgentSessions, setCurrentAgentSessionId, setCurrentWorkspaceId, setWorkspaces])
 
   /** 切换当前项目；点击当前已选中工作区标题时则折叠/展开其会话列表 */
   const handleSelectProject = React.useCallback((workspaceId: string): void => {
@@ -1479,6 +1492,32 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       toast.error(msg)
     }
   }, [agentChannelId, agentModelId, openSession, setAgentSessions, setCurrentWorkspaceId, setWorkspaces])
+
+  /** 首次启用管家：创建工作区并打开首个会话；已启用时幂等复用。 */
+  const handleEnableSteward = React.useCallback(async (): Promise<void> => {
+    try {
+      const result = await window.electronAPI.enableSteward(
+        agentChannelId || undefined,
+        agentModelId || undefined,
+      )
+      setWorkspaces((prev) => [
+        result.workspace,
+        ...prev.filter((workspace) => workspace.id !== result.workspace.id),
+      ])
+      setAgentSessions((prev) => [
+        result.session,
+        ...prev.filter((session) => session.id !== result.session.id),
+      ])
+      setCollapsedWorkspaceIds((prev) => deleteSetEntry(prev, result.workspace.id))
+      setCurrentWorkspaceId(result.workspace.id)
+      setCurrentAgentSessionId(result.session.id)
+      openSession('agent', result.session.id, result.session.title)
+      setActiveView('conversations')
+    } catch (error) {
+      console.error('[侧边栏] 启用管家失败:', error)
+      toast.error('启用管家失败，请重试')
+    }
+  }, [agentChannelId, agentModelId, openSession, setActiveView, setAgentSessions, setCurrentAgentSessionId, setCurrentWorkspaceId, setWorkspaces])
 
   /** 选择 Agent 会话（打开或聚焦标签页）。协作子 Agent 保持左侧树形条目，但在父会话右侧查看。 */
   const handleSelectAgentSession = React.useCallback((id: string, title: string): void => {
@@ -2030,74 +2069,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       trees: buildAgentSessionTrees(group.sessions),
     }))
   }, [agentSessions, draftSessionIds, viewMode, workspaces])
-
-  /** rail 的 Agent 入口只负责回到最近的活跃会话，或保持在当前会话。 */
-  const handleRailModeSwitch = React.useCallback(() => {
-    setViewMode('active')
-    if (currentAgentSessionId) {
-      const match = agentSessions.find((session) => session.id === currentAgentSessionId)
-      if (match) {
-        openSession('agent', match.id, match.title)
-        return
-      }
-    }
-    const tab = tabs.find((item) => item.type === 'agent')
-    if (tab) {
-      openSession('agent', tab.sessionId, tab.title)
-      return
-    }
-    const recent = agentSessions.find((session) => !session.archived && !session.isDraft && !draftSessionIds.has(session.id))
-    if (recent) openSession('agent', recent.id, recent.title)
-  }, [currentAgentSessionId, agentSessions, tabs, draftSessionIds, openSession, setViewMode])
-
-  const railRecentItems = React.useMemo<RailRecentItem[]>(() => {
-    const eligibleSessions = agentSessions.filter((session) => (
-      !session.archived
-      && !session.isDraft
-      && !draftSessionIds.has(session.id)
-      // 自动任务会话不出现在收起态 Rail，与展开态列表保持一致
-      && !isHiddenAutomationSession(session)
-    ))
-    const railTrees = getCollapsedAgentRailTrees({
-      sessions: eligibleSessions,
-      workspaceId: currentWorkspaceId,
-      activeSessionId,
-      agentIndicatorMap,
-      unviewedCompletedSessionIds,
-      // CollapsedSessionRail 自己截取 5 个可见根；Popover 打开后它需要完整候选集，
-      // 才能用快照 id 取回可能已被动态排序挤出前五的 Anchor。
-      limit: Number.POSITIVE_INFINITY,
-    })
-
-    return railTrees.map((tree) => ({
-      id: tree.session.id,
-      title: tree.session.title,
-      type: 'agent' as const,
-      initial: getRailInitial(tree.session.title),
-      active: tree.session.id === activeSessionId,
-      // 色条与展开态行共用会话树聚合状态：父会话空闲时也跟随子会话的运行/阻塞/完成态。
-      status: getCollapsedAgentRailTreeStatus(tree, agentIndicatorMap, unviewedCompletedSessionIds),
-      pinned: !!tree.session.pinned,
-      workspaceName: tree.session.workspaceId ? workspaceNameMap.get(tree.session.workspaceId) : undefined,
-      isAutomation: !!tree.session.sourceAutomationId,
-      // 正常 child 收纳进父 Popover；仅父不在当前 workspace 的 moved/orphan child
-      // 复用展开态策略成为可达根条目，并以 delegation 图标区分。
-      isDelegation: isDelegatedChildSession(tree.session),
-      childSessions: tree.childSessions,
-    }))
-  }, [
-    agentSessions,
-    draftSessionIds,
-    currentWorkspaceId,
-    activeSessionId,
-    agentIndicatorMap,
-    unviewedCompletedSessionIds,
-    workspaceNameMap,
-  ])
-
-  const handleSelectRailChild = React.useCallback((session: AgentSessionMeta): void => {
-    handleSelectAgentSession(session.id, session.title)
-  }, [handleSelectAgentSession])
 
   // 删除确认弹窗（collapsed/expanded 共享）
   const deleteDialog = (
@@ -2712,8 +2683,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     handleCollapseExtraSessions,
     handleConfigureProject,
     handleCreateProjectFromFolder,
-    handleEnableSteward,
     handleCreateProjectKeyDown,
+    handleEnableSteward,
     handleProjectDragEnd,
     handleProjectDragLeave,
     handleProjectDragOver,
@@ -2743,202 +2714,103 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     viewMode,
   ])
 
-  // ===== 折叠状态：精简图标视图 =====
-  if (sidebarCollapsed) {
-    const hasActiveCollapsedTool = [
-      ...(productivityTools.todosEnabled ? ["todos"] : []),
-      ...(productivityTools.calendarEnabled ? ["calendar"] : []),
-      "automations",
-      "skills",
-      "mcp",
-      "memory",
-      ...(productivityTools.obsidianEnabled ? ["vault"] : []),
-    ].some((component) =>
-      isWorkspaceComponentActive(component as WorkspaceComponentTab),
-    );
-
-    const collapsedToolItems: CollapsedToolItem[] = [
-      ...(productivityTools.todosEnabled ? [{
-        label: "Todo",
-        icon: <ListTodo size={16} />,
-        active: isWorkspaceComponentActive("todos"),
-        onClick: () => handleOpenPlanningComponent("todos"),
-      }] : []),
-      ...(productivityTools.calendarEnabled ? [{
-        label: "日程",
-        icon: <CalendarDays size={16} />,
-        active: isWorkspaceComponentActive("calendar"),
-        onClick: () => handleOpenPlanningComponent("calendar"),
-      }] : []),
-      ...(productivityTools.obsidianEnabled ? [{
-        label: "Obsidian",
-        icon: <ObsidianIcon size={16} />,
-        active: isWorkspaceComponentActive("vault"),
-        onClick: handleOpenVault,
-      }] : []),
-      {
-        label: "项目记忆",
-        icon: <Brain size={16} />,
-        active: isWorkspaceComponentActive("memory"),
-        onClick: () => handleOpenCapabilityComponent("memory"),
-      },
-      {
-        label: "定时任务",
-        icon: <Clock size={16} />,
-        active: isWorkspaceComponentActive("automations"),
-        badge: automationCount > 0 ? formatAutomationCount(automationCount) : undefined,
-        onClick: () => handleOpenPlanningComponent("automations"),
-      },
-      {
-        label: "MCP/Skills",
-        icon: <Blocks size={16} />,
-        active: isWorkspaceComponentActive("skills") || isWorkspaceComponentActive("mcp"),
-        showUpdate: (capabilities?.skills.filter((skill) => skill.hasUpdate).length ?? 0) > 0,
-        onClick: handleOpenMcpSkillsComponents,
-      },
-    ];
-
-    return (
+  // ===== 最左侧固定图标列 + 可收放的项目/会话面板 =====
+  const panelWidth = width ?? 300
+  return (
+    <div
+      ref={sidebarRootRef}
+      data-session-switch-hints={quickSwitchHintsVisible ? 'true' : undefined}
+      className={cn(
+        'relative flex h-full min-h-0 overflow-hidden',
+        !noTransition && 'transition-[width] duration-300',
+        'bg-[hsl(var(--sidebar-surface))]'
+      )}
+      style={{
+        width: SIDEBAR_RAIL_WIDTH + (sidebarCollapsed ? 0 : panelWidth),
+        flexShrink: 0,
+      }}
+    >
       <div
-        ref={sidebarRootRef}
-        data-session-switch-hints={quickSwitchHintsVisible ? "true" : undefined}
-        className={cn(
-          "relative h-full flex flex-col items-center px-2",
-          !noTransition && "transition-[width] duration-300",
-          "bg-[hsl(var(--sidebar-surface))]",
-        )}
-        style={{ width: 60, flexShrink: 0 }}
+        className="relative flex h-full shrink-0 flex-col items-center border-r border-border/50 px-2"
+        style={{ width: SIDEBAR_RAIL_WIDTH }}
       >
-        {/* macOS 需要避开左上角红绿灯；其他平台标题栏本身可拖拽，侧栏顶部不再预留空白。 */}
         {isMac && (
           <>
             <SidebarWindowDragStrip height={SIDEBAR_DRAG_STRIP_HEIGHT.collapsedMac} />
-            <div className="w-full flex-shrink-0 titlebar-drag-region h-[50px]" />
+            <div className="h-[50px] w-full flex-shrink-0 titlebar-drag-region" />
           </>
         )}
 
-        {/* 折叠态将会话放在主路径：控件维持 40px 热区，但把视觉体积收至 32px。 */}
-        <div className="flex flex-col items-center gap-0.5">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label="展开侧边栏"
-                onClick={() => setSidebarCollapsed(false)}
-                className="group flex size-10 items-center justify-center p-1 titlebar-no-drag"
-              >
-                <span className="flex size-8 items-center justify-center rounded-[10px] bg-muted text-foreground/60 transition-[background-color,color] duration-150 group-hover:bg-foreground/[0.08] group-hover:text-foreground">
-                  <PanelRight size={16} />
-                </span>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              <span className="flex items-center gap-2">
-                <span>展开侧边栏</span>
-                <ShortcutKeycaps
-                  shortcutId="toggle-sidebar"
-                  keycapClassName="h-5 min-w-5 px-1 text-[11px]"
-                  separatorClassName="text-[10px]"
-                />
-              </span>
-            </TooltipContent>
-          </Tooltip>
+        <div className="flex w-full flex-col items-center gap-0.5">
+          <CollapseSidebarButton
+            collapsed={sidebarCollapsed}
+            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+          />
 
           <div className="my-1 h-px w-6 bg-border/70" />
 
-          {/* 项目切换保持直接可达：点击回到当前会话，悬停弹出项目列表。 */}
-          <CollapsedWorkspacePopover>
-            <button
-              type="button"
-              aria-label="回到当前会话（悬停切换项目）"
-              onClick={() => handleRailModeSwitch()}
-              className="group relative flex size-10 items-center justify-center p-1 titlebar-no-drag"
-            >
-              <span className="flex size-8 items-center justify-center rounded-[10px] bg-primary/10 text-foreground shadow-[0_1px_2px_0_rgba(0,0,0,0.05)] transition-[background-color,color,box-shadow] duration-150">
-                <FolderOpen size={16} />
-              </span>
-            </button>
-          </CollapsedWorkspacePopover>
+          {productivityTools.todosEnabled && (
+            <SidebarRailButton
+              label="Todo"
+              icon={<ListTodo size={16} />}
+              active={isWorkspaceComponentActive('todos') || (activeView === 'planning' && planningTab === 'todos')}
+              onClick={() => handleOpenPlanningComponent('todos')}
+            />
+          )}
+          {productivityTools.calendarEnabled && (
+            <SidebarRailButton
+              label="日程"
+              icon={<CalendarDays size={16} />}
+              active={isWorkspaceComponentActive('calendar') || (activeView === 'planning' && planningTab === 'calendar')}
+              onClick={() => handleOpenPlanningComponent('calendar')}
+            />
+          )}
+          {productivityTools.obsidianEnabled && (
+            <SidebarRailButton
+              label="Obsidian"
+              icon={<ObsidianIcon size={16} />}
+              active={isWorkspaceComponentActive('vault') || activeView === 'vault'}
+              onClick={handleOpenVault}
+            />
+          )}
 
           <div className="my-1 h-px w-6 bg-border/70" />
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label="新建 Agent 会话"
-                onClick={() => { void createAgentSessionInWorkspace() }}
-                className="group flex size-10 items-center justify-center p-1 titlebar-no-drag"
-              >
-                <span className="flex size-8 items-center justify-center rounded-[10px] text-foreground/65 transition-[background-color,color] duration-150 group-hover:bg-foreground/[0.07] group-hover:text-foreground">
-                  <Plus size={16} />
-                </span>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              <span className="flex items-center gap-2">
-                <span>新会话</span>
-                <ShortcutKeycaps
-                  shortcutId="new-session"
-                  keycapClassName="h-5 min-w-5 px-1 text-[11px]"
-                  separatorClassName="text-[10px]"
-                />
+          <SidebarRailButton
+            label="项目记忆"
+            icon={<Brain size={16} />}
+            active={isWorkspaceComponentActive('memory') || (activeView === 'agent-skills' && agentSkillsTab === 'memory')}
+            onClick={() => handleOpenCapabilityComponent('memory')}
+          />
+          <SidebarRailButton
+            label="定时任务"
+            icon={<Clock size={16} />}
+            active={isWorkspaceComponentActive('automations') || (activeView === 'planning' && planningTab === 'automations')}
+            onClick={() => handleOpenPlanningComponent('automations')}
+            badge={automationCount > 0 ? (
+              <span className="absolute right-0 top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-medium leading-none text-primary-foreground tabular-nums">
+                {formatAutomationCount(automationCount)}
               </span>
-            </TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label="搜索"
-                onClick={() => setSearchDialogOpen(true)}
-                className="group flex size-10 items-center justify-center p-1 titlebar-no-drag"
-              >
-                <span className="flex size-8 items-center justify-center rounded-[10px] text-foreground/45 transition-[background-color,color] duration-150 group-hover:bg-foreground/[0.06] group-hover:text-foreground/75">
-                  <Search size={15} />
-                </span>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right">搜索</TooltipContent>
-          </Tooltip>
-          <CollapsedToolsPopover items={collapsedToolItems}>
-            <button
-              type="button"
-              aria-label="工作区工具"
-              className="group relative flex size-10 items-center justify-center p-1 titlebar-no-drag focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <span
-                className={cn(
-                  "flex size-8 items-center justify-center rounded-[10px] text-foreground/45 transition-[background-color,color,box-shadow] duration-150 group-hover:bg-foreground/[0.06] group-hover:text-foreground/75",
-                  hasActiveCollapsedTool && "bg-primary/10 text-foreground shadow-[0_1px_2px_0_rgba(0,0,0,0.05)]",
-                )}
-              >
-                <Blocks size={16} />
-              </span>
-              {hasActiveCollapsedTool && (
-                <span className="absolute right-1 top-1 size-1.5 rounded-full bg-primary" />
-              )}
-            </button>
-          </CollapsedToolsPopover>
-
-          <div className="my-1 h-px w-6 bg-border/70" />
+            ) : undefined}
+          />
+          <SidebarRailButton
+            label="MCP"
+            icon={<Plug size={16} />}
+            active={isWorkspaceComponentActive('mcp') || (activeView === 'agent-skills' && agentSkillsTab === 'mcp')}
+            onClick={() => handleOpenCapabilityComponent('mcp')}
+          />
+          <SidebarRailButton
+            label="Skills"
+            icon={<Blocks size={16} />}
+            active={isWorkspaceComponentActive('skills') || (activeView === 'agent-skills' && agentSkillsTab === 'skills')}
+            onClick={() => handleOpenCapabilityComponent('skills')}
+            dot={(capabilities?.skills.filter((skill) => skill.hasUpdate).length ?? 0) > 0 ? (
+              <span className="absolute right-1 top-1 size-1.5 rounded-full bg-blue-500" />
+            ) : undefined}
+          />
         </div>
 
-        {/* 会话列表不再和 Todo、日程、Skills 等次级入口抢占垂直空间。 */}
-        {/* Rail 的面板开合与顺序冻结都在组件内部，hover 不会重渲染整个侧栏。 */}
-        <CollapsedSessionRail
-          items={railRecentItems}
-          activeSessionId={activeSessionId}
-          activeDelegationSessionId={activeDelegationSessionId}
-          agentIndicatorMap={agentIndicatorMap}
-          miniMapDisabled={!sessionHoverPreviewEnabled}
-          onSelectChild={handleSelectRailChild}
-          onSelect={(selected) => handleSelectAgentSession(selected.id, selected.title)}
-        />
-
-        {/* 底部只保留全局状态与账户入口，工作区工具统一从搜索下方进入。 */}
-        <div className="flex flex-col items-center gap-0.5 py-2">
+        <div className="mt-auto flex w-full flex-col items-center gap-0.5 py-2">
           {hasUpdate && (
             <SidebarUpdateButton
               status={updateStatus}
@@ -2948,47 +2820,22 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               readyDotClassName="absolute right-1 top-1 size-2 rounded-full bg-primary"
             />
           )}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-label="打开设置"
-                onClick={handleOpenSettings}
-                className="group relative flex size-10 items-center justify-center p-1 titlebar-no-drag"
-              >
-                <span className="flex size-8 items-center justify-center rounded-[10px] transition-colors duration-150 group-hover:bg-foreground/[0.06]">
-                  <UserAvatar avatar={userProfile.avatar} size={24} />
-                </span>
-                {hasEnvironmentIssues && (
-                  <span className="absolute right-1 top-1 size-2 rounded-full bg-red-500" />
-                )}
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right">设置</TooltipContent>
-          </Tooltip>
+          <SidebarRailButton
+            label="设置"
+            icon={<UserAvatar avatar={userProfile.avatar} size={24} />}
+            onClick={handleOpenSettings}
+            dot={hasEnvironmentIssues ? (
+              <span className="absolute right-1 top-1 size-1.5 rounded-full bg-red-500" />
+            ) : undefined}
+          />
         </div>
-
-        {deleteDialog}
-        {projectDeleteDialog}
-        {restoreProjectRootDialog}
-        {moveDialog}
-        <SearchDialog />
       </div>
-    );
-  }
 
-  // ===== 展开状态：完整侧边栏 =====
-  return (
-    <div
-      ref={sidebarRootRef}
-      data-session-switch-hints={quickSwitchHintsVisible ? 'true' : undefined}
-      className={cn(
-        'relative h-full flex flex-col',
-        !noTransition && 'transition-[width] duration-300',
-        'bg-[hsl(var(--sidebar-surface))]'
-      )}
-      style={{ width: width ?? 300, minWidth: 260, flexShrink: 0 }}
-    >
+      {!sidebarCollapsed && (
+        <div
+          className="relative flex h-full min-h-0 flex-col"
+          style={{ width: panelWidth, minWidth: 260, flexShrink: 0 }}
+        >
       {/* macOS 需要避开左上角红绿灯；其他平台标题栏本身可拖拽，操作行直接顶着标题栏。 */}
       {isMac && (
         <>
@@ -2997,7 +2844,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         </>
       )}
 
-      {/* 新建任务与搜索、折叠：合并为单行，降低头部高度。 */}
+      {/* 新建任务与搜索：合并为单行，降低头部高度。 */}
       <div className={cn('titlebar-drag-region flex items-center gap-1 px-3', isMac && 'pt-3')}>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -3010,7 +2857,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               <CirclePlus size={16} className="shrink-0" />
               <span className="whitespace-nowrap">新建任务</span>
               {/* 内联键帽只在宽度足够时显示，窄侧栏优先保证文字单行完整。 */}
-              {(width ?? 300) >= 280 && (
+              {panelWidth >= 280 && (
                 <span className="ml-auto flex shrink-0 items-center opacity-70 group-hover:opacity-100">
                   <ShortcutKeycaps
                     shortcutId="new-session"
@@ -3050,88 +2897,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
             </span>
           </TooltipContent>
         </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label="收起侧边栏"
-              onClick={() => setSidebarCollapsed(true)}
-              className="sidebar-collapse-button inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-[hsl(var(--sidebar-primary-foreground))] transition-[background-color,color,transform] hover:bg-foreground/[0.055] hover:text-[hsl(var(--sidebar-primary-foreground))] active:scale-[0.96] titlebar-no-drag"
-            >
-              <PanelLeft size={16} />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">
-            <span className="flex items-center gap-2">
-              <span>收起侧边栏</span>
-              <ShortcutKeycaps
-                shortcutId="toggle-sidebar"
-                keycapClassName="h-5 min-w-5 px-1 text-[11px]"
-                separatorClassName="text-[10px]"
-              />
-            </span>
-          </TooltipContent>
-        </Tooltip>
-      </div>
-
-      {/* 项目级组件：每一行直接打开对应的右侧工作区 Tab。 */}
-      <div className="space-y-0.5 px-3 pb-0.5 pt-2">
-        {productivityTools.todosEnabled && (
-          <WorkspaceComponentSidebarEntry
-            label="Todo"
-            icon={<ListTodo size={16} />}
-            active={isWorkspaceComponentActive('todos')}
-            onClick={() => handleOpenPlanningComponent('todos')}
-          />
-        )}
-        {productivityTools.calendarEnabled && (
-          <WorkspaceComponentSidebarEntry
-            label="日程"
-            icon={<CalendarDays size={16} />}
-            active={isWorkspaceComponentActive('calendar')}
-            onClick={() => handleOpenPlanningComponent('calendar')}
-          />
-        )}
-        {productivityTools.obsidianEnabled && (
-          <WorkspaceComponentSidebarEntry
-            label="Obsidian"
-            icon={<ObsidianIcon size={16} />}
-            active={isWorkspaceComponentActive('vault')}
-            onClick={handleOpenVault}
-          />
-        )}
-      </div>
-
-      <div className="px-3 pb-0.5">
-        <WorkspaceComponentSidebarEntry
-          label="项目记忆"
-          icon={<Brain size={16} />}
-          active={isWorkspaceComponentActive('memory')}
-          onClick={() => handleOpenCapabilityComponent('memory')}
-        />
-      </div>
-      <div className="space-y-0.5 px-3 pb-0.5">
-        <WorkspaceComponentSidebarEntry
-          label="定时任务"
-          icon={<Clock size={16} />}
-          active={isWorkspaceComponentActive('automations')}
-          onClick={() => handleOpenPlanningComponent('automations')}
-          badge={automationCount > 0 ? (
-            <span className={cn(
-              'flex h-5 min-w-[22px] items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums',
-              isWorkspaceComponentActive('automations')
-                ? 'bg-accent-foreground/[0.26] text-primary-foreground'
-                : 'bg-foreground/[0.045] text-foreground/60 group-hover:text-foreground/75',
-            )}>{formatAutomationCount(automationCount)}</span>
-          ) : undefined}
-        />
-        <WorkspaceComponentSidebarEntry
-          label="MCP/Skills"
-          icon={<Blocks size={16} />}
-          active={isWorkspaceComponentActive('skills') || isWorkspaceComponentActive('mcp')}
-          onClick={handleOpenMcpSkillsComponents}
-          badge={(capabilities?.skills.filter((skill) => skill.hasUpdate).length ?? 0) > 0 ? <span className="size-2.5 rounded-full bg-blue-500" /> : undefined}
-        />
       </div>
 
       {/* 原生与虚拟列表共享顶部反馈，切换视图时不沿用上一列表的滚动状态。 */}
@@ -3191,42 +2956,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         )}
       </div>
 
-      {/* 底部：用户资料 + 设置入口 */}
-      <div className="px-3 pb-3">
-        <div className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-foreground/70 transition-colors titlebar-no-drag hover:bg-foreground/[0.04] hover:text-foreground">
-          <button
-            onClick={handleOpenSettings}
-            className="min-w-0 flex flex-1 items-center gap-3 text-left"
-          >
-            <UserAvatar avatar={userProfile.avatar} size={28} />
-            <span className="flex-1 text-sm truncate text-left">{userProfile.userName}</span>
-          </button>
-          {hasUpdate && (
-            <SidebarUpdateButton
-              status={updateStatus}
-              onClick={handleUpdateButtonClick}
-              tooltipSide="top"
-              className="h-6 flex-shrink-0 inline-flex items-center justify-center rounded-full bg-primary/10 px-2 text-[11px] font-medium leading-none text-primary hover:bg-primary/15"
-              readyDotClassName="hidden"
-              showText
-              hideIcon
-            />
-          )}
-          <button
-            type="button"
-            aria-label="打开设置"
-            onClick={handleOpenSettings}
-            className="relative flex size-7 flex-shrink-0 items-center justify-center rounded-[8px] text-foreground/40 transition-colors hover:bg-foreground/[0.05] hover:text-foreground/70"
-          >
-            <div className="relative flex-shrink-0 text-foreground/40">
-              <Settings size={16} />
-              {hasEnvironmentIssues && (
-                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-red-500" />
-              )}
-            </div>
-          </button>
         </div>
-      </div>
+      )}
 
       {deleteDialog}
       {projectDeleteDialog}

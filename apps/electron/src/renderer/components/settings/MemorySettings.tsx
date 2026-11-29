@@ -37,6 +37,11 @@ import type {
 } from '@proma/shared'
 import { currentAgentWorkspaceIdAtom } from '@/atoms/agent-atoms'
 import { memoryPageDirtyAtom } from '@/atoms/settings-tab'
+import {
+  filterSourceMemoryHits,
+  shouldReloadMemoryDocumentAfterImport,
+  type MemoryImportApplied,
+} from '@/lib/memory-settings-logic'
 import { Button } from '../ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -172,6 +177,9 @@ export function MemorySettings(): React.ReactElement {
   const [editingFact, setEditingFact] = React.useState<{ match: string; value: string } | null>(null)
   const [factToDelete, setFactToDelete] = React.useState<string | null>(null)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
+  // 概览（来源列表、字数）与正文各自一个刷新令牌：导入只需要刷新概览时
+  // 不能顺带重读正文，否则会把未保存草稿清掉。
+  const [overviewToken, setOverviewToken] = React.useState(0)
   const [reloadToken, setReloadToken] = React.useState(0)
   const [loadedDocumentKey, setLoadedDocumentKey] = React.useState('')
   const [query, setQuery] = React.useState('')
@@ -182,7 +190,13 @@ export function MemorySettings(): React.ReactElement {
   const [pendingImport, setPendingImport] = React.useState<PendingImport | null>(null)
   const initializedRef = React.useRef(false)
 
-  const refresh = React.useCallback(() => setReloadToken((value) => value + 1), [])
+  const refreshOverview = React.useCallback(() => setOverviewToken((value) => value + 1), [])
+  const refreshDocument = React.useCallback(() => setReloadToken((value) => value + 1), [])
+  /** 保存 / 删除 / 事实整理 / 恢复历史都会同时改变概览与正文。 */
+  const refresh = React.useCallback(() => {
+    refreshOverview()
+    refreshDocument()
+  }, [refreshOverview, refreshDocument])
 
   React.useEffect(() => {
     let cancelled = false
@@ -205,7 +219,7 @@ export function MemorySettings(): React.ReactElement {
         setOverviewError(error instanceof Error ? error.message : '读取记忆来源失败')
       })
     return () => { cancelled = true }
-  }, [reloadToken, currentWorkspaceId])
+  }, [overviewToken, currentWorkspaceId])
 
   // 项目可能在其它窗口被删除；避免停留在已消失的来源上。
   React.useEffect(() => {
@@ -302,9 +316,7 @@ export function MemorySettings(): React.ReactElement {
         .then((items) => {
           if (cancelled) return
           // searchMemory 总是同时覆盖全局画像；「当前来源」只保留当前选中的全局或项目命中。
-          setHits(searchScope === 'all'
-            ? items
-            : items.filter((hit) => (workspaceSlug ? hit.workspaceSlug === workspaceSlug : !hit.workspaceSlug)).slice(0, 30))
+          setHits(searchScope === 'all' ? items : filterSourceMemoryHits(items, workspaceSlug))
         })
         .catch((error) => { if (!cancelled) console.error('[记忆管理] 检索记忆失败:', error) })
         .finally(() => { if (!cancelled) setSearching(false) })
@@ -508,6 +520,24 @@ export function MemorySettings(): React.ReactElement {
       setTransferBusy(false)
     }
   }, [])
+
+  /**
+   * 导入结束后刷新：概览总会变（字数、主题数、跨项目导入），正文只在草稿干净
+   * 且导入写入了当前来源时才重读。草稿未保存时保留正文，保存时由 revision
+   * 冲突保护拒绝覆盖他人写入。
+   */
+  const handleImported = React.useCallback((applied: MemoryImportApplied) => {
+    refreshOverview()
+    const importedWorkspaceSlug = applied.destination.kind === 'workspace'
+      ? applied.destination.workspaceSlug
+      : undefined
+    const reloadNeeded = shouldReloadMemoryDocumentAfterImport({
+      dirty: dirtyRef.current,
+      currentWorkspaceSlug: workspaceSlug,
+      importedWorkspaceSlug,
+    })
+    if (reloadNeeded) refreshDocument()
+  }, [refreshDocument, refreshOverview, workspaceSlug])
 
   const openHit = React.useCallback((hit: MemorySearchResultItem) => {
     confirmDiscard(() => {
@@ -961,7 +991,7 @@ export function MemorySettings(): React.ReactElement {
         defaultDestination={pendingImport?.defaultDestination ?? { kind: 'global' }}
         projects={importProjectOptions}
         onOpenChange={(open) => { if (!open) setPendingImport(null) }}
-        onImported={refresh}
+        onImported={handleImported}
       />
     </div>
   )

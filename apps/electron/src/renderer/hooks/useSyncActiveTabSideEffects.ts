@@ -13,11 +13,13 @@ import { useCallback } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import {
   agentSessionsAtom,
+  agentWorkspacesAtom,
   currentAgentSessionIdAtom,
   currentAgentWorkspaceIdAtom,
   unviewedCompletedSessionIdsAtom,
 } from '@/atoms/agent-atoms'
 import type { TabItem } from '@/atoms/tab-atoms'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
 
 type SyncActiveTabSideEffects = (newActiveTab: TabItem | null) => void
 
@@ -26,6 +28,7 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
   const setCurrentAgentWorkspaceId = useSetAtom(currentAgentWorkspaceIdAtom)
   const setUnviewedCompleted = useSetAtom(unviewedCompletedSessionIdsAtom)
   const agentSessions = useAtomValue(agentSessionsAtom)
+  const agentWorkspaces = useAtomValue(agentWorkspacesAtom)
 
   return useCallback<SyncActiveTabSideEffects>(
     (newActiveTab) => {
@@ -46,13 +49,15 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
         return next
       })
 
-      // 同步 workspace
+      // 同步 workspace；管家工作区不写默认工作区设置（见 persistAgentWorkspaceSetting）。
       const session = agentSessions.find((s) => s.id === newActiveTab.sessionId)
       if (session?.workspaceId) {
         setCurrentAgentWorkspaceId(session.workspaceId)
-        window.electronAPI.updateSettings({
-          agentWorkspaceId: session.workspaceId,
-        }).catch(console.error)
+        persistAgentWorkspaceSetting(
+          session.workspaceId,
+          agentWorkspaces,
+          (patch) => window.electronAPI.updateSettings(patch),
+        )
       }
     },
     [
@@ -60,6 +65,7 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
       setCurrentAgentWorkspaceId,
       setUnviewedCompleted,
       agentSessions,
+      agentWorkspaces,
     ],
   )
 }

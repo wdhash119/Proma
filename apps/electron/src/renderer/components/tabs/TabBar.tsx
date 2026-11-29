@@ -36,6 +36,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { TabBarItem } from './TabBarItem'
 import { getTabBarActionLayout } from './tab-bar-action-layout'
 import { useCloseTab } from '@/hooks/useCloseTab'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
 import { cn } from '@/lib/utils'
 import { shortcutGuideOpenAtom } from '@/atoms/shortcut-guide'
 import { faqDialogOpenAtom } from '@/atoms/faq-dialog'
@@ -127,11 +128,14 @@ export function TabBar(): React.ReactElement {
     const session = agentSessions.find((s) => s.id === tab.sessionId)
     if (session?.workspaceId) {
       setCurrentAgentWorkspaceId(session.workspaceId)
-      window.electronAPI.updateSettings({
-        agentWorkspaceId: session.workspaceId,
-      }).catch(console.error)
+      // 管家工作区不写默认工作区设置，普通项目保持原行为。
+      persistAgentWorkspaceSetting(
+        session.workspaceId,
+        agentWorkspaces,
+        (patch) => window.electronAPI.updateSettings(patch),
+      )
     }
-  }, [setActiveTabId, setAutomationForm, tabs, agentSessions, setCurrentAgentSessionId, setCurrentAgentWorkspaceId, setUnviewedCompleted])
+  }, [setActiveTabId, setAutomationForm, tabs, agentSessions, agentWorkspaces, setCurrentAgentSessionId, setCurrentAgentWorkspaceId, setUnviewedCompleted])
 
   const handleDragStart = React.useCallback((tabId: string, e: React.PointerEvent) => {
     if (e.button !== 0) return // 只处理左键

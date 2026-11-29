@@ -21,6 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '../ui/dialog'
+import type { MemoryImportApplied } from '@/lib/memory-settings-logic'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { Button } from '../ui/button'
 import { Badge } from '../ui/badge'
@@ -36,7 +37,8 @@ interface MemoryImportDialogProps {
   /** 可选的导入目的地项目列表。 */
   projects: MemoryWorkspaceSummary[]
   onOpenChange: (open: boolean) => void
-  onImported: () => void
+  /** 导入调用返回后触发，带目标与结果摘要；部分失败时弹窗会保持打开。 */
+  onImported: (applied: MemoryImportApplied) => void
 }
 
 export function MemoryImportDialog({
@@ -106,24 +108,32 @@ export function MemoryImportDialog({
       return
     }
     setApplying(true)
+    const destination: MemoryImportDestination = destinationKind === 'global'
+      ? { kind: 'global' }
+      : { kind: 'workspace', workspaceSlug: destinationSlug }
     try {
       const result = await window.electronAPI.importMemory({
         bundle,
-        destination: destinationKind === 'global'
-          ? { kind: 'global' }
-          : { kind: 'workspace', workspaceSlug: destinationSlug },
+        destination,
         ...(destinationKind === 'workspace' && selectedSource ? { sourceProjectSlug: selectedSource.slug } : {}),
       })
       const importedCount = result.imported.length
       const unchangedCount = result.unchanged.length
+      const applied: MemoryImportApplied = {
+        destination,
+        ...(destinationKind === 'workspace' && selectedSource ? { sourceProjectSlug: selectedSource.slug } : {}),
+        importedCount,
+        unchangedCount,
+        failedCount: result.errors.length,
+      }
       if (result.errors.length > 0) {
         // 部分失败时保持弹窗，用户可以直接重试；已成功写入的部分不会重复写快照。
         toast.error(`导入完成，但有 ${result.errors.length} 个文件失败：${result.errors[0]?.message ?? ''}`)
-        onImported()
+        onImported(applied)
         return
       }
       toast.success(`导入完成：写入 ${importedCount} 个文件，${unchangedCount} 个未变化`)
-      onImported()
+      onImported(applied)
       onOpenChange(false)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '导入记忆失败')

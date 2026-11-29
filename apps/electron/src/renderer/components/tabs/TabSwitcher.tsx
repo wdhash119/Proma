@@ -32,6 +32,7 @@ import {
 } from '@/atoms/agent-atoms'
 import type { SessionIndicatorStatus } from '@/atoms/agent-atoms'
 import { draftSessionIdsAtom } from '@/atoms/draft-session-atoms'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
 import { Bot, GitBranch } from 'lucide-react'
 
 type SwitchSectionId = 'collaboration' | 'recent'
@@ -257,9 +258,12 @@ export function TabSwitcher(): ReactElement | null {
 
       if (candidate.workspaceId) {
         setCurrentAgentWorkspaceId(candidate.workspaceId)
-        window.electronAPI
-          .updateSettings({ agentWorkspaceId: candidate.workspaceId })
-          .catch(console.error)
+        // 管家工作区不写默认工作区设置，普通项目保持原行为。
+        persistAgentWorkspaceSetting(
+          candidate.workspaceId,
+          agentWorkspaces,
+          (patch) => window.electronAPI.updateSettings(patch),
+        )
       }
     },
     [
@@ -269,6 +273,7 @@ export function TabSwitcher(): ReactElement | null {
       setAutomationForm,
       setCurrentAgentSessionId,
       setCurrentAgentWorkspaceId,
+      agentWorkspaces,
       setTabMru,
       setTabs,
       setUnviewedCompleted,

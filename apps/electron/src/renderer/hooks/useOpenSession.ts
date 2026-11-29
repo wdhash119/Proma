@@ -21,6 +21,7 @@ import { automationFormAtom } from '@/atoms/automation-atoms'
 import {
   currentAgentSessionIdAtom,
   agentSessionsAtom,
+  agentWorkspacesAtom,
   currentAgentWorkspaceIdAtom,
   unviewedCompletedSessionIdsAtom,
 } from '@/atoms/agent-atoms'
@@ -30,6 +31,7 @@ import {
   settingsOpenAtom,
   settingsPendingSessionNavigationAtom,
 } from '@/atoms/settings-tab'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
 
 interface OpenSessionOptions {
   bypassSettingsGuard?: boolean
@@ -47,6 +49,7 @@ export function useOpenSession(): OpenSessionFn {
   const setAutomationForm = useSetAtom(automationFormAtom)
   const setCurrentAgentSessionId = useSetAtom(currentAgentSessionIdAtom)
   const agentSessions = useAtomValue(agentSessionsAtom)
+  const agentWorkspaces = useAtomValue(agentWorkspacesAtom)
   const setCurrentAgentWorkspaceId = useSetAtom(currentAgentWorkspaceIdAtom)
   const setUnviewedCompleted = useSetAtom(unviewedCompletedSessionIdsAtom)
   const settingsOpen = useAtomValue(settingsOpenAtom)
@@ -88,18 +91,20 @@ export function useOpenSession(): OpenSessionFn {
           return next
         })
 
-        // 同步 workspaceId，确保与 TabBar 切换行为一致
+        // 同步 workspaceId，确保与 TabBar 切换行为一致；管家工作区不写默认设置。
         const session = agentSessions.find((s) => s.id === sessionId)
         if (session?.workspaceId) {
           setCurrentAgentWorkspaceId(session.workspaceId)
-          window.electronAPI.updateSettings({
-            agentWorkspaceId: session.workspaceId,
-          }).catch(console.error)
+          persistAgentWorkspaceSetting(
+            session.workspaceId,
+            agentWorkspaces,
+            (patch) => window.electronAPI.updateSettings(patch),
+          )
         }
       }
 
       options?.onOpened?.()
     },
-    [tabs, setTabs, setActiveTabId, setAutomationForm, setActiveView, setCurrentAgentSessionId, agentSessions, setCurrentAgentWorkspaceId, setUnviewedCompleted, settingsOpen, channelFormDirty, setSettingsOpen, setPendingSessionNavigation],
+    [tabs, setTabs, setActiveTabId, setAutomationForm, setActiveView, setCurrentAgentSessionId, agentSessions, agentWorkspaces, setCurrentAgentWorkspaceId, setUnviewedCompleted, settingsOpen, channelFormDirty, memoryPageDirty, setSettingsOpen, setPendingSessionNavigation],
   )
 }

@@ -79,6 +79,8 @@ function extractHttpStatusFromErrorText(...messages: string[]): number | null {
     /API error[^:]*:\s+(\d{3})/i,
     /\b(?:HTTP|status|statusCode)\s*[:=]?\s*(\d{3})\b/i,
     /\b(\d{3})\s+\{[^}]*"error"/is,
+    // 部分网关直接返回「404: {"message":…}」冒号格式，无 API Error 前缀也无 error 键
+    /\b(\d{3})\s*:\s*\{/,
   ]
 
   for (const pattern of patterns) {
@@ -88,6 +90,13 @@ function extractHttpStatusFromErrorText(...messages: string[]): number | null {
   }
 
   return null
+}
+
+/** 从错误文本的 JSON 响应体中提取供应商错误码（如 "code":"model_not_found"）。 */
+function extractProviderErrorCode(...messages: Array<string | undefined>): string | undefined {
+  const combined = messages.filter(Boolean).join('\n')
+  const match = combined.match(/"code"\s*:\s*"([a-zA-Z0-9_]+)"/)
+  return match?.[1]
 }
 
 /** 将 Agent 错误映射为 TypedError */
@@ -225,6 +234,16 @@ export function mapAgentErrorToTypedError(
     }
   }
 
+  // adapter 的 errorType 只有粗分类（provider_error / service_error 等）；响应体里的具体
+  // 供应商错误码（如 404 model_not_found）更能指导用户操作。仅在通用可覆盖分类下还原，
+  // 避免推翻 prompt_too_long 等显式不可重试映射。
+  if (allowsGenericOverride) {
+    const providerCode = extractProviderErrorCode(detailedMessage, originalError)
+    if (providerCode && providerCode !== errorCode && errorMap[providerCode]) {
+      errorCode = providerCode
+    }
+  }
+
   const looksLikeNetwork =
     (!errorMap[errorCode]) &&
     (TRANSIENT_NETWORK_PATTERN.test(detailedMessage ?? '') || TRANSIENT_NETWORK_PATTERN.test(originalError ?? ''))
@@ -303,9 +322,10 @@ export function mapAgentErrorToTypedError(
     canRetry: false,
   }
 
-  // “未选择正确渠道/模型”场景：友好化后的文案已固定，无法登录多半是渠道或模型配置有误，
-  // 引导用户直接重新选择模型，而非跳转设置页面
-  const isInvalidChannelOrModel = /请检查是否选择了正确的 Proma 供应渠道和模型/.test(mapped.message)
+  // “未选择正确渠道/模型”场景：友好化后的文案已固定，无法登录多半是渠道或模型配置有误；
+  // model_not_found（invalid_model）同属渠道/模型错配，都引导直接重新选择模型而非跳转设置页
+  const isInvalidChannelOrModel = mapped.code === 'invalid_model'
+    || /请检查是否选择了正确的 Proma 供应渠道和模型/.test(mapped.message)
 
   return {
     code: mapped.code,

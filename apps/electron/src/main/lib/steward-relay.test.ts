@@ -9,7 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from '
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
-import type { AgentMessage } from '@proma/shared'
+import type { AgentMessage, SDKMessage } from '@proma/shared'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -547,6 +547,52 @@ describe('管家中继', () => {
       expect(listed[0]?.status).toBe('failed')
       expect(listed[0]?.error).toBe('执行超时')
       expect(stopCalls).toContain(relay.sessionId)
+    })
+  })
+
+  describe('SDK 格式持久化兼容', () => {
+    /** 写入与 orchestrator 落盘形态一致的真实 SDK assistant 行。 */
+    function appendSdkAssistant(sessionId: string, text: string, createdAt: number): void {
+      sessions.appendSDKMessages(sessionId, [{
+        type: 'assistant',
+        uuid: `sdk-${Math.random().toString(36).slice(2)}`,
+        session_id: sessionId,
+        parent_tool_use_id: null,
+        message: { role: 'assistant', content: [{ type: 'text', text }] },
+        _createdAt: createdAt,
+      } as unknown as SDKMessage])
+    }
+
+    test('Given 目标会话以 SDK 格式回答 When 用真实读回的消息完成 Then 摘要取到本轮答案', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      const startedAt = relay.startedAt ?? Date.now()
+      appendSdkAssistant(relay.sessionId, '上一轮的旧答案', startedAt - 5_000)
+      appendSdkAssistant(relay.sessionId, '文件列表：a.ts、b.ts、c.ts', startedAt + 5_000)
+
+      // orchestrator 的 completeRun 传的正是 getAgentSessionMessages 读回的原始行
+      const call = runnerCalls[0]
+      if (!call) throw new Error('runner 尚未被调用')
+      call.callbacks.onComplete(sessions.getAgentSessionMessages(relay.sessionId), { startedAt })
+      await settle()
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.status).toBe('completed')
+      expect(updated?.resultSummary).toBe('文件列表：a.ts、b.ts、c.ts')
+    })
+
+    test('Given 只有旧 SDK 答案 When 本轮完成 Then 仍报没有新文本而不复用旧答案', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      const startedAt = relay.startedAt ?? Date.now()
+      appendSdkAssistant(relay.sessionId, '上一轮的旧答案', startedAt - 5_000)
+
+      const call = runnerCalls[0]
+      if (!call) throw new Error('runner 尚未被调用')
+      call.callbacks.onComplete(sessions.getAgentSessionMessages(relay.sessionId), { startedAt })
+      await settle()
+
+      expect(relays.getStewardRelay(relay.id)?.resultSummary).toBe('执行结束，但没有新的文本回复。')
     })
   })
 })

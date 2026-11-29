@@ -18,6 +18,7 @@ import type {
   AgentMessage,
   AgentSessionMeta,
   CreateStewardRelayInput,
+  SDKMessage,
   StewardConfig,
   StewardRelay,
   StewardRelayStatus,
@@ -26,6 +27,7 @@ import { getStewardDir, getStewardRelaysPath } from './config-paths'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 import {
   createAgentSession,
+  extractSdkMessageText,
   getAgentSessionMeta,
   listAgentSessions,
 } from './agent-session-manager'
@@ -210,13 +212,31 @@ async function settleRelay(relayId: string, settlement: RelaySettlement): Promis
   return true
 }
 
-/** 只取本轮新产生的 assistant 文本；没有就明确说明，绝不回退到会话里的旧答案。 */
+/**
+ * 只取本轮新产生的 assistant 文本；没有就明确说明，绝不回退到会话里的旧答案。
+ *
+ * orchestrator 完成回调传回的是磁盘读回的原始行：当前为 SDK 格式
+ * （type / message.content / _createdAt），旧会话可能仍是扁平 AgentMessage，
+ * 两种形态都必须兼容。只按扁平契约的 role/createdAt 过滤会让 SDK 行恒空，
+ * 目标会话明明已回答却被误报「没有新的文本回复」。
+ */
 function currentRunAssistantText(messages: AgentMessage[] | undefined, startedAt: number): string {
-  const fresh = (messages ?? [])
-    .filter((message) => message.role === 'assistant')
-    .filter((message) => typeof message.createdAt === 'number' && message.createdAt >= startedAt)
-    .map((message) => message.content.trim())
-    .filter((text) => text.length > 0)
+  const fresh: string[] = []
+  for (const message of messages ?? []) {
+    const record = message as unknown as Record<string, unknown>
+    if (record.type === 'assistant') {
+      // SDK 行：时间戳在 _createdAt，正文在 message.content 的 text 块
+      if (typeof record._createdAt !== 'number' || record._createdAt < startedAt) continue
+      const text = extractSdkMessageText(message as unknown as SDKMessage).trim()
+      if (text) fresh.push(text)
+      continue
+    }
+    // 旧扁平格式（历史会话）
+    if (message.role !== 'assistant') continue
+    if (typeof message.createdAt !== 'number' || message.createdAt < startedAt) continue
+    const text = typeof message.content === 'string' ? message.content.trim() : ''
+    if (text) fresh.push(text)
+  }
   const last = fresh.length > 0 ? fresh[fresh.length - 1]! : undefined
   return last ? truncate(last, MAX_RESULT_CHARS) : NO_NEW_TEXT
 }

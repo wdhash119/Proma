@@ -268,3 +268,30 @@ describe('quota：非重试 + UI 输入', () => {
     expect(typed).toMatchObject({ code: 'network_error', canRetry: true })
   })
 })
+
+describe('供应商错误码还原：粗分类不能掩盖可操作错误', () => {
+  // 2026-11-29 DEV 会话真实 404 响应体：千问 Token Plan 渠道不存在 deepseek-flash
+  const modelNotFoundBody = '404: {"message":"Model not exist.","id":"e5ddb8db-560e-9aa3-beed-44ff3082868f","type":"invalid_request_error","code":"model_not_found"}'
+
+  test('Given provider_error 携带 model_not_found 响应体 When 映射 Then 报模型不可用并引导重选', () => {
+    const typed = mapAgentErrorToTypedError('provider_error', modelNotFoundBody, modelNotFoundBody)
+    expect(typed).toMatchObject({ code: 'invalid_model', title: '模型不可用', canRetry: false })
+    expect(typed.actions).toEqual([{ key: 'm', label: '重新选择模型', action: 'select_model' }])
+  })
+
+  test('Given unknown_error 携带同一响应体 When 映射 Then 同样还原为模型不可用', () => {
+    const typed = mapAgentErrorToTypedError('unknown_error', modelNotFoundBody, modelNotFoundBody)
+    expect(typed).toMatchObject({ code: 'invalid_model', canRetry: false })
+  })
+
+  test('Given 显式不可重试分类 When 响应体携带其他错误码 Then 不覆盖原分类', () => {
+    const typed = mapAgentErrorToTypedError('billing_error', modelNotFoundBody, modelNotFoundBody)
+    expect(typed).toMatchObject({ code: 'billing_error', canRetry: false })
+  })
+
+  test('Given 429 冒号格式响应体且无错误码 When 映射 Then 状态码兜底仍识别限流', () => {
+    const message = '429: {"message":"Requests rate limit exceeded, please try again later."}'
+    const typed = mapAgentErrorToTypedError('provider_error', message, message)
+    expect(typed).toMatchObject({ code: 'rate_limited', canRetry: true })
+  })
+})

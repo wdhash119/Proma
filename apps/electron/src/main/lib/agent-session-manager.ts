@@ -666,6 +666,29 @@ export function getAgentSessionSDKMessages(id: string): SDKMessage[] {
 }
 
 /**
+ * 提取持久化 SDK 消息的纯文本正文。
+ *
+ * 正文在 `message.content`：可能是字符串（旧格式转换后的 user 消息），
+ * 也可能是内容块数组（只取 text 块，tool_result / thinking 等忽略）。
+ * 调用方自行按 `type` 过滤角色；无正文时返回空串。
+ */
+export function extractSdkMessageText(message: SDKMessage): string {
+  const record = message as Record<string, unknown>
+  const outer = record.message
+  if (!outer || typeof outer !== 'object') return ''
+  const content = (outer as Record<string, unknown>).content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue
+    const item = block as { type?: unknown; text?: unknown }
+    if (item.type === 'text' && typeof item.text === 'string') parts.push(item.text)
+  }
+  return parts.join('\n')
+}
+
+/**
  * convertLegacyMessage 已迁移至 @proma/session-core（本文件从该包 import 使用）。
  */
 

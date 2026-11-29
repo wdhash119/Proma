@@ -12,6 +12,7 @@ import type {
   AgentMessage,
   AgentSessionMeta,
   AgentWorkspace,
+  SDKMessage,
   StewardConfig,
   StewardProjectSummary,
   StewardSessionSummary,
@@ -25,7 +26,7 @@ import {
   getStewardWorkspace,
   listAgentWorkspacesWithProjectRootStatus,
 } from './agent-workspace-manager'
-import { getAgentSessionMessages, listAgentSessions } from './agent-session-manager'
+import { extractSdkMessageText, getAgentSessionSDKMessages, listAgentSessions } from './agent-session-manager'
 import { listActiveSessionIds } from './agent-active-session-registry'
 import { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
 export { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
@@ -232,16 +233,28 @@ export async function getStewardProjectDetail(
   }
 
   const messageLimit = clampLimit(options.messageLimit, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT)
-  const allMessages = getAgentSessionMessages(session.id)
+  // 持久化的是 SDK 行（type / message.content / _createdAt），不是扁平 AgentMessage；
+  // 按扁平契约读会拿到 undefined 的 content，取 .length 直接崩溃工具调用。
+  // 只提取 assistant/user 的文本正文；tool_result、result 等噪声不进管家上下文。
+  const allMessages = getAgentSessionSDKMessages(session.id)
+    .map((message: SDKMessage) => {
+      const record = message as Record<string, unknown>
+      if (record.type !== 'assistant' && record.type !== 'user') return undefined
+      const content = extractSdkMessageText(message).trim()
+      if (!content) return undefined
+      const role: AgentMessage['role'] = record.type === 'assistant' ? 'assistant' : 'user'
+      return {
+        id: typeof record.uuid === 'string' ? record.uuid : '',
+        role,
+        createdAt: typeof record._createdAt === 'number' ? record._createdAt : 0,
+        content: content.length > MAX_MESSAGE_CHARS
+          ? `${content.slice(0, MAX_MESSAGE_CHARS)}…`
+          : content,
+      }
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== undefined)
   const tail = allMessages.slice(-messageLimit)
-  const items = tail.map((message) => ({
-    id: message.id,
-    role: message.role,
-    createdAt: message.createdAt,
-    content: message.content.length > MAX_MESSAGE_CHARS
-      ? `${message.content.slice(0, MAX_MESSAGE_CHARS)}…`
-      : message.content,
-  }))
+  const items = tail
 
   return {
     project,

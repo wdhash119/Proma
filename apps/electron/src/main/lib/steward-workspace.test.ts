@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from '
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import type { SDKMessage } from '@proma/shared'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -164,5 +165,89 @@ describe('管家配置与摘要', () => {
     await manager.ensureStewardWorkspace()
     await manager.createAgentWorkspace('项目一')
     expect(await steward.listStewardProjectSummaries()).toEqual([])
+  })
+})
+
+describe('管家项目详情消息读取', () => {
+  function sdkAssistant(sessionId: string, uuid: string, text: string, createdAt: number): SDKMessage {
+    return {
+      type: 'assistant',
+      uuid,
+      session_id: sessionId,
+      parent_tool_use_id: null,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+      _createdAt: createdAt,
+    } as unknown as SDKMessage
+  }
+
+  test('Given 会话以 SDK 格式落盘 When 按 sessionId 读详情 Then 返回文本正文而不崩溃', async () => {
+    await steward.enableSteward()
+    const project = await manager.createAgentWorkspace('详情项目')
+    const session = sessions.createAgentSession('详情会话', 'test-channel', project.id)
+    sessions.appendSDKMessages(session.id, [
+      {
+        type: 'user', uuid: 'u-1', session_id: session.id, parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'text', text: '列出文件名' }] },
+        _createdAt: 1_000,
+      } as unknown as SDKMessage,
+      sdkAssistant(session.id, 'a-1', 'a.ts、b.ts、c.ts', 2_000),
+      { type: 'result', uuid: 'r-1', subtype: 'success', session_id: session.id, _createdAt: 3_000 } as unknown as SDKMessage,
+    ])
+
+    const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id, messageLimit: 10 })
+    if (!detail) throw new Error('项目详情不应为空')
+    expect(detail.messages?.[0]?.items).toEqual([
+      { id: 'u-1', role: 'user', createdAt: 1_000, content: '列出文件名' },
+      { id: 'a-1', role: 'assistant', createdAt: 2_000, content: 'a.ts、b.ts、c.ts' },
+    ])
+    expect(detail.messages?.[0]?.truncated).toBe(false)
+  })
+
+  test('Given 可读消息超过上限 When 读取 Then 只保留最近几条并标记 truncated', async () => {
+    await steward.enableSteward()
+    const project = await manager.createAgentWorkspace('截断项目')
+    const session = sessions.createAgentSession('截断会话', 'test-channel', project.id)
+    sessions.appendSDKMessages(session.id, [
+      sdkAssistant(session.id, 'a-1', '第一条', 1_000),
+      sdkAssistant(session.id, 'a-2', '第二条', 2_000),
+      sdkAssistant(session.id, 'a-3', '第三条', 3_000),
+    ])
+
+    const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id, messageLimit: 2 })
+    if (!detail) throw new Error('项目详情不应为空')
+    expect(detail.messages?.[0]?.items.map((item) => item.id)).toEqual(['a-2', 'a-3'])
+    expect(detail.messages?.[0]?.truncated).toBe(true)
+  })
+
+  test('Given 只有 tool_result 噪声行 When 读取 Then 正文为空且不抛错', async () => {
+    await steward.enableSteward()
+    const project = await manager.createAgentWorkspace('噪声项目')
+    const session = sessions.createAgentSession('噪声会话', 'test-channel', project.id)
+    sessions.appendSDKMessages(session.id, [
+      {
+        type: 'user', uuid: 'u-tool', session_id: session.id, parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't-1', content: '工具输出' }] },
+        _createdAt: 1_000,
+      } as unknown as SDKMessage,
+    ])
+
+    const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id })
+    if (!detail) throw new Error('项目详情不应为空')
+    expect(detail.messages?.[0]?.items).toEqual([])
+  })
+
+  test('Given 旧扁平格式会话 When 读详情 Then 归一化后仍可读取', async () => {
+    await steward.enableSteward()
+    const project = await manager.createAgentWorkspace('旧格式项目')
+    const session = sessions.createAgentSession('旧格式会话', 'test-channel', project.id)
+    sessions.appendSDKMessages(session.id, [
+      { id: 'legacy-1', role: 'assistant', content: '旧格式答案', createdAt: 9_000 } as unknown as SDKMessage,
+    ])
+
+    const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id })
+    if (!detail) throw new Error('项目详情不应为空')
+    expect(detail.messages?.[0]?.items).toEqual([
+      { id: '', role: 'assistant', createdAt: 9_000, content: '旧格式答案' },
+    ])
   })
 })

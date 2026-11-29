@@ -35,6 +35,9 @@
     "jotai-family": "^1.1.0"
   },
   "overrides": {
+    "katex": "0.18.2",
+    "app-builder-lib": { "minimatch": "11.0.3" },
+    "@electron/universal": { "minimatch": "11.0.3" },
     "@hono/node-server": "2.1.11",
     "shell-quote": "1.11.0",
     "postcss-selector-parser": "6.1.5",

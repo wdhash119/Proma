@@ -1,6 +1,6 @@
 {
   "name": "@proma/electron",
-  "version": "0.19.190",
+  "version": "0.19.191",
   "description": "Proma，为专业用户设计的 Agent",
   "main": "dist/main.cjs",
   "author": {
@@ -126,7 +126,7 @@
     "electron-updater": "^6.8.11",
     "electronmon": "^2.0.4",
     "esbuild": "^0.28.2",
-    "katex": "^0.16",
+    "katex": "^0.18.2",
     "lowlight": "^3.3.0",
     "lucide-react": "^0.460.0",
     "markdown-it": "^14.3.3",

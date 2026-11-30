@@ -11,9 +11,19 @@ import type {
   AgentSendInput,
 } from '@proma/shared'
 
+/** headless 完成回调；与 agent-service 的 AgentHeadlessCompleteOptions 保持同步。 */
+export interface HeadlessAgentCompleteOptions {
+  stoppedByUser?: boolean
+  startedAt?: number
+  runGeneration?: number
+  resultSubtype?: string
+  resultErrors?: string[]
+  backgroundTasksPending?: boolean
+}
+
 interface HeadlessAgentRunCallbacks {
   onError: (error: string) => void
-  onComplete: (messages?: AgentMessage[]) => void
+  onComplete: (messages?: AgentMessage[], opts?: HeadlessAgentCompleteOptions) => void
   onTitleUpdated: (title: string) => void
   source?: AgentExternalRunSource
   /** 发起此次 headless 运行的可见会话，用于将事件路由回其 renderer。 */

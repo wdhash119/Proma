@@ -21,7 +21,7 @@ import {
 import { runAgentHeadless, agentEventBus, stopAgent, isAgentSessionActive } from './agent-service'
 import { getSettings } from './settings-service'
 import { getStewardConfig } from './steward-service'
-import { setBridgeSessionOrigin } from './bridge-origin-registry'
+import { runWithBridgeOrigin, normalizeBridgeRunOrigin } from './bridge-origin-registry'
 import { buildAttachedFilesBlock, buildSessionFileTree, buildFileTree } from './bridge-attachment-utils'
 import {
   listSwitchableChannels,
@@ -83,6 +83,8 @@ interface BridgeCommandHandlerConfig {
   platformName: string
   /** 平台标识；用于把转发结果发回来源聊天。 */
   platformId?: 'wechat' | 'feishu' | 'dingtalk' | 'slack'
+  /** 平台连接 / bot 身份；同一平台多 bot 时用于精确选择回传 sender。 */
+  connectionId?: string
   /** 平台适配器 */
   adapter: BridgePlatformAdapter
   /** 获取默认工作区 ID */
@@ -596,14 +598,38 @@ export class BridgeCommandHandler {
       chatId,
       sessionId: match.id,
       workspaceId: match.workspaceId ?? this.config.getDefaultWorkspaceId?.() ?? settings.agentWorkspaceId ?? '',
-      channelId: match.channelId ?? settings.agentChannelId ?? '',
-      modelId: settings.agentModelId ?? undefined,
+      ...this.resolveSwitchChannelModel(match, settings),
     }
     this.chatBindings.set(chatId, binding)
     this.sessionToChat.set(match.id, chatId)
     this.saveBindings()
 
     await this.send(chatId, `✅ 已切换到会话: ${match.title} (${match.id.slice(0, 8)})`, contextData)
+  }
+
+  /**
+   * /switch 必须保留目标会话自己的渠道与模型。
+   *
+   * 旧实现无条件使用全局 settings.agentModelId，切到别的渠道会话后会把全局模型
+   * 带到不兼容的渠道里。这里优先沿用会话值；会话缺模型时只在同一渠道内解析：
+   * 全局模型在该渠道可用则沿用，否则取该渠道首个启用模型。只有会话连渠道都没有时
+   * 才回退全局设置。
+   */
+  private resolveSwitchChannelModel(
+    session: Pick<AgentSessionMeta, 'channelId' | 'modelId'>,
+    settings: ReturnType<typeof getSettings>,
+  ): { channelId: string; modelId?: string } {
+    const channelId = session.channelId ?? settings.agentChannelId ?? ''
+    if (!channelId) return { channelId, modelId: settings.agentModelId ?? undefined }
+    if (session.modelId) return { channelId, modelId: session.modelId }
+
+    const channel = listSwitchableChannels().find((item) => item.id === channelId)
+    if (!channel) return { channelId, modelId: settings.agentModelId ?? undefined }
+    const enabledModels = getEnabledModels(channel)
+    const kept = settings.agentModelId
+      ? enabledModels.find((model) => model.id === settings.agentModelId)
+      : undefined
+    return { channelId, modelId: (kept ?? enabledModels[0])?.id }
   }
 
   private async handleWorkspaceCommand(
@@ -894,16 +920,6 @@ export class BridgeCommandHandler {
       return
     }
 
-    // 记录会话来源：管家转发完成时据此把结果送回原聊天。
-    if (this.config.platformId) {
-      const contextToken = (contextData as { contextToken?: string } | undefined)?.contextToken
-      setBridgeSessionOrigin(binding.sessionId, {
-        platform: this.config.platformId,
-        chatId,
-        contextToken,
-      })
-    }
-
     // 初始化回复缓冲
     this.sessionBuffers.set(binding.sessionId, {
       text: '',
@@ -936,7 +952,18 @@ export class BridgeCommandHandler {
       permissionModeOverride: 'bypassPermissions' as const,
     }
 
-    runAgentHeadless(input, {
+    // 来源快照只绑定本次 run 的异步作用域：桌面运行没有 IM origin，
+    // 后续同会话的桌面/其他聊天运行也不会继承这里的历史来源。
+    const runOrigin = this.config.platformId
+      ? normalizeBridgeRunOrigin({
+          platform: this.config.platformId,
+          chatId,
+          connectionId: this.config.connectionId,
+          contextData,
+        })
+      : undefined
+
+    runWithBridgeOrigin(runOrigin, () => runAgentHeadless(input, {
       onError: (error) => {
         this.log(`Agent 错误: ${error}`)
         this.send(chatId, `❌ Agent 错误: ${error}`, contextData).catch((sendError) => console.error(`[${this.config.platformName} Bridge] 发送错误消息失败:`, redactSensitiveLogValue(sendError)))
@@ -946,7 +973,7 @@ export class BridgeCommandHandler {
         // complete 由 EventBus listener 处理
       },
       onTitleUpdated: () => {},
-    }).catch((error) => {
+    })).catch((error) => {
       this.log(`Agent 运行异常: ${error}`)
     })
   }

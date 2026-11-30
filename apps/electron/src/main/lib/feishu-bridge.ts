@@ -43,6 +43,8 @@ import {
 import { getFeishuBotBindingsPath, getFeishuBotMetadataPath } from './config-paths'
 import { writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
+import { registerBridgeOutbound, unregisterBridgeOutbound } from './bridge-outbound-registry'
+import { runWithBridgeOrigin } from './bridge-origin-registry'
 import {
   inferImageMediaType as inferImageMediaTypeShared,
   saveImageToSession as saveImageToSessionShared,
@@ -303,9 +305,16 @@ class FeishuBridge {
       // 恢复运行时元数据（最近交互用户等）
       this.loadMetadata()
 
+      // 管家中继按 bot ID 精确回传；只有连接与初始化完成后才注册，避免假发送能力。
+      registerBridgeOutbound('feishu', async (chatId, text, meta) => {
+        await this.sendOutboundTextStrict(chatId, text, meta)
+      }, { connectionId: this.botConfig.id })
+
       this.updateStatus({ status: 'connected', connectedAt: Date.now() })
       console.log('[飞书 Bridge] 已连接')
     } catch (error) {
+      // 失败连接不能留下可被中继命中的 sender。
+      unregisterBridgeOutbound('feishu', this.botConfig.id)
       const message = redactSensitiveLogText(error instanceof Error ? error.message : String(error))
       this.updateStatus({ status: 'error', errorMessage: message })
       console.error('[飞书 Bridge] 启动失败:', redactSensitiveLogValue(error))
@@ -313,6 +322,7 @@ class FeishuBridge {
   }
 
   stop(): void {
+    unregisterBridgeOutbound('feishu', this.botConfig.id)
     // 取消 EventBus 监听
     this.eventBusUnsubscribe?.()
     this.eventBusUnsubscribe = null
@@ -1763,7 +1773,12 @@ class FeishuBridge {
     // 这是消除并发守卫竞态的核心：上层 runMergedBatch 看到本 Promise resolve
     // 时，orchestrator 已经清理干净，下一个 batch 立刻调 sendMessage 不会撞守卫。
     try {
-      await runAgentHeadless(input, {
+      await runWithBridgeOrigin({
+        platform: 'feishu',
+        chatId: msgCtx.chatId,
+        connectionId: this.botConfig.id,
+        contextToken: msgCtx.chatType === 'group' ? msgCtx.messageId : undefined,
+      }, () => runAgentHeadless(input, {
         source: 'feishu',
         onError: (error) => {
           const errPrefix = this.resolveContextPrefix(chatId)
@@ -1782,7 +1797,7 @@ class FeishuBridge {
         onTitleUpdated: (_title) => {
           // 标题更新可选通知
         },
-      }, piCustomTools ? { piCustomTools } : undefined)
+      }, piCustomTools ? { piCustomTools } : undefined))
     } catch (error) {
       console.error('[飞书 Bridge] Agent 运行异常:', redactSensitiveLogValue(error))
     }
@@ -2460,6 +2475,38 @@ class FeishuBridge {
     } catch (error) {
       console.error('[飞书 Bridge] 发送文本消息失败:', redactSensitiveLogValue(error))
     }
+  }
+
+  /**
+   * 管家中继专用 strict 发送：无 client 或 SDK 失败必须抛给 outbox。
+   * 有 contextToken（群聊 messageId）时走 reply，否则 create。
+   */
+  private async sendOutboundTextStrict(chatId: string, text: string, meta?: unknown): Promise<void> {
+    if (!this.client) throw new Error('飞书未连接，无法回传结果')
+    const contextToken = (meta as { contextToken?: string } | undefined)?.contextToken?.trim()
+    const resp = contextToken
+      ? await this.client.im.message.reply({
+          path: { message_id: contextToken },
+          data: {
+            content: JSON.stringify({ text }),
+            msg_type: 'text',
+          },
+        })
+      : await this.client.im.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: chatId,
+            msg_type: 'text',
+            content: JSON.stringify({ text }),
+          },
+        })
+    const sentId = (resp?.data as Record<string, unknown>)?.message_id as string | undefined
+    const code = (resp as { code?: unknown } | undefined)?.code
+    if (typeof code === 'number' && code !== 0) {
+      const msg = (resp as { msg?: unknown } | undefined)?.msg
+      throw new Error(`飞书发送失败: code ${code}${typeof msg === 'string' && msg ? ` ${msg}` : ''}`)
+    }
+    if (sentId) this.addToDedup(this.recentMessageIds, sentId)
   }
 
   private async sendCard(chatId: string, card: Record<string, unknown>): Promise<void> {

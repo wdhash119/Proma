@@ -11,11 +11,12 @@
 import * as React from 'react'
 import { useAtom, useSetAtom, useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Plug, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck } from 'lucide-react'
+import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Plug, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck, ListChecks } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 import { SearchDialog } from './SearchDialog'
 import { StewardRemoteSettingsDialog } from './StewardRemoteSettingsDialog'
+import { StewardRelaysDialog } from './StewardRelaysDialog'
 import { UserAvatar } from '@/components/ui/user-avatar'
 import { activeViewAtom, agentSkillsTabAtom } from '@/atoms/active-view'
 import { automationFormAtom, automationsAtom } from '@/atoms/automation-atoms'
@@ -596,6 +597,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   const [pendingDeleteWorkspaceId, setPendingDeleteWorkspaceId] = React.useState<string | null>(null)
   /** 管家远程指挥设置弹窗：仅管家项目分组菜单可打开，白名单为空时全部拒绝。 */
   const [stewardRemoteSettingsOpen, setStewardRemoteSettingsOpen] = React.useState(false)
+  const [stewardRelaysOpen, setStewardRelaysOpen] = React.useState(false)
   const [deletingWorkspaceId, setDeletingWorkspaceId] = React.useState<string | null>(null)
   /** 待在原路径重建根目录的本地项目 ID。 */
   const [pendingRestoreProjectRootId, setPendingRestoreProjectRootId] = React.useState<string | null>(null)
@@ -1527,6 +1529,10 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     setStewardRemoteSettingsOpen(true)
   }, [])
 
+  const handleOpenStewardRelays = React.useCallback((): void => {
+    setStewardRelaysOpen(true)
+  }, [])
+
   /** 选择 Agent 会话（打开或聚焦标签页）。协作子 Agent 保持左侧树形条目，但在父会话右侧查看。 */
   const handleSelectAgentSession = React.useCallback((id: string, title: string): void => {
     const selectedSession = agentSessions.find((session) => session.id === id)
@@ -2064,6 +2070,16 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     },
     [agentProjectGroups, automationGroup, automationGroupOrder],
   )
+
+  /** 中继 IPC 需要一个管家会话作为来源句柄；优先当前会话，否则取首个未归档管家会话。 */
+  const stewardOriginSessionId = React.useMemo<string | null>(() => {
+    const group = agentProjectGroups.find((item) => item.workspace.kind === 'steward')
+    if (!group) return null
+    const active = group.sessions.find((session) => session.id === activeSessionId)
+    if (active) return active.id
+    const visible = group.sessions.find((session) => !session.archived)
+    return visible?.id ?? null
+  }, [activeSessionId, agentProjectGroups])
 
   /** Agent 归档会话按项目分组；归档列表仍只在进入该视图后按需加载。 */
   const archivedAgentSessionProjectGroups = React.useMemo(() => {
@@ -2603,6 +2619,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               onDragEnd={isAuto || isSteward ? noopVoid : handleProjectDragEnd}
               onConfigureProject={isAuto ? noopVoid : handleConfigureProject}
               onOpenStewardRemoteSettings={handleOpenStewardRemoteSettings}
+              onOpenStewardRelays={handleOpenStewardRelays}
               onRenameWorkspace={isAuto || isSteward ? noopAsync : handleWorkspaceRename}
               onRelinkProjectRoot={isAuto || isSteward ? noopAsync : handleRelinkProjectRoot}
               onRequestRestoreProjectRoot={isAuto || isSteward ? noopVoid : setPendingRestoreProjectRootId}
@@ -2695,6 +2712,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     handleCreateProjectKeyDown,
     handleEnableSteward,
     handleOpenStewardRemoteSettings,
+    handleOpenStewardRelays,
     handleProjectDragEnd,
     handleProjectDragLeave,
     handleProjectDragOver,
@@ -2974,6 +2992,11 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       <StewardRemoteSettingsDialog
         open={stewardRemoteSettingsOpen}
         onOpenChange={setStewardRemoteSettingsOpen}
+      />
+      <StewardRelaysDialog
+        open={stewardRelaysOpen}
+        onOpenChange={setStewardRelaysOpen}
+        originSessionId={stewardOriginSessionId}
       />
       {restoreProjectRootDialog}
       {moveDialog}
@@ -3770,6 +3793,8 @@ interface AgentProjectGroupItemProps {
   onConfigureProject: (workspaceId: string) => void
   /** 管家远程指挥设置（白名单 + 仅私聊）；只有管家分组会展示入口。 */
   onOpenStewardRemoteSettings: () => void
+  /** 管家转发记录；只有管家分组会展示入口。 */
+  onOpenStewardRelays: () => void
   onRenameWorkspace: (workspaceId: string, newName: string) => Promise<void>
   onRelinkProjectRoot: (workspaceId: string) => Promise<void>
   onRequestRestoreProjectRoot: (workspaceId: string) => void
@@ -3815,6 +3840,7 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
   onDragEnd,
   onConfigureProject,
   onOpenStewardRemoteSettings,
+  onOpenStewardRelays,
   onRenameWorkspace,
   onRelinkProjectRoot,
   onRequestRestoreProjectRoot,
@@ -4024,13 +4050,22 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               重命名
             </DropdownMenuItem>
             {isSteward && (
-              <DropdownMenuItem
-                className="text-xs py-1 [&>svg]:size-3.5"
-                onSelect={onOpenStewardRemoteSettings}
-              >
-                <ShieldCheck size={14} />
-                管家远程设置
-              </DropdownMenuItem>
+              <>
+                <DropdownMenuItem
+                  className="text-xs py-1 [&>svg]:size-3.5"
+                  onSelect={onOpenStewardRemoteSettings}
+                >
+                  <ShieldCheck size={14} />
+                  管家远程设置
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="text-xs py-1 [&>svg]:size-3.5"
+                  onSelect={onOpenStewardRelays}
+                >
+                  <ListChecks size={14} />
+                  转发记录
+                </DropdownMenuItem>
+              </>
             )}
             <DropdownMenuItem
               className="text-xs py-1 [&>svg]:size-3.5"

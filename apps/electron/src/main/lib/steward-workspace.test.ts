@@ -6,9 +6,9 @@
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
-import { join } from 'node:path'
 import type { SDKMessage } from '@proma/shared'
 
 const originalHome = process.env.HOME
@@ -197,10 +197,12 @@ describe('管家项目详情消息读取', () => {
     const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id, messageLimit: 10 })
     if (!detail) throw new Error('项目详情不应为空')
     expect(detail.messages?.[0]?.items).toEqual([
-      { id: 'u-1', role: 'user', createdAt: 1_000, content: '列出文件名' },
-      { id: 'a-1', role: 'assistant', createdAt: 2_000, content: 'a.ts、b.ts、c.ts' },
+      { id: 'u-1', role: 'user', createdAt: 1_000, content: '列出文件名', truncated: false, originalChars: 5 },
+      { id: 'a-1', role: 'assistant', createdAt: 2_000, content: 'a.ts、b.ts、c.ts', truncated: false, originalChars: 14 },
     ])
     expect(detail.messages?.[0]?.truncated).toBe(false)
+    expect(detail.messages?.[0]?.returnedMessages).toBe(2)
+    expect(detail.messages?.[0]?.contentTruncated).toBe(false)
   })
 
   test('Given 可读消息超过上限 When 读取 Then 只保留最近几条并标记 truncated', async () => {
@@ -217,6 +219,60 @@ describe('管家项目详情消息读取', () => {
     if (!detail) throw new Error('项目详情不应为空')
     expect(detail.messages?.[0]?.items.map((item) => item.id)).toEqual(['a-2', 'a-3'])
     expect(detail.messages?.[0]?.truncated).toBe(true)
+    expect(detail.messages?.[0]?.returnedMessages).toBe(2)
+  })
+
+  test('Given 单条正文超过上限 When 读取 Then 截断并返回 originalChars / contentTruncated', async () => {
+    await steward.enableSteward()
+    const project = await manager.createAgentWorkspace('长文项目')
+    const session = sessions.createAgentSession('长文会话', 'test-channel', project.id)
+    const longText = 'x'.repeat(1_500)
+    sessions.appendSDKMessages(session.id, [
+      sdkAssistant(session.id, 'a-long', longText, 1_000),
+    ])
+
+    const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id })
+    const block = detail?.messages?.[0]
+    expect(block?.contentTruncated).toBe(true)
+    expect(block?.items[0]?.truncated).toBe(true)
+    expect(block?.items[0]?.originalChars).toBe(1_500)
+    expect(block?.items[0]?.content.length).toBe(1_201)
+    expect(block?.returnedChars).toBe(1_201)
+    expect(block?.truncated).toBe(false)
+  })
+
+  test('Given 跨 UTF-8 块边界 When 尾部读取 Then 不产生替换字符且正文完整', async () => {
+    await steward.enableSteward()
+    const project = await manager.createAgentWorkspace('中文项目')
+    const session = sessions.createAgentSession('中文会话', 'test-channel', project.id)
+    const messagePath = configPaths.getAgentSessionMessagesPath(session.id)
+    mkdirSync(dirname(messagePath), { recursive: true })
+    const longChinese = '构建进度同步，检查中文跨块边界。'.repeat(400)
+
+    // pad 每次 +1 字节，保证 4096 块边界必然落在某个中文字符中间。
+    for (let pad = 0; pad < 4; pad += 1) {
+      const prefix = {
+        type: 'user',
+        uuid: `u-${pad}`,
+        session_id: session.id,
+        parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'text', text: '前文'.repeat(80) }] },
+        _createdAt: 1_000,
+      }
+      const target = sdkAssistant(session.id, `a-${pad}`, longChinese, 2_000)
+      writeFileSync(
+        messagePath,
+        `${' '.repeat(pad)}${JSON.stringify(prefix)}\n${JSON.stringify(target)}\n`,
+        'utf-8',
+      )
+
+      const page = sessions.readTailSdkMessages(session.id, { limit: 2, chunkBytes: 4_096 })
+      const serialized = JSON.stringify(page.messages)
+      expect(serialized).not.toContain('\uFFFD')
+      const last = page.messages[page.messages.length - 1]
+      if (!last) throw new Error('尾部读取不应为空')
+      expect(sessions.extractSdkMessageText(last)).toBe(longChinese)
+    }
   })
 
   test('Given 只有 tool_result 噪声行 When 读取 Then 正文为空且不抛错', async () => {
@@ -247,7 +303,7 @@ describe('管家项目详情消息读取', () => {
     const detail = await steward.getStewardProjectDetail(project.id, { sessionId: session.id })
     if (!detail) throw new Error('项目详情不应为空')
     expect(detail.messages?.[0]?.items).toEqual([
-      { id: '', role: 'assistant', createdAt: 9_000, content: '旧格式答案' },
+      { id: '', role: 'assistant', createdAt: 9_000, content: '旧格式答案', truncated: false, originalChars: 5 },
     ])
   })
 })

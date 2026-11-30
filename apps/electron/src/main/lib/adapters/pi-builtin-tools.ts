@@ -365,7 +365,9 @@ function buildAutomationTools(sdk: PiSdk, ctx: PiBuiltinToolsContext): ToolDefin
       description: '查询可作为定时任务创建目标的工作区，仅返回 ID、名称、slug、是否当前工作区和项目根状态，不读取文件内容。跨工作区创建前先查询并用精确 ID 选择；重名时向用户确认。managed 表示托管项目；missing/not_directory/unavailable 表示本地项目根不可用。',
       parameters: Type.Object({}),
       async execute() {
-        const workspaces = await listAgentWorkspacesWithProjectRootStatus()
+        const workspaces = (await listAgentWorkspacesWithProjectRootStatus())
+          // 管家是编排角色，不是定时任务执行目标；列表里也不提供无效选项。
+          .filter((workspace) => workspace.kind !== 'steward')
         return jsonToolResult({
           workspaces: workspaces.map((workspace) => summarizeAutomationWorkspace(workspace, ctx.workspaceId)),
         })

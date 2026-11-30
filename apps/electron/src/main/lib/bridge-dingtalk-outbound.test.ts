@@ -92,6 +92,8 @@ interface FetchCall {
 let fetchCalls: FetchCall[] = []
 /** webhook 回复的 HTTP 状态码，用非 2xx 复现发送失败。 */
 let webhookStatus = 200
+let webhookBody: unknown = { errcode: 0, errmsg: 'ok' }
+let webhookJsonInvalid = false
 const realFetch = globalThis.fetch
 
 beforeAll(async () => {
@@ -113,13 +115,18 @@ beforeEach(() => {
   configPaths.resetConfigDirCacheForTests()
   fetchCalls = []
   webhookStatus = 200
+  webhookBody = { errcode: 0, errmsg: 'ok' }
+  webhookJsonInvalid = false
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     fetchCalls.push({ url, init })
     return {
       ok: webhookStatus >= 200 && webhookStatus < 300,
       status: webhookStatus,
-      json: async () => ({}),
+      json: async () => {
+        if (webhookJsonInvalid) throw new Error('invalid json')
+        return webhookBody
+      },
       text: async () => '',
     } as unknown as Response
   }) as typeof fetch
@@ -193,6 +200,36 @@ describe('钉钉出站通道：Stream 连接建立后', () => {
           sessionWebhook: 'https://oapi.dingtalk.test/robot/sendBySession?session=def',
         }),
       ).rejects.toThrow(/HTTP 500/)
+    } finally {
+      stop()
+    }
+  })
+
+  test('HTTP 200 但 errcode 非 0 时抛业务失败，不误报送达', async () => {
+    const { stop } = await startBridge()
+
+    try {
+      webhookBody = { errcode: 310000, errmsg: 'keywords not in content' }
+      await expect(
+        outbound.sendBridgeText('dingtalk', 'chat-3', '管家回复', {
+          sessionWebhook: 'https://oapi.dingtalk.test/robot/sendBySession?session=ghi',
+        }),
+      ).rejects.toThrow(/errcode=310000/)
+    } finally {
+      stop()
+    }
+  })
+
+  test('HTTP 200 但响应无法解析 JSON 时抛错', async () => {
+    const { stop } = await startBridge()
+
+    try {
+      webhookJsonInvalid = true
+      await expect(
+        outbound.sendBridgeText('dingtalk', 'chat-4', '管家回复', {
+          sessionWebhook: 'https://oapi.dingtalk.test/robot/sendBySession?session=jkl',
+        }),
+      ).rejects.toThrow(/无法解析/)
     } finally {
       stop()
     }

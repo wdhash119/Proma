@@ -35,6 +35,7 @@ import { createAgentSession, updateAgentSessionMeta, getAgentSessionMeta } from 
 import { getSessionContextUsageRatio } from './agent-session-usage'
 import { runAgentHeadless, isAgentSessionActive } from './agent-service'
 import { notifyAutomationRunFinished } from './automation-notification-service'
+import { getAgentWorkspace } from './agent-workspace-manager'
 
 /** tick 周期：每 30s 检查一次到期任务（短轮询，抗休眠漂移） */
 const TICK_INTERVAL_MS = 30_000
@@ -107,12 +108,30 @@ export function broadcastChanged(): void {
   }
 }
 
+/** 防御性目标校验：管家工作区不是执行目标；缺失 / 已删除工作区也不能运行。 */
+function isRunnableAutomationTarget(automation: Automation): boolean {
+  if (!automation.channelId || !automation.workspaceId) return false
+  const workspace = getAgentWorkspace(automation.workspaceId)
+  return workspace !== undefined && workspace.kind !== 'steward'
+}
+
 /**
  * 执行一次定时任务：新建子会话 + headless 运行
  *
  * @param automation 任务定义
  */
 async function runAutomation(automation: Automation): Promise<void> {
+  if (!isRunnableAutomationTarget(automation)) {
+    console.warn(`[定时任务] ${automation.name} 目标工作区不可运行（缺失或管家工作区），跳过本轮`)
+    appendRun(automation.id, {
+      runAt: Date.now(),
+      sessionId: '',
+      status: 'skipped',
+      skipReason: '目标工作区不可运行',
+    })
+    broadcastChanged()
+    return
+  }
   if (runningAutomations.has(automation.id)) {
     console.log(`[定时任务] ${automation.name} 上一轮尚未结束，跳过本轮`)
     appendRun(automation.id, {
@@ -260,6 +279,9 @@ export async function runAutomationNow(id: string): Promise<void> {
   if (!automation.channelId || !automation.workspaceId) {
     throw new Error('请先为该任务配置模型与项目')
   }
+  if (!isRunnableAutomationTarget(automation)) {
+    throw new Error('目标工作区不可运行（缺失或管家工作区）')
+  }
   await runAutomation(automation)
 }
 
@@ -269,7 +291,7 @@ function tick(): void {
   for (const automation of listAutomations()) {
     if (!automation.active) continue
     // 完整度兜底：老用户可能存在「active=true 但缺工作区 / 渠道」的历史数据，跳过避免运行时崩溃
-    if (!automation.channelId || !automation.workspaceId) continue
+    if (!isRunnableAutomationTarget(automation)) continue
     if (now < automation.nextRunAt) continue
     if (runningAutomations.has(automation.id)) continue
     // 来源会话忙时跳过（极端情况下的额外保险，主要靠新建子会话规避）

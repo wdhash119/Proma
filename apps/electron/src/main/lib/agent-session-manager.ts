@@ -758,6 +758,110 @@ export function readLastAssistantText(id: string, maxBytes = 512 * 1024): string
 }
 
 /**
+ * 从会话 JSONL 尾部读取最近的可展示消息。
+ *
+ * 不先把整个文件读入内存再 slice：按块从文件末尾倒读，累计到 limit+1 条
+ * 符合条件（默认 assistant/user 且正文非空）的消息即停止，据此准确判断是否截断。
+ * 大工具输出行跨块时只保留当前行前缀，内存上界为该行本身。
+ */
+export interface TailSdkMessagePage {
+  messages: SDKMessage[]
+  /** 是否还有更早的可展示消息被省略。 */
+  truncated: boolean
+}
+
+export function readTailSdkMessages(
+  id: string,
+  options: {
+    limit: number
+    /** 默认只接受 assistant/user 且文本非空的消息。 */
+    accept?: (message: SDKMessage) => boolean
+    chunkBytes?: number
+  },
+): TailSdkMessagePage {
+  const filePath = getAgentSessionMessagesPath(id)
+  const limit = Math.max(1, Math.trunc(options.limit))
+  if (!existsSync(filePath)) return { messages: [], truncated: false }
+  const accept = options.accept ?? ((message: SDKMessage) => {
+    const record = message as Record<string, unknown>
+    const role = record.type === 'assistant' ? 'assistant' : record.type === 'user' ? 'user' : undefined
+    return (role === 'assistant' || role === 'user') && extractSdkMessageText(message).trim().length > 0
+  })
+  const chunkBytes = Math.max(4_096, options.chunkBytes ?? 64 * 1024)
+
+  let fd: number | null = null
+  try {
+    const size = statSync(filePath).size
+    if (size <= 0) return { messages: [], truncated: false }
+    fd = openSync(filePath, 'r')
+    let position = size
+    let pending = ''
+    const collected: SDKMessage[] = []
+    let truncated = false
+
+    while (position > 0) {
+      let start = position - Math.min(chunkBytes, position)
+      // 起点必须落在 UTF-8 字符边界：块边界落在中文字符中间时，直接 toString
+      // 会在块首产生替换字符，进而污染跨块的 JSON 行。向前最多回退 3 个续字节。
+      if (start > 0) {
+        const probe = Buffer.alloc(1)
+        while (start > 0) {
+          readSync(fd, probe, 0, 1, start)
+          if ((probe[0]! & 0xc0) !== 0x80) break
+          start -= 1
+        }
+      }
+      const length = position - start
+      const buffer = Buffer.alloc(length)
+      readSync(fd, buffer, 0, length, start)
+      position = start
+      // 拼接后按行切分；首段可能是半行，留到下一次迭代与更早的块拼接。
+      const text = buffer.toString('utf-8') + pending
+      const lines = text.split('\n')
+      pending = position > 0 ? lines.shift() ?? '' : ''
+      // 文件末尾可能没有换行：最后一段就是完整行；从后往前解析。
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index]!.trim()
+        if (!line) continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(line)
+        } catch {
+          continue
+        }
+        const message = normalizePersistedSDKMessage(parsed)
+        if (!accept(message)) continue
+        collected.push(message)
+        if (collected.length > limit) {
+          truncated = true
+          break
+        }
+      }
+      if (truncated) break
+    }
+
+    // 文件首行可能没有前导换行；position 归零后 pending 即第一行。
+    if (!truncated && pending.trim()) {
+      try {
+        const message = normalizePersistedSDKMessage(JSON.parse(pending))
+        if (accept(message)) collected.push(message)
+      } catch { /* 半行或损坏行忽略 */ }
+    }
+
+    if (collected.length > limit) truncated = true
+    return {
+      messages: collected.slice(0, limit).reverse(),
+      truncated,
+    }
+  } catch (error) {
+    console.warn('[Agent 会话] 尾部读取消息失败:', error)
+    return { messages: [], truncated: false }
+  } finally {
+    if (fd !== null) closeSync(fd)
+  }
+}
+
+/**
  * 更新会话元数据
  */
 export function updateAgentSessionMeta(

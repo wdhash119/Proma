@@ -26,7 +26,7 @@ import {
   getStewardWorkspace,
   listAgentWorkspacesWithProjectRootStatus,
 } from './agent-workspace-manager'
-import { extractSdkMessageText, getAgentSessionSDKMessages, listAgentSessions } from './agent-session-manager'
+import { extractSdkMessageText, listAgentSessions, readTailSdkMessages } from './agent-session-manager'
 import { listActiveSessionIds } from './agent-active-session-registry'
 import { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
 export { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
@@ -44,8 +44,26 @@ export interface StewardProjectDetail {
   messages?: Array<{
     sessionId: string
     sessionTitle: string
-    items: Array<{ id: string; role: AgentMessage['role']; createdAt: number; content: string }>
+    items: Array<{
+      id: string
+      role: AgentMessage['role']
+      createdAt: number
+      content: string
+      /** 正文是否按单条上限截断。 */
+      truncated: boolean
+      /** 截断前的原始字符数。 */
+      originalChars: number
+    }>
+    /** 是否还有更早的消息被省略。 */
     truncated: boolean
+    /** `truncated` 的显式别名，便于模型准确表述「消息被截断」。 */
+    messagesTruncated: boolean
+    /** 本次返回的消息条数。 */
+    returnedMessages: number
+    /** 返回的正文总字符数（截断后）。 */
+    returnedChars: number
+    /** 是否至少有一条正文被截断。 */
+    contentTruncated: boolean
   }>
 }
 
@@ -233,28 +251,26 @@ export async function getStewardProjectDetail(
   }
 
   const messageLimit = clampLimit(options.messageLimit, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT)
-  // 持久化的是 SDK 行（type / message.content / _createdAt），不是扁平 AgentMessage；
-  // 按扁平契约读会拿到 undefined 的 content，取 .length 直接崩溃工具调用。
-  // 只提取 assistant/user 的文本正文；tool_result、result 等噪声不进管家上下文。
-  const allMessages = getAgentSessionSDKMessages(session.id)
-    .map((message: SDKMessage) => {
-      const record = message as Record<string, unknown>
-      if (record.type !== 'assistant' && record.type !== 'user') return undefined
-      const content = extractSdkMessageText(message).trim()
-      if (!content) return undefined
-      const role: AgentMessage['role'] = record.type === 'assistant' ? 'assistant' : 'user'
-      return {
-        id: typeof record.uuid === 'string' ? record.uuid : '',
-        role,
-        createdAt: typeof record._createdAt === 'number' ? record._createdAt : 0,
-        content: content.length > MAX_MESSAGE_CHARS
-          ? `${content.slice(0, MAX_MESSAGE_CHARS)}…`
-          : content,
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== undefined)
-  const tail = allMessages.slice(-messageLimit)
-  const items = tail
+  // 持久化的是 SDK 行（type / message.content / _createdAt），不是扁平 AgentMessage。
+  // 从 JSONL 尾部倒读，避免长会话先全量读入再 slice；只提取 assistant/user 文本正文，
+  // tool_result、result 等噪声不占预算。
+  const page = readTailSdkMessages(session.id, { limit: messageLimit + 1 })
+  const parsed = page.messages.map((message: SDKMessage) => {
+    const record = message as Record<string, unknown>
+    const role: AgentMessage['role'] = record.type === 'assistant' ? 'assistant' : 'user'
+    const full = extractSdkMessageText(message).trim()
+    const truncated = full.length > MAX_MESSAGE_CHARS
+    return {
+      id: typeof record.uuid === 'string' ? record.uuid : '',
+      role,
+      createdAt: typeof record._createdAt === 'number' ? record._createdAt : 0,
+      content: truncated ? `${full.slice(0, MAX_MESSAGE_CHARS)}…` : full,
+      truncated,
+      originalChars: full.length,
+    }
+  })
+  const truncatedByHistory = page.truncated || parsed.length > messageLimit
+  const items = parsed.slice(-messageLimit)
 
   return {
     project,
@@ -262,7 +278,11 @@ export async function getStewardProjectDetail(
       sessionId: session.id,
       sessionTitle: session.title,
       items,
-      truncated: allMessages.length > tail.length,
+      truncated: truncatedByHistory,
+      messagesTruncated: truncatedByHistory,
+      returnedMessages: items.length,
+      returnedChars: items.reduce((sum, item) => sum + item.content.length, 0),
+      contentTruncated: items.some((item) => item.truncated),
     }],
   }
 }

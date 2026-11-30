@@ -1546,7 +1546,11 @@ export class AgentOrchestrator {
           const wasStoppedByUser = this.consumeStoppedByUser(sessionId, runGeneration)
           this.persistSDKMessages(sessionId, accumulatedMessages, Date.now() - queryStartedAt)
           try { updateAgentSessionMeta(sessionId, { stoppedByUser: wasStoppedByUser }) } catch { /* 会话可能已删除 */ }
-          completeRun(getAgentSessionMessages(sessionId), { stoppedByUser: wasStoppedByUser, startedAt: streamStartedAt })
+          completeRun(getAgentSessionMessages(sessionId), {
+            stoppedByUser: wasStoppedByUser,
+            startedAt: streamStartedAt,
+            ...(wasStoppedByUser ? {} : { resultSubtype: 'run_interrupted', resultErrors: ['执行所属的运行已被新的运行取代'] }),
+          })
           return
         }
 
@@ -1759,7 +1763,13 @@ export class AgentOrchestrator {
                 // 透传归一化后的错误消息到前端，避免 SDK 原始 API Error 直接暴露给用户。
                 emitLiveSdkMessage(errorSDKMsg)
                 try { updateAgentSessionMeta(sessionId, {}) } catch { /* 忽略 */ }
-                completeRun(getAgentSessionMessages(sessionId), { startedAt: streamStartedAt })
+                // 异常终止不能伪装成成功：把真实 subtype / 错误带进完成回调，
+                // 外部调用方（管家中继等）据此落失败而不是 completed。
+                completeRun(getAgentSessionMessages(sessionId), {
+                  startedAt: streamStartedAt,
+                  resultSubtype: typedError.code,
+                  resultErrors: [errorContent],
+                })
                 return
               }
             }
@@ -1916,7 +1926,11 @@ export class AgentOrchestrator {
             const wasStoppedByUser = this.consumeStoppedByUser(sessionId, runGeneration)
             this.persistSDKMessages(sessionId, accumulatedMessages, Date.now() - queryStartedAt)
             try { updateAgentSessionMeta(sessionId, { stoppedByUser: wasStoppedByUser }) } catch { /* 会话可能已删除 */ }
-            completeRun(getAgentSessionMessages(sessionId), { stoppedByUser: wasStoppedByUser, startedAt: streamStartedAt })
+            completeRun(getAgentSessionMessages(sessionId), {
+              stoppedByUser: wasStoppedByUser,
+              startedAt: streamStartedAt,
+              ...(wasStoppedByUser ? {} : { resultSubtype: 'run_interrupted', resultErrors: ['执行所属的运行已被新的运行取代'] }),
+            })
             return
           }
 
@@ -2037,7 +2051,11 @@ export class AgentOrchestrator {
             console.error('[Agent 编排] 保存错误消息失败:', saveError)
           }
 
-          failRun(userFacingError, getAgentSessionMessages(sessionId), { startedAt: streamStartedAt })
+          failRun(userFacingError, getAgentSessionMessages(sessionId), {
+            startedAt: streamStartedAt,
+            resultSubtype: 'error_during_execution',
+            resultErrors: [userFacingError],
+          })
 
           // 保留 Pi session ID，确保网络或上游临时失败后的下一轮可继续 resume。
           if (existingSdkSessionId) {
@@ -2060,7 +2078,11 @@ export class AgentOrchestrator {
         _errorTitle: '会话恢复失败',
       } as unknown as SDKMessage
       appendSDKMessages(sessionId, [recoveryError])
-      failRun(recoveryFailure, getAgentSessionMessages(sessionId), { startedAt: streamStartedAt })
+      failRun(recoveryFailure, getAgentSessionMessages(sessionId), {
+        startedAt: streamStartedAt,
+        resultSubtype: 'session_recovery_failed',
+        resultErrors: [recoveryFailure],
+      })
 
     } finally {
       // 只在 generation 匹配时才清理，防止旧流的 finally 误删新流的注册

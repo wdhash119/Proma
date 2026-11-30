@@ -12,9 +12,9 @@
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
-import { join } from 'node:path'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -49,6 +49,12 @@ mock.module('node:os', () => ({
 }))
 
 const busySessionIds = new Set<string>()
+/** 工具层中继 runner：保留回调以便模拟完成，避免 relay 永远停在 running。 */
+let toolRunnerCallbacks: Array<{
+  onComplete: (messages?: unknown, opts?: { resultSubtype?: string }) => void
+  onError: (message: string) => void
+  onTitleUpdated: (title: string) => void
+}> = []
 
 type StewardToolsModule = typeof import('./pi-steward-tools')
 type WorkspaceManager = typeof import('../agent-workspace-manager')
@@ -99,9 +105,12 @@ beforeEach(() => {
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
   busySessionIds.clear()
+  toolRunnerCallbacks = []
   registry.setBusySessionIdProvider(() => [...busySessionIds])
-  // 空转 runner：中继保持 running，避免未注册 runner 的异步失败落库干扰用例。
-  headlessRegistry.setHeadlessAgentRunner(async () => {})
+  // 空转 runner：中继保持 running；需要完成时通过 toolRunnerCallbacks 回调。
+  headlessRegistry.setHeadlessAgentRunner(async (_input, callbacks) => {
+    toolRunnerCallbacks.push(callbacks as typeof toolRunnerCallbacks[number])
+  })
 })
 
 afterEach(() => {
@@ -137,6 +146,12 @@ async function setupSteward() {
   const projectA = await manager.createAgentWorkspace('项目甲')
   const projectB = await manager.createAgentWorkspace('项目乙')
   const sessionA = sessions.createAgentSession('甲会话', 'test-channel', projectA.id)
+  // 渠道 ID 由 channel-manager 生成；测试上下文与显式断言都使用真实 ID。
+  const channel = createTestChannel('测试渠道', [
+    { id: 'steward-model', enabled: true },
+    { id: 'requested-model', enabled: true },
+    { id: 'other-model', enabled: true },
+  ])
   return {
     stewardConfig,
     stewardWorkspace,
@@ -144,17 +159,255 @@ async function setupSteward() {
     projectA,
     projectB,
     sessionA,
+    channel,
     ctx: {
       sessionId: stewardSession.id,
       workspaceId: stewardWorkspace.id,
-      channelId: 'test-channel',
+      channelId: channel.id,
       triggeredBy: 'user' as const,
     },
   }
 }
 
+describe('steward_route assignment 续派', () => {
+  interface RouteResult {
+    details: {
+      relay: { relayId: string; assignmentId: string; sessionId: string; modelId?: string; channelId?: string; origin?: unknown; message?: string }
+      note: string
+    }
+  }
+
+  function finishRunner(index: number, text: string): void {
+    toolRunnerCallbacks[index]?.onComplete(
+      [{ id: `m-${index}`, role: 'assistant', content: text, createdAt: Date.now() + 5 }],
+      { resultSubtype: 'success' },
+    )
+  }
+
+  test('Given 显式 assignmentId When 续派 Then 复用同一 sessionId 与 assignmentId', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const first = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '第一次任务',
+    }) as RouteResult
+    finishRunner(0, '第一轮完成')
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    const second = await requireTool(map, 'steward_route').execute('call-2', {
+      workspaceId: projectA.id,
+      message: '第二次任务',
+      assignmentId: first.details.relay.assignmentId,
+    }) as RouteResult
+
+    expect(second.details.relay.sessionId).toBe(first.details.relay.sessionId)
+    expect(second.details.relay.assignmentId).toBe(first.details.relay.assignmentId)
+    expect(toolRunnerCallbacks).toHaveLength(2)
+  })
+
+  test('Given 多条长结果 When 列出转发 Then 列表使用紧凑摘要并提示 get_relay 查看完整结果', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '长结果任务',
+    })
+    finishRunner(0, 'x'.repeat(1_000))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    const result = await requireTool(map, 'steward_list_relays').execute('call-2', {}) as {
+      content: Array<{ text: string }>
+      details: { relays: Array<{ result?: { summary?: string; truncated?: boolean; originalChars: number }; note?: string }> }
+    }
+    const relay = result.details.relays[0]
+    expect(relay?.result?.summary?.length).toBe(401)
+    expect(relay?.result?.truncated).toBe(true)
+    expect(relay?.result?.originalChars).toBe(1_000)
+    expect(relay?.note).toContain('steward_get_relay')
+    expect(result.content[0]?.text.length).toBeLessThan(2_000)
+  })
+
+  test('Given 两个管家会话 When list/get Then 互相看不到对方中继', async () => {
+    const { ctx, projectA, stewardWorkspace } = await setupSteward()
+    const mapA = buildToolMap(ctx)
+    const routed = await requireTool(mapA, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '会话 A 的任务',
+    }) as RouteResult
+
+    const sessionB = sessions.createAgentSession('管家会话 B', 'test-channel', stewardWorkspace.id)
+    const mapB = buildToolMap({ ...ctx, sessionId: sessionB.id })
+    const listB = await requireTool(mapB, 'steward_list_relays').execute('call-2', {}) as {
+      details: { relays: unknown[] }
+    }
+    expect(listB.details.relays).toEqual([])
+    await expect(requireTool(mapB, 'steward_get_relay').execute('call-3', {
+      relayId: routed.details.relay.relayId,
+    })).rejects.toThrow('转发记录不存在')
+
+    const listA = await requireTool(mapA, 'steward_list_relays').execute('call-4', {}) as {
+      details: { relays: Array<{ relayId: string }> }
+    }
+    expect(listA.details.relays.map((relay) => relay.relayId)).toContain(routed.details.relay.relayId)
+  })
+
+  test('Given 20 条长结果 When 列出 Then 紧凑投影仍低于工具结果上限且可解析', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    for (let index = 0; index < 20; index += 1) {
+      await requireTool(map, 'steward_route').execute(`call-${index}`, {
+        workspaceId: projectA.id,
+        message: `长结果任务 ${index}`,
+      })
+      finishRunner(index, 'y'.repeat(1_000))
+    }
+
+    const result = await requireTool(map, 'steward_list_relays').execute('list-all', { limit: 50 }) as {
+      content: Array<{ text: string }>
+      details: { relays: unknown[] }
+    }
+    expect(result.details.relays).toHaveLength(20)
+    expect(result.content[0]?.text.length).toBeLessThan(24_000)
+    expect(result.content[0]?.text).not.toContain('工具结果超过')
+    expect(() => JSON.parse(result.content[0]?.text ?? '')).not.toThrow()
+  })
+
+  test('Given 50 条 failed 长错误 When 列出 Then 动态少取且不触发 generic 截断', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const now = Date.now()
+    const records = Array.from({ length: 50 }, (_, index) => ({
+      id: `failed-long-${index}`,
+      assignmentId: `assignment-${index}`,
+      workspaceId: projectA.id,
+      sessionId: `missing-session-${index}`,
+      sessionTitle: 't'.repeat(300),
+      origin: { sessionId: ctx.sessionId },
+      message: '任务',
+      status: 'failed',
+      createdAt: now - index,
+      updatedAt: now - index,
+      completedAt: now - index,
+      result: {
+        outcome: 'failed',
+        error: 'e'.repeat(3_000),
+        truncated: false,
+        originalChars: 3_000,
+        messageCount: 0,
+        completedAt: now - index,
+      },
+      delivery: { status: 'failed', attempts: 1, lastError: 'd'.repeat(2_000) },
+    }))
+    const relayPath = configPaths.getStewardRelaysPath()
+    mkdirSync(dirname(relayPath), { recursive: true })
+    writeFileSync(relayPath, JSON.stringify({ version: 3, relays: records }), 'utf-8')
+
+    const result = await requireTool(map, 'steward_list_relays').execute('call-long', {
+      limit: 50,
+    }) as {
+      content: Array<{ text: string }>
+      details: {
+        count: number
+        matchedCount: number
+        truncated: boolean
+        note?: string
+        relays: Array<{
+          sessionTitle: string
+          result?: { error?: string }
+          delivery: { lastError?: string }
+        }>
+      }
+    }
+    expect(result.details.matchedCount).toBe(50)
+    expect(result.details.truncated).toBe(true)
+    expect(result.details.count).toBeLessThan(50)
+    expect(result.details.note).toContain('仅返回前')
+    expect(result.content[0]?.text.length).toBeLessThan(24_000)
+    expect(result.content[0]?.text).not.toContain('工具结果超过')
+    for (const relay of result.details.relays) {
+      expect((relay.result?.error ?? '').length).toBeLessThanOrEqual(301)
+      expect((relay.delivery.lastError ?? '').length).toBeLessThanOrEqual(301)
+      expect(relay.sessionTitle.length).toBeLessThanOrEqual(121)
+    }
+    expect(() => JSON.parse(result.content[0]?.text ?? '')).not.toThrow()
+  })
+
+  test('Given 单条记录本身超预算 When 列出 Then 返回 count=0 的明确元数据而非 generic 截断', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const now = Date.now()
+    const relayPath = configPaths.getStewardRelaysPath()
+    mkdirSync(dirname(relayPath), { recursive: true })
+    writeFileSync(relayPath, JSON.stringify({
+      version: 3,
+      relays: [{
+        id: 'r'.repeat(30_000),
+        assignmentId: 'a-extreme',
+        workspaceId: projectA.id,
+        sessionId: 'missing-session',
+        sessionTitle: '极端记录',
+        origin: { sessionId: ctx.sessionId },
+        message: '任务',
+        status: 'completed',
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+        resultSummary: '完成',
+      }],
+    }), 'utf-8')
+
+    const result = await requireTool(map, 'steward_list_relays').execute('call-extreme', {
+      limit: 50,
+    }) as {
+      content: Array<{ text: string }>
+      details: { count: number; matchedCount: number; truncated: boolean; note?: string }
+    }
+    expect(result.details.count).toBe(0)
+    expect(result.details.matchedCount).toBe(1)
+    expect(result.details.truncated).toBe(true)
+    expect(result.details.note).toContain('单条记录')
+    expect(result.content[0]?.text.length).toBeLessThan(24_000)
+    expect(result.content[0]?.text).not.toContain('工具结果超过')
+    expect(() => JSON.parse(result.content[0]?.text ?? '')).not.toThrow()
+  })
+
+  test('Given 无效 assignmentId When 续派 Then 明确报错而不是新建', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    await expect(requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '任务',
+      assignmentId: 'not-exist',
+    })).rejects.toThrow('assignmentId 不存在')
+    expect(toolRunnerCallbacks).toHaveLength(0)
+  })
+
+  test('Given 传入已废弃的 sessionId When 转发 Then 明确要求改用 assignmentId', async () => {
+    const { ctx, projectA, sessionA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    await expect(requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '任务',
+      sessionId: sessionA.id,
+    })).rejects.toThrow('不再接受 sessionId')
+  })
+
+  test('Given 普通会话存在 When 未指定 assignmentId Then 绝不复用普通会话', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const normal = sessions.createAgentSession('普通会话', 'test-channel', projectA.id)
+    const map = buildToolMap(ctx)
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '任务',
+    }) as RouteResult
+    expect(result.details.relay.sessionId).not.toBe(normal.id)
+    expect(sessions.getAgentSessionMeta(result.details.relay.sessionId)?.sourceStewardAssignmentId)
+      .toBe(result.details.relay.assignmentId)
+  })
+})
+
 describe('管家工具入口', () => {
-  test('非管家工作区与委派子会话拿不到工具', async () => {
+  test('非管家工作区、委派子会话与自动任务都拿不到工具', async () => {
     const { projectA, stewardWorkspace } = await setupSteward()
     expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
       workspaceId: projectA.id,
@@ -165,6 +418,35 @@ describe('管家工具入口', () => {
       channelId: 'test-channel',
       triggeredBy: 'delegation',
     })).toEqual([])
+    expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
+      workspaceId: stewardWorkspace.id,
+      channelId: 'test-channel',
+      triggeredBy: 'automation',
+    })).toEqual([])
+  })
+
+  test('已注册工具表在上下文变成 automation 后执行仍被拒绝（执行层 fail-closed）', async () => {
+    const { ctx } = await setupSteward()
+    const mutableCtx: ToolContextInput = { ...ctx }
+    const map = buildToolMap(mutableCtx)
+    mutableCtx.triggeredBy = 'automation'
+    await expect(requireTool(map, 'steward_status').execute('call-1', {}))
+      .rejects.toThrow('自动任务不能使用管家工具')
+  })
+
+  test('缺少来源会话时工具不注入，执行层同样拒绝', async () => {
+    const { stewardWorkspace, ctx } = await setupSteward()
+    expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
+      workspaceId: stewardWorkspace.id,
+      channelId: ctx.channelId,
+      triggeredBy: 'user',
+    })).toEqual([])
+
+    const mutableCtx: ToolContextInput = { ...ctx }
+    const map = buildToolMap(mutableCtx)
+    mutableCtx.sessionId = '   '
+    await expect(requireTool(map, 'steward_status').execute('call-1', {}))
+      .rejects.toThrow('缺少来源会话')
   })
 
   test('已启用时管家工具可以列出管辖项目并移动会话', async () => {
@@ -280,6 +562,25 @@ describe('执行中的会话', () => {
     })
   }
 
+  test('无工作区的散落会话不能被移动或归档', async () => {
+    const { projectB, ctx } = await setupSteward()
+    const orphan = sessions.createAgentSession('散落会话')
+    const map = buildToolMap(ctx)
+
+    await expect(requireTool(map, 'steward_move_session').execute('call-1', {
+      sessionId: orphan.id,
+      targetWorkspaceId: projectB.id,
+    })).rejects.toThrow('未归属任何项目')
+    await expect(requireTool(map, 'steward_archive_session').execute('call-2', {
+      sessionId: orphan.id,
+      archived: true,
+    })).rejects.toThrow('未归属任何项目')
+
+    const meta = sessions.getAgentSessionMeta(orphan.id)
+    expect(meta?.workspaceId).toBeUndefined()
+    expect(meta?.archived).toBeFalsy()
+  })
+
   test('会话结束后恢复可移动，恢复归档不受运行态影响', async () => {
     const { projectB, sessionA, ctx } = await setupSteward()
     busySessionIds.add(sessionA.id)
@@ -350,11 +651,11 @@ function createTestChannel(name: string, models: Array<{ id: string; enabled: bo
 
 describe('steward_route 模型覆盖', () => {
   interface RouteResult {
-    details: { relay: { modelId?: string; channelId?: string }; note: string }
+    details: { relay: { modelId?: string; channelId?: string; assignmentId: string; origin?: unknown; message?: string }; note: string }
   }
 
   test('Given 明确指定模型 When 转发 Then 中继用指定模型且渠道仍继承管家', async () => {
-    const { ctx, projectA } = await setupSteward()
+    const { ctx, projectA, channel } = await setupSteward()
     const map = buildToolMap({ ...ctx, modelId: 'steward-model' })
     const result = await requireTool(map, 'steward_route').execute('call-1', {
       workspaceId: projectA.id,
@@ -362,10 +663,10 @@ describe('steward_route 模型覆盖', () => {
       modelId: 'requested-model',
     }) as RouteResult
     expect(result.details.relay.modelId).toBe('requested-model')
-    expect(result.details.relay.channelId).toBe('test-channel')
+    expect(result.details.relay.channelId).toBe(channel.id)
   })
 
-  test('Given 未指定模型 When 转发 Then 继承管家会话模型（既有行为不变）', async () => {
+  test('Given 未指定模型 When 转发 Then 继承管家会话模型', async () => {
     const { ctx, projectA } = await setupSteward()
     const map = buildToolMap({ ...ctx, modelId: 'steward-model' })
     const result = await requireTool(map, 'steward_route').execute('call-1', {
@@ -386,14 +687,48 @@ describe('steward_route 模型覆盖', () => {
     expect(result.details.relay.modelId).toBe('steward-model')
   })
 
-  test('Given 管家会话未显式选模型 When 未指定转发 Then 模型保持为空', async () => {
+  test('Given 管家会话未显式选模型 When 未指定转发 Then 取目标渠道首个启用模型', async () => {
     const { ctx, projectA } = await setupSteward()
     const map = buildToolMap(ctx)
     const result = await requireTool(map, 'steward_route').execute('call-1', {
       workspaceId: projectA.id,
       message: '只读列出文件名',
     }) as RouteResult
-    expect(result.details.relay.modelId).toBeUndefined()
+    expect(result.details.relay.modelId).toBe('steward-model')
+  })
+
+  test('Given 显式模型不在最终渠道启用列表 When 转发 Then 拒绝', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    await expect(requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '只读列出文件名',
+      modelId: 'cross-channel-model',
+    })).rejects.toThrow('不在渠道')
+  })
+
+  test('Given 列表工具返回 When 检查正文 Then 使用紧凑 JSON 而不是带缩进的多行文本', async () => {
+    const { ctx } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const result = await requireTool(map, 'steward_list_channels').execute('call-1', {}) as {
+      content: Array<{ type: string; text: string }>
+    }
+    const text = result.content[0]?.text ?? ''
+    expect(text).not.toContain('\n  ')
+    expect(() => JSON.parse(text)).not.toThrow()
+  })
+
+  test('Given 转发结果 When 返回模型 Then DTO 不含 origin 与完整消息', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const result = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '敏感原始消息内容',
+    }) as RouteResult
+    expect(typeof result.details.relay.assignmentId).toBe('string')
+    expect(result.details.relay.origin).toBeUndefined()
+    expect(result.details.relay.message).toBeUndefined()
+    expect(JSON.stringify(result.details)).not.toContain('敏感原始消息内容')
   })
 })
 

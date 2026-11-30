@@ -10,7 +10,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { release as osRelease, tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, QUICK_TASK_IPC_CHANNELS, VOICE_DICTATION_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS, DATA_ROOT_IPC_CHANNELS } from '../types'
 import type {
   QuickTaskSubmitInput,
@@ -303,7 +303,8 @@ import {
 import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
 import { permissionService } from './lib/agent-permission-service'
 import { disableSteward, enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
-import { onStewardProjectsChanged } from './lib/steward-events'
+import { onStewardProjectsChanged, onStewardRelaysChanged } from './lib/steward-events'
+import { getStewardRelayDto, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays } from './lib/steward-relay-service'
 import {
   archiveManagedProject,
   assertStewardOriginSession,
@@ -2930,6 +2931,35 @@ export function registerIpcHandlers(): void {
     async (_, originSessionId: string, sessionId: string, archived: boolean): Promise<AgentSessionMeta> => {
       assertStewardOriginSession(originSessionId)
       return setManagedSessionArchived(sessionId, archived)
+    }
+  )
+
+  // 管家中继列表 / 详情：与项目 IPC 一样先核实来源会话属于已启用的管家；
+  // 只返回脱敏 DTO，绝不把 origin / contextToken 等敏感字段交给 renderer。
+  const broadcastRelaysChanged = (): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(STEWARD_RELAY_IPC_CHANNELS.CHANGED)
+    }
+  }
+  onStewardRelaysChanged(broadcastRelaysChanged)
+  // 启动时先 reconcile 旧进程遗留的 running / 过期记录，再推进回传 outbox。
+  pruneStewardRelays()
+  void processRelayDeliveryOutbox()
+
+  ipcMain.handle(
+    STEWARD_RELAY_IPC_CHANNELS.LIST,
+    async (_, originSessionId: string, filter?: import('@proma/shared').StewardRelayListFilter): Promise<import('@proma/shared').StewardRelayDto[]> => {
+      const origin = assertStewardOriginSession(originSessionId)
+      // 使用主进程已校验的会话 ID，避免调用方尾随空格等导致过滤失效。
+      return listStewardRelayDtos({ ...filter, originSessionId: origin.id })
+    }
+  )
+
+  ipcMain.handle(
+    STEWARD_RELAY_IPC_CHANNELS.GET,
+    async (_, originSessionId: string, relayId: string): Promise<import('@proma/shared').StewardRelayDto | undefined> => {
+      const origin = assertStewardOriginSession(originSessionId)
+      return getStewardRelayDto(relayId, origin.id)
     }
   )
 

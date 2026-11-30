@@ -6,7 +6,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS } from '../types'
 import type {
   RuntimeStatus,
@@ -42,6 +42,8 @@ import type {
   StewardConfig,
   StewardEnableResult,
   StewardUpdateConfigInput,
+  StewardRelayDto,
+  StewardRelayListFilter,
   AgentSaveFilesInput,
   AgentSaveWorkspaceFilesInput,
   AgentSavedFile,
@@ -659,6 +661,15 @@ export interface ElectronAPI {
 
   /** 项目或会话归属变化 */
   onStewardProjectsChanged: (callback: () => void) => () => void
+
+  /** 读取管家中继列表（脱敏 DTO）；originSessionId 必须是管家会话。 */
+  listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter) => Promise<StewardRelayDto[]>
+
+  /** 读取单条管家中继（脱敏 DTO）。 */
+  getStewardRelay: (originSessionId: string, relayId: string) => Promise<StewardRelayDto | undefined>
+
+  /** 中继状态变化通知 */
+  onStewardRelaysChanged: (callback: () => void) => () => void
 
   // ===== 工作区能力（MCP + Skill） =====
 
@@ -1918,6 +1929,20 @@ const electronAPI: ElectronAPI = {
     const listener = (): void => callback()
     ipcRenderer.on(STEWARD_PROJECT_IPC_CHANNELS.CHANGED, listener)
     return () => { ipcRenderer.removeListener(STEWARD_PROJECT_IPC_CHANNELS.CHANGED, listener) }
+  },
+
+  listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter) => {
+    return ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.LIST, originSessionId, filter)
+  },
+
+  getStewardRelay: (originSessionId: string, relayId: string) => {
+    return ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.GET, originSessionId, relayId)
+  },
+
+  onStewardRelaysChanged: (callback: () => void) => {
+    const listener = (): void => callback()
+    ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.CHANGED, listener)
+    return () => { ipcRenderer.removeListener(STEWARD_RELAY_IPC_CHANNELS.CHANGED, listener) }
   },
 
   // 工作区能力（MCP + Skill）

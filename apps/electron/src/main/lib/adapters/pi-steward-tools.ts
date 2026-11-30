@@ -7,7 +7,7 @@
  */
 
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
-import type { AgentSessionMeta, AgentWorkspace } from '@proma/shared'
+import type { AgentSessionMeta, AgentWorkspace, StewardRelayDto } from '@proma/shared'
 import { Type } from 'typebox'
 import {
   getStewardConfig,
@@ -30,9 +30,11 @@ import { notifyStewardProjectsChanged } from '../steward-events'
 import { isAgentSessionBusy } from '../agent-active-session-registry'
 import {
   createStewardRelay,
-  getStewardRelay,
-  listStewardRelays,
+  getStewardRelayDto,
+  listStewardRelayDtos,
+  toStewardRelayDto,
 } from '../steward-relay-service'
+import { serializePiToolResultPayload } from './pi-tool-result-json'
 import { getChannelById, listChannels } from '../channel-manager'
 
 interface StewardToolsContext {
@@ -50,15 +52,96 @@ interface ToolSdk {
   defineTool: (definition: never) => unknown
 }
 
-function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
+/** 工具结果正文上限；超过时返回明确的截断标记，而不是让完整 payload 灌爆上下文。 */
+const MAX_TOOL_RESULT_CHARS = 24_000
+/** 列表投影分字段上限，避免长错误/多段字段绕开摘要上限。 */
+const MAX_LIST_RELAY_SUMMARY_CHARS = 400
+const MAX_LIST_RELAY_ERROR_CHARS = 300
+const MAX_LIST_RELAY_NOTE_CHARS = 200
+const MAX_LIST_RELAY_TITLE_CHARS = 120
+const MAX_LIST_RELAY_SUBTYPE_CHARS = 80
+
+function capListText(value: string | undefined, max: number): string | undefined {
+  if (!value || value.length <= max) return value
+  return `${value.slice(0, max)}…`
+}
+
+/**
+ * 列表专用紧凑投影：summary / error / delivery.lastError / note / sessionTitle 分别限长。
+ * originalChars 与 truncated 仍保持准确；完整结果通过 steward_get_relay 获取。
+ */
+function compactRelayForList(dto: StewardRelayDto): StewardRelayDto {
+  const summary = capListText(dto.result?.summary, MAX_LIST_RELAY_SUMMARY_CHARS)
+  const error = capListText(dto.result?.error, MAX_LIST_RELAY_ERROR_CHARS)
+  const resultSubtype = capListText(dto.result?.resultSubtype, MAX_LIST_RELAY_SUBTYPE_CHARS)
+  const result = dto.result
+    ? {
+        ...dto.result,
+        summary,
+        error,
+        resultSubtype,
+        truncated: dto.result.truncated
+          || summary !== dto.result.summary
+          || error !== dto.result.error
+          || resultSubtype !== dto.result.resultSubtype,
+      }
+    : undefined
+  const lastError = capListText(dto.delivery.lastError, MAX_LIST_RELAY_ERROR_CHARS)
+  const delivery = lastError === dto.delivery.lastError
+    ? dto.delivery
+    : { ...dto.delivery, lastError }
+  const title = capListText(dto.sessionTitle, MAX_LIST_RELAY_TITLE_CHARS) ?? dto.sessionTitle
+  const fieldsTruncated = summary !== dto.result?.summary
+    || error !== dto.result?.error
+    || resultSubtype !== dto.result?.resultSubtype
+    || lastError !== dto.delivery.lastError
+    || title !== dto.sessionTitle
+    || (dto.note?.length ?? 0) > MAX_LIST_RELAY_NOTE_CHARS
+  const noteBase = (dto.note ?? '').slice(0, 120)
   return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-    details: payload,
+    ...dto,
+    sessionTitle: title,
+    result,
+    delivery,
+    note: capListText(
+      fieldsTruncated
+        ? `${noteBase} 列表字段已省略，完整结果请用 steward_get_relay 查看。`.trim()
+        : dto.note,
+      MAX_LIST_RELAY_NOTE_CHARS,
+    ),
+  }
+}
+
+function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
+  const serialized = serializePiToolResultPayload(payload)
+  const text = serialized.text.length > MAX_TOOL_RESULT_CHARS
+    ? JSON.stringify({
+        truncated: true,
+        originalChars: serialized.text.length,
+        note: `工具结果超过 ${MAX_TOOL_RESULT_CHARS} 字符，已截断；请缩小查询范围后重试。`,
+      })
+    : serialized.text
+  return {
+    content: [{ type: 'text', text }],
+    details: text === serialized.text
+      ? serialized.details
+      : { truncated: true, originalChars: serialized.text.length },
   } as AgentToolResult<unknown>
 }
 
+/** 自动化与委派子会话都不得使用管家工具；注入层与执行层双重 fail-closed。 */
+function isPrivilegedStewardBlocked(ctx: StewardToolsContext): boolean {
+  return ctx.triggeredBy === 'delegation' || ctx.triggeredBy === 'automation'
+}
+
+function hasOriginSessionId(ctx: StewardToolsContext): boolean {
+  return typeof ctx.sessionId === 'string' && ctx.sessionId.trim().length > 0
+}
+
 function canUseStewardTools(ctx: StewardToolsContext): boolean {
-  return ctx.triggeredBy !== 'delegation' && isEnabledStewardWorkspace(ctx.workspaceId)
+  return hasOriginSessionId(ctx)
+    && !isPrivilegedStewardBlocked(ctx)
+    && isEnabledStewardWorkspace(ctx.workspaceId)
 }
 
 /**
@@ -131,7 +214,9 @@ export function moveManagedSession(
   if (!sourceId) throw new Error('sessionId 不能为空')
   const session = getAgentSessionMeta(sourceId)
   if (!session) throw new Error('会话不存在')
-  if (session.workspaceId) resolveManagedWorkspace(session.workspaceId)
+  // 无工作区的散落会话同样不在管辖范围内，不能借“没有 workspaceId”绕过 scope。
+  if (!session.workspaceId) throw new Error('会话未归属任何项目，管家不能操作')
+  resolveManagedWorkspace(session.workspaceId)
   const targetId = typeof targetWorkspaceId === 'string' ? targetWorkspaceId.trim() : ''
   if (!targetId) throw new Error('targetWorkspaceId 不能为空')
   const target = resolveManagedWorkspace(targetId)
@@ -146,14 +231,21 @@ export function setManagedSessionArchived(sessionId: unknown, archived: boolean)
   if (!sourceId) throw new Error('sessionId 不能为空')
   const session = getAgentSessionMeta(sourceId)
   if (!session) throw new Error('会话不存在')
-  if (session.workspaceId) resolveManagedWorkspace(session.workspaceId)
+  if (!session.workspaceId) throw new Error('会话未归属任何项目，管家不能操作')
+  resolveManagedWorkspace(session.workspaceId)
   if (archived) assertSessionNotBusy(sourceId, '归档正在执行的会话')
   return updateAgentSessionMeta(sourceId, { archived })
 }
 
 function assertSteward(ctx: StewardToolsContext): void {
+  if (!hasOriginSessionId(ctx)) {
+    throw new Error('管家工具缺少来源会话，拒绝执行')
+  }
   if (ctx.triggeredBy === 'delegation') {
     throw new Error('委派子会话不能使用管家工具')
+  }
+  if (ctx.triggeredBy === 'automation') {
+    throw new Error('自动任务不能使用管家工具')
   }
   if (!isStewardWorkspaceId(ctx.workspaceId)) {
     throw new Error('该工具只在管家工作区可用')
@@ -314,50 +406,65 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     defineTool({
       name: 'steward_route',
       label: '转发消息',
-      description: '把用户消息转发到指定项目里最近活跃的普通会话；没有可用会话时新建。立即返回 relayId，执行是异步的。用于用户不想自己切换项目/会话的场景。调用前必须确认目标项目；只有用户明确指定会话时才传 sessionId。用户明确指定渠道/模型时传 channelId/modelId（先用 steward_list_channels 解析名称并确认模型在目标渠道可用）；都省略时继承管家会话的渠道与模型。',
+      description: '把用户消息转发到目标项目里由管家创建的 relay 会话；没有可用会话时新建并绑定 assignmentId。立即返回 relay 摘要，执行是异步的。显式续派时传 assignmentId；省略时按当前管家会话与目标项目的历史推断，找不到才新建。普通项目会话不会被复用。用户明确指定渠道/模型时传 channelId/modelId（先用 steward_list_channels 解析名称并确认模型在目标渠道可用）；都省略时继承管家会话的渠道与模型。',
       parameters: Type.Object({
-        message: Type.String({ minLength: 1, description: '要转发的完整消息；保留用户原意，不要自行扩写任务范围。' }),
+        message: Type.String({ minLength: 1, description: '要转发的完整消息；保留用户原意，不要自行扩写任务范围。超过执行上限会明确报错，不会静默截断。' }),
         workspaceId: Type.String({ minLength: 1, description: '目标项目 ID；先用 steward_list_projects 查询。' }),
-        sessionId: Type.Optional(Type.String({ description: '可选：明确指定目标会话；省略时复用该项目最近活跃会话。' })),
+        assignmentId: Type.Optional(Type.String({ description: '可选：续派已有的管家转发会话；来自此前 steward_route/steward_get_relay 返回的 assignmentId。省略时按来源会话与目标项目历史推断，找不到才新建。' })),
         channelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的渠道 ID；先用 steward_list_channels 查询。省略时沿用管家会话渠道。只有用户明确指定渠道时才传。' })),
-        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，须在目标渠道可用；省略时继承管家会话模型（仅换渠道时沿用当前模型或取目标渠道首个启用模型）。只有用户明确指定模型时才传。' })),
+        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，必须在最终渠道的启用模型中；省略时继承管家会话模型，若不可用则取目标渠道首个启用模型。只有用户明确指定模型时才传。' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
+        if (typeof input.sessionId === 'string' && input.sessionId.trim()) {
+          throw new Error('steward_route 不再接受 sessionId；续派请使用 assignmentId')
+        }
         const requestedChannelId = typeof input.channelId === 'string' && input.channelId.trim() ? input.channelId.trim() : undefined
         const requestedModelId = typeof input.modelId === 'string' && input.modelId.trim() ? input.modelId.trim() : undefined
+        const assignmentId = typeof input.assignmentId === 'string' && input.assignmentId.trim() ? input.assignmentId.trim() : undefined
+
         const effectiveChannelId = requestedChannelId ?? ctx.channelId
         if (!effectiveChannelId) throw new Error('当前会话缺少渠道 ID，无法转发')
+        // 显式渠道必须存在且启用；继承渠道也要可解析，不能只校验显式分支。
+        const channel = getChannelById(effectiveChannelId)
+        if (!channel || !channel.enabled) {
+          throw new Error(requestedChannelId
+            ? `渠道不存在或未启用: ${requestedChannelId}`
+            : `当前会话渠道不存在或未启用: ${effectiveChannelId}`)
+        }
 
-        // 渠道/模型解析：显式指定优先；都未指定时维持继承管家会话的既有行为。
-        let channelId = effectiveChannelId
-        let modelId = requestedModelId ?? ctx.modelId
-        if (requestedChannelId) {
-          const channel = getChannelById(requestedChannelId)
-          if (!channel || !channel.enabled) throw new Error(`渠道不存在或未启用: ${requestedChannelId}`)
-          channelId = channel.id
-          if (!requestedModelId) {
-            // 只换渠道未指定模型：当前模型在目标渠道可用则沿用，否则取首个启用模型（与 UI 换渠道惯例一致）。
-            const enabledModels = channel.models.filter((model) => model.enabled)
-            const kept = ctx.modelId ? enabledModels.find((model) => model.id === ctx.modelId) : undefined
-            const resolved = kept ?? enabledModels[0]
-            if (!resolved) throw new Error(`渠道「${channel.name}」没有可用模型`)
-            modelId = resolved.id
+        const enabledModels = channel.models.filter((model) => model.enabled)
+        let modelId: string | undefined
+        if (requestedModelId) {
+          // 显式模型必须属于最终生效渠道。
+          if (!enabledModels.some((model) => model.id === requestedModelId)) {
+            throw new Error(`模型「${requestedModelId}」不在渠道「${channel.name}」的启用模型中`)
           }
+          modelId = requestedModelId
+        } else {
+          // 省略模型：继承当前模型；目标渠道不可用时取首个启用模型；都没有则报错。
+          const inherited = ctx.modelId && enabledModels.find((model) => model.id === ctx.modelId)
+          const resolved = inherited ?? enabledModels[0]
+          if (!resolved) throw new Error(`渠道「${channel.name}」没有可用模型`)
+          modelId = resolved.id
         }
 
         const relay = createStewardRelay({
           workspaceId: String(input.workspaceId ?? ''),
           message: String(input.message ?? ''),
-          sessionId: typeof input.sessionId === 'string' && input.sessionId.trim() ? input.sessionId.trim() : undefined,
+          assignmentId,
           originSessionId: ctx.sessionId ?? '',
-          channelId,
+          channelId: channel.id,
           modelId,
+          toolCallId: toolCallId || undefined,
         })
+        const dto = toStewardRelayDto(relay)
         return jsonToolResult({
-          relay,
-          note: `已转发到「${relay.sessionTitle}」，执行完成后结果会记录在中继里；不要声称任务已经完成。`,
+          relay: dto,
+          note: dto.status === 'running'
+            ? `已转发到「${dto.sessionTitle}」（assignmentId=${dto.assignmentId}），执行完成后结果会记录在中继里；不要声称任务已经完成。`
+            : `相同工具调用已存在 relay（assignmentId=${dto.assignmentId}），未重复启动。`,
         })
       },
     }),
@@ -365,7 +472,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     defineTool({
       name: 'steward_list_relays',
       label: '列出转发',
-      description: '查询最近的转发记录与结果。用户问“刚才那个任务怎么样了”时使用。',
+      description: '查询最近的转发记录与紧凑结果摘要（单条摘要可能被截断）。用户问“刚才那个任务怎么样了”时使用；需要完整结果时再用 steward_get_relay。',
       parameters: Type.Object({
         status: Type.Optional(Type.Union([
           Type.Literal('running'),
@@ -374,17 +481,49 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
           Type.Literal('cancelled'),
         ])),
         workspaceId: Type.Optional(Type.String({ minLength: 1 })),
-        limit: Type.Optional(Type.Number({ minimum: 1, maximum: 50 })),
+        limit: Type.Optional(Type.Number({ minimum: 1, maximum: 50, description: '返回条数，默认 20。' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = (params ?? {}) as Record<string, unknown>
-        const relays = listStewardRelays({
+        const matched = listStewardRelayDtos({
           status: typeof input.status === 'string' ? input.status as never : undefined,
           workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : undefined,
-          limit: typeof input.limit === 'number' ? input.limit : undefined,
+          originSessionId: ctx.sessionId,
+          limit: typeof input.limit === 'number' ? input.limit : 20,
         })
-        return jsonToolResult({ count: relays.length, relays })
+        // 分字段限长后仍按实际序列化预算动态少取，保证任何合法 limit 都不会变成
+        // generic truncation；matchedCount/truncated 明确告知被省略了多少。
+        const budget = MAX_TOOL_RESULT_CHARS - 512
+        const relays: StewardRelayDto[] = []
+        const buildPayload = (items: StewardRelayDto[]) => {
+          const truncated = items.length < matched.length
+          return {
+            count: items.length,
+            matchedCount: matched.length,
+            truncated,
+            relays: items,
+            ...(truncated
+              ? { note: `结果较多，仅返回前 ${items.length}/${matched.length} 条；可缩小筛选或查看转发记录界面。` }
+              : {}),
+          }
+        }
+        let firstItemOverBudget = false
+        for (const relay of matched) {
+          const compact = compactRelayForList(relay)
+          const candidate = [...relays, compact]
+          // 与 jsonToolResult 使用同一序列化器：它会补齐 undefined 字段，长度必须一致。
+          if (serializePiToolResultPayload(buildPayload(candidate)).text.length > budget) {
+            if (relays.length === 0) firstItemOverBudget = true
+            break
+          }
+          relays.push(compact)
+        }
+        const payload = buildPayload(relays)
+        if (firstItemOverBudget) {
+          payload.note = '单条记录投影后仍超过工具结果上限，未返回列表；请缩小筛选或使用 steward_get_relay 按 ID 查看。'
+        }
+        return jsonToolResult(payload)
       },
     }),
 
@@ -398,7 +537,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       async execute(_toolCallId: string, params: unknown) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
-        const relay = getStewardRelay(String(input.relayId ?? ''))
+        const relay = getStewardRelayDto(String(input.relayId ?? ''), ctx.sessionId)
         if (!relay) throw new Error('转发记录不存在')
         return jsonToolResult(relay)
       },

@@ -23,6 +23,8 @@ import { permissionService } from './agent-permission-service'
 import { extractFinalAssistantText, isPartialSDKMessage } from './bridge-agent-message-utils'
 import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-redaction'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
+import { registerBridgeOutbound, unregisterBridgeOutbound } from './bridge-outbound-registry'
+import { runWithBridgeOrigin } from './bridge-origin-registry'
 import { buildAskUserBlocks, buildPermissionBlocks, buildPlanApprovalBlocks, renderSlackMessage, type SlackBlock } from './slack/block-kit'
 import { SlackDeliveryStore, type SlackDeliveryRecord } from './slack/delivery-store'
 
@@ -148,12 +150,18 @@ export class SlackBridge {
       this.botUserId = typeof auth.user_id === 'string' ? auth.user_id : null
       if (!this.teamId || !this.botUserId) throw new Error('Slack auth.test 未返回 workspace 或 Bot 用户身份')
 
+      // auth.test 确认身份后再注册 strict outbound；中继按 bot ID 精确选择。
+      registerBridgeOutbound('slack', async (channelId, text, meta) => {
+        await this.sendOutboundTextStrict(channelId, text, meta)
+      }, { connectionId: this.botConfig.id })
+
       this.loadBindings()
       this.eventBusUnsubscribe = agentEventBus.on((sessionId, payload) => this.handleAgentPayload(sessionId, payload))
       this.updateStatus({ status: 'connected', connectedAt: Date.now(), teamId: this.teamId, botUserId: this.botUserId })
       await this.recoverPendingDeliveries()
       console.log(`[Slack Bridge/${this.botConfig.name}] Socket Mode 已连接 (${this.teamId})`)
     } catch (error) {
+      unregisterBridgeOutbound('slack', this.botConfig.id)
       const errorMessage = redactSensitiveLogText(error instanceof Error ? error.message : String(error))
       this.updateStatus({ status: 'error', errorMessage })
       this.client = null
@@ -163,6 +171,7 @@ export class SlackBridge {
   }
 
   async stop(): Promise<void> {
+    unregisterBridgeOutbound('slack', this.botConfig.id)
     if (this.stopping) return
     this.stopping = true
 
@@ -309,7 +318,12 @@ export class SlackBridge {
       run.responseTs = await this.postThinking(run)
       if (run.responseTs) this.deliveryStore.update(incoming.eventId, { responseTs: run.responseTs })
 
-      await runAgentHeadless({
+      await runWithBridgeOrigin({
+        platform: 'slack',
+        chatId: incoming.channelId,
+        connectionId: this.botConfig.id,
+        threadTs: incoming.threadTs ?? incoming.ts,
+      }, () => runAgentHeadless({
         sessionId: binding.sessionId,
         userMessage: this.buildAgentMessage(incoming),
         channelId: binding.channelIdForModel,
@@ -323,7 +337,7 @@ export class SlackBridge {
         onError: (error) => { void this.finalizeRun(binding.sessionId, `⚠️ Proma 运行失败：${error}`) },
         onComplete: () => { void this.finalizeRun(binding.sessionId) },
         onTitleUpdated: () => {},
-      })
+      }))
     } catch (error) {
       await this.finalizeRun(binding.sessionId, `⚠️ Proma 运行失败：${redactSensitiveLogText(error instanceof Error ? error.message : String(error))}`)
     }
@@ -436,6 +450,26 @@ export class SlackBridge {
       this.deliveryStore.update(record.eventId, { clientMessageId })
     }
     await this.deliverToSlack(record.eventId, record.channelId, record.threadTs, record.finalText, record.responseTs, clientMessageId)
+  }
+
+  /**
+   * 管家中继专用 strict 发送：无 client 或 chat.postMessage 失败必须抛给 outbox。
+   * 有 threadTs 时回到原线程。
+   */
+  private async sendOutboundTextStrict(channelId: string, text: string, meta?: unknown): Promise<void> {
+    const client = this.client
+    if (!client) throw new Error('Slack 未连接，无法回传结果')
+    const threadTs = (meta as { threadTs?: string } | undefined)?.threadTs?.trim()
+    const resp = await client.chat.postMessage({
+      channel: channelId,
+      text,
+      ...(threadTs ? { thread_ts: threadTs } : {}),
+    })
+    // SDK 可能不抛异常但返回 ok:false；strict 路径必须让 outbox 看到失败。
+    if (resp && (resp as { ok?: boolean }).ok === false) {
+      const errorCode = (resp as { error?: string }).error ?? 'unknown_error'
+      throw new Error(`Slack 发送失败: ${errorCode}`)
+    }
   }
 
   private async deliverToSlack(eventId: string, channelId: string, threadTs: string, text: string, responseTs?: string, clientMessageId?: string): Promise<void> {

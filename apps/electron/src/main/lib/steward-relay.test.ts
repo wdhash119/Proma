@@ -24,10 +24,13 @@ interface OutboundCall {
   chatId: string
   text: string
   contextToken?: string
+  sessionWebhook?: string
+  connectionId?: string
+  threadTs?: string
 }
 
 let outboundCalls: OutboundCall[] = []
-let outboundMode: 'ok' | 'unregistered' | 'throw' = 'ok'
+let outboundMode: 'ok' | 'unregistered' | 'throw' | 'throw-secret' = 'ok'
 let busySessionIds = new Set<string>()
 let activeSessionIds: string[] = []
 
@@ -51,18 +54,29 @@ mock.module('electron', () => ({
 
 mock.module('node:os', () => ({ ...os, homedir: () => home }))
 
-// 出站发送可切换为“未注册 / 抛错 / 成功”，用于验证 deliveryError 可见。
+// 出站发送可切换为“未注册 / 抛错 / 成功”，用于验证投递 outbox 状态。
 mock.module('./bridge-outbound-registry', () => ({
   registerBridgeOutbound: () => {},
+  unregisterBridgeOutbound: () => {},
+  resetBridgeOutboundForTests: () => {},
   sendBridgeText: async (
     platform: string,
     chatId: string,
     text: string,
-    meta?: { contextToken?: string },
+    meta?: { contextToken?: string; sessionWebhook?: string; connectionId?: string; threadTs?: string },
   ): Promise<boolean> => {
     if (outboundMode === 'unregistered') return false
+    if (outboundMode === 'throw-secret') throw new Error('send failed token=secret-token-123 https://secret.example/hook')
     if (outboundMode === 'throw') throw new Error('IM 通道发送失败')
-    outboundCalls.push({ platform, chatId, text, contextToken: meta?.contextToken })
+    outboundCalls.push({
+      platform,
+      chatId,
+      text,
+      contextToken: meta?.contextToken,
+      sessionWebhook: meta?.sessionWebhook,
+      connectionId: meta?.connectionId,
+      threadTs: meta?.threadTs,
+    })
     return true
   },
 }))
@@ -88,6 +102,8 @@ let active: ActiveRegistry
 interface RunCompleteOptions {
   stoppedByUser?: boolean
   startedAt?: number
+  resultSubtype?: string
+  resultErrors?: string[]
 }
 
 interface RunnerCall {
@@ -139,10 +155,14 @@ beforeEach(() => {
   active.setActiveSessionIdProvider(() => activeSessionIds)
   active.setBusySessionIdProvider((sessionId) => busySessionIds.has(sessionId))
   relays.setStewardRelayTimeoutForTests()
+  relays.setStewardRelayDeliveryRetryForTests()
+  relays.resetStewardRelayRuntimeForTests()
 })
 
 afterEach(() => {
   relays.setStewardRelayTimeoutForTests()
+  relays.setStewardRelayDeliveryRetryForTests()
+  relays.resetStewardRelayRuntimeForTests()
   rmSync(home, { recursive: true, force: true })
   if (originalHome === undefined) delete process.env.HOME
   else process.env.HOME = originalHome
@@ -172,6 +192,10 @@ function createRelay(
   })
 }
 
+function withOrigin<T>(origin: Parameters<OriginRegistry['runWithBridgeOrigin']>[0], fn: () => T): T {
+  return origins.runWithBridgeOrigin(origin, fn)
+}
+
 function freshMessage(text: string): AgentMessage {
   return {
     id: `m-${Math.random().toString(36).slice(2)}`,
@@ -183,41 +207,194 @@ function freshMessage(text: string): AgentMessage {
 
 function completeRun(call: RunnerCall | undefined, text?: string, opts: RunCompleteOptions = {}): void {
   if (!call) throw new Error('runner 尚未被调用')
-  call.callbacks.onComplete(text === undefined ? [] : [freshMessage(text)], opts)
+  call.callbacks.onComplete(
+    text === undefined ? [] : [freshMessage(text)],
+    { resultSubtype: 'success', ...opts },
+  )
 }
 
-/** 等待异步落库与回传完成（settleRelay 是异步的）。 */
+/** 等待异步落库与回传完成（settle / outbox 都是异步的）。 */
 async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 60))
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  await relays.processRelayDeliveryOutbox()
 }
 
 describe('管家中继', () => {
-  describe('目标会话选择', () => {
-    test('复用项目里最近活跃的普通会话', async () => {
+  describe('Assignment 目标选择', () => {
+    test('普通项目会话永不复用，新 relay 会话绑定 assignmentId', async () => {
       const { workspaceId } = await setupProject()
-      sessions.createAgentSession('旧会话', 'test-channel', workspaceId)
+      const older = sessions.createAgentSession('旧会话', 'test-channel', workspaceId)
       const newer = sessions.createAgentSession('新会话', 'test-channel', workspaceId)
 
       const relay = createRelay(workspaceId)
-      expect(relay.sessionId).toBe(newer.id)
-      expect(runnerCalls).toHaveLength(1)
-      expect(runnerCalls[0]?.input.sessionId).toBe(newer.id)
-    })
-
-    test('没有可用会话时新建转发会话', async () => {
-      const { workspaceId } = await setupProject()
-      const relay = createRelay(workspaceId)
+      expect(relay.sessionId).not.toBe(older.id)
+      expect(relay.sessionId).not.toBe(newer.id)
       expect(relay.sessionTitle).toContain('管家转发')
-      expect(sessions.getAgentSessionMeta(relay.sessionId)?.workspaceId).toBe(workspaceId)
+      expect(typeof relay.assignmentId).toBe('string')
+      const meta = sessions.getAgentSessionMeta(relay.sessionId)
+      expect(meta?.workspaceId).toBe(workspaceId)
+      expect(meta?.sourceStewardAssignmentId).toBe(relay.assignmentId)
     })
 
-    test('可以明确指定目标会话', async () => {
+    test('显式 assignmentId 续派复用同一 sessionId 与 assignmentId', async () => {
       const { workspaceId } = await setupProject()
-      const older = sessions.createAgentSession('指定会话', 'test-channel', workspaceId)
-      sessions.createAgentSession('更新的会话', 'test-channel', workspaceId)
+      const first = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '第一轮完成')
+      await settle()
 
-      const relay = createRelay(workspaceId, { sessionId: older.id })
-      expect(relay.sessionId).toBe(older.id)
+      const second = createRelay(workspaceId, { assignmentId: first.assignmentId })
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(second.assignmentId).toBe(first.assignmentId)
+      expect(runnerCalls).toHaveLength(2)
+    })
+
+    test('省略 assignmentId 时按来源会话 + 目标项目历史推断最新 assignment', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+
+      const second = createRelay(workspaceId)
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(second.assignmentId).toBe(first.assignmentId)
+    })
+
+    test('不同来源会话不会推断到别人的 assignment，而是新建', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId, { originSessionId: 'steward-a' })
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+
+      const second = createRelay(workspaceId, { originSessionId: 'steward-b' })
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(second.assignmentId).not.toBe(first.assignmentId)
+    })
+
+    test('历史匹配会话已归档时视为无可用匹配并新建', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+      sessions.updateAgentSessionMeta(first.sessionId, { archived: true })
+
+      const second = createRelay(workspaceId)
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(second.assignmentId).not.toBe(first.assignmentId)
+    })
+
+    test('最新匹配归档时不回退更早 assignment，而是新建', async () => {
+      const { workspaceId } = await setupProject()
+      const older = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '旧任务完成')
+      await settle()
+
+      // 旧 assignment 归档后产生了新的 assignment。
+      sessions.updateAgentSessionMeta(older.sessionId, { archived: true })
+      const latest = createRelay(workspaceId)
+      completeRun(runnerCalls[1], '新任务完成')
+      await settle()
+      expect(latest.sessionId).not.toBe(older.sessionId)
+
+      // 恢复旧会话、归档最新会话：仍必须选中最新匹配并新建，而不是回退旧 assignment。
+      sessions.updateAgentSessionMeta(older.sessionId, { archived: false })
+      sessions.updateAgentSessionMeta(latest.sessionId, { archived: true })
+
+      const next = createRelay(workspaceId)
+      expect(next.sessionId).not.toBe(older.sessionId)
+      expect(next.sessionId).not.toBe(latest.sessionId)
+      expect(next.assignmentId).not.toBe(older.assignmentId)
+      expect(next.assignmentId).not.toBe(latest.assignmentId)
+    })
+
+    test('旧 assignment 的 updatedAt 被刷新时仍按 createdAt 选最新', async () => {
+      const { workspaceId } = await setupProject()
+      const older = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '旧任务完成')
+      await settle()
+
+      sessions.updateAgentSessionMeta(older.sessionId, { archived: true })
+      const latest = createRelay(workspaceId)
+      completeRun(runnerCalls[1], '新任务完成')
+      await settle()
+      sessions.updateAgentSessionMeta(older.sessionId, { archived: false })
+
+      // 标题更新会刷新旧 relay 的 updatedAt；若按 updatedAt 排序会误选旧 assignment。
+      runnerCalls[0]?.callbacks.onTitleUpdated('旧 assignment 的新标题')
+
+      const next = createRelay(workspaceId)
+      expect(next.sessionId).toBe(latest.sessionId)
+      expect(next.assignmentId).toBe(latest.assignmentId)
+    })
+
+    test('最新匹配会话已删除时视为无可用匹配并新建，不回退更早 assignment', async () => {
+      const { workspaceId } = await setupProject()
+      const older = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '旧任务完成')
+      await settle()
+
+      sessions.updateAgentSessionMeta(older.sessionId, { archived: true })
+      const latest = createRelay(workspaceId)
+      completeRun(runnerCalls[1], '新任务完成')
+      await settle()
+      sessions.updateAgentSessionMeta(older.sessionId, { archived: false })
+
+      sessions.deleteAgentSession(latest.sessionId)
+
+      const next = createRelay(workspaceId)
+      expect(next.sessionId).not.toBe(older.sessionId)
+      expect(next.sessionId).not.toBe(latest.sessionId)
+      expect(next.assignmentId).not.toBe(older.assignmentId)
+    })
+
+    test('显式 assignmentId 不存在时明确报错', async () => {
+      const { workspaceId } = await setupProject()
+      expect(() => createRelay(workspaceId, { assignmentId: 'missing-assignment' })).toThrow('assignmentId 不存在')
+    })
+
+    test('来源会话为空时拒绝创建 relay', async () => {
+      const { workspaceId } = await setupProject()
+      expect(() => createRelay(workspaceId, { originSessionId: '   ' })).toThrow('缺少来源会话')
+    })
+
+    test('显式 assignmentId 指向普通会话时明确报错', async () => {
+      const { workspaceId } = await setupProject()
+      const normal = sessions.createAgentSession('普通会话', 'test-channel', workspaceId)
+      expect(() => createRelay(workspaceId, { assignmentId: normal.id })).toThrow('assignmentId 不存在')
+    })
+
+    test('显式 assignmentId 跨项目时拒绝', async () => {
+      const { workspaceId } = await setupProject()
+      const other = await manager.createAgentWorkspace('另一个项目')
+      const first = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+
+      expect(() => createRelay(other.id, { assignmentId: first.assignmentId })).toThrow('不属于目标项目')
+    })
+
+    test('显式 assignmentId 指向已归档会话时拒绝', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+      sessions.updateAgentSessionMeta(first.sessionId, { archived: true })
+
+      expect(() => createRelay(workspaceId, { assignmentId: first.assignmentId })).toThrow('已归档')
+    })
+
+    test('显式续派忙碌会话时拒绝', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId)
+      expect(() => createRelay(workspaceId, { assignmentId: first.assignmentId })).toThrow('正在运行')
+    })
+
+    test('历史匹配会话忙碌时拒绝本次续派，而不是新建', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId)
+      expect(() => createRelay(workspaceId)).toThrow('正在运行')
+      // 不新建：runner 仍只有第一次调用
+      expect(runnerCalls).toHaveLength(1)
+      expect(typeof first.sessionId).toBe('string')
     })
 
     test('拒绝未授权或已归档项目', async () => {
@@ -257,49 +434,39 @@ describe('管家中继', () => {
       expect(runnerCalls[0]?.input.channelId).toBe('other-channel')
       expect(runnerCalls[0]?.input.modelId).toBe('other-model')
     })
+
+    test('用户消息超过执行上限时明确拒绝，不静默截断执行', async () => {
+      const { workspaceId } = await setupProject()
+      expect(() => createRelay(workspaceId, { message: 'x'.repeat(12_001) })).toThrow('消息过长')
+      expect(runnerCalls).toHaveLength(0)
+    })
   })
 
-  describe('并发占位', () => {
-    test('连续创建不会选中同一条正在运行的会话', async () => {
-      const { workspaceId } = await setupProject()
-      const only = sessions.createAgentSession('唯一会话', 'test-channel', workspaceId)
+  describe('并发与上限', () => {
+    test('全局运行中中继达到上限时明确拒绝', async () => {
+      await steward.enableSteward()
+      const project = await manager.createAgentWorkspace('并发项目')
+      for (let index = 0; index < 8; index += 1) {
+        createRelay(project.id, { originSessionId: `steward-${index}` })
+      }
+      expect(() => createRelay(project.id, { originSessionId: 'steward-overflow' })).toThrow('并发已达上限')
+      // 上限拒绝发生在解析 / 创建会话之前
+      expect(sessions.listAgentSessions().filter((session) => session.workspaceId === project.id)).toHaveLength(8)
+    })
 
+    test('候选中继会话被队列占用时拒绝续派', async () => {
+      const { workspaceId } = await setupProject()
       const first = createRelay(workspaceId)
-      const second = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+      busySessionIds.add(first.sessionId)
 
-      expect(first.sessionId).toBe(only.id)
-      expect(second.sessionId).not.toBe(only.id)
-      expect(runnerCalls).toHaveLength(2)
-    })
-
-    test('候选会话被排队占用时跳过', async () => {
-      const { workspaceId } = await setupProject()
-      const a = sessions.createAgentSession('会话 A', 'test-channel', workspaceId)
-      const b = sessions.createAgentSession('会话 B', 'test-channel', workspaceId)
-      busySessionIds.add(b.id)
-
-      expect(createRelay(workspaceId).sessionId).toBe(a.id)
-    })
-
-    test('显式指定的目标正在运行时拒绝', async () => {
-      const { workspaceId } = await setupProject()
-      const session = sessions.createAgentSession('忙会话', 'test-channel', workspaceId)
-      createRelay(workspaceId, { sessionId: session.id })
-
-      expect(() => createRelay(workspaceId, { sessionId: session.id })).toThrow('目标会话正在运行')
-    })
-
-    test('显式指定的目标被队列占用时拒绝', async () => {
-      const { workspaceId } = await setupProject()
-      const session = sessions.createAgentSession('排队会话', 'test-channel', workspaceId)
-      busySessionIds.add(session.id)
-
-      expect(() => createRelay(workspaceId, { sessionId: session.id })).toThrow('目标会话正在运行')
+      expect(() => createRelay(workspaceId)).toThrow('正在运行')
     })
   })
 
   describe('结果与终态', () => {
-    test('完成后只取本轮新产生的 assistant 文本', async () => {
+    test('完成后只取本轮新产生的 assistant 文本并写入结构化结果', async () => {
       const { workspaceId } = await setupProject()
       const relay = createRelay(workspaceId)
 
@@ -308,32 +475,156 @@ describe('管家中继', () => {
 
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('completed')
-      expect(updated?.resultSummary).toBe('转发任务已完成')
+      expect(updated?.result?.summary).toBe('转发任务已完成')
+      expect(updated?.result?.outcome).toBe('completed')
+      expect(updated?.result?.messageCount).toBe(1)
+      expect(updated?.result?.truncated).toBe(false)
+      expect(updated?.result?.completedAt).toBeNumber()
     })
 
-    test('不会把会话里的旧答案当成结果', async () => {
+    test('不会把会话里的旧答案当成结果；无新文本落 failed', async () => {
       const { workspaceId } = await setupProject()
-      const session = sessions.createAgentSession('历史会话', 'test-channel', workspaceId)
-      const messagePath = configPaths.getAgentSessionMessagesPath(session.id)
+      const relay = createRelay(workspaceId)
+      const messagePath = configPaths.getAgentSessionMessagesPath(relay.sessionId)
       mkdirSync(dirname(messagePath), { recursive: true })
       writeFileSync(
         messagePath,
         `${JSON.stringify({ type: 'assistant', uuid: 'old-answer', message: { content: [{ type: 'text', text: '上一轮的旧答案' }] } })}\n`,
         'utf-8',
       )
-      // 前提：会话里确实存在可读的旧 assistant 文本。
-      expect(sessions.readLastAssistantText(session.id)).toBe('上一轮的旧答案')
+      expect(sessions.readLastAssistantText(relay.sessionId)).toBe('上一轮的旧答案')
 
-      origins.setBridgeSessionOrigin('steward-session', { platform: 'wechat', chatId: 'chat-a' })
-      const relay = createRelay(workspaceId, { sessionId: session.id })
-      completeRun(runnerCalls[0])
+      completeRun(runnerCalls[0], undefined, { resultSubtype: 'success' })
       await settle()
 
       const updated = relays.getStewardRelay(relay.id)
-      expect(updated?.status).toBe('completed')
-      expect(updated?.resultSummary).toBe('执行结束，但没有新的文本回复。')
-      expect(updated?.resultSummary).not.toContain('旧答案')
-      expect(outboundCalls[0]?.text).not.toContain('旧答案')
+      expect(updated?.status).toBe('failed')
+      expect(updated?.result?.error).toBe('执行结束，但没有新的文本回复。')
+      expect(updated?.result?.summary).toBeUndefined()
+    })
+
+    test('resultErrors 与回传错误中的凭证不会进入 DTO、持久化或出站文本', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = withOrigin(
+        { platform: 'feishu', chatId: 'chat-secret' },
+        () => createRelay(workspaceId),
+      )
+      const secretError = '请求失败 api_key=sk-secret-123 client_secret=cs-secret-456 token=secret-token-789'
+
+      completeRun(runnerCalls[0], '部分输出', {
+        resultSubtype: 'error_during_execution',
+        resultErrors: [secretError],
+      })
+      await settle()
+
+      const dto = relays.getStewardRelayDto(relay.id)
+      const dtoText = JSON.stringify(dto)
+      expect(dto?.result?.error).toContain('[REDACTED]')
+      expect(dtoText).not.toContain('sk-secret-123')
+      expect(dtoText).not.toContain('cs-secret-456')
+      expect(dtoText).not.toContain('secret-token-789')
+
+      const persisted = readFileSync(configPaths.getStewardRelaysPath(), 'utf-8')
+      expect(persisted).not.toContain('sk-secret-123')
+      expect(persisted).not.toContain('cs-secret-456')
+      expect(persisted).not.toContain('secret-token-789')
+
+      expect(outboundCalls).toHaveLength(1)
+      expect(outboundCalls[0]?.text).not.toContain('sk-secret-123')
+      expect(outboundCalls[0]?.text).not.toContain('cs-secret-456')
+    })
+
+    test('回传失败错误中的 token / URL 在 delivery 中脱敏', async () => {
+      outboundMode = 'throw-secret'
+      const { workspaceId } = await setupProject()
+      const relay = withOrigin(
+        { platform: 'feishu', chatId: 'chat-secret-delivery' },
+        () => createRelay(workspaceId),
+      )
+
+      completeRun(runnerCalls[0], '结果')
+      await settle()
+
+      const dto = relays.getStewardRelayDto(relay.id)
+      expect(dto?.delivery.lastError).toContain('[REDACTED]')
+      expect(dto?.delivery.lastError).not.toContain('secret-token-123')
+      expect(dto?.delivery.lastError).not.toContain('secret.example')
+      expect(dto?.note).not.toContain('secret-token-123')
+    })
+
+    test('resultSubtype 非 success 时落 failed 并保留错误原因', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+
+      completeRun(runnerCalls[0], '部分输出', {
+        resultSubtype: 'error_max_turns',
+        resultErrors: ['达到最大轮次'],
+      })
+      await settle()
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.status).toBe('failed')
+      expect(updated?.result?.resultSubtype).toBe('error_max_turns')
+      expect(updated?.result?.error).toBe('达到最大轮次')
+    })
+
+    test('onError 后紧跟 onComplete 时保留真实 subtype / errors', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      const call = runnerCalls[0]
+      if (!call) throw new Error('runner 尚未被调用')
+
+      call.callbacks.onError('上游错误')
+      call.callbacks.onComplete([freshMessage('部分输出')], {
+        resultSubtype: 'error_during_execution',
+        resultErrors: ['上游错误详情'],
+      })
+      await settle()
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.status).toBe('failed')
+      expect(updated?.result?.resultSubtype).toBe('error_during_execution')
+      expect(updated?.result?.error).toBe('上游错误详情')
+    })
+
+    test('只有 onError 没有 onComplete 时也会落 failed', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      runnerCalls[0]?.callbacks.onError('运行时错误')
+      await settle()
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.status).toBe('failed')
+      expect(updated?.result?.error).toBe('运行时错误')
+    })
+
+    test('resultErrors 非空时即使有文本也落 failed', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+
+      completeRun(runnerCalls[0], '看起来完成的输出', {
+        resultSubtype: 'success',
+        resultErrors: ['上游返回错误'],
+      })
+      await settle()
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.status).toBe('failed')
+      expect(updated?.result?.error).toBe('上游返回错误')
+    })
+
+    test('超长结果摘要带准确截断元数据', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      const longText = 'x'.repeat(2_000)
+
+      completeRun(runnerCalls[0], longText)
+      await settle()
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.result?.truncated).toBe(true)
+      expect(updated?.result?.originalChars).toBe(2_000)
+      expect(updated?.result?.summary?.length).toBe(1_501)
     })
 
     test('早于本轮开始的 assistant 文本被忽略', async () => {
@@ -344,23 +635,26 @@ describe('管家中继', () => {
       runnerCalls[0]?.callbacks.onComplete([
         { id: 'm-old', role: 'assistant', content: '开始前的回答', createdAt: startedAt - 10 },
         { id: 'm-new', role: 'assistant', content: '本轮的最终回答', createdAt: startedAt + 10 },
-      ])
+      ], { resultSubtype: 'success' })
       await settle()
 
-      expect(relays.getStewardRelay(relay.id)?.resultSummary).toBe('本轮的最终回答')
+      expect(relays.getStewardRelay(relay.id)?.result?.summary).toBe('本轮的最终回答')
     })
 
     test('用户停止记为 cancelled 且不回传 IM', async () => {
       const { workspaceId } = await setupProject()
-      origins.setBridgeSessionOrigin('steward-session', { platform: 'wechat', chatId: 'chat-a' })
-      const relay = createRelay(workspaceId)
+      const relay = withOrigin(
+        { platform: 'wechat', chatId: 'chat-a' },
+        () => createRelay(workspaceId),
+      )
 
       completeRun(runnerCalls[0], '被中断的回答', { stoppedByUser: true })
       await settle()
 
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('cancelled')
-      expect(updated?.resultSummary).toBeUndefined()
+      expect(updated?.result?.summary).toBeUndefined()
+      expect(updated?.delivery?.status).toBe('not_required')
       expect(outboundCalls).toHaveLength(0)
     })
 
@@ -373,7 +667,7 @@ describe('管家中继', () => {
 
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('failed')
-      expect(updated?.error).toBe('执行超时')
+      expect(updated?.result?.error).toBe('执行超时')
       expect(stopCalls).toContain(relay.sessionId)
     })
 
@@ -389,27 +683,37 @@ describe('管家中继', () => {
 
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('completed')
-      expect(updated?.resultSummary).toBe('最终结果')
-      expect(outboundCalls).toHaveLength(1)
+      expect(updated?.result?.summary).toBe('最终结果')
+      expect(outboundCalls).toHaveLength(0)
+    })
+
+    test('新建 relay 会话允许 Agent 自动标题覆盖初始标题；续派旧会话不改标题', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId)
+      runnerCalls[0]?.callbacks.onTitleUpdated('构建问题排查')
+      // 真实编排器会先持久化会话标题，再触发 onTitleUpdated 通知。
+      sessions.updateAgentSessionMeta(first.sessionId, { title: '构建问题排查' })
+      expect(relays.getStewardRelay(first.id)?.sessionTitle).toBe('构建问题排查')
+
+      completeRun(runnerCalls[0], '完成')
+      await settle()
+      const second = createRelay(workspaceId, { assignmentId: first.assignmentId })
+      runnerCalls[1]?.callbacks.onTitleUpdated('不应覆盖的标题')
+      expect(relays.getStewardRelay(second.id)?.sessionTitle).toBe('构建问题排查')
     })
   })
 
   describe('来源快照与回传', () => {
     test('A/B 两个聊天的结果各自回到自己的聊天', async () => {
       const { workspaceId } = await setupProject()
-      origins.setBridgeSessionOrigin('steward-a', {
-        platform: 'wechat',
-        chatId: 'chat-a',
-        contextToken: 'token-a',
-      })
-      origins.setBridgeSessionOrigin('steward-b', {
-        platform: 'feishu',
-        chatId: 'chat-b',
-        contextToken: 'token-b',
-      })
-
-      createRelay(workspaceId, { originSessionId: 'steward-a' })
-      createRelay(workspaceId, { originSessionId: 'steward-b' })
+      const relayA = withOrigin(
+        { platform: 'wechat', chatId: 'chat-a', contextToken: 'token-a', connectionId: 'bot-a' },
+        () => createRelay(workspaceId, { originSessionId: 'steward-a' }),
+      )
+      const relayB = withOrigin(
+        { platform: 'feishu', chatId: 'chat-b', contextToken: 'token-b', connectionId: 'bot-b' },
+        () => createRelay(workspaceId, { originSessionId: 'steward-b' }),
+      )
 
       completeRun(runnerCalls[0], 'A 的结果')
       completeRun(runnerCalls[1], 'B 的结果')
@@ -420,60 +724,258 @@ describe('管家中继', () => {
       const toB = outboundCalls.find((call) => call.chatId === 'chat-b')
       expect(toA?.platform).toBe('wechat')
       expect(toA?.contextToken).toBe('token-a')
+      expect(toA?.connectionId).toBe('bot-a')
       expect(toA?.text).toContain('A 的结果')
       expect(toB?.platform).toBe('feishu')
-      expect(toB?.contextToken).toBe('token-b')
+      expect(toB?.connectionId).toBe('bot-b')
       expect(toB?.text).toContain('B 的结果')
+      expect(relayA.assignmentId).not.toBe(relayB.assignmentId)
     })
 
-    test('创建后来源注册表被改写仍使用快照', async () => {
+    test('钉钉 sessionWebhook 进入来源快照并传给 sender', async () => {
       const { workspaceId } = await setupProject()
-      origins.setBridgeSessionOrigin('steward-session', {
-        platform: 'wechat',
-        chatId: 'chat-original',
-        contextToken: 'token-original',
-      })
-      createRelay(workspaceId)
-      origins.setBridgeSessionOrigin('steward-session', { platform: 'wechat', chatId: 'chat-later' })
+      withOrigin(
+        {
+          platform: 'dingtalk',
+          chatId: 'dt-chat',
+          connectionId: 'ding-bot-1',
+          sessionWebhook: 'https://oapi.dingtalk.test/session/abc',
+        },
+        () => createRelay(workspaceId),
+      )
 
-      completeRun(runnerCalls[0], '快照结果')
+      completeRun(runnerCalls[0], '钉钉结果')
       await settle()
 
-      expect(outboundCalls).toHaveLength(1)
-      expect(outboundCalls[0]?.chatId).toBe('chat-original')
-      expect(outboundCalls[0]?.contextToken).toBe('token-original')
+      expect(outboundCalls[0]?.platform).toBe('dingtalk')
+      expect(outboundCalls[0]?.connectionId).toBe('ding-bot-1')
+      expect(outboundCalls[0]?.sessionWebhook).toBe('https://oapi.dingtalk.test/session/abc')
     })
 
-    test('发送通道未注册时记录可见的 deliveryError', async () => {
+    test('Slack threadTs 进入来源快照并传给 sender', async () => {
+      const { workspaceId } = await setupProject()
+      withOrigin(
+        { platform: 'slack', chatId: 'C-slack', connectionId: 'slack-bot-1', threadTs: '1712345678.1234' },
+        () => createRelay(workspaceId),
+      )
+
+      completeRun(runnerCalls[0], 'Slack 结果')
+      await settle()
+
+      expect(outboundCalls[0]?.platform).toBe('slack')
+      expect(outboundCalls[0]?.connectionId).toBe('slack-bot-1')
+      expect(outboundCalls[0]?.threadTs).toBe('1712345678.1234')
+    })
+
+    test('IM run 之后的桌面 run 不会继承旧 IM 来源', async () => {
+      const { workspaceId } = await setupProject()
+      const imRelay = withOrigin(
+        { platform: 'wechat', chatId: 'chat-im', contextToken: 'token-im' },
+        () => createRelay(workspaceId),
+      )
+      completeRun(runnerCalls[0], 'IM 结果')
+      await settle()
+
+      const desktopRelay = createRelay(workspaceId, { assignmentId: imRelay.assignmentId })
+      expect(desktopRelay.origin.platform).toBeUndefined()
+      completeRun(runnerCalls[1], '桌面结果')
+      await settle()
+
+      // 只有 IM run 的结果回传；桌面 run 没有来源。
+      expect(outboundCalls).toHaveLength(1)
+      expect(outboundCalls[0]?.chatId).toBe('chat-im')
+    })
+
+    test('嵌套在 IM run 内的桌面 run 会显式清除旧来源', async () => {
+      const { workspaceId } = await setupProject()
+      const imRelay = withOrigin(
+        { platform: 'wechat', chatId: 'chat-outer' },
+        () => createRelay(workspaceId),
+      )
+      completeRun(runnerCalls[0], 'IM 结果')
+      await settle()
+
+      const desktopRelay = withOrigin(
+        { platform: 'wechat', chatId: 'chat-outer' },
+        () => origins.runWithBridgeOrigin(undefined, () =>
+          createRelay(workspaceId, { assignmentId: imRelay.assignmentId })),
+      )
+      expect(desktopRelay.origin.platform).toBeUndefined()
+
+      completeRun(runnerCalls[1], '桌面结果')
+      await settle()
+      expect(outboundCalls).toHaveLength(1)
+      expect(outboundCalls[0]?.chatId).toBe('chat-outer')
+    })
+
+    test('同一 session 不同 run 的来源互不覆盖', async () => {
+      const { workspaceId } = await setupProject()
+      const first = withOrigin(
+        { platform: 'wechat', chatId: 'chat-original', contextToken: 'token-original' },
+        () => createRelay(workspaceId),
+      )
+      completeRun(runnerCalls[0], '第一轮结果')
+      await settle()
+
+      // 续派同一 assignment，但来自另一个聊天；创建时即固化各自快照。
+      const second = withOrigin(
+        { platform: 'wechat', chatId: 'chat-later', contextToken: 'token-later' },
+        () => createRelay(workspaceId, { assignmentId: first.assignmentId }),
+      )
+      expect(second.sessionId).toBe(first.sessionId)
+
+      completeRun(runnerCalls[1], '第二轮结果')
+      await settle()
+
+      expect(outboundCalls.find((call) => call.text.includes('第一轮结果'))?.chatId).toBe('chat-original')
+      expect(outboundCalls.find((call) => call.text.includes('第二轮结果'))?.chatId).toBe('chat-later')
+    })
+
+    test('发送通道未注册时投递进入 failed outbox', async () => {
       outboundMode = 'unregistered'
       const { workspaceId } = await setupProject()
-      origins.setBridgeSessionOrigin('steward-session', { platform: 'wechat', chatId: 'chat-a' })
-      const relay = createRelay(workspaceId)
+      const relay = withOrigin(
+        { platform: 'wechat', chatId: 'chat-a' },
+        () => createRelay(workspaceId),
+      )
 
       completeRun(runnerCalls[0], '结果')
       await settle()
 
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('completed')
+      expect(updated?.delivery?.status).toBe('failed')
+      expect(updated?.delivery?.attempts).toBe(1)
+      expect(updated?.delivery?.lastError).toContain('未注册发送通道')
       expect(updated?.deliveryError).toContain('未注册发送通道')
     })
 
-    test('发送抛错时记录可见的 deliveryError', async () => {
+    test('并发推进 outbox 同一 relay 只投递一次', async () => {
+      const { workspaceId } = await setupProject()
+      withOrigin(
+        { platform: 'feishu', chatId: 'chat-concurrent' },
+        () => createRelay(workspaceId),
+      )
+
+      completeRun(runnerCalls[0], '并发结果')
+      await Promise.all([
+        relays.processRelayDeliveryOutbox(),
+        relays.processRelayDeliveryOutbox(),
+        relays.processRelayDeliveryOutbox(),
+        relays.processRelayDeliveryOutbox(),
+      ])
+      await settle()
+
+      expect(outboundCalls).toHaveLength(1)
+    })
+
+    test('回传失败后由退避定时器自动重试成功', async () => {
+      relays.setStewardRelayDeliveryRetryForTests(50)
       outboundMode = 'throw'
       const { workspaceId } = await setupProject()
-      origins.setBridgeSessionOrigin('steward-session', { platform: 'feishu', chatId: 'chat-a' })
-      const relay = createRelay(workspaceId)
+      const relay = withOrigin(
+        { platform: 'feishu', chatId: 'chat-auto-retry' },
+        () => createRelay(workspaceId),
+      )
 
+      completeRun(runnerCalls[0], '自动重试结果')
+      // 等待首次失败落 outbox；此时 nextAttemptAt 在 50ms 后。
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      outboundMode = 'ok'
+      // 不手动调用 process，只等待定时器触发。
+      await new Promise((resolve) => setTimeout(resolve, 120))
+
+      const updated = relays.getStewardRelay(relay.id)
+      expect(updated?.delivery?.status).toBe('sent')
+      expect(updated?.delivery?.attempts).toBe(2)
+      expect(outboundCalls).toHaveLength(1)
+    })
+
+    test('回传达到最大重试次数后 note 不再声称会自动重试', async () => {
+      outboundMode = 'unregistered'
+      const { workspaceId } = await setupProject()
+      const relay = withOrigin(
+        { platform: 'wechat', chatId: 'chat-max-attempts' },
+        () => createRelay(workspaceId),
+      )
       completeRun(runnerCalls[0], '结果')
       await settle()
 
+      const relayPath = configPaths.getStewardRelaysPath()
+      const raw = JSON.parse(readFileSync(relayPath, 'utf-8')) as { relays: Array<Record<string, unknown>> }
+      const record = raw.relays.find((item) => item.id === relay.id)
+      record!.delivery = {
+        status: 'failed',
+        attempts: 5,
+        lastAttemptAt: Date.now(),
+        lastError: '未注册发送通道',
+      }
+      writeFileSync(relayPath, JSON.stringify(raw), 'utf-8')
+
+      const dto = relays.getStewardRelayDto(relay.id)
+      expect(dto?.note).toContain('已达上限')
+      expect(dto?.note).not.toContain('自动重试')
+    })
+
+    test('回传失败后重试成功会更新 outbox 状态', async () => {
+      // 放大退避，避免 settle/读取触发的自动推进干扰本次手动重试。
+      relays.setStewardRelayDeliveryRetryForTests(60_000)
+      outboundMode = 'throw'
+      const { workspaceId } = await setupProject()
+      const relay = withOrigin(
+        { platform: 'feishu', chatId: 'chat-retry' },
+        () => createRelay(workspaceId),
+      )
+
+      completeRun(runnerCalls[0], '重试结果')
+      await settle()
+
+      // 直接调整持久化状态，模拟退避到期；不经过 getStewardRelay 的 prune 自动推进。
+      const relayPath = configPaths.getStewardRelaysPath()
+      const raw = JSON.parse(readFileSync(relayPath, 'utf-8')) as { relays: Array<Record<string, unknown>> }
+      const record = raw.relays.find((item) => item.id === relay.id)
+      expect(record?.delivery).toMatchObject({ status: 'failed', attempts: 1 })
+      ;(record!.delivery as Record<string, unknown>).nextAttemptAt = 0
+      writeFileSync(relayPath, JSON.stringify(raw), 'utf-8')
+
+      outboundMode = 'ok'
+      await relays.processRelayDeliveryOutbox()
+
       const updated = relays.getStewardRelay(relay.id)
-      expect(updated?.status).toBe('completed')
-      expect(updated?.deliveryError).toBe('IM 通道发送失败')
+      expect(updated?.delivery?.status).toBe('sent')
+      expect(updated?.delivery?.attempts).toBe(2)
+      expect(updated?.deliveryError).toBeUndefined()
+      expect(outboundCalls).toHaveLength(1)
     })
   })
 
-  describe('配置可见性', () => {
+  describe('幂等', () => {
+    test('相同工具调用 ID + 相同参数返回已有 relay，不重复启动', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId, { toolCallId: 'call-1' })
+      const second = createRelay(workspaceId, { toolCallId: 'call-1' })
+
+      expect(second.id).toBe(first.id)
+      expect(second.assignmentId).toBe(first.assignmentId)
+      expect(runnerCalls).toHaveLength(1)
+    })
+
+    test('相同工具调用 ID + 不同参数明确报错', async () => {
+      const { workspaceId } = await setupProject()
+      createRelay(workspaceId, { toolCallId: 'call-1', message: '第一条' })
+      expect(() => createRelay(workspaceId, { toolCallId: 'call-1', message: '第二条' })).toThrow('不同参数')
+    })
+
+    test('幂等键作用域是来源会话', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId, { toolCallId: 'call-1', originSessionId: 'steward-a' })
+      const second = createRelay(workspaceId, { toolCallId: 'call-1', originSessionId: 'steward-b' })
+      expect(second.id).not.toBe(first.id)
+      expect(runnerCalls).toHaveLength(2)
+    })
+  })
+
+  describe('配置可见性与脱敏 DTO', () => {
     test('停用管家后不再返回中继', async () => {
       const { workspaceId } = await setupProject()
       const relay = createRelay(workspaceId)
@@ -493,9 +995,51 @@ describe('管家中继', () => {
       expect(relays.listStewardRelays()).toHaveLength(0)
       expect(relays.getStewardRelay(relay.id)).toBeUndefined()
     })
+
+    test('跨管家会话读取隔离：list/get 只返回本会话发起的中继', async () => {
+      const { workspaceId } = await setupProject()
+      const relayA = createRelay(workspaceId, { originSessionId: 'steward-a' })
+      const relayB = createRelay(workspaceId, { originSessionId: 'steward-b' })
+
+      const listA = relays.listStewardRelays({ originSessionId: 'steward-a' })
+      const listB = relays.listStewardRelays({ originSessionId: 'steward-b' })
+      expect(listA.map((relay) => relay.id)).toEqual([relayA.id])
+      expect(listB.map((relay) => relay.id)).toEqual([relayB.id])
+
+      expect(relays.getStewardRelay(relayB.id, 'steward-a')).toBeUndefined()
+      expect(relays.getStewardRelayDto(relayB.id, 'steward-a')).toBeUndefined()
+      expect(relays.getStewardRelay(relayA.id, 'steward-a')?.id).toBe(relayA.id)
+      // 旧单参调用保持兼容
+      expect(relays.getStewardRelay(relayA.id)?.id).toBe(relayA.id)
+    })
+
+    test('DTO 不包含 origin / contextToken / sessionWebhook / 完整消息', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = withOrigin(
+        {
+          platform: 'dingtalk',
+          chatId: 'chat-secret',
+          contextToken: 'secret-token',
+          connectionId: 'secret-connection',
+          sessionWebhook: 'https://secret.webhook',
+        },
+        () => createRelay(workspaceId, { message: '很长的原始用户消息' }),
+      )
+
+      const dto = relays.getStewardRelayDto(relay.id)
+      if (!dto) throw new Error('DTO 不应为空')
+      const serialized = JSON.stringify(dto)
+      expect(serialized).not.toContain('secret-token')
+      expect(serialized).not.toContain('secret-connection')
+      expect(serialized).not.toContain('secret.webhook')
+      expect(serialized).not.toContain('很长的原始用户消息')
+      expect(serialized).not.toContain('origin')
+      expect(dto.assignmentId).toBe(relay.assignmentId)
+      expect(dto.delivery.status).toBe('not_required')
+    })
   })
 
-  describe('prune 与重启恢复', () => {
+  describe('prune 与保留策略', () => {
     test('目标会话归档时先停止运行再落 cancelled', async () => {
       const { workspaceId } = await setupProject()
       const relay = createRelay(workspaceId)
@@ -504,11 +1048,133 @@ describe('管家中继', () => {
       const listed = relays.listStewardRelays()
       expect(listed).toHaveLength(1)
       expect(listed[0]?.status).toBe('cancelled')
-      expect(listed[0]?.error).toContain('目标会话已归档')
+      expect(listed[0]?.result?.error).toContain('目标会话已归档')
       expect(stopCalls).toContain(relay.sessionId)
     })
 
-    test('目标会话删除后清理终态中继记录', async () => {
+    test('损坏 origin 的 relay 记录被忽略且不抛错', async () => {
+      const { workspaceId } = await setupProject()
+      const base = {
+        id: 'broken',
+        assignmentId: 'assignment',
+        workspaceId,
+        sessionId: 'session',
+        sessionTitle: '标题',
+        message: '消息',
+        status: 'completed',
+        createdAt: 1,
+        updatedAt: 1,
+        completedAt: 1,
+      }
+      const relayPath = configPaths.getStewardRelaysPath()
+      mkdirSync(dirname(relayPath), { recursive: true })
+      writeFileSync(relayPath, JSON.stringify({
+        version: 3,
+        relays: [
+          { ...base, id: 'null-origin', origin: null },
+          { ...base, id: 'array-origin', origin: [] },
+          { ...base, id: 'missing-session-origin', origin: {} },
+          { ...base, id: 'numeric-session-origin', origin: { sessionId: 1 } },
+          { ...base, id: 'blank-session-origin', origin: { sessionId: '   ' } },
+          { ...base, id: 'bad-title', sessionTitle: 123 },
+          { ...base, id: 'bad-error', error: {} },
+          { ...base, id: 'bad-result', result: [] },
+          { ...base, id: 'bad-delivery', delivery: { status: 'weird', attempts: 0 } },
+          { ...base, id: 'bad-attempts', delivery: { status: 'failed', attempts: -1 } },
+          { ...base, id: '   ', origin: { sessionId: 'steward-session' } },
+        ],
+      }), 'utf-8')
+
+      expect(() => relays.listStewardRelays()).not.toThrow()
+      expect(relays.listStewardRelays()).toEqual([])
+    })
+
+    test('旧 completed/failed/deliveryError 记录升级后可读且不突发补发', async () => {
+      outboundMode = 'unregistered'
+      const { workspaceId } = await setupProject()
+      const now = Date.now()
+      const base = {
+        workspaceId,
+        sessionId: 'missing-session',
+        sessionTitle: '旧记录',
+        origin: { sessionId: 'steward-session', platform: 'wechat', chatId: 'legacy-chat' },
+        message: '旧任务',
+        createdAt: now - 10_000,
+        updatedAt: now - 9_000,
+        completedAt: now - 9_000,
+      }
+      const relayPath = configPaths.getStewardRelaysPath()
+      mkdirSync(dirname(relayPath), { recursive: true })
+      writeFileSync(relayPath, JSON.stringify({
+        version: 3,
+        relays: [
+          { ...base, id: 'legacy-completed', assignmentId: 'a1', status: 'completed', resultSummary: '旧完成结果' },
+          { ...base, id: 'legacy-failed', assignmentId: 'a2', status: 'failed', error: '旧失败原因', deliveryError: '回传失败 token=secret-legacy https://secret.example' },
+          { ...base, id: 'legacy-cancelled', assignmentId: 'a3', status: 'cancelled', deliveryError: '旧取消回传错误' },
+        ],
+      }), 'utf-8')
+
+      const records = relays.listStewardRelays()
+      const completed = records.find((relay) => relay.id === 'legacy-completed')
+      expect(completed?.result?.summary).toBe('旧完成结果')
+      expect(completed?.result?.completedAt).toBe(now - 9_000)
+      expect(completed?.delivery?.status).toBe('not_required')
+
+      const failed = records.find((relay) => relay.id === 'legacy-failed')
+      expect(failed?.result?.error).toBe('旧失败原因')
+      expect(failed?.delivery?.status).toBe('failed')
+      expect(failed?.delivery?.lastError).not.toContain('secret-legacy')
+      expect(failed?.delivery?.lastError).not.toContain('secret.example')
+
+      const cancelled = records.find((relay) => relay.id === 'legacy-cancelled')
+      expect(cancelled?.delivery?.status).toBe('not_required')
+
+      // 旧 completed/failed 没有 deliveryError 时不会自动变成 pending。
+      expect(completed?.delivery?.attempts).toBe(0)
+
+      // 非法 status / 时间戳记录被忽略。
+      writeFileSync(relayPath, JSON.stringify({
+        version: 3,
+        relays: [
+          { ...base, id: 'bad-status', assignmentId: 'a4', status: 'weird' },
+          { ...base, id: 'bad-time', assignmentId: 'a5', status: 'completed', createdAt: 'yesterday' },
+        ],
+      }), 'utf-8')
+      expect(() => relays.listStewardRelays()).not.toThrow()
+      expect(relays.listStewardRelays()).toEqual([])
+    })
+
+    test('cancelled 即使遗留 pending delivery 也不会发送或排重试', async () => {
+      const { workspaceId } = await setupProject()
+      const now = Date.now()
+      const relayPath = configPaths.getStewardRelaysPath()
+      mkdirSync(dirname(relayPath), { recursive: true })
+      writeFileSync(relayPath, JSON.stringify({
+        version: 3,
+        relays: [{
+          id: 'cancelled-pending',
+          assignmentId: 'cancelled-assignment',
+          workspaceId,
+          sessionId: 'missing-session',
+          sessionTitle: '取消任务',
+          origin: { sessionId: 'steward-session', platform: 'wechat', chatId: 'chat-cancel' },
+          message: '任务',
+          status: 'cancelled',
+          createdAt: now,
+          updatedAt: now,
+          completedAt: now,
+          delivery: { status: 'pending', attempts: 0 },
+        }],
+      }), 'utf-8')
+
+      await relays.processRelayDeliveryOutbox()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+
+      expect(outboundCalls).toHaveLength(0)
+      expect(relays.getStewardRelay('cancelled-pending')?.delivery?.status).toBe('not_required')
+    })
+
+    test('目标会话删除后保留 assignment 历史，续派会新建而不是回退旧记录', async () => {
       const { workspaceId } = await setupProject()
       const relay = createRelay(workspaceId)
       completeRun(runnerCalls[0], '已完成')
@@ -516,7 +1182,13 @@ describe('管家中继', () => {
 
       sessions.deleteAgentSession(relay.sessionId)
 
-      expect(relays.listStewardRelays()).toHaveLength(0)
+      const listed = relays.listStewardRelays()
+      expect(listed).toHaveLength(1)
+      expect(listed[0]?.sessionId).toBe(relay.sessionId)
+
+      const next = createRelay(workspaceId)
+      expect(next.sessionId).not.toBe(relay.sessionId)
+      expect(next.assignmentId).not.toBe(relay.assignmentId)
     })
 
     test('重启后遗留的 running 标记为失败且幂等', async () => {
@@ -526,9 +1198,10 @@ describe('管家中继', () => {
       const relayPath = configPaths.getStewardRelaysPath()
       mkdirSync(dirname(relayPath), { recursive: true })
       writeFileSync(relayPath, JSON.stringify({
-        version: 1,
+        version: 3,
         relays: [{
           id: 'relay-from-previous-boot',
+          assignmentId: 'assignment-from-previous-boot',
           workspaceId,
           sessionId: session.id,
           sessionTitle: session.title,
@@ -545,7 +1218,7 @@ describe('管家中继', () => {
       const first = relays.listStewardRelays()
       expect(first).toHaveLength(1)
       expect(first[0]?.status).toBe('failed')
-      expect(first[0]?.error).toContain('重启')
+      expect(first[0]?.result?.error).toContain('重启')
 
       const completedAt = first[0]?.completedAt
       const second = relays.listStewardRelays()
@@ -553,11 +1226,28 @@ describe('管家中继', () => {
       expect(second[0]?.completedAt).toBe(completedAt)
     })
 
+    test('终态记录超过 30 天后被清理，但会话 assignment 元数据保留', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId)
+      completeRun(runnerCalls[0], '已完成')
+      await settle()
+
+      const relayPath = configPaths.getStewardRelaysPath()
+      const raw = JSON.parse(readFileSync(relayPath, 'utf-8')) as { relays: Array<Record<string, unknown>> }
+      const stale = Date.now() - 31 * 86_400_000
+      for (const record of raw.relays) {
+        record.updatedAt = stale
+        record.completedAt = stale
+      }
+      writeFileSync(relayPath, JSON.stringify(raw), 'utf-8')
+
+      expect(relays.listStewardRelays()).toHaveLength(0)
+      expect(sessions.getAgentSessionMeta(relay.sessionId)?.sourceStewardAssignmentId).toBe(relay.assignmentId)
+    })
+
     test('本进程中超时的 running 记录在 prune 中先落失败终态再停止', async () => {
       const { workspaceId } = await setupProject()
       const relay = createRelay(workspaceId)
-      // 伪造“已超时但仍停在 running”的持久化状态，runOwnerId 保持本进程，
-      // 因此不会被重启恢复分支处理，只能走 prune 的超时分支。
       const relayPath = configPaths.getStewardRelaysPath()
       const raw = JSON.parse(readFileSync(relayPath, 'utf-8')) as {
         relays: Array<Record<string, unknown>>
@@ -572,13 +1262,12 @@ describe('管家中继', () => {
 
       const listed = relays.listStewardRelays()
       expect(listed[0]?.status).toBe('failed')
-      expect(listed[0]?.error).toBe('执行超时')
+      expect(listed[0]?.result?.error).toBe('执行超时')
       expect(stopCalls).toContain(relay.sessionId)
     })
   })
 
   describe('SDK 格式持久化兼容', () => {
-    /** 写入与 orchestrator 落盘形态一致的真实 SDK assistant 行。 */
     function appendSdkAssistant(sessionId: string, text: string, createdAt: number): void {
       sessions.appendSDKMessages(sessionId, [{
         type: 'assistant',
@@ -597,29 +1286,17 @@ describe('管家中继', () => {
       appendSdkAssistant(relay.sessionId, '上一轮的旧答案', startedAt - 5_000)
       appendSdkAssistant(relay.sessionId, '文件列表：a.ts、b.ts、c.ts', startedAt + 5_000)
 
-      // orchestrator 的 completeRun 传的正是 getAgentSessionMessages 读回的原始行
       const call = runnerCalls[0]
       if (!call) throw new Error('runner 尚未被调用')
-      call.callbacks.onComplete(sessions.getAgentSessionMessages(relay.sessionId), { startedAt })
+      call.callbacks.onComplete(sessions.getAgentSessionMessages(relay.sessionId), {
+        startedAt,
+        resultSubtype: 'success',
+      })
       await settle()
 
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('completed')
-      expect(updated?.resultSummary).toBe('文件列表：a.ts、b.ts、c.ts')
-    })
-
-    test('Given 只有旧 SDK 答案 When 本轮完成 Then 仍报没有新文本而不复用旧答案', async () => {
-      const { workspaceId } = await setupProject()
-      const relay = createRelay(workspaceId)
-      const startedAt = relay.startedAt ?? Date.now()
-      appendSdkAssistant(relay.sessionId, '上一轮的旧答案', startedAt - 5_000)
-
-      const call = runnerCalls[0]
-      if (!call) throw new Error('runner 尚未被调用')
-      call.callbacks.onComplete(sessions.getAgentSessionMessages(relay.sessionId), { startedAt })
-      await settle()
-
-      expect(relays.getStewardRelay(relay.id)?.resultSummary).toBe('执行结束，但没有新的文本回复。')
+      expect(updated?.result?.summary).toBe('文件列表：a.ts、b.ts、c.ts')
     })
   })
 })

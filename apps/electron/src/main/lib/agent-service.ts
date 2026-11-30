@@ -399,6 +399,12 @@ export interface AgentHeadlessCompleteOptions {
   startedAt?: number
   /** 本次 run 的代号，用于丢弃跨 run 的迟到回调。 */
   runGeneration?: number
+  /** 编排层 result subtype；非 success 时调用方应落失败而不是伪装成功。 */
+  resultSubtype?: string
+  /** 编排层错误详情；空数组表示没有错误。 */
+  resultErrors?: string[]
+  /** 后台任务尚未结束；仅用于队列调度，不改变终态语义。 */
+  backgroundTasksPending?: boolean
 }
 
 /**
@@ -458,6 +464,9 @@ export async function runAgentHeadless(
           ...(opts?.stoppedByUser != null ? { stoppedByUser: opts.stoppedByUser } : {}),
           ...(opts?.startedAt != null ? { startedAt: opts.startedAt } : {}),
           ...(opts?.runGeneration != null ? { runGeneration: opts.runGeneration } : {}),
+          ...(opts?.resultSubtype != null ? { resultSubtype: opts.resultSubtype } : {}),
+          ...(opts?.resultErrors != null ? { resultErrors: opts.resultErrors } : {}),
+          ...(opts?.backgroundTasksPending != null ? { backgroundTasksPending: opts.backgroundTasksPending } : {}),
         })
         publishRunStopped(runInput.sessionId, opts?.stoppedByUser, opts?.startedAt, opts?.runGeneration)
         eventBus.emit(runInput.sessionId, {
@@ -510,7 +519,8 @@ export async function runAgentHeadless(
         }
       },
       onRunStarted: ({ startedAt: persistedStartedAt, runGeneration, userMessage, userMessageUuid }) => {
-        const session = getAgentSessionMeta(runInput.sessionId)
+        // 与 STREAM_COMPLETE 使用同一脱敏投影：不要把 piEntryBindings 等主进程字段发给 renderer。
+        const session = getSessionMetaForRenderer(runInput.sessionId)
         eventBus.emit(runInput.sessionId, {
           kind: 'proma_event',
           event: {
@@ -533,7 +543,12 @@ export async function runAgentHeadless(
     console.error('[Agent 服务] runAgentHeadless 未处理异常:', err)
     const errorMessage = err instanceof Error ? err.message : '未知错误'
     callbacks.onError(errorMessage)
-    callbacks.onComplete(undefined, { startedAt, stoppedByUser: false })
+    callbacks.onComplete(undefined, {
+      startedAt,
+      stoppedByUser: false,
+      resultSubtype: 'runtime_error',
+      resultErrors: [errorMessage],
+    })
     eventBus.emit(runInput.sessionId, {
       kind: 'proma_event',
       event: { type: 'run_completed', source: callbacks.source ?? 'bridge', stoppedByUser: false, startedAt },

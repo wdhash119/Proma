@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 import { getAutomationsPath } from './config-paths'
+import { getAgentWorkspace } from './agent-workspace-manager'
 import {
   AUTOMATION_MAX_HISTORY,
   AUTOMATION_DEFAULT_PERMISSION_MODE,
@@ -135,6 +136,11 @@ function readIndex(): AutomationsIndex {
     console.log('[定时任务] 索引已迁移至最新版本（sessionMode: new → daily，permissionMode: auto → bypassPermissions）')
   }
   return cachedIndex
+}
+
+/** 仅供测试：丢弃内存索引，让测试写入的历史脏数据被重新读取。 */
+export function resetAutomationCacheForTests(): void {
+  cachedIndex = null
 }
 
 function writeIndex(index: AutomationsIndex): void {
@@ -304,9 +310,23 @@ export function getAutomation(id: string): Automation | undefined {
   return readIndex().automations.find((a) => a.id === id)
 }
 
-/** 任务是否具备运行所需的最小完整度（channelId + workspaceId） */
+/**
+ * 任务是否具备运行所需的最小完整度（channelId + workspaceId）。
+ * 管家是编排角色，不是执行目标；指向管家工作区的历史任务也不能运行。
+ */
 function isAutomationRunnable(a: Pick<Automation, 'channelId' | 'workspaceId'>): boolean {
-  return !!a.channelId && !!a.workspaceId
+  if (!a.channelId || !a.workspaceId) return false
+  const workspace = getAgentWorkspace(a.workspaceId)
+  return workspace !== undefined && workspace.kind !== 'steward'
+}
+
+/** 创建 / 更新时拒绝把管家工作区当执行目标；undefined / 空串表示未选择。 */
+function assertNotStewardTarget(workspaceId: string | undefined): void {
+  if (!workspaceId) return
+  const workspace = getAgentWorkspace(workspaceId)
+  if (workspace?.kind === 'steward') {
+    throw new Error('管家工作区不能作为定时任务目标')
+  }
 }
 
 /**
@@ -439,6 +459,7 @@ export function getEffectiveAutomationScheduleFields(
 }
 
 export function createAutomation(input: CreateAutomationInput): Automation {
+  assertNotStewardTarget(input.workspaceId)
   const index = readIndex()
   const now = Date.now()
   // 草稿态（缺 channelId / workspaceId）强制不启用，避免空配置任务进入调度
@@ -496,6 +517,7 @@ export function updateAutomation(input: UpdateAutomationInput): Automation | und
   // workspaceId 允许设为空字符串表示「无工作区」；用 undefined 区分「不修改」
   if (input.workspaceId !== undefined) {
     const nextWorkspaceId = input.workspaceId || undefined
+    assertNotStewardTarget(nextWorkspaceId)
     if (nextWorkspaceId !== target.workspaceId) {
       target.workspaceId = nextWorkspaceId
       // 会话 cwd 与项目绑定；项目改变后不能复用旧会话。

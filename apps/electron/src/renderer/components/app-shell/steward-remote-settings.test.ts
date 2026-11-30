@@ -22,18 +22,22 @@ const dialogSource = readAppFile('src/renderer/components/app-shell/StewardRemot
 describe('侧栏管家分组菜单', () => {
   test('Given 管家分组 When 打开项目菜单 Then 出现「管家远程设置」项', () => {
     expect(sidebarSource).toContain('管家远程设置')
-    // 入口必须包在 isSteward 条件里，普通项目不应看到该菜单项。
-    expect(sidebarSource).toMatch(/isSteward && \(\s*<DropdownMenuItem[\s\S]{0,200}管家远程设置/)
+    // 入口必须包在 isSteward 条件里；允许 Fragment 包裹多个菜单项。
+    expect(sidebarSource).toMatch(/isSteward && \(\s*(?:<>\s*)?<DropdownMenuItem[\s\S]{0,240}管家远程设置/)
   })
 
   test('Given 非管家分组 When 渲染菜单 Then 不展示管家远程设置', () => {
     const gateIndex = sidebarSource.indexOf('{isSteward && (')
+    // 用下一个独立 gate 作为边界，避免依赖 Fragment 内部第一个 `)}`。
+    const gateEnd = sidebarSource.indexOf('{!isSteward && (', gateIndex)
     const menuLabelIndex = sidebarSource.indexOf('管家远程设置')
-    const gateCloseIndex = sidebarSource.indexOf(')}', gateIndex)
 
     expect(gateIndex).toBeGreaterThan(-1)
+    expect(gateEnd).toBeGreaterThan(gateIndex)
     expect(menuLabelIndex).toBeGreaterThan(gateIndex)
-    expect(gateCloseIndex).toBeGreaterThan(menuLabelIndex)
+    expect(menuLabelIndex).toBeLessThan(gateEnd)
+    // 普通项目分支存在且不包含该入口。
+    expect(sidebarSource.slice(gateEnd)).not.toContain('管家远程设置')
   })
 
   test('Given 点击菜单项 When 触发回调 Then 打开侧栏受控弹窗', () => {

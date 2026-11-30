@@ -121,8 +121,9 @@ export type StewardRelayPlatform = 'wechat' | 'feishu' | 'dingtalk' | 'slack'
 /**
  * 中继来源快照。
  *
- * 记录创建时固化，之后回传只读快照，不再查询运行时来源注册表：
- * 同一会话可能被不同聊天复用，事后读取会把结果发错聊天。
+ * 每次 Agent run 在启动时固化，之后回传只读快照：
+ * 同一会话可能被不同聊天复用，事后读取 session 级 map 会把结果发错聊天。
+ * 敏感字段（contextToken / sessionWebhook）只进主进程持久化与投递，不进模型 DTO。
  */
 export interface StewardRelayOrigin {
   /** 发起转发的管家会话。 */
@@ -132,10 +133,48 @@ export interface StewardRelayOrigin {
   chatId?: string
   /** 平台回复上下文（如微信 iLink contextToken）；随快照一起固化。 */
   contextToken?: string
+  /** 平台连接 / bot 身份；同一平台多 bot 时据此选择精确 sender。 */
+  connectionId?: string
+  /** 钉钉 sessionWebhook；只用于回传，不进模型上下文。 */
+  sessionWebhook?: string
+  /** Slack 线程时间戳；回传时用于回到原线程。 */
+  threadTs?: string
+}
+
+/** 中继结果的结构化投影；不用一段自由文本假装完整结果。 */
+export interface StewardRelayResult {
+  /** 终态结果；与 relay.status 一致。 */
+  outcome: StewardRelayStatus
+  /** 本轮最终 assistant 回复；可能被截断。 */
+  summary?: string
+  /** 失败或取消原因。 */
+  error?: string
+  /** 编排层返回的 result subtype（如 success / error_max_turns）。 */
+  resultSubtype?: string
+  /** summary 是否被截断；完整内容仍在目标会话。 */
+  truncated: boolean
+  /** 截断前的原始字符数。 */
+  originalChars: number
+  /** 本轮计入结果的 assistant 消息数。 */
+  messageCount: number
+  completedAt?: number
+}
+
+export type StewardRelayDeliveryStatus = 'not_required' | 'pending' | 'sent' | 'failed'
+
+/** 终态回传的持久化 outbox 状态；失败必须可见并可重试。 */
+export interface StewardRelayDelivery {
+  status: StewardRelayDeliveryStatus
+  attempts: number
+  lastAttemptAt?: number
+  nextAttemptAt?: number
+  lastError?: string
 }
 
 export interface StewardRelay {
   id: string
+  /** 稳定的指派句柄；新建中继会话时生成，续派复用。 */
+  assignmentId: string
   /** 目标项目与会话。 */
   workspaceId: string
   sessionId: string
@@ -152,12 +191,20 @@ export interface StewardRelay {
   startedAt?: number
   /** 执行所属的进程实例标识；重启后据此识别遗留的 running。 */
   runOwnerId?: string
-  /** 目标会话本轮最终 assistant 回复的摘要。 */
+  /** 结构化结果；终态时写入。 */
+  result?: StewardRelayResult
+  /** 兼容字段：本轮最终 assistant 回复的摘要。 */
   resultSummary?: string
   /** 失败或取消原因。 */
   error?: string
-  /** 回传来源聊天失败的可见原因；成功回传时为空。 */
+  /** 兼容字段：回传来源聊天失败的可见原因。 */
   deliveryError?: string
+  /** 终态回传 outbox 状态。 */
+  delivery?: StewardRelayDelivery
+  /** 幂等键（工具调用 ID）；作用域为 origin.sessionId。 */
+  toolCallId?: string
+  /** 幂等参数签名；同 key 不同参数必须报错。 */
+  requestSignature?: string
   createdAt: number
   updatedAt: number
   completedAt?: number
@@ -166,11 +213,45 @@ export interface StewardRelay {
 export interface CreateStewardRelayInput {
   workspaceId: string
   message: string
-  /** 指定目标会话；省略时复用该项目最近活跃会话。 */
-  sessionId?: string
+  /** 显式续派句柄；省略时按「来源会话 + 目标项目」历史推断，找不到才新建。 */
+  assignmentId?: string
   originSessionId: string
   channelId: string
   modelId?: string
+  /** 工具调用 ID，用于幂等；由 steward_route 的 _toolCallId 传入。 */
+  toolCallId?: string
+}
+
+export interface StewardRelayListFilter {
+  status?: StewardRelayStatus
+  workspaceId?: string
+  /** 按发起 relay 的管家会话隔离；省略时不额外过滤（仅兼容旧调用）。 */
+  originSessionId?: string
+  limit?: number
+}
+
+/**
+ * 模型 / renderer 可见的中继投影。
+ *
+ * 绝不包含 raw origin、contextToken、sessionWebhook、connectionId、完整 message
+ * 或 piEntryBindings 等敏感 / 冗余数据。
+ */
+export interface StewardRelayDto {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  sessionId: string
+  sessionTitle: string
+  status: StewardRelayStatus
+  channelId?: string
+  modelId?: string
+  createdAt: number
+  updatedAt: number
+  completedAt?: number
+  result?: StewardRelayResult
+  delivery: StewardRelayDelivery
+  /** 给模型 / 用户的轻量说明。 */
+  note?: string
 }
 
 export const STEWARD_RELAY_IPC_CHANNELS = {

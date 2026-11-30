@@ -25,7 +25,7 @@ import { getSettings } from './settings-service'
 import { getDingTalkBotBindingsPath } from './config-paths'
 import { createJsonBridgeChatBindingStore } from './bridge-binding-store'
 import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-redaction'
-import { registerBridgeOutbound } from './bridge-outbound-registry'
+import { registerBridgeOutbound, unregisterBridgeOutbound } from './bridge-outbound-registry'
 
 // ===== 类型声明 =====
 
@@ -128,6 +128,7 @@ class DingTalkBridge {
     this.commandHandler = new BridgeCommandHandler({
       platformName: `钉钉-${botConfig.name}`,
       platformId: 'dingtalk',
+      connectionId: botConfig.id,
       adapter: {
         sendText: async (chatId: string, text: string, meta?: unknown) => {
           const failure = await this.postWebhookText(chatId, text, meta)
@@ -212,15 +213,15 @@ class DingTalkBridge {
       this.commandHandler.subscribe()
       this.pendingImagesCleanupTimer = setInterval(() => this.cleanExpiredPendingImages(), 20 * 60 * 1000)
 
-      // 管家中继按平台回传结果；注册在连接成功之后，避免失败连接留下假发送能力。
+      // 管家中继按 connectionId（bot ID）精确回传；注册在连接成功之后，避免失败连接留下假发送能力。
       registerBridgeOutbound('dingtalk', async (chatId, text, meta) => {
         const failure = await this.postWebhookText(chatId, text, meta)
         if (failure) {
-          // 中继会把抛出的原因写进 deliveryError，不能只记日志。
+          // 中继会把抛出的原因写进 delivery 状态，不能只记日志。
           console.error(`[钉钉 Bridge/${this.botConfig.name}] 中继回传失败: ${failure}`)
           throw new Error(failure)
         }
-      })
+      }, { connectionId: this.botConfig.id })
 
       this.updateStatus({ status: 'connected', connectedAt: Date.now() })
       console.log(`[钉钉 Bridge/${this.botConfig.name}] Stream 连接已建立`)
@@ -244,6 +245,7 @@ class DingTalkBridge {
       this.client = null
     }
     this.commandHandler.unsubscribe()
+    unregisterBridgeOutbound('dingtalk', this.botConfig.id)
     if (this.pendingImagesCleanupTimer) {
       clearInterval(this.pendingImagesCleanupTimer)
       this.pendingImagesCleanupTimer = null
@@ -317,7 +319,8 @@ class DingTalkBridge {
     }
 
     const chatId = data.conversationId
-    const ctx = { sessionWebhook: data.sessionWebhook }
+    // 把 bot 身份与 sessionWebhook 一起交给 command handler，固化进本次 run 的来源快照。
+    const ctx = { sessionWebhook: data.sessionWebhook, connectionId: this.botConfig.id }
     // 钉钉 conversationType：1=单聊，2=群聊；管家远程访问据此判定是否允许群聊。
     const source = { senderId: data.senderId, directMessage: data.conversationType === '1' }
     this.cacheWebhook(chatId, data.sessionWebhook)
@@ -479,6 +482,26 @@ class DingTalkBridge {
         body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
       })
       if (!resp.ok) return `webhook 回复失败: HTTP ${resp.status}`
+      // 钉钉机器人接口可能 HTTP 200 但业务失败；必须看到 errcode === 0 才认为送达。
+      let payload: unknown
+      try {
+        payload = await resp.json()
+      } catch {
+        return 'webhook 响应无法解析为 JSON'
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return 'webhook 响应结构异常'
+      }
+      const record = payload as Record<string, unknown>
+      if (typeof record.errcode !== 'number') {
+        return 'webhook 响应缺少合法的 errcode'
+      }
+      if (record.errcode !== 0) {
+        const message = typeof record.errmsg === 'string' && record.errmsg
+          ? ` ${redactSensitiveLogText(record.errmsg)}`
+          : ''
+        return `webhook 返回业务错误: errcode=${record.errcode}${message}`
+      }
       return null
     } catch (error) {
       return `webhook 发送异常: ${redactSensitiveLogText(error instanceof Error ? error.message : String(error))}`

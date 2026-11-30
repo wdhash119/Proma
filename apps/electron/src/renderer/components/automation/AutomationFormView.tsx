@@ -13,6 +13,7 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
 import { AlertTriangle, ArrowLeft, Bell, Check, Clock, Loader2, Pencil, Play, Settings, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { resolveDefaultAutomationWorkspaceId } from '@/lib/automation-workspace-select'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -289,6 +290,11 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
   const [formState, setFormState] = useAtom(automationFormAtom)
   const setAutomations = useSetAtom(automationsAtom)
   const workspaces = useAtomValue(agentWorkspacesAtom)
+  // 管家是编排角色，不是定时任务执行目标；UI 不提供无效选项。
+  const selectableWorkspaces = React.useMemo(
+    () => workspaces.filter((workspace) => workspace.kind !== 'steward'),
+    [workspaces],
+  )
   const automations = useAtomValue(automationsAtom)
   const [agentSessions, setAgentSessions] = useAtom(agentSessionsAtom)
   const activeSessionId = useAtomValue(activeSessionIdAtom)
@@ -337,11 +343,11 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
   // 编辑模式不动；用户已显式选过的也不覆盖。
   React.useEffect(() => {
     if (!formState.open || !form || form.id || form.workspaceId) return
-    const fallback = currentAgentWorkspaceId ?? workspaces[0]?.id
+    const fallback = resolveDefaultAutomationWorkspaceId(selectableWorkspaces, currentAgentWorkspaceId)
     if (fallback) {
       setForm((prev) => (prev && !prev.id && !prev.workspaceId ? { ...prev, workspaceId: fallback } : prev))
     }
-  }, [formState.open, form?.id, form?.workspaceId, currentAgentWorkspaceId, workspaces])
+  }, [formState.open, form?.id, form?.workspaceId, currentAgentWorkspaceId, selectableWorkspaces])
 
   React.useEffect(() => {
     if (!formState.open) return
@@ -1060,7 +1066,7 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
           {/* 项目（必选，默认填入当前会话所在项目） */}
           <div className="flex flex-col gap-2">
             <Label>项目</Label>
-            {workspaces.length === 0 ? (
+            {selectableWorkspaces.length === 0 ? (
               <div className="flex items-center gap-2 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
                 <Settings size={14} className="shrink-0" />
                 <span>尚未创建任何项目</span>
@@ -1082,7 +1088,7 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
               >
                 <SelectTrigger><SelectValue placeholder="选择项目" /></SelectTrigger>
                 <SelectContent>
-                  {workspaces.map((ws) => (
+                  {selectableWorkspaces.map((ws) => (
                     <SelectItem key={ws.id} value={ws.id}>
                       <span className="flex items-center gap-1.5">
                         <span>{ws.name}</span>

@@ -14,6 +14,8 @@ apps/electron/resources/agent-island/
 apps/electron/resources/eventkit/
 # OfficeCLI 随构建脚本下载、校验并嵌入安装包，不提交大体积第三方二进制。
 apps/electron/resources/officecli/
+# flash-sh（Windows 默认 Agent Shell）由 prepare:flash-sh 下载校验，二进制与许可副本不入库。
+apps/electron/resources/flash-sh/
 # bun build --compile 的临时中间产物
 *.bun-build
 

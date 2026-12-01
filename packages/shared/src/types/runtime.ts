@@ -294,8 +294,16 @@ export interface FilePreviewReadResult {
   metadata: FilePreviewMetadata
 }
 
-/** Windows Agent Shell 偏好：默认自动选择 Git Bash，用户可显式改用 WSL。 */
-export type WindowsShellPreference = 'auto' | 'git-bash' | 'wsl'
+/**
+ * Windows Agent Shell 偏好。
+ *
+ * auto 与 flash-sh 都按 flash-sh → Git Bash → WSL 解析；显式 git-bash / wsl
+ * 保留旧的优先顺序，只在首选不可用时按原回退链降级。
+ */
+export type WindowsShellPreference = 'auto' | 'flash-sh' | 'git-bash' | 'wsl'
+
+/** Windows Agent Shell 实际解析结果 */
+export type WindowsShellKind = 'flash-sh' | 'git-bash' | 'wsl'
 
 /**
  * WSL 运行时状态（Windows 平台）
@@ -314,15 +322,31 @@ export interface WslStatus {
 }
 
 /**
+ * flash-sh 内置运行时状态（Windows 平台）
+ */
+export interface FlashShStatus {
+  /** 是否可用 */
+  available: boolean
+  /** flash-sh.exe 可执行路径 */
+  path: string | null
+  /** flash-sh 版本号 */
+  version: string | null
+  /** 错误信息（如果不可用）*/
+  error: string | null
+}
+
+/**
  * Shell 环境状态（Windows 平台特有）
  */
 export interface ShellEnvironmentStatus {
+  /** 内置 flash-sh 状态 */
+  flashSh: FlashShStatus
   /** Git Bash 状态 */
   gitBash: GitBashStatus
   /** WSL 状态 */
   wsl: WslStatus
-  /** 推荐使用的 Shell 环境 */
-  recommended: 'git-bash' | 'wsl' | null
+  /** 推荐使用的 Shell 环境（默认偏好下的解析结果） */
+  recommended: WindowsShellKind | null
 }
 
 /**

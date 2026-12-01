@@ -6,7 +6,7 @@
  * 2. Node.js 运行时检测
  * 3. Bun 运行时检测
  * 4. Git 运行时检测
- * 5. Shell 环境检测（Windows - Git Bash / WSL）
+ * 5. Shell 环境检测（Windows - flash-sh / Git Bash / WSL）
  */
 
 import type { RuntimeStatus, RuntimeInitOptions, ShellEnvironmentStatus } from '@proma/shared'
@@ -16,6 +16,7 @@ import { detectBunRuntime } from './bun-finder'
 import { detectGitRuntime } from './git-detector'
 import { detectGitBash } from './git-bash-detector'
 import { detectWsl } from './wsl-detector'
+import { detectFlashSh } from './flash-sh-detector'
 import { selectWindowsShell } from './windows-shell-selection'
 
 /** 运行时状态缓存 */
@@ -87,20 +88,29 @@ export async function initializeRuntime(options: RuntimeInitOptions = {}): Promi
 
   if (process.platform === 'win32' && !options.skipShellDetection) {
     try {
-      const [gitBashStatus, wslStatus] = await Promise.all([
+      const [flashShStatus, gitBashStatus, wslStatus] = await Promise.all([
+        detectFlashSh(),
         detectGitBash(),
         detectWsl(),
       ])
 
-      const recommended = selectWindowsShell({ gitBash: gitBashStatus, wsl: wslStatus })
+      const recommended = selectWindowsShell({
+        flashSh: flashShStatus,
+        gitBash: gitBashStatus,
+        wsl: wslStatus,
+      })
 
       shellEnvironmentStatus = {
+        flashSh: flashShStatus,
         gitBash: gitBashStatus,
         wsl: wslStatus,
         recommended,
       }
 
       console.log('[运行时初始化] Shell 环境检测完成:', {
+        flashSh: flashShStatus.available
+          ? `✅ ${flashShStatus.version}`
+          : `❌ ${flashShStatus.error}`,
         gitBash: gitBashStatus.available ? `✅ ${gitBashStatus.version}` : `❌ ${gitBashStatus.error}`,
         wsl: wslStatus.available
           ? `✅ WSL ${wslStatus.version} (${wslStatus.defaultDistro})`

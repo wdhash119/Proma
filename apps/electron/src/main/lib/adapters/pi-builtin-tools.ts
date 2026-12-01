@@ -126,7 +126,7 @@ interface PiBuiltinToolsContext {
   allowedRoots?: string[]
   permissionMode?: PromaPermissionMode
   triggeredBy?: 'user' | 'automation' | 'delegation' | 'external'
-  /** Windows 设备是否已有可供 Pi Bash 使用的 Git Bash 或 WSL。 */
+  /** Windows 设备是否已有可供 Pi Bash 使用的 flash-sh、Git Bash 或 WSL。 */
   windowsShellAvailable?: boolean
   /** Windows 上省略 shell 时使用用户最近一次明确选择的 profile。 */
   lastWindowsTerminalProfile?: TerminalProfile
@@ -914,7 +914,7 @@ function buildWindowsShellInstallerTools(sdk: PiSdk, ctx: PiBuiltinToolsContext)
     sdk.defineTool({
       name: 'InstallWindowsShell',
       label: '安装 Git Bash',
-      description: 'Use this when the user task truly requires command execution but this Windows device has no Git Bash or WSL. It downloads the official Git for Windows installer, verifies it when a checksum is available, and opens the installer. The user must approve this external installation action and complete the Windows installer before retrying Bash work. Do not use merely to inspect files or answer questions.',
+      description: 'Use this when the user task truly requires command execution but this Windows device has no usable flash-sh, Git Bash or WSL. It downloads the official Git for Windows installer, verifies it when a checksum is available, and opens the installer. The user must approve this external installation action and complete the Windows installer before retrying Bash work. Do not use merely to inspect files or answer questions.',
       promptSnippet: 'InstallWindowsShell: install Git for Windows to provide Git Bash when a task truly needs Bash commands.',
       parameters: Type.Object({}),
       async execute() {

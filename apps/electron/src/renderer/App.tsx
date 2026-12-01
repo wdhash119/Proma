@@ -30,7 +30,8 @@ export default function App(): React.ReactElement {
 
   // 初始化：检查是否需要显示 Onboarding
   // macOS/Linux 上 SDK 自带 claude native binary 不依赖宿主 Node/Git；
-  // Windows 上仍需 Git Bash/WSL，由 Onboarding Step 2 与聊天错误卡片引导用户安装。
+  // Windows 上默认使用内置 flash-sh，Git Bash/WSL 仅作为可选替代环境；
+  // Onboarding Step 2 与聊天错误卡片只在三者都不可用时引导用户安装。
   React.useEffect(() => {
     const initialize = async () => {
       try {

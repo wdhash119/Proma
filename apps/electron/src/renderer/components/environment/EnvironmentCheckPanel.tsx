@@ -1,7 +1,7 @@
 /**
  * Windows 环境检测面板
  *
- * 展示 Shell 环境（Git Bash / WSL）和 Node.js 的检测结果，
+ * 展示 Shell 环境（内置 flash-sh / Git Bash / WSL）和 Node.js 的检测结果，
  * 用于设置里的 EnvironmentCheckDialog，帮助用户按需启用 Shell 与 Node.js 能力。
  */
 
@@ -66,6 +66,7 @@ export function EnvironmentCheckPanel({
 
   // ----- Shell 环境卡片 -----
   const shell = runtime?.shell
+  const flashShAvailable = shell?.flashSh?.available ?? false
   const gitBashAvailable = shell?.gitBash?.available ?? false
   const wslAvailable = shell?.wsl?.available ?? false
 
@@ -74,6 +75,9 @@ export function EnvironmentCheckPanel({
   if (!runtime) {
     shellStatus = 'checking'
     shellStatusText = '正在检测...'
+  } else if (flashShAvailable) {
+    shellStatus = 'success'
+    shellStatusText = `内置 flash-sh v${shell?.flashSh?.version ?? ''} 已可用`
   } else if (gitBashAvailable) {
     shellStatus = 'success'
     shellStatusText = `Git Bash v${shell?.gitBash?.version ?? ''} 已可用`
@@ -82,7 +86,7 @@ export function EnvironmentCheckPanel({
     shellStatusText = `WSL ${shell?.wsl?.defaultDistro ?? ''} 已可用`
   } else {
     shellStatus = 'warning'
-    shellStatusText = '未检测到 Git Bash 或 WSL（基础 Agent 仍可用）'
+    shellStatusText = '未检测到内置 flash-sh、Git Bash 或 WSL'
   }
 
   // ----- Node.js 卡片 -----
@@ -108,7 +112,7 @@ export function EnvironmentCheckPanel({
         <div>
           <h3 className="text-sm font-semibold">Windows 环境检测</h3>
           <p className="text-xs text-muted-foreground mt-0.5">
-            基础 Agent 无需额外环境；Git Bash 或 WSL 可启用 Bash 命令执行
+            内置 flash-sh 已随 Proma 提供 Bash 能力；Git Bash 与 WSL 为可选替代环境
           </p>
         </div>
         <Button
@@ -131,13 +135,34 @@ export function EnvironmentCheckPanel({
         <EnvironmentCheckCard
           name="Shell 环境"
           status={shellStatus}
-          requirement="可选 · 安装 Git Bash 或 WSL 后可使用 Bash 命令"
+          requirement="默认内置 flash-sh；Git Bash / WSL 为可选替代环境"
           statusText={shellStatusText}
           action={
-            shellStatus === 'warning'
+            shellStatus === 'warning' && !flashShAvailable
               ? { type: 'download', installerId: 'git-for-windows' }
               : { type: 'none' }
           }
+        />
+        {/* Git Bash / WSL 为可选替代环境：可用时展示，缺失时不再作为 Bash 的必需项 */}
+        <EnvironmentCheckCard
+          name="Git Bash（可选）"
+          status={gitBashAvailable ? 'success' : 'warning'}
+          version={shell?.gitBash?.version ?? undefined}
+          requirement="可选 · Git for Windows 自带"
+          statusText={gitBashAvailable ? `${shell?.gitBash?.path ?? ''}` : '未安装（不影响内置 flash-sh）'}
+          action={{ type: 'none' }}
+        />
+        <EnvironmentCheckCard
+          name="WSL（可选）"
+          status={wslAvailable ? 'success' : 'warning'}
+          version={shell?.wsl?.version ? `WSL ${shell.wsl.version}` : undefined}
+          requirement="可选 · WSL 1 或 WSL 2"
+          statusText={
+            wslAvailable
+              ? `默认发行版: ${shell?.wsl?.defaultDistro || '未设置'}`
+              : '未安装（不影响内置 flash-sh）'
+          }
+          action={{ type: 'none' }}
         />
         <EnvironmentCheckCard
           name="Node.js"
@@ -155,7 +180,7 @@ export function EnvironmentCheckPanel({
 
       {!shellOk && runtime && (
         <div className="rounded-md border border-yellow-500/30 bg-yellow-500/5 px-3 py-2 text-[12px] text-yellow-700 dark:text-yellow-400">
-          未检测到 Git Bash 或 WSL：仍可使用基础 Agent，但本次不会提供 Bash 命令工具。
+          未检测到内置 flash-sh、Git Bash 或 WSL：仍可使用基础 Agent，但本次不会提供 Bash 命令工具。请重新安装 Proma 或安装 Git Bash。
         </div>
       )}
 

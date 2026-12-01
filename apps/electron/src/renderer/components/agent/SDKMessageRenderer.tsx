@@ -634,15 +634,15 @@ function AttachedImageThumb({ file, index, onOpen, onLoaded }: {
   }, [file.path, file.filename])
 
   if (!imageSrc) {
-    return <div className="w-[200px] h-[140px] rounded-lg bg-muted/30 animate-pulse shrink-0" />
+    return <div className="w-[200px] max-w-full h-[140px] rounded-lg bg-muted/30 animate-pulse shrink-0" />
   }
 
   return (
-    <div className="relative group inline-block">
+    <div className="relative group inline-block min-w-0 max-w-[min(300px,100%)]">
       <img
         src={imageSrc}
         alt={file.filename}
-        className="max-w-[300px] max-h-[200px] rounded-lg object-contain cursor-pointer"
+        className="max-w-full max-h-[200px] rounded-lg object-contain cursor-pointer"
         onClick={() => onOpen(index)}
       />
       <button
@@ -681,7 +681,7 @@ function AttachedFileChip({ file }: { file: AttachedFileRef }): React.ReactEleme
       onClick={handleOpenPreview}
       disabled={!activeSessionId}
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-md bg-muted/60 px-2.5 py-1 text-[12px] text-muted-foreground',
+        'inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md bg-muted/60 px-2.5 py-1 text-[12px] text-muted-foreground',
         'transition-colors hover:bg-muted hover:text-foreground disabled:cursor-default disabled:hover:bg-muted/60 disabled:hover:text-muted-foreground'
       )}
       title={file.path}
@@ -697,7 +697,7 @@ function AttachedFileChip({ file }: { file: AttachedFileRef }): React.ReactEleme
 function QuoteChip({ quote }: { quote: QuotedFileRef }): React.ReactElement {
   const label = quote.label ?? quote.filename
   return (
-    <div className="inline-flex items-center gap-1.5 rounded-md bg-primary/8 border border-primary/20 px-2.5 py-1 text-[12px] text-muted-foreground">
+    <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md bg-primary/8 border border-primary/20 px-2.5 py-1 text-[12px] text-muted-foreground">
       <Quote className="size-3.5 shrink-0 text-primary/60" />
       <span className="truncate max-w-[200px]">{label}</span>
     </div>
@@ -822,9 +822,10 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, 
 
   return (
     <Message from="user">
-      <div className="flex items-start gap-2.5 mb-2.5">
+      {/* user 靠右：头像贴右边缘，名称与时间排在头像左侧并右对齐 */}
+      <div className="flex flex-row-reverse items-start gap-2.5 mb-2.5">
         <UserAvatar avatar={userProfile.avatar} size={35} />
-        <div className="flex flex-col justify-between h-[35px]">
+        <div className="flex h-[35px] flex-col items-end justify-between text-right">
           <span className="text-sm font-semibold text-foreground/60 leading-none">{userProfile.userName}</span>
           {(meta.createdAt || isScheduledRun) && (
             <span className="flex items-center gap-2 leading-none">
@@ -851,7 +852,7 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, 
         )}
         {/* 图片缩略图 */}
         {imageFiles.length > 0 && (
-          <div className="flex flex-wrap gap-2.5 mb-2">
+          <div className="flex flex-wrap justify-end gap-2.5 mb-2">
             {imageFiles.map((file, index) => (
               <AttachedImageThumb
                 key={file.path}
@@ -888,7 +889,7 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, 
         />
       )}
       {text && (
-        <MessageActions className="pl-[46px] mt-0.5">
+        <MessageActions className="pr-[46px] mt-0.5">
           <CopyButton content={replaceAgentHistoryQuoteMentionsWithLabels(text)} />
           {onRetryInBranch && (
             <MessageAction

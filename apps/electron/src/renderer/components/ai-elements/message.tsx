@@ -59,13 +59,14 @@ interface MessageProps extends HTMLAttributes<HTMLDivElement> {
   from: MessageRole
 }
 
-/** 消息根容器，user 自动右对齐 */
+/** 消息根容器，user 整块靠右对齐，assistant 靠左对齐 */
 export function Message({ className, from, ...props }: MessageProps): React.ReactElement {
   return (
     <div
       className={cn(
         'message-item group flex w-full flex-col gap-0.5 rounded-[10px] px-2.5 py-2.5',
-        from === 'user' ? 'is-user' : 'is-assistant',
+        // 用户发出的内容整体贴右边缘，与靠左的 Agent 回复形成位置区分
+        from === 'user' ? 'is-user items-end' : 'is-assistant items-start',
         className
       )}
       {...props}
@@ -122,8 +123,10 @@ type MessageContentProps = HTMLAttributes<HTMLDivElement>
 
 /**
  * 消息内容区域
- * - user 消息：pl-[46px] 与头像对齐 + 浅色气泡背景
- * - assistant 消息：pl-[46px] 与头像对齐
+ * - 两侧都保留 px-[46px]（35px 头像 + 间距），等于给彼此留出一个头像槽：
+ *   长消息容器只到对方的头像边缘为止，不会从头像下面横穿过去
+ * - user 消息：靠右排布 + 浅色气泡背景；assistant 消息：靠左排布
+ * - 对齐方向写在 role 变体里，缩进是双方共用的 base 值，不存在互相覆盖
  */
 export function MessageContent({
   children,
@@ -133,8 +136,8 @@ export function MessageContent({
   return (
     <div
       className={cn(
-        'flex max-w-full min-w-0 flex-col gap-2 overflow-hidden pl-[46px]',
-        'group-[.is-user]:text-foreground group-[.is-user]:items-start',
+        'flex max-w-full min-w-0 flex-col gap-2 overflow-hidden px-[46px] [&>*]:min-w-0 [&>*]:max-w-full',
+        'group-[.is-user]:w-full group-[.is-user]:items-end group-[.is-user]:text-foreground',
         'group-[.is-assistant]:w-full group-[.is-assistant]:text-foreground',
         className
       )}

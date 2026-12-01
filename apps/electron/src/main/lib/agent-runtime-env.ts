@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs'
 import { delimiter, dirname, join, win32 } from 'node:path'
-import type { RuntimeStatus, WindowsShellPreference } from '@proma/shared'
+import type { RuntimeStatus, WindowsShellKind, WindowsShellPreference } from '@proma/shared'
 import { getBundledCliPath } from './config-paths'
-import { selectWindowsShell, type WindowsShellKind } from './windows-shell-selection'
+import { selectWindowsShell } from './windows-shell-selection'
 
 type AgentRuntimeShellKind = WindowsShellKind
 
@@ -120,15 +120,28 @@ function collectWindowsShellEnv(
   preference: WindowsShellPreference | undefined,
   processEnv: NodeJS.ProcessEnv,
   pathExists: (path: string) => boolean,
-): Omit<AgentRuntimeEnv, 'env'> & { env: Record<string, string> } {
+): Omit<AgentRuntimeEnv, 'env'> & { env: Record<string, string>; pathEntry?: string } {
   const shellStatus = runtimeStatus?.shell
   const env: Record<string, string> = {}
   const shellKind = selectWindowsShell(shellStatus, preference)
 
+  if (shellKind === 'flash-sh' && shellStatus?.flashSh?.path) {
+    const shellPath = shellStatus.flashSh.path
+    env.PROMA_WINDOWS_SHELL = 'flash-sh'
+    // 同目录由打包资源提供 bash.exe / sh.exe shim；仅 flash-sh 模式前置，
+    // 避免脚本里的 bash/sh 子命令落回 Git Bash 而产生两套路径语义。
+    // 这里只返回目录，由调用方在已合并的 PATH（含内置 CLI 目录）之上前置。
+    return {
+      env,
+      shellKind: 'flash-sh',
+      shellPath,
+      pathEntry: win32.dirname(shellPath),
+    }
+  }
+
   if (shellKind === 'wsl' && shellStatus?.wsl.available) {
     const wslCommand = getWslCommandPath(processEnv, pathExists)
     env.PROMA_WINDOWS_SHELL = 'wsl'
-    env.SHELL = wslCommand
     if (shellStatus.wsl.defaultDistro) {
       env.PROMA_WSL_DISTRO = shellStatus.wsl.defaultDistro
     }
@@ -213,6 +226,15 @@ export function buildAgentRuntimeEnv(options: BuildAgentRuntimeEnvOptions = {}):
       pathExists,
     )
     Object.assign(env, shellRuntimeEnv.env)
+    // flash-sh 的 shim 目录需要排在已合并 PATH（含内置 CLI 目录）最前面。
+    if (shellRuntimeEnv.pathEntry) {
+      env[pathKey] = prependPathEntry(
+        env[pathKey] ?? processEnv[pathKey],
+        shellRuntimeEnv.pathEntry,
+        pathDelimiter,
+        platform,
+      ) ?? shellRuntimeEnv.pathEntry
+    }
     return {
       env,
       ...(shellRuntimeEnv.shellKind && { shellKind: shellRuntimeEnv.shellKind }),

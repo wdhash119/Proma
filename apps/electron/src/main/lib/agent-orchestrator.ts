@@ -845,8 +845,8 @@ export class AgentOrchestrator {
       }
     }
 
-    // Windows 缺少 Git Bash / WSL 时仍允许启动 Pi Agent。
-    // Pi adapter 会移除 Bash 工具并注入基础模式说明；文件工具、对话和本地 Proma 工具不受影响。
+    // Windows 没有可用 Bash Shell 时仍允许启动 Pi Agent。
+    // Pi adapter 会移除 Bash 工具并注入 PowerShell 说明；文件工具、对话和本地 Proma 工具不受影响。
 
     // 1. 获取渠道信息并解密 API Key
     const channel = getChannelById(channelId)

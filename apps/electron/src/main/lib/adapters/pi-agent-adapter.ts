@@ -75,6 +75,7 @@ import { auditMemory } from '../memory-audit'
 import { presentArtifacts } from '../session-artifact-service'
 import { ProjectInstructionScopeController } from './pi-project-instruction-scope'
 import type { ProjectInstructionSource } from '../project-instruction-resolver'
+import { createFlashShBashOperations } from './flash-sh-bash-operations'
 import { createCodexFastModeExtension, withCodexFastModeServiceTier } from './pi-codex-request-settings'
 import { createDeepSeekReasoningRequestExtension } from './pi-deepseek-reasoning-request-settings'
 import { createOpenAIReasoningRequestExtension } from './pi-openai-reasoning-request-settings'
@@ -1275,6 +1276,19 @@ function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
   }
 }
 
+/**
+ * 选择 Bash 工具真正的执行后端。
+ *
+ * flash-sh、WSL 各有自己的进程启动语义；其余平台与 Git Bash 交给 Pi 的本地 Shell 实现。
+ */
+export function createPromaBashOperations(sdk: PiSdk, runtimeEnv: AgentRuntimeEnv | undefined): BashOperations {
+  if (runtimeEnv?.shellKind === 'flash-sh' && runtimeEnv.shellPath) {
+    return createFlashShBashOperations(runtimeEnv.shellPath)
+  }
+  if (runtimeEnv?.shellKind === 'wsl') return createWslBashOperations(runtimeEnv)
+  return sdk.createLocalBashOperations({ ...(runtimeEnv?.shellPath && { shellPath: runtimeEnv.shellPath }) })
+}
+
 function createPromaBashToolOptions(sdk: PiSdk, runtimeEnv: AgentRuntimeEnv | undefined): BashToolOptions {
   const spawnHook: NonNullable<BashToolOptions['spawnHook']> = ({ command, cwd, env }) => ({
     command,
@@ -1283,22 +1297,21 @@ function createPromaBashToolOptions(sdk: PiSdk, runtimeEnv: AgentRuntimeEnv | un
   })
 
   // 模型常常不传 timeout；默认 300 秒兜底，避免进程异常挂死后调用永久卡住。
-  const baseOperations = runtimeEnv?.shellKind === 'wsl'
-    ? createWslBashOperations(runtimeEnv)
-    : sdk.createLocalBashOperations({ ...(runtimeEnv?.shellPath && { shellPath: runtimeEnv.shellPath }) })
-
   return {
-    operations: withDefaultBashTimeout(baseOperations),
+    operations: withDefaultBashTimeout(createPromaBashOperations(sdk, runtimeEnv)),
     spawnHook,
   }
 }
 
-function isPiBashToolAvailable(
+export function isPiBashToolAvailable(
   platform: NodeJS.Platform,
   runtimeEnv: Pick<AgentRuntimeEnv, 'shellKind'> | undefined,
 ): boolean {
-  // Pi 的 Windows Bash 工具只能通过 Proma 配置的 Git Bash 或 WSL 执行。
-  return platform !== 'win32' || runtimeEnv?.shellKind === 'git-bash' || runtimeEnv?.shellKind === 'wsl'
+  // Windows 上 Pi 的 Bash 工具只能通过 Proma 解析出的 Shell（flash-sh / Git Bash / WSL）执行。
+  return platform !== 'win32'
+    || runtimeEnv?.shellKind === 'flash-sh'
+    || runtimeEnv?.shellKind === 'git-bash'
+    || runtimeEnv?.shellKind === 'wsl'
 }
 
 /** Pi 0.84.3 起可在 Windows 无 Git Bash / WSL 时使用系统原生 PowerShell。 */
@@ -1309,7 +1322,7 @@ function isPiPowerShellToolAvailable(platform: NodeJS.Platform): boolean {
 type PiBuiltinShellTool = 'bash' | 'powershell' | 'none'
 
 /** 每个会话只暴露一种 Shell，避免模型混用 Bash 与 PowerShell 语法。 */
-function selectPiBuiltinShellTool(
+export function selectPiBuiltinShellTool(
   platform: NodeJS.Platform,
   runtimeEnv: Pick<AgentRuntimeEnv, 'shellKind'> | undefined,
 ): PiBuiltinShellTool {
@@ -1363,24 +1376,34 @@ function buildBuiltinToolDefinitions(
     wrapToolWithPermission(tool as unknown as ToolDefinition<TSchema, unknown, unknown>, { canUseTool }) as ToolDefinition)
 }
 
-function appendWindowsBaseModeInstruction(systemPrompt: string, runtimeEnv: AgentRuntimeEnv | undefined): string {
+export function appendWindowsBaseModeInstruction(systemPrompt: string, runtimeEnv: AgentRuntimeEnv | undefined): string {
   const shellTool = selectPiBuiltinShellTool(process.platform, runtimeEnv)
-  if (process.platform !== 'win32' || shellTool === 'bash') {
-    return systemPrompt
+  if (process.platform !== 'win32') return systemPrompt
+
+  if (shellTool === 'bash') {
+    if (runtimeEnv?.shellKind !== 'flash-sh') return systemPrompt
+    // flash-sh 的兼容边界必须提前说明，否则模型会按完整 GNU Bash 习惯使用 TTY、coproc 或后台常驻进程。
+    return `${systemPrompt}
+
+<runtime_capabilities>
+当前 Windows 设备的 Bash 工具由 flash-sh 提供（Bash 兼容子集）。
+- 不要依赖交互式 TTY、coproc 或 mkfifo。
+- 用 &、disown、Start-Process 等方式启动的后台进程会在命令结束时随进程树一起被结束；需要长驻服务时使用 Terminal 工具。
+</runtime_capabilities>`
   }
 
   if (shellTool === 'powershell') {
     return `${systemPrompt}
 
 <runtime_capabilities>
-当前 Windows 设备未配置 Git Bash 或 WSL，因此 Bash 工具不可用；已启用原生 PowerShell 工具。需要运行命令、测试或 Git 操作时，请使用 PowerShell，并采用 PowerShell 语法；不要调用 InstallWindowsShell。
+当前 Windows 设备没有可用的 Bash Shell（Git Bash、WSL、flash-sh 均不可用），因此 Bash 工具不可用；已启用原生 PowerShell 工具。需要运行命令、测试或 Git 操作时，请使用 PowerShell，并采用 PowerShell 语法；不要调用 InstallWindowsShell。
 </runtime_capabilities>`
   }
 
   return `${systemPrompt}
 
 <runtime_capabilities>
-当前 Windows 设备未配置 Git Bash 或 WSL，因此 Bash 工具不可用。你仍可使用 Read、Write、Edit、Grep、Find、Ls 及 Proma 提供的其他工具完成任务；不要声称已运行命令、测试或 Git 操作。若任务确实需要命令行，请默认调用 InstallWindowsShell 帮助用户安装 Git Bash；该工具会要求用户确认下载并打开官方安装程序。
+当前 Windows 设备没有可用的 Bash Shell（Git Bash、WSL、flash-sh 均不可用），因此 Bash 工具不可用。你仍可使用 Read、Write、Edit、Grep、Find、Ls 及 Proma 提供的其他工具完成任务；不要声称已运行命令、测试或 Git 操作。若任务确实需要命令行，请默认调用 InstallWindowsShell 帮助用户安装 Git Bash；该工具会要求用户确认下载并打开官方安装程序。
 </runtime_capabilities>`
 }
 

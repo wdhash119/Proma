@@ -8,7 +8,13 @@
 import * as React from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { RefreshCw, Loader2, CheckCircle2, AlertCircle, Info, Terminal, ChevronDown, ChevronUp, ExternalLink, RotateCw } from 'lucide-react'
-import type { EnvironmentCheckResult, RuntimeStatus, WindowsShellPreference } from '@proma/shared'
+import type {
+  EnvironmentCheckResult,
+  RuntimeStatus,
+  ShellEnvironmentStatus,
+  WindowsShellKind,
+  WindowsShellPreference,
+} from '@proma/shared'
 import {
   SettingsSection,
   SettingsCard,
@@ -329,6 +335,36 @@ function EnvironmentCard(): React.ReactElement {
   )
 }
 
+/** Shell 解析顺序必须与主进程 windows-shell-selection.ts 保持一致。 */
+const WINDOWS_SHELL_FALLBACK_ORDER: Record<WindowsShellPreference, readonly WindowsShellKind[]> = {
+  auto: ['flash-sh', 'git-bash', 'wsl'],
+  'flash-sh': ['flash-sh', 'git-bash', 'wsl'],
+  'git-bash': ['git-bash', 'wsl', 'flash-sh'],
+  wsl: ['wsl', 'git-bash', 'flash-sh'],
+}
+
+const WINDOWS_SHELL_LABELS: Record<WindowsShellKind, string> = {
+  'flash-sh': 'flash-sh（内置）',
+  'git-bash': 'Git Bash',
+  wsl: 'WSL',
+}
+
+/** 判断某个 Shell 在当前检测结果里是否可用。 */
+function isShellKindAvailable(shell: ShellEnvironmentStatus, kind: WindowsShellKind): boolean {
+  if (kind === 'flash-sh') return Boolean(shell.flashSh?.available && shell.flashSh.path)
+  if (kind === 'git-bash') return Boolean(shell.gitBash?.available && shell.gitBash.path)
+  return Boolean(shell.wsl?.available)
+}
+
+/** 按偏好解析实际会使用的 Shell。 */
+function resolveWindowsShellKind(
+  shell: ShellEnvironmentStatus,
+  preference: WindowsShellPreference,
+): WindowsShellKind | null {
+  const order = WINDOWS_SHELL_FALLBACK_ORDER[preference] ?? WINDOWS_SHELL_FALLBACK_ORDER.auto
+  return order.find((kind) => isShellKindAvailable(shell, kind)) ?? null
+}
+
 /** Shell 环境卡片（Windows 平台）*/
 function ShellEnvironmentCard(): React.ReactElement | null {
   const [runtimeStatus, setRuntimeStatus] = React.useState<RuntimeStatus | null>(null)
@@ -345,12 +381,11 @@ function ShellEnvironmentCard(): React.ReactElement | null {
       .catch((error) => console.error('[Shell 环境检测] 读取设置失败:', error))
   }, [])
 
-  // 重新检测
+  // 重新检测：reinitRuntime 会重新探测 flash-sh / Git Bash / WSL，而不只是读缓存
   const handleCheck = async () => {
     setIsChecking(true)
     try {
-      // 触发重新初始化运行时（后续可以添加此 IPC 方法）
-      const status = await window.electronAPI.getRuntimeStatus()
+      const status = await window.electronAPI.reinitRuntime()
       setRuntimeStatus(status)
     } catch (error) {
       console.error('[Shell 环境检测] 检测失败:', error)
@@ -360,7 +395,7 @@ function ShellEnvironmentCard(): React.ReactElement | null {
   }
 
   const handlePreferenceChange = async (value: string): Promise<void> => {
-    if (value !== 'auto' && value !== 'git-bash' && value !== 'wsl') return
+    if (value !== 'auto' && value !== 'flash-sh' && value !== 'git-bash' && value !== 'wsl') return
     const preference = value as WindowsShellPreference
     await window.electronAPI.updateSettings({ windowsShellPreference: preference })
     setShellPreference(preference)
@@ -372,13 +407,10 @@ function ShellEnvironmentCard(): React.ReactElement | null {
   }
 
   const { shell } = runtimeStatus
-  const hasShell = shell.gitBash?.available || shell.wsl?.available
-  const resolvedShell = shellPreference === 'wsl' && shell.wsl.available
-    ? 'wsl'
-    : shellPreference === 'git-bash' && shell.gitBash.available
-      ? 'git-bash'
-      : shell.recommended
-  const resolvedShellLabel = resolvedShell === 'git-bash' ? 'Git Bash' : resolvedShell === 'wsl' ? 'WSL' : '无可用 Shell'
+  const flashShAvailable = isShellKindAvailable(shell, 'flash-sh')
+  const hasShell = flashShAvailable || isShellKindAvailable(shell, 'git-bash') || isShellKindAvailable(shell, 'wsl')
+  const resolvedShell = resolveWindowsShellKind(shell, shellPreference)
+  const resolvedShellLabel = resolvedShell ? WINDOWS_SHELL_LABELS[resolvedShell] : '无可用 Shell'
 
   return (
     <SettingsCard>
@@ -403,53 +435,79 @@ function ShellEnvironmentCard(): React.ReactElement | null {
           </button>
         </div>
         <p className="text-xs text-muted-foreground mt-1">
-          可选：配置 Git Bash 或 WSL 后，Agent 可执行 Bash 命令
+          默认使用内置 flash-sh 运行 Bash；Git Bash 与 WSL 作为可选替代环境
         </p>
       </div>
 
       <div className="p-4 space-y-3">
         <SettingsSelect
           label="Agent Shell"
-          description="默认使用 Git Bash，确保 Windows 项目与 Agent 工具使用同一套路径；选择 WSL 后，WSL 不可用时会回退到 Git Bash。"
+          description="默认自动使用内置 flash-sh，确保 Windows 项目与 Agent 工具使用同一套路径；flash-sh 不可用时依次回退到 Git Bash、WSL。显式选择 Git Bash 或 WSL 时保留原有回退顺序。"
           value={shellPreference}
           onValueChange={(value) => {
             void handlePreferenceChange(value).catch((error) => console.error('[Shell 环境检测] 保存偏好失败:', error))
           }}
           options={[
-            { value: 'auto', label: '自动（推荐：Git Bash 优先）' },
+            { value: 'auto', label: '自动（推荐：内置 flash-sh 优先）' },
+            { value: 'flash-sh', label: 'flash-sh（内置）' },
             { value: 'git-bash', label: 'Git Bash' },
             { value: 'wsl', label: 'WSL（实验性）' },
           ]}
         />
+        <p className="text-xs text-muted-foreground">
+          注意：flash-sh 会在命令结束时清理后台进程；需要长驻的服务请使用 Terminal。
+        </p>
 
-        {/* Git Bash 检测卡片 */}
+        {/* 内置 flash-sh 检测卡片：不提供安装引导，缺失时提示重装 Proma */}
         <EnvironmentCheckCard
-          name="Git Bash"
-          status={shell.gitBash?.available ? 'success' : 'error'}
-          version={shell.gitBash?.version ?? undefined}
-          requirement="Git for Windows 自带"
-          action={{ type: 'download', installerId: 'git-for-windows' }}
+          name="flash-sh（内置）"
+          status={flashShAvailable ? 'success' : hasShell ? 'warning' : 'error'}
+          version={shell.flashSh?.version ?? undefined}
+          requirement="Proma 内置 Bash 运行时，无需额外安装"
+          action={{ type: 'none' }}
           statusText={
-            shell.gitBash?.available
-              ? `${shell.gitBash.path}`
-              : shell.gitBash?.error || '未安装'
+            flashShAvailable
+              ? `${shell.flashSh?.path}`
+              : shell.flashSh?.error || '内置运行时缺失，请重新安装 Proma'
           }
         />
 
-        {/* WSL 检测卡片 */}
+        {/* Git Bash 检测卡片：任一 Shell 可用时都不引导安装 */}
+        <EnvironmentCheckCard
+          name="Git Bash"
+          status={shell.gitBash?.available ? 'success' : 'warning'}
+          version={shell.gitBash?.version ?? undefined}
+          requirement="可选 · Git for Windows 自带"
+          action={
+            hasShell
+              ? { type: 'none' }
+              : { type: 'download', installerId: 'git-for-windows' }
+          }
+          statusText={
+            shell.gitBash?.available
+              ? `${shell.gitBash.path}`
+              : shell.gitBash?.error || '未安装（可选）'
+          }
+        />
+
+        {/* WSL 检测卡片：同样在任一 Shell 可用时不提供安装链接 */}
         <EnvironmentCheckCard
           name="WSL"
-          status={shell.wsl?.available ? 'success' : 'error'}
+          status={shell.wsl?.available ? 'success' : 'warning'}
           version={shell.wsl?.version ? `WSL ${shell.wsl.version}` : undefined}
-          requirement="WSL 1 或 WSL 2"
-          action={{
-            type: 'openExternal',
-            url: 'https://learn.microsoft.com/zh-cn/windows/wsl/install',
-          }}
+          requirement="可选 · WSL 1 或 WSL 2"
+          action={
+            hasShell
+              ? { type: 'none' }
+              : {
+                  type: 'openExternal',
+                  url: 'https://learn.microsoft.com/zh-cn/windows/wsl/install',
+                }
+          }
           statusText={
             shell.wsl?.available
               ? `默认发行版: ${shell.wsl.defaultDistro || '未设置'} (${shell.wsl.distros.join(', ')})`
-              : shell.wsl?.error || '未安装'
+              : shell.wsl?.error || '未安装（可选）'
           }
         />
 
@@ -459,6 +517,8 @@ function ShellEnvironmentCard(): React.ReactElement | null {
             <strong>Agent 将使用：</strong>{resolvedShellLabel}
             {shellPreference === 'wsl' && resolvedShell !== 'wsl' && '（WSL 不可用，已回退）'}
             {shellPreference === 'git-bash' && resolvedShell !== 'git-bash' && '（Git Bash 不可用，已回退）'}
+            {shellPreference === 'flash-sh' && resolvedShell !== null && resolvedShell !== 'flash-sh' && '（内置 flash-sh 不可用，已回退）'}
+            {shellPreference === 'auto' && resolvedShell !== null && resolvedShell !== 'flash-sh' && '（内置 flash-sh 不可用，已回退）'}
           </AlertDescription>
         </Alert>
 
@@ -469,7 +529,7 @@ function ShellEnvironmentCard(): React.ReactElement | null {
             <AlertDescription className="text-xs">
               <strong>未检测到可用的 Shell 环境。</strong>
               <br />
-              基础 Agent 仍可使用；安装 Git Bash 或 WSL 后可启用 Bash 命令执行。
+              内置 flash-sh 与 Git Bash、WSL 均不可用；请重新安装 Proma，或安装 Git Bash / WSL 作为替代。
             </AlertDescription>
           </Alert>
         )}

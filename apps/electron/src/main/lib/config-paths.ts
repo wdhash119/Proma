@@ -488,6 +488,25 @@ export function getBundledCliPath(): string | undefined {
 }
 
 /**
+ * 获取内置 flash-sh 二进制的候选路径（按优先级）。
+ *
+ * 打包模式使用 extraResources 注入的 process.resourcesPath/flash-sh/flash-sh.exe；
+ * 开发模式使用 app.getAppPath()/resources/flash-sh/flash-sh.exe。
+ * 在非 Electron 环境（如单元测试）中返回空数组，由调用方按不可用处理。
+ */
+export function getFlashShBinaryCandidatePaths(): string[] {
+  try {
+    const { app } = require('electron')
+    if (app.isPackaged) {
+      return [join(process.resourcesPath, 'flash-sh', 'flash-sh.exe')]
+    }
+    return [join(app.getAppPath(), 'resources', 'flash-sh', 'flash-sh.exe')]
+  } catch {
+    return []
+  }
+}
+
+/**
  * 从 SKILL.md 的 YAML frontmatter 中解析 version 字段
  *
  * 无 version 字段时返回 '0.0.0'（确保旧 Skill 会被更新）。

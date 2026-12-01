@@ -14,7 +14,7 @@ import { execFileAsync } from './async-command'
 import iconv from 'iconv-lite'
 import type { WslStatus } from '@proma/shared'
 
-const WSL_NOT_READY_ERROR = 'WSL 未就绪，如已安装 Git Bash 可不安装'
+const WSL_NOT_READY_ERROR = 'WSL 未就绪；内置 flash-sh 或 Git Bash 任一可用即可不安装 WSL'
 
 function smartDecode(buffer: Buffer): string {
   const isUtf16Le = buffer.length > 2 && (

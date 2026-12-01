@@ -137,6 +137,13 @@ dmg:
 # ============================================
 win:
   icon: resources/icon.ico
+  # flash-sh：Windows 默认 Agent Shell；由 prepare:flash-sh 下载、校验后落盘。
+  # 只在 Windows 目标声明，避免 mac / linux 产物引用不存在的目录。
+  extraResources:
+    - from: resources/flash-sh
+      to: flash-sh
+      filter:
+        - "**/*"
   # 文件名用连字符：latest.yml 的 url 会把空格规范化为连字符，
   # GitHub provider 能自行匹配资产，但代理回退的 generic feed 按 url 直取文件，
   # 名字不一致会 404，故产物名与 url 保持一致。

@@ -38,75 +38,140 @@ import type {
   SDKSystemMessage,
 } from '@proma/shared'
 
-// ===== useToolResult Hook =====
+// ===== O(1) 工具结果与子代理元数据索引 =====
 
-interface ToolResultData {
+export interface ToolResultData {
   result?: string
   isError?: boolean
   /** 输出截断且完整输出未能落盘时的原因；仅当该消息只携带一个 tool_result 时才归属于它 */
   fullOutputError?: string
 }
 
-/** 在 allMessages 中查找匹配 toolUseId 的工具结果 */
-function useToolResult(toolUseId: string, allMessages: SDKMessage[]): ToolResultData | null {
-  return React.useMemo(() => {
-    for (const msg of allMessages) {
-      if (msg.type !== 'user') continue
-      const userMsg = msg as SDKUserMessage
-      const contentBlocks = userMsg.message?.content
-      if (!Array.isArray(contentBlocks)) continue
-
-      const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
-      for (const block of toolResultBlocks) {
-        const resultBlock = block as SDKToolResultBlock
-        if (resultBlock.tool_use_id === toolUseId) {
-          let result: string | undefined
-          if (typeof resultBlock.content === 'string') {
-            result = resultBlock.content
-          } else if (Array.isArray(resultBlock.content)) {
-            result = (resultBlock.content as Array<{ type: string; text?: string }>)
-              .filter((c) => c.type === 'text' && typeof c.text === 'string')
-              .map((c) => c.text)
-              .join('\n')
-          }
-          // 一条消息里带多个 tool_result 时，tool_use_result 无法确定属于哪一个，宁可不猜。
-          const fullOutputError = toolResultBlocks.length === 1
-            ? readBashFullOutputError(userMsg.tool_use_result)
-            : undefined
-          return { result, isError: resultBlock.is_error, fullOutputError }
-        }
-      }
-    }
-    return null
-  }, [toolUseId, allMessages])
-}
-
-// ===== useSubAgentMeta Hook =====
-
-interface SubAgentMeta {
+export interface SubAgentMeta {
   durationMs: number
   totalTokens: number
   toolUses: number
 }
 
-/** 从 allMessages 中查找匹配 toolUseId 的 task_notification 系统消息，提取用量数据 */
-function useSubAgentMeta(toolUseId: string, allMessages: SDKMessage[]): SubAgentMeta | null {
-  return React.useMemo(() => {
-    for (const msg of allMessages) {
-      if (msg.type !== 'system') continue
+export interface ToolLookupMaps {
+  toolResults: ReadonlyMap<string, ToolResultData>
+  subAgentMetas: ReadonlyMap<string, SubAgentMeta>
+}
+
+const EMPTY_MESSAGES: SDKMessage[] = []
+
+function extractToolResultText(content: SDKToolResultBlock['content']): string | undefined {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return (content as Array<{ type: string; text?: string }>)
+      .filter((c) => c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text)
+      .join('\n')
+  }
+  return undefined
+}
+
+/** 一次性扫描消息列表构建 O(1) 工具结果与子代理统计索引，避免每个 ToolUseBlock O(N) 重扫。 */
+export function buildToolLookupMaps(allMessages: SDKMessage[]): ToolLookupMaps {
+  const toolResults = new Map<string, ToolResultData>()
+  const subAgentMetas = new Map<string, SubAgentMeta>()
+  const seenSubAgentNotifications = new Set<string>()
+
+  for (const msg of allMessages) {
+    if (msg.type === 'user') {
+      const userMsg = msg as SDKUserMessage
+      const contentBlocks = userMsg.message?.content
+      if (!Array.isArray(contentBlocks)) continue
+
+      const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
+      // 一条消息里带多个 tool_result 时，tool_use_result 无法确定属于哪一个，宁可不猜。
+      const fullOutputError = toolResultBlocks.length === 1
+        ? readBashFullOutputError(userMsg.tool_use_result)
+        : undefined
+      for (const block of toolResultBlocks) {
+        const resultBlock = block as SDKToolResultBlock
+        if (!resultBlock.tool_use_id || toolResults.has(resultBlock.tool_use_id)) continue
+        toolResults.set(resultBlock.tool_use_id, {
+          result: extractToolResultText(resultBlock.content),
+          isError: resultBlock.is_error,
+          fullOutputError,
+        })
+      }
+      continue
+    }
+
+    if (msg.type === 'system') {
       const sysMsg = msg as SDKSystemMessage
-      if (sysMsg.subtype !== 'task_notification') continue
-      if (sysMsg.tool_use_id !== toolUseId) continue
+      if (sysMsg.subtype !== 'task_notification' || !sysMsg.tool_use_id) continue
+      if (seenSubAgentNotifications.has(sysMsg.tool_use_id)) continue
+      seenSubAgentNotifications.add(sysMsg.tool_use_id)
       const usage = sysMsg.usage
-      if (!usage) return null
-      return {
+      if (!usage) continue
+      subAgentMetas.set(sysMsg.tool_use_id, {
         durationMs: usage.duration_ms ?? 0,
         totalTokens: usage.total_tokens ?? 0,
         toolUses: usage.tool_uses ?? 0,
+      })
+    }
+  }
+
+  return { toolResults, subAgentMetas }
+}
+
+const ToolLookupContext = React.createContext<ToolLookupMaps | null>(null)
+
+export function ToolLookupProvider({
+  value,
+  children,
+}: {
+  value: ToolLookupMaps
+  children: React.ReactNode
+}): React.ReactElement {
+  return <ToolLookupContext.Provider value={value}>{children}</ToolLookupContext.Provider>
+}
+
+/** 独立测试或无 Provider 时的 O(N) 兜底查找 */
+function findToolResultLinear(toolUseId: string, allMessages: SDKMessage[]): ToolResultData | null {
+  for (const msg of allMessages) {
+    if (msg.type !== 'user') continue
+    const userMsg = msg as SDKUserMessage
+    const contentBlocks = userMsg.message?.content
+    if (!Array.isArray(contentBlocks)) continue
+
+    const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
+    for (const block of toolResultBlocks) {
+      const resultBlock = block as SDKToolResultBlock
+      if (resultBlock.tool_use_id === toolUseId) {
+        const fullOutputError = toolResultBlocks.length === 1
+          ? readBashFullOutputError(userMsg.tool_use_result)
+          : undefined
+        return {
+          result: extractToolResultText(resultBlock.content),
+          isError: resultBlock.is_error,
+          fullOutputError,
+        }
       }
     }
-    return null
-  }, [toolUseId, allMessages])
+  }
+  return null
+}
+
+/** 独立测试或无 Provider 时的 O(N) 兜底查找 */
+function findSubAgentMetaLinear(toolUseId: string, allMessages: SDKMessage[]): SubAgentMeta | null {
+  for (const msg of allMessages) {
+    if (msg.type !== 'system') continue
+    const sysMsg = msg as SDKSystemMessage
+    if (sysMsg.subtype !== 'task_notification') continue
+    if (sysMsg.tool_use_id !== toolUseId) continue
+    const usage = sysMsg.usage
+    if (!usage) return null
+    return {
+      durationMs: usage.duration_ms ?? 0,
+      totalTokens: usage.total_tokens ?? 0,
+      toolUses: usage.tool_uses ?? 0,
+    }
+  }
+  return null
 }
 
 // ===== SubAgent 结果文本解析 =====
@@ -270,6 +335,8 @@ function PromptRow({ prompt, dimmed = false }: { prompt: string; dimmed?: boolea
 interface ToolUseBlockProps {
   block: SDKToolUseBlock
   allMessages: SDKMessage[]
+  toolResult: ToolResultData | null
+  subAgentMeta: SubAgentMeta | null
   animate?: boolean
   index?: number
   dimmed?: boolean
@@ -279,10 +346,20 @@ interface ToolUseBlockProps {
   isStreaming?: boolean
 }
 
-function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed = false, childBlocks, basePath, isStreaming }: ToolUseBlockProps): React.ReactElement {
+const ToolUseBlock = React.memo(function ToolUseBlock({
+  block,
+  allMessages,
+  toolResult,
+  subAgentMeta,
+  animate = false,
+  index = 0,
+  dimmed = false,
+  childBlocks,
+  basePath,
+  isStreaming,
+}: ToolUseBlockProps): React.ReactElement {
   const [expanded, setExpanded] = React.useState(false)
   const [resultFullyExpanded, setResultFullyExpanded] = React.useState(false)
-  const toolResult = useToolResult(block.id, allMessages)
   const resultText = toolResult?.result
   const isError = toolResult?.isError === true
   const shouldShowResult = !!resultText
@@ -290,7 +367,6 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
     && shouldShowShellFullOutputError(resultText, toolResult?.fullOutputError, expanded, resultFullyExpanded)
   const isAgentTool = block.name === 'Agent' || block.name === 'Task'
   const hasChildren = isAgentTool && childBlocks && childBlocks.length > 0
-  const subAgentMeta = useSubAgentMeta(block.id, allMessages)
 
   // Agent/Task 子代理内容默认折叠
   const [childrenExpanded, setChildrenExpanded] = React.useState(false)
@@ -333,7 +409,7 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
       >
         <button
           type="button"
-          className="group flex w-full min-w-0 items-center gap-2 rounded-md py-1 text-left transition-[background-color,opacity] hover:bg-muted/40 hover:opacity-90"
+          className="group flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 -mx-1.5 py-1 text-left transition-[background-color,opacity] hover:bg-muted/40 hover:opacity-90"
           onClick={() => setChildrenExpanded(!childrenExpanded)}
         >
           <ChevronRight
@@ -421,7 +497,7 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
     >
         <button
           type="button"
-          className="group flex w-full min-w-0 items-center gap-2 rounded-md py-1 text-left transition-[background-color,opacity] hover:bg-muted/40 hover:opacity-90"
+          className="group flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 -mx-1.5 py-1 text-left transition-[background-color,opacity] hover:bg-muted/40 hover:opacity-90"
           onClick={() => {
             setResultFullyExpanded(false)
             setExpanded(!expanded)
@@ -504,7 +580,7 @@ function ToolUseBlock({ block, allMessages, animate = false, index = 0, dimmed =
       )}
     </div>
   )
-}
+})
 
 // ===== 思考块（默认折叠，Thinking 标签 + 虚线边框） =====
 
@@ -517,7 +593,7 @@ interface ThinkingBlockProps {
 /** 思考块折叠行数阈值 */
 const THINKING_COLLAPSE_LINE_THRESHOLD = 4
 
-function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingBlockProps): React.ReactElement {
+const ThinkingBlock = React.memo(function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingBlockProps): React.ReactElement {
   const [isExpanded, setIsExpanded] = React.useState(false)
   const [shouldCollapse, setShouldCollapse] = React.useState(false)
   const contentRef = React.useRef<HTMLDivElement>(null)
@@ -550,13 +626,9 @@ function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingB
       </div>
       <div
         className={cn(
-          'relative rounded-lg px-3.5 py-2.5',
-          dimmed ? 'bg-muted/30' : 'bg-muted/50',
+          'relative rounded-lg border border-dashed px-3.5 py-2.5',
+          dimmed ? 'border-border/45 bg-muted/25' : 'border-border/65 bg-muted/40 dark:bg-muted/30',
         )}
-        style={{
-          border: 'none',
-          backgroundImage: `url("data:image/svg+xml,%3csvg width='100%25' height='100%25' xmlns='http://www.w3.org/2000/svg'%3e%3crect width='100%25' height='100%25' fill='none' rx='8' ry='8' stroke='${dimmed ? 'rgba(128,128,128,0.3)' : 'rgba(128,128,128,0.5)'}' stroke-width='1.5' stroke-dasharray='8%2c 6' stroke-dashoffset='0' stroke-linecap='round'/%3e%3c/svg%3e")`,
-        }}
       >
         <div
           ref={contentRef}
@@ -564,7 +636,7 @@ function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingB
           className={cn(
             'prose prose-sm dark:prose-invert max-w-none prose-p:my-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 text-[14px] leading-relaxed overflow-hidden transition-[max-height] duration-200',
             dimmed ? 'text-muted-foreground' : 'text-foreground/90',
-            shouldCollapse && !isExpanded && 'max-h-[5.6em]',
+            shouldCollapse && !isExpanded && 'max-h-[5.6em] mask-fade-bottom',
           )}
         >
           <MessageResponse className="font-normal prose-strong:font-normal [&_strong]:font-normal [&_b]:font-normal" isStreaming={isStreaming}>
@@ -576,8 +648,8 @@ function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingB
             type="button"
             onClick={toggleExpand}
             className={cn(
-              'mt-2 flex items-center gap-1 text-xs text-foreground/35 transition-colors',
-              'hover:text-foreground/55'
+              'mt-2 flex items-center gap-1 text-xs text-foreground/45 transition-colors',
+              'hover:text-foreground/70'
             )}
           >
             {isExpanded ? (
@@ -596,9 +668,9 @@ function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingB
       </div>
     </div>
   )
-}
+})
 
-function StreamingTextBlock({
+const StreamingTextBlock = React.memo(function StreamingTextBlock({
   text,
   isStreaming,
   basePath,
@@ -615,11 +687,13 @@ function StreamingTextBlock({
   })
 
   return <MessageResponse basePath={basePath} basePaths={basePaths} isStreaming={isStreaming}>{displayedContent}</MessageResponse>
-}
+})
 
 // ===== ContentBlock 主组件 =====
 
 export function ContentBlock({ block, allMessages, basePath, basePaths, animate = false, index = 0, dimmed = false, childBlocks, isStreaming }: ContentBlockProps): React.ReactElement | null {
+  const lookup = React.useContext(ToolLookupContext)
+
   // text 块 — 主要内容，不受 dimmed 影响
   if (block.type === 'text') {
     const textBlock = block as SDKTextBlock
@@ -634,13 +708,24 @@ export function ContentBlock({ block, allMessages, basePath, basePaths, animate 
     )
   }
 
-  // tool_use 块
+  // tool_use 块：优先通过 ToolLookupContext O(1) 命中结果，无 Provider 时退回线性查找
   if (block.type === 'tool_use') {
     const toolBlock = block as SDKToolUseBlock
+    const isAgentTool = toolBlock.name === 'Agent' || toolBlock.name === 'Task'
+    const toolResult = lookup
+      ? (lookup.toolResults.get(toolBlock.id) ?? null)
+      : findToolResultLinear(toolBlock.id, allMessages)
+    const subAgentMeta = isAgentTool
+      ? (lookup
+        ? (lookup.subAgentMetas.get(toolBlock.id) ?? null)
+        : findSubAgentMetaLinear(toolBlock.id, allMessages))
+      : null
     return (
       <ToolUseBlock
         block={toolBlock}
-        allMessages={allMessages}
+        allMessages={isAgentTool ? allMessages : EMPTY_MESSAGES}
+        toolResult={toolResult}
+        subAgentMeta={subAgentMeta}
         animate={animate}
         index={index}
         dimmed={dimmed}

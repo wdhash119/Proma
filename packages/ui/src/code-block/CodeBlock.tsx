@@ -38,6 +38,7 @@ interface CodeBlockProps {
 
 /** 节流间隔（ms）：流式输出时限制高亮更新频率 */
 const THROTTLE_MS = 80
+const EMPTY_TOKENS: HighlightToken[] = []
 
 // ===== 工具函数 =====
 
@@ -127,15 +128,48 @@ const CodeLine = React.memo(function CodeLine({ tokens, rawLine }: CodeLineProps
 
 // ===== 主组件 =====
 
+function stabilizeHighlightLines(
+  previous: HighlightTokensResult | null,
+  previousRawLines: string[],
+  previousLanguage: string,
+  next: HighlightTokensResult,
+  nextRawLines: string[],
+  nextLanguage: string,
+): HighlightTokensResult {
+  if (!previous || previousLanguage !== nextLanguage || previous.fgColor !== next.fgColor) {
+    return next
+  }
+
+  let stablePrefix = 0
+  const maxPrefix = Math.min(
+    previousRawLines.length - 1,
+    nextRawLines.length - 1,
+    previous.lines.length,
+    next.lines.length,
+  )
+  while (stablePrefix < maxPrefix && previousRawLines[stablePrefix] === nextRawLines[stablePrefix]) {
+    stablePrefix += 1
+  }
+  if (stablePrefix === 0) return next
+
+  const lines = next.lines.slice()
+  for (let i = 0; i < stablePrefix; i += 1) {
+    const prevLine = previous.lines[i]
+    if (prevLine) lines[i] = prevLine
+  }
+  return { ...next, lines }
+}
+
 /**
  * CodeBlock 代码块组件
  *
  * 渲染策略：
  * - 逐行渲染：highlightToTokens → 每行独立 React 元素 + 稳定 key
- * - 节流 80ms：流式输出时控制重计算频率
+ * - 节流 80ms：流式输出时真正跳过节流窗口内的重复 tokenization
+ * - 前缀行复用：流式追加时复用未变化前缀行的 token 引用，配合 CodeLine memo 跳过渲染
  * - 异步兜底：首次挂载高亮器未就绪时，异步初始化后触发一次更新
  */
-export function CodeBlock({ children, onCopy }: CodeBlockProps): React.ReactElement {
+export const CodeBlock = React.memo(function CodeBlock({ children, onCopy }: CodeBlockProps): React.ReactElement {
   const { language, code } = React.useMemo(() => extractCodeInfo(children), [children])
   const [copied, setCopied] = React.useState(false)
 
@@ -147,51 +181,86 @@ export function CodeBlock({ children, onCopy }: CodeBlockProps): React.ReactElem
   const [tokenResult, setTokenResult] = React.useState<HighlightTokensResult | null>(
     () => highlightToTokens({ code: trimmedCode, language: langOrText })
   )
-  const pendingCodeRef = React.useRef(trimmedCode)
-  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
-  const lastUpdateRef = React.useRef(Date.now())
+  const tokenResultRef = React.useRef<HighlightTokensResult | null>(tokenResult)
+  tokenResultRef.current = tokenResult
 
-  pendingCodeRef.current = trimmedCode
+  const hasSyncHighlighterRef = React.useRef(tokenResult !== null)
+  const pendingRef = React.useRef({ code: trimmedCode, language: langOrText, rawLines })
+  pendingRef.current = { code: trimmedCode, language: langOrText, rawLines }
+
+  const lastHighlightedRef = React.useRef({
+    code: tokenResult ? trimmedCode : '',
+    language: tokenResult ? langOrText : '',
+    rawLines: tokenResult ? rawLines : [] as string[],
+  })
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastUpdateRef = React.useRef(tokenResult ? Date.now() : 0)
+
+  const applyHighlight = React.useCallback((nextCode: string, nextLang: string, nextRawLines: string[]): boolean => {
+    const result = highlightToTokens({ code: nextCode, language: nextLang })
+    if (!result) return false
+
+    hasSyncHighlighterRef.current = true
+    const stabilized = stabilizeHighlightLines(
+      tokenResultRef.current,
+      lastHighlightedRef.current.rawLines,
+      lastHighlightedRef.current.language,
+      result,
+      nextRawLines,
+      nextLang,
+    )
+    lastUpdateRef.current = Date.now()
+    lastHighlightedRef.current = {
+      code: nextCode,
+      language: nextLang,
+      rawLines: nextRawLines,
+    }
+    tokenResultRef.current = stabilized
+    setTokenResult(stabilized)
+    return true
+  }, [])
 
   React.useEffect(() => {
-    const now = Date.now()
-    const elapsed = now - lastUpdateRef.current
-
-    const doHighlight = () => {
-      const currentCode = pendingCodeRef.current
-      const result = highlightToTokens({ code: currentCode, language: langOrText })
-      if (result) {
-        lastUpdateRef.current = Date.now()
-        setTokenResult(result)
-      }
-    }
-
-    // 同步路径可用时
-    const syncResult = highlightToTokens({ code: trimmedCode, language: langOrText })
-    if (syncResult) {
-      if (elapsed >= THROTTLE_MS) {
-        // 距上次更新已超过节流间隔，立即执行
-        lastUpdateRef.current = now
-        setTokenResult(syncResult)
-      } else if (!timerRef.current) {
-        // 安排延迟执行，确保最终状态正确
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null
-          doHighlight()
-        }, THROTTLE_MS - elapsed)
-      }
+    if (
+      tokenResultRef.current !== null
+      && trimmedCode === lastHighlightedRef.current.code
+      && langOrText === lastHighlightedRef.current.language
+    ) {
       return
     }
 
-    // 兜底：高亮器尚未初始化，订阅就绪事件，初始化完成后用同步路径上色
-    const unsubscribe = onHighlighterReady(() => doHighlight())
-    return () => unsubscribe()
-  }, [trimmedCode, langOrText])
+    const elapsed = Date.now() - lastUpdateRef.current
+    if (!hasSyncHighlighterRef.current || elapsed >= THROTTLE_MS) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+      }
+      if (applyHighlight(trimmedCode, langOrText, rawLines)) {
+        return
+      }
+      // 兜底：高亮器尚未初始化，订阅就绪事件，初始化完成后用同步路径上色
+      const unsubscribe = onHighlighterReady(() => {
+        const pending = pendingRef.current
+        applyHighlight(pending.code, pending.language, pending.rawLines)
+      })
+      return () => unsubscribe()
+    }
 
-  // 清理节流定时器
+    if (!timerRef.current) {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        const pending = pendingRef.current
+        applyHighlight(pending.code, pending.language, pending.rawLines)
+      }, Math.max(0, THROTTLE_MS - elapsed))
+    }
+  }, [trimmedCode, langOrText, rawLines, applyHighlight])
+
+  // 清理节流定时器与复制反馈定时器
   React.useEffect(() => {
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     }
   }, [])
 
@@ -200,16 +269,17 @@ export function CodeBlock({ children, onCopy }: CodeBlockProps): React.ReactElem
     try {
       await (onCopy ? onCopy(trimmedCode) : navigator.clipboard.writeText(trimmedCode))
       setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000)
     } catch (error) {
       console.error('[CodeBlock] 复制失败:', error)
     }
-  }, [trimmedCode])
+  }, [onCopy, trimmedCode])
 
   return (
-    <div className="code-block-wrapper group/code rounded-lg overflow-hidden my-2 border border-border/50">
+    <div className="code-block-wrapper group/code rounded-lg overflow-hidden my-2 border border-border/50 bg-[hsl(var(--code-bg))]">
       {/* 头部栏：语言标签 + 复制按钮 */}
-      <div className="flex items-center justify-between h-[34px] px-2 py-1 bg-muted/60 text-muted-foreground text-xs">
+      <div className="flex items-center justify-between h-[34px] px-3 py-1 border-b border-border/35 bg-muted/50 text-muted-foreground text-xs">
         <span className="font-medium select-none">{getDisplayName(language)}</span>
         <button
           type="button"
@@ -234,7 +304,7 @@ export function CodeBlock({ children, onCopy }: CodeBlockProps): React.ReactElem
             <React.Fragment key={i}>
               {i > 0 && '\n'}
               <CodeLine
-                tokens={tokenResult?.lines[i] ?? []}
+                tokens={tokenResult?.lines[i] ?? EMPTY_TOKENS}
                 rawLine={rawLine}
               />
             </React.Fragment>
@@ -243,4 +313,4 @@ export function CodeBlock({ children, onCopy }: CodeBlockProps): React.ReactElem
       </pre>
     </div>
   )
-}
+})

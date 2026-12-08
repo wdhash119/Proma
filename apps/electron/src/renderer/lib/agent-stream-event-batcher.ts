@@ -2,6 +2,8 @@ import type { AgentStreamEvent } from '@proma/shared'
 
 interface AgentStreamEventBatcherOptions {
   dispatch: (event: AgentStreamEvent) => void
+  /** 将单帧 flush 中的多会话 dispatch 合并为一次 React 批量提交。 */
+  batchFlush?: (callback: () => void) => void
   requestFrame?: (callback: FrameRequestCallback) => number
   cancelFrame?: (handle: number) => void
   /** 帧调度被后台节流时的交付兜底。 */
@@ -16,17 +18,35 @@ function isPartialAssistantEvent(event: AgentStreamEvent): boolean {
       && (event.payload.message as Record<string, unknown>)._partial === true)
 }
 
+function cloneDeltaEntry(event: AgentStreamEvent): AgentStreamEvent {
+  if (event.payload.kind !== 'sdk_delta') return event
+  return {
+    ...event,
+    payload: {
+      kind: 'sdk_delta',
+      delta: {
+        ...event.payload.delta,
+        deltas: event.payload.delta.deltas.slice(),
+      },
+    },
+  }
+}
+
 function mergePendingEvents(current: AgentStreamEvent, next: AgentStreamEvent): AgentStreamEvent {
-  if (current.payload.kind !== 'sdk_delta' || next.payload.kind !== 'sdk_delta') return next
-  if (current.payload.delta.uuid !== next.payload.delta.uuid) return next
-  if (current.payload.delta.runStartedAt !== next.payload.delta.runStartedAt) return next
+  if (current.payload.kind !== 'sdk_delta' || next.payload.kind !== 'sdk_delta') {
+    return cloneDeltaEntry(next)
+  }
+  if (current.payload.delta.uuid !== next.payload.delta.uuid) return cloneDeltaEntry(next)
+  if (current.payload.delta.runStartedAt !== next.payload.delta.runStartedAt) return cloneDeltaEntry(next)
+  const mergedDeltas = current.payload.delta.deltas
+  mergedDeltas.push(...next.payload.delta.deltas)
   return {
     ...next,
     payload: {
       kind: 'sdk_delta',
       delta: {
         ...next.payload.delta,
-        deltas: [...current.payload.delta.deltas, ...next.payload.delta.deltas],
+        deltas: mergedDeltas,
       },
     },
   }
@@ -59,7 +79,12 @@ export function createAgentStreamEventBatcher(options: AgentStreamEventBatcherOp
     cancelScheduledFlush()
     const events = [...pending.values()]
     pending.clear()
-    for (const event of events) options.dispatch(event)
+    if (events.length === 0) return
+    const run = (): void => {
+      for (const event of events) options.dispatch(event)
+    }
+    if (options.batchFlush) options.batchFlush(run)
+    else run()
   }
 
   return {
@@ -82,8 +107,10 @@ export function createAgentStreamEventBatcher(options: AgentStreamEventBatcherOp
       ) {
         pending.delete(event.sessionId)
         options.dispatch(existing)
+        pending.set(event.sessionId, cloneDeltaEntry(event))
+      } else {
+        pending.set(event.sessionId, existing ? mergePendingEvents(existing, event) : cloneDeltaEntry(event))
       }
-      pending.set(event.sessionId, existing ? mergePendingEvents(existing, event) : event)
       if (frame === null) {
         frame = requestFrame(flush)
         // backgroundThrottling 可能暂停 requestAnimationFrame；定时器确保

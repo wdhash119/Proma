@@ -26,6 +26,8 @@ import {
 export interface ConversationFollowValue {
   /** 当前跟随意图；`detached` 表示用户主动离开底部，内容增长不再跟手 */
   mode: ConversationFollowMode
+  /** 显式脱离跟随（如恢复非底部历史滚动位置时防止 ResizeObserver 拽回底部） */
+  detach: () => void
   /** 显式恢复跟随：滚到底并重新武装库的内部跟随标志 */
   resume: () => void
 }
@@ -62,6 +64,10 @@ export function ConversationFollowProvider({
   const markUserDriving = React.useCallback((): void => {
     userDrivingUntilRef.current = Date.now() + USER_DRIVE_WINDOW_MS
   }, [])
+
+  const detach = React.useCallback((): void => {
+    applyMode('detached')
+  }, [applyMode])
 
   const resume = React.useCallback((): void => {
     userDrivingUntilRef.current = 0
@@ -136,7 +142,7 @@ export function ConversationFollowProvider({
     }
   }, [applyMode, contentRef, markUserDriving, scrollRef])
 
-  const value = React.useMemo<ConversationFollowValue>(() => ({ mode, resume }), [mode, resume])
+  const value = React.useMemo<ConversationFollowValue>(() => ({ mode, detach, resume }), [detach, mode, resume])
 
   return <ConversationFollowContext.Provider value={value}>{children}</ConversationFollowContext.Provider>
 }
@@ -160,7 +166,8 @@ export function ConversationFollowButton({ className }: { className?: string }):
         aria-label="回到底部并继续跟随"
         className={cn(
           'absolute bottom-0 right-0 size-9 rounded-[17px]',
-          'bg-card shadow-sm hover:bg-accent/80',
+          'border border-border/60 bg-card/95 backdrop-blur-md shadow-md hover:bg-accent/90',
+          'transition-[opacity,transform,background-color] duration-150 animate-in fade-in slide-in-from-bottom-2',
           className,
         )}
         onClick={() => {

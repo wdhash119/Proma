@@ -14,7 +14,6 @@
   font-feature-settings: 'cv11', 'ss01', 'ss03', 'tnum';
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 
 /* Electron 首帧和认证切换期间，确保文档不会回落到 Chromium 黑色背景。 */
@@ -1297,6 +1296,12 @@ body {
 .spinner-cube:nth-child(7) { animation-delay: 0s; }
 .spinner-cube:nth-child(8) { animation-delay: 0.1s; }
 .spinner-cube:nth-child(9) { animation-delay: 0.2s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner-cube {
+    animation: none;
+  }
+}
 
 /* ===== Session 快速切换提示 ===== */
 .session-quick-switch-keycap {
@@ -2948,4 +2953,42 @@ body {
 }
 .vault-ink-mde .vault-mermaid-block .mermaid-block-wrapper {
   margin: 0;
+}
+
+/* ===== 会话信息流：引用高亮、底部渐隐、滚动锚定与布局隔离 ===== */
+::highlight(proma-agent-history-quote) {
+  background-color: hsl(var(--primary) / 0.28);
+  color: inherit;
+}
+
+.conversation-scroll-root,
+.conversation-scroll-root > * {
+  overflow-anchor: none;
+}
+
+[data-message-id]:not([data-agent-live="true"]) {
+  contain: layout style;
+}
+
+.mask-fade-bottom {
+  mask-image: linear-gradient(to bottom, black 62%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 62%, transparent 100%);
+}
+
+/* 对话表格与引用块可读性增强 */
+.message-item .prose table {
+  border-collapse: collapse;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.message-item .prose th {
+  background: hsl(var(--muted) / 0.45);
+  font-weight: 600;
+}
+
+.message-item .prose th,
+.message-item .prose td {
+  border: 1px solid hsl(var(--border) / 0.55);
+  padding: 0.45em 0.7em;
 }

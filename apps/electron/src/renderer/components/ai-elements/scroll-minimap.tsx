@@ -87,7 +87,7 @@ function escapeRegExp(str: string): string {
 
 // ── 主组件 ──
 
-export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: ScrollMinimapProps): React.ReactElement | null {
+export const ScrollMinimap = React.memo(function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: ScrollMinimapProps): React.ReactElement | null {
   const { scrollRef, stopScroll, state: stickyState } = useStickToBottomContext()
   const [hovered, setHovered] = React.useState(false)
   const [isLeaving, setIsLeaving] = React.useState(false)
@@ -95,7 +95,6 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
   /** 主区视口几何中心当前对应的消息 id —— 面板打开时作为列表居中锚点 */
   const [centerVisibleId, setCenterVisibleId] = React.useState<string | undefined>(undefined)
   const [canScroll, setCanScroll] = React.useState(false)
-  const [thumbHeightPct, setThumbHeightPct] = React.useState(100)
   const [searchQuery, setSearchQuery] = React.useState('')
   const [searchResults, setSearchResults] = React.useState<SessionMessageSearchResult[]>([])
   const [searchTruncated, setSearchTruncated] = React.useState(false)
@@ -112,26 +111,32 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
   const visibleElementsRef = React.useRef<Map<string, HTMLElement>>(new Map())
   const hoveredRef = React.useRef(hovered)
   hoveredRef.current = hovered
-  const updateCenterVisibleRef = React.useRef<(() => void) | null>(null)
+  const itemsLengthRef = React.useRef(items.length)
+  itemsLengthRef.current = items.length
+  const scheduleCenterUpdateRef = React.useRef<(() => void) | null>(null)
+  const reconcileObservedRef = React.useRef<(() => void) | null>(null)
+  const dragCleanupRef = React.useRef<(() => void) | null>(null)
   const canScrollRef = React.useRef(false)
   const thumbHeightPctRef = React.useRef(100)
+  const thumbTopPctRef = React.useRef(0)
   const thumbRef = React.useRef<HTMLDivElement>(null)
   const searchRequestRef = React.useRef(0)
 
-  // ── 组件卸载时清理计时器 ──
+  // ── 组件卸载时清理计时器与拖拽监听 ──
 
   React.useEffect(() => {
     return () => {
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current)
       if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current)
       if (openTimerRef.current) clearTimeout(openTimerRef.current)
+      dragCleanupRef.current?.()
     }
   }, [])
 
-  // 仅列表结构变化时重新绑定消息。滚动时由 IntersectionObserver 追踪可见项，
-  // 避免每帧查询整个历史 DOM 并读取所有消息的几何信息。
   const itemIds = React.useMemo(() => items.map((item) => item.id).join('\u0000'), [items])
 
+  // 滚动/容器尺寸/可见性观察器独立挂载：新增消息时不再整套拆卸重建观察器，
+  // 也不再用子树 MutationObserver 拦截每一次流式 DOM 文本突变。
   React.useEffect(() => {
     const el = scrollRef.current
     if (!el) return
@@ -143,49 +148,10 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
       setVisibleIds(next)
     }
 
-    const updateCenterVisible = (): void => {
-      const viewportCenter = el.getBoundingClientRect().top + el.clientHeight / 2
-      let closestId: string | undefined
-      let closestDistance = Number.POSITIVE_INFINITY
-      for (const [id, element] of visibleElementsRef.current) {
-        const rect = element.getBoundingClientRect()
-        const distance = viewportCenter < rect.top
-          ? rect.top - viewportCenter
-          : viewportCenter > rect.bottom
-            ? viewportCenter - rect.bottom
-            : 0
-        if (distance < closestDistance) {
-          closestDistance = distance
-          closestId = id
-        }
-      }
-      setCenterVisibleId((previous) => previous === closestId ? previous : closestId)
-    }
-
-    const updateThumb = (): void => {
-      const { scrollTop, scrollHeight, clientHeight } = el
-      const scrollRange = scrollHeight - clientHeight
-      const nextCanScroll = scrollRange > 10
-      const nextThumbHeightPct = scrollHeight > 0
-        ? Math.max(10, Math.min((clientHeight / scrollHeight) * 100, 100))
-        : 100
-      const thumbTopPct = scrollRange > 0
-        ? (scrollTop / scrollRange) * (100 - nextThumbHeightPct)
-        : 0
-
-      if (nextCanScroll !== canScrollRef.current) {
-        canScrollRef.current = nextCanScroll
-        setCanScroll(nextCanScroll)
-      }
-      if (Math.abs(thumbHeightPctRef.current - nextThumbHeightPct) >= 0.01) {
-        thumbHeightPctRef.current = nextThumbHeightPct
-        setThumbHeightPct(nextThumbHeightPct)
-      }
-      if (thumbRef.current) thumbRef.current.style.top = `${thumbTopPct}%`
-    }
-
     const visible = new Set<string>()
-    const observer = new IntersectionObserver((entries) => {
+    const observedElements = new Set<HTMLElement>()
+
+    const intersectionObserver = new IntersectionObserver((entries) => {
       let changed = false
       for (const entry of entries) {
         const id = entry.target.getAttribute('data-message-id')
@@ -202,80 +168,153 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
         }
       }
       if (changed) updateVisibleIds(new Set(visible))
-      if (hoveredRef.current) updateCenterVisible()
+      if (hoveredRef.current) scheduleMetricsUpdate(true)
     }, { root: el, threshold: 0 })
 
-    updateCenterVisibleRef.current = updateCenterVisible
-    const observeMessageNode = (node: Node): void => {
-      if (node.nodeType !== Node.ELEMENT_NODE) return
-      const element = node as HTMLElement
-      if (element.matches('[data-message-id]')) observer.observe(element)
-      for (const message of element.querySelectorAll<HTMLElement>('[data-message-id]')) {
-        observer.observe(message)
-      }
-    }
-    for (const message of el.querySelectorAll<HTMLElement>('[data-message-id]')) observer.observe(message)
-
-    const mutationObserver = new MutationObserver((mutations) => {
+    const reconcileObservedMessages = (): void => {
+      const currentNodes = new Set(el.querySelectorAll<HTMLElement>('[data-message-id]'))
       let changed = false
-      for (const mutation of mutations) {
-        for (const node of mutation.addedNodes) observeMessageNode(node)
-        for (const node of mutation.removedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue
-          const element = node as HTMLElement
-          const removedMessages = element.matches('[data-message-id]')
-            ? [element]
-            : [...element.querySelectorAll<HTMLElement>('[data-message-id]')]
-          for (const message of removedMessages) {
-            observer.unobserve(message)
-            const id = message.getAttribute('data-message-id')
-            if (id) visibleElementsRef.current.delete(id)
-            if (id && visible.delete(id)) changed = true
+      for (const node of observedElements) {
+        if (!currentNodes.has(node)) {
+          intersectionObserver.unobserve(node)
+          observedElements.delete(node)
+          const id = node.getAttribute('data-message-id')
+          if (id) {
+            visibleElementsRef.current.delete(id)
+            if (visible.delete(id)) changed = true
           }
         }
       }
+      for (const node of currentNodes) {
+        if (!observedElements.has(node)) {
+          observedElements.add(node)
+          intersectionObserver.observe(node)
+        }
+      }
       if (changed) updateVisibleIds(new Set(visible))
-    })
-    mutationObserver.observe(el, { childList: true, subtree: true })
-    updateThumb()
+    }
+
+    let metricsRaf: number | null = null
+    let pendingCenterUpdate = false
+
+    const flushMetricsUpdate = (): void => {
+      metricsRaf = null
+      const shouldMeasureCenter = pendingCenterUpdate && hoveredRef.current
+      pendingCenterUpdate = false
+
+      // 若存在延后挂载的消息节点但尚未被观察，顺手补齐一次
+      if (observedElements.size < itemsLengthRef.current) {
+        reconcileObservedMessages()
+      }
+
+      // 读阶段：集中完成几何读取，避免写样式后紧接着 getBoundingClientRect 强制回流
+      const { scrollTop, scrollHeight, clientHeight } = el
+      let closestId: string | undefined
+      if (shouldMeasureCenter) {
+        const viewportCenter = el.getBoundingClientRect().top + clientHeight / 2
+        let closestDistance = Number.POSITIVE_INFINITY
+        for (const [id, element] of visibleElementsRef.current) {
+          const rect = element.getBoundingClientRect()
+          const distance = viewportCenter < rect.top
+            ? rect.top - viewportCenter
+            : viewportCenter > rect.bottom
+              ? viewportCenter - rect.bottom
+              : 0
+          if (distance < closestDistance) {
+            closestDistance = distance
+            closestId = id
+          }
+        }
+      }
+
+      // 写阶段：直接更新 thumb 样式，流式期间零 React state 刷新
+      const scrollRange = scrollHeight - clientHeight
+      const nextCanScroll = scrollRange > 10
+      const nextThumbHeightPct = scrollHeight > 0
+        ? Math.max(10, Math.min((clientHeight / scrollHeight) * 100, 100))
+        : 100
+      const nextThumbTopPct = scrollRange > 0
+        ? (scrollTop / scrollRange) * (100 - nextThumbHeightPct)
+        : 0
+
+      if (Math.abs(thumbHeightPctRef.current - nextThumbHeightPct) >= 0.01) {
+        thumbHeightPctRef.current = nextThumbHeightPct
+        if (thumbRef.current) thumbRef.current.style.height = `${nextThumbHeightPct}%`
+      }
+      if (Math.abs(thumbTopPctRef.current - nextThumbTopPct) >= 0.01) {
+        thumbTopPctRef.current = nextThumbTopPct
+        if (thumbRef.current) thumbRef.current.style.top = `${nextThumbTopPct}%`
+      }
+
+      if (nextCanScroll !== canScrollRef.current) {
+        canScrollRef.current = nextCanScroll
+        setCanScroll(nextCanScroll)
+      }
+      if (shouldMeasureCenter) {
+        setCenterVisibleId((previous) => previous === closestId ? previous : closestId)
+      }
+    }
+
+    const scheduleMetricsUpdate = (includeCenter = false): void => {
+      if (includeCenter) pendingCenterUpdate = true
+      if (metricsRaf !== null) return
+      metricsRaf = requestAnimationFrame(flushMetricsUpdate)
+    }
+
+    scheduleCenterUpdateRef.current = () => scheduleMetricsUpdate(true)
+    reconcileObservedRef.current = reconcileObservedMessages
+
+    reconcileObservedMessages()
+    scheduleMetricsUpdate(hoveredRef.current)
 
     const onScroll = (): void => {
-      updateThumb()
-      if (hoveredRef.current) updateCenterVisible()
+      scheduleMetricsUpdate(hoveredRef.current)
     }
     el.addEventListener('scroll', onScroll, { passive: true })
-    const resizeObserver = new ResizeObserver(updateThumb)
+    const resizeObserver = new ResizeObserver(() => scheduleMetricsUpdate(false))
     resizeObserver.observe(el)
     const content = el.firstElementChild
     if (content) resizeObserver.observe(content)
 
     return () => {
+      if (metricsRaf !== null) cancelAnimationFrame(metricsRaf)
       el.removeEventListener('scroll', onScroll)
-      observer.disconnect()
-      mutationObserver.disconnect()
+      intersectionObserver.disconnect()
       resizeObserver.disconnect()
-      updateCenterVisibleRef.current = null
+      scheduleCenterUpdateRef.current = null
+      reconcileObservedRef.current = null
       visibleIdsRef.current = new Set()
       visibleElementsRef.current.clear()
+      observedElements.clear()
     }
+  }, [scrollRef])
+
+  // 仅在消息列表结构变化时增量对账 IntersectionObserver 观察目标
+  React.useEffect(() => {
+    reconcileObservedRef.current?.()
   }, [itemIds, scrollRef])
 
   React.useEffect(() => {
-    if (hovered) updateCenterVisibleRef.current?.()
+    if (hovered) scheduleCenterUpdateRef.current?.()
   }, [hovered])
 
-  // 进度条首次从不可滚动状态挂载时，上一段 effect 中尚无 thumb DOM；
-  // 此处在绘制前补齐当前位置，保证恢复历史滚动位置后滑块也正确定位。
+  // 进度条首次从不可滚动状态挂载时，补齐滑块当前尺寸与位置，避免恢复历史滚动位置后错位
   React.useLayoutEffect(() => {
     const el = scrollRef.current
     const thumb = thumbRef.current
     if (!el || !thumb || !canScroll) return
     const scrollRange = el.scrollHeight - el.clientHeight
-    const thumbTopPct = scrollRange > 0
-      ? (el.scrollTop / scrollRange) * (100 - thumbHeightPct)
+    const nextHeightPct = el.scrollHeight > 0
+      ? Math.max(10, Math.min((el.clientHeight / el.scrollHeight) * 100, 100))
+      : 100
+    const nextTopPct = scrollRange > 0
+      ? (el.scrollTop / scrollRange) * (100 - nextHeightPct)
       : 0
-    thumb.style.top = `${thumbTopPct}%`
-  }, [canScroll, scrollRef, thumbHeightPct])
+    thumbHeightPctRef.current = nextHeightPct
+    thumbTopPctRef.current = nextTopPct
+    thumb.style.height = `${nextHeightPct}%`
+    thumb.style.top = `${nextTopPct}%`
+  }, [canScroll, scrollRef])
 
   // ── 面板打开时自动聚焦搜索框 ──
 
@@ -370,9 +409,7 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
     const el = scrollRef.current
     if (!el) return
 
-    const target = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find(
-      (node) => node.getAttribute('data-message-id') === id,
-    )
+    const target = el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
     if (!target) return
 
     stopScroll()
@@ -509,14 +546,21 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
       el.scrollTop = Math.max(0, Math.min(scrollRange, startScrollTop + scrollDelta))
     }
 
-    const onMouseUp = (): void => {
+    const cleanup = (): void => {
       setIsDragging(false)
       document.removeEventListener('mousemove', onMouseMove)
       document.removeEventListener('mouseup', onMouseUp)
       document.body.style.userSelect = ''
       document.body.style.cursor = ''
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null
     }
 
+    const onMouseUp = (): void => {
+      cleanup()
+    }
+
+    dragCleanupRef.current?.()
+    dragCleanupRef.current = cleanup
     document.body.style.userSelect = 'none'
     document.body.style.cursor = 'grabbing'
     document.addEventListener('mousemove', onMouseMove)
@@ -694,8 +738,8 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
                 : 'cursor-grab'
             )}
             style={{
-              height: `${thumbHeightPct}%`,
-              top: '0%',
+              height: `${thumbHeightPctRef.current}%`,
+              top: `${thumbTopPctRef.current}%`,
             }}
             onMouseDown={handleThumbMouseDown}
           />
@@ -703,11 +747,11 @@ export function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: S
       </div>}
     </div>
   )
-}
+})
 
 // ── 子组件 ──
 
-function ItemIcon({ item }: { item: MinimapItem }): React.ReactElement {
+const ItemIcon = React.memo(function ItemIcon({ item }: { item: MinimapItem }): React.ReactElement {
   const channels = useAtomValue(channelsAtom)
   if (item.role === 'user' && item.avatar) {
     return <UserAvatar avatar={item.avatar} size={16} className="mt-0.5" />
@@ -725,10 +769,10 @@ function ItemIcon({ item }: { item: MinimapItem }): React.ReactElement {
     return <AlertTriangle className="size-4 shrink-0 mt-0.5 text-destructive" />
   }
   return <div className="size-4 shrink-0 mt-0.5 rounded-[20%] bg-muted" />
-}
+})
 
 /** Markdown 预览（无搜索时）或 纯文本+高亮（搜索时） */
-function HighlightedPreview({
+const HighlightedPreview = React.memo(function HighlightedPreview({
   text,
   query,
   matchStart,
@@ -775,4 +819,4 @@ function HighlightedPreview({
       </Markdown>
     </div>
   )
-}
+})

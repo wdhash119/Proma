@@ -24,7 +24,7 @@ type ConversationProps = ComponentProps<typeof StickToBottom>
 export function Conversation({ className, ...props }: ConversationProps): React.ReactElement {
   return (
     <StickToBottom
-      className={cn('relative min-h-0 flex-1 overflow-y-hidden scrollbar-none', className)}
+      className={cn('conversation-scroll-root relative min-h-0 flex-1 overflow-y-hidden scrollbar-none', className)}
       initial="instant"
       resize="smooth"
       role="log"

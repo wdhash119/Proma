@@ -60,13 +60,13 @@ function segmentText(text: string): string[] {
 export function useSmoothStream({
   content,
   isStreaming,
-  minDelay = 10,
+  minDelay = 16,
 }: UseSmoothStreamOptions): UseSmoothStreamReturn {
   const [displayedContent, setDisplayedContent] = useState(content)
-  const [queueVersion, setQueueVersion] = useState(0)
 
-  // 字符队列（待渲染的字符）
+  // 字符队列与 O(1) 队头指针（避免每帧 splice 搬移数组）
   const chunkQueueRef = useRef<string[]>([])
+  const queueHeadRef = useRef(0)
   // rAF ID
   const rafRef = useRef<number | null>(null)
   // 已渲染到 UI 的文本
@@ -81,68 +81,22 @@ export function useSmoothStream({
   // 同步 streamDone 状态
   streamDoneRef.current = !isStreaming
 
-  // 检测内容变化，计算 delta 并入队
-  useEffect(() => {
-    const prevContent = prevContentRef.current
-    const newContent = content
-
-    if (newContent === prevContent) return
-
-    // 检测是否为追加（正常流式）
-    const isAppend = newContent.startsWith(prevContent)
-
-    if (isAppend) {
-      // 增量部分拆分为字符后入队
-      const delta = newContent.slice(prevContent.length)
-      if (delta) {
-        const chars = segmentText(delta)
-        chunkQueueRef.current.push(...chars)
-        setQueueVersion((version) => version + 1)
-      }
-    } else {
-      // 内容重置（用户重新发送等场景）
-      chunkQueueRef.current = []
-      displayedRef.current = newContent
-      setDisplayedContent(newContent)
-    }
-
-    prevContentRef.current = newContent
-  }, [content])
-
-  // 非流式状态时，确保最终内容一致（安全网，不立即 flush 队列）
-  useEffect(() => {
-    if (!isStreaming) {
-      // 如果 rAF 循环仍在运行，让它自然排空队列
-      if (rafRef.current) return
-
-      // rAF 已停止：同步剩余内容
-      if (chunkQueueRef.current.length > 0) {
-        displayedRef.current += chunkQueueRef.current.join('')
-        chunkQueueRef.current = []
-      }
-      if (displayedRef.current !== content) {
-        displayedRef.current = content
-      }
-      setDisplayedContent(displayedRef.current)
-    }
-  }, [isStreaming, content])
-
   // 渲染循环
   const renderLoop = useCallback((currentTime: number) => {
     const queue = chunkQueueRef.current
+    const remaining = queue.length - queueHeadRef.current
 
     // 队列为空
-    if (queue.length === 0) {
+    if (remaining <= 0) {
+      chunkQueueRef.current = []
+      queueHeadRef.current = 0
       if (streamDoneRef.current) {
         // 流结束 + 队列空 → 同步最终内容并停止
         if (displayedRef.current !== prevContentRef.current) {
           displayedRef.current = prevContentRef.current
           setDisplayedContent(displayedRef.current)
         }
-        rafRef.current = null
-        return
       }
-      // 流未结束但暂无增量：停止空转，下一次内容入队时再唤醒。
       rafRef.current = null
       return
     }
@@ -157,18 +111,28 @@ export function useSmoothStream({
     // 动态计算本帧渲染字符数：除数越大缓冲越深、输出越匀
     // 流式中 /8 保持较深缓冲（牺牲少许延迟换取丝滑），结束后 /4 加速排空
     const divisor = streamDoneRef.current ? 4 : 8
-    const count = Math.max(1, Math.floor(queue.length / divisor))
+    const count = Math.max(1, Math.floor(remaining / divisor))
 
-    // 取出字符并更新
-    const chars = queue.splice(0, count)
-    displayedRef.current += chars.join('')
+    const head = queueHeadRef.current
+    const nextHead = head + count
+    let chunk = ''
+    for (let i = head; i < nextHead; i += 1) {
+      chunk += queue[i] ?? ''
+    }
+    queueHeadRef.current = nextHead
+
+    if (queueHeadRef.current >= queue.length) {
+      chunkQueueRef.current = []
+      queueHeadRef.current = 0
+    }
+
+    displayedRef.current += chunk
     setDisplayedContent(displayedRef.current)
 
     // 队列未空 → 继续；流未结束但队列排空时休眠，等待下一段 delta 唤醒。
-    if (queue.length > 0) {
+    if (chunkQueueRef.current.length > queueHeadRef.current) {
       rafRef.current = requestAnimationFrame(renderLoop)
     } else if (streamDoneRef.current) {
-      // 队列刚排空 + 流已结束 → 同步最终内容并停止
       if (displayedRef.current !== prevContentRef.current) {
         displayedRef.current = prevContentRef.current
         setDisplayedContent(displayedRef.current)
@@ -179,12 +143,57 @@ export function useSmoothStream({
     }
   }, [minDelay])
 
-  // 内容入队或流结束时启动循环；空队列的流式空档不保留 rAF。
+  // 检测内容变化或流式状态变化，按需入队或直接快路径同步历史内容
   useEffect(() => {
-    if (chunkQueueRef.current.length > 0 && !rafRef.current) {
-      rafRef.current = requestAnimationFrame(renderLoop)
+    const prevContent = prevContentRef.current
+    const newContent = content
+    const remaining = chunkQueueRef.current.length - queueHeadRef.current
+
+    if (!isStreaming && remaining <= 0 && !rafRef.current) {
+      prevContentRef.current = newContent
+      if (displayedRef.current !== newContent) {
+        displayedRef.current = newContent
+        setDisplayedContent(newContent)
+      }
+      return
     }
-  }, [isStreaming, queueVersion, renderLoop])
+
+    if (newContent !== prevContent) {
+      const isAppend = newContent.startsWith(prevContent)
+      if (isAppend) {
+        const delta = newContent.slice(prevContent.length)
+        if (delta) {
+          const chars = segmentText(delta)
+          if (chars.length > 0) {
+            chunkQueueRef.current.push(...chars)
+          }
+        }
+      } else {
+        // 内容重置（用户重新发送等场景）
+        chunkQueueRef.current = []
+        queueHeadRef.current = 0
+        displayedRef.current = newContent
+        setDisplayedContent(newContent)
+      }
+      prevContentRef.current = newContent
+    }
+
+    const nextRemaining = chunkQueueRef.current.length - queueHeadRef.current
+    if (nextRemaining > 0) {
+      if (!isStreaming && !rafRef.current) {
+        const tail = chunkQueueRef.current.slice(queueHeadRef.current).join('')
+        chunkQueueRef.current = []
+        queueHeadRef.current = 0
+        displayedRef.current += tail
+        if (displayedRef.current !== newContent) {
+          displayedRef.current = newContent
+        }
+        setDisplayedContent(displayedRef.current)
+      } else if (!rafRef.current) {
+        rafRef.current = requestAnimationFrame(renderLoop)
+      }
+    }
+  }, [content, isStreaming, renderLoop])
 
   useEffect(() => () => {
     if (rafRef.current) {

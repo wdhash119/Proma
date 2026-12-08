@@ -1174,30 +1174,29 @@ export function useGlobalAgentListeners(): void {
         }
 
 
-        // 如果收到未知会话的事件（跨工作区场景），立即刷新会话列表
-        const knownSessions = store.get(agentSessionsAtom)
-        if (!knownSessions.some((s) => s.id === sessionId)) {
-          window.electronAPI.listAgentSessions()
-            .then((sessions) => store.set(agentSessionsAtom, (prev) => mergeFetchedAgentSessions(prev, sessions)))
-            .catch(console.error)
+        // 如果收到未知会话的事件（跨工作区场景），立即刷新会话列表；
+        // 高频 sdk_delta 且已有运行态时跳过线性遍历，避免每帧扫描全部会话。
+        const currentRunForDelta = payload.kind === 'sdk_delta'
+          ? store.get(agentSessionStreamingStateAtomFamily(sessionId))
+          : undefined
+        if (payload.kind !== 'sdk_delta' || !currentRunForDelta) {
+          const knownSessions = store.get(agentSessionsAtom)
+          if (!knownSessions.some((s) => s.id === sessionId)) {
+            window.electronAPI.listAgentSessions()
+              .then((sessions) => store.set(agentSessionsAtom, (prev) => mergeFetchedAgentSessions(prev, sessions)))
+              .catch(console.error)
+          }
         }
 
         // Phase 2: 直接累积 SDKMessage 到 liveMessagesMapAtom（跳过 replay 消息，避免与持久化消息重复）
         if (payload.kind === 'sdk_delta') {
           const deltaPayload = payload.delta
-          const currentRun = store.get(agentSessionStreamingStateAtomFamily(sessionId))
+          const currentRun = currentRunForDelta
           // Delta 必须属于当前运行。新协议以 generation 为准，老协议才比较 startedAt。
           if (currentRun?.runGeneration != null && deltaPayload.runGeneration != null) {
             if (currentRun.runGeneration !== deltaPayload.runGeneration) return
           } else if (currentRun?.startedAt != null && deltaPayload.runStartedAt !== currentRun.startedAt) return
           const deltaRunStartedAt = deltaPayload.runStartedAt
-          const sessionModelMap = store.get(agentSessionModelMapAtom)
-          const defaultModelId = store.get(agentModelIdAtom)
-          const modelId = deltaPayload._channelModelId ?? sessionModelMap.get(sessionId) ?? defaultModelId ?? undefined
-          const sessionChannelMap = store.get(agentSessionChannelMapAtom)
-          const defaultChannelId = store.get(agentChannelIdAtom)
-          const channelId = sessionChannelMap.get(sessionId) ?? defaultChannelId ?? undefined
-          const provider = store.get(channelsAtom).find((c) => c.id === channelId)?.provider
           store.set(liveMessagesMapAtom, (prev) => {
             const map = new Map(prev)
             const current = map.get(sessionId) ?? []
@@ -1206,13 +1205,26 @@ export function useGlobalAgentListeners(): void {
               if (record.uuid !== deltaPayload.uuid) return false
               return deltaRunStartedAt == null || record._promaLiveRunStartedAt === deltaRunStartedAt
             })
-            const existing = existingIndex >= 0 && current[existingIndex]?.type === 'assistant'
-              ? current[existingIndex] as SDKAssistantMessage
-              : createAssistantDeltaPreview(deltaPayload, {
+            let existing: SDKAssistantMessage
+            if (existingIndex >= 0 && current[existingIndex]?.type === 'assistant') {
+              existing = current[existingIndex] as SDKAssistantMessage
+            } else {
+              const modelId = deltaPayload._channelModelId
+                ?? store.get(agentSessionModelMapAtom).get(sessionId)
+                ?? store.get(agentModelIdAtom)
+                ?? undefined
+              const channelId = store.get(agentSessionChannelMapAtom).get(sessionId)
+                ?? store.get(agentChannelIdAtom)
+                ?? undefined
+              const provider = channelId
+                ? store.get(channelsAtom).find((c) => c.id === channelId)?.provider
+                : undefined
+              existing = createAssistantDeltaPreview(deltaPayload, {
                 ...(modelId ? { _channelModelId: modelId } : {}),
                 ...(provider ? { _channelProvider: provider } : {}),
                 ...(deltaRunStartedAt != null ? { _promaLiveRunStartedAt: deltaRunStartedAt } : {}),
               })
+            }
             const nextMessage = applyAssistantDeltasToPreview(existing, deltaPayload.deltas)
             // live-group-set 依赖 run 标记区分当前队列轮次；Delta 预览也必须携带它，
             // 否则 transcript 已有 assistant，但会被误判为非 live 并额外渲染 smooth fallback。
@@ -1565,7 +1577,10 @@ export function useGlobalAgentListeners(): void {
         }) // unstable_batchedUpdates
     }
     // partial 仅保留每个会话在一帧内最新的累计全文，非 partial（尤其 final）立即处理。
-    const streamEventBatcher = createAgentStreamEventBatcher({ dispatch: handleStreamEvent })
+    const streamEventBatcher = createAgentStreamEventBatcher({
+      dispatch: handleStreamEvent,
+      batchFlush: unstable_batchedUpdates,
+    })
     const cleanupEvent = window.electronAPI.onAgentStreamEvent((streamEvent) => {
       streamEventBatcher.push(streamEvent)
     })

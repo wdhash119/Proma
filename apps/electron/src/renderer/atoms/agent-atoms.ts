@@ -297,6 +297,61 @@ export const agentSessionInputStreamStateAtomFamily = atomFamily((sessionId: str
   ),
 )
 
+/** AgentMessages 仅订阅影响转录与恢复进度的控制字段，隔离 usage_update / thinking_tokens 刷新。 */
+export type AgentMessagesStreamState = Pick<
+  AgentStreamState,
+  | 'running'
+  | 'startedAt'
+  | 'model'
+  | 'retrying'
+  | 'isCompacting'
+  | 'compactInFlight'
+  | 'contextCompaction'
+>
+
+const EMPTY_AGENT_MESSAGES_STREAM_STATE: AgentMessagesStreamState = { running: false }
+
+function areAgentMessagesStreamStatesEqual(
+  previous: AgentMessagesStreamState,
+  next: AgentMessagesStreamState,
+): boolean {
+  return previous.running === next.running
+    && previous.startedAt === next.startedAt
+    && previous.model === next.model
+    && previous.retrying === next.retrying
+    && previous.isCompacting === next.isCompacting
+    && previous.compactInFlight === next.compactInFlight
+    && previous.contextCompaction === next.contextCompaction
+}
+
+export const agentSessionMessagesStreamStateAtomFamily = atomFamily((sessionId: string) =>
+  selectAtom(
+    agentSessionStreamingStateAtomFamily(sessionId),
+    (state): AgentMessagesStreamState => state ?? EMPTY_AGENT_MESSAGES_STREAM_STATE,
+    areAgentMessagesStreamStatesEqual,
+  ),
+)
+
+/** SidePanel 仅订阅运行中与开始时间戳，避免用量/思考更新唤醒整个侧栏树。 */
+type AgentRunActivityState = Pick<AgentStreamState, 'running' | 'startedAt'>
+
+const EMPTY_AGENT_RUN_ACTIVITY_STATE: AgentRunActivityState = { running: false }
+
+function areAgentRunActivityStatesEqual(
+  previous: AgentRunActivityState,
+  next: AgentRunActivityState,
+): boolean {
+  return previous.running === next.running && previous.startedAt === next.startedAt
+}
+
+export const agentSessionRunActivityAtomFamily = atomFamily((sessionId: string) =>
+  selectAtom(
+    agentSessionStreamingStateAtomFamily(sessionId),
+    (state): AgentRunActivityState => state ?? EMPTY_AGENT_RUN_ACTIVITY_STATE,
+    areAgentRunActivityStatesEqual,
+  ),
+)
+
 /**
  * 实时 SDKMessage 累积 Map — Phase 2 新增
  *
@@ -320,18 +375,21 @@ export const agentPendingPromptAtom = atom<AgentPendingPrompt | null>(null)
  */
 export const agentSessionPendingFilesAtom = atom<Map<string, AgentPendingFile[]>>(new Map())
 
+const EMPTY_PENDING_FILES: AgentPendingFile[] = []
+
 /**
  * 单个 session 的 pending files 派生 atom（读写）— 按 sessionId 切片
- * read：返回当前 session 的数组（空数组兜底）
+ * read：返回当前 session 的数组（稳定空数组兜底）
  * write：接受新数组或 updater 函数，写回时空数组转为 delete，避免 Map 长期残留空 entry
  */
 export const agentPendingFilesAtomFamily = atomFamily((sessionId: string) =>
   atom(
-    (get) => get(agentSessionPendingFilesAtom).get(sessionId) ?? [],
+    (get) => get(agentSessionPendingFilesAtom).get(sessionId) ?? EMPTY_PENDING_FILES,
     (_get, set, update: AgentPendingFile[] | ((prev: AgentPendingFile[]) => AgentPendingFile[])) => {
       set(agentSessionPendingFilesAtom, (prev) => {
-        const current = prev.get(sessionId) ?? []
+        const current = prev.get(sessionId) ?? EMPTY_PENDING_FILES
         const next = typeof update === 'function' ? update(current) : update
+        if (next === current) return prev
         const map = new Map(prev)
         if (next.length === 0) {
           map.delete(sessionId)
@@ -350,17 +408,20 @@ export const agentPendingFilesAtomFamily = atomFamily((sessionId: string) =>
  */
 export const agentSessionMessageQueueAtom = atom<Map<string, AgentQueuedMessage[]>>(new Map())
 
+const EMPTY_MESSAGE_QUEUE: AgentQueuedMessage[] = []
+
 /**
  * 单个 session 的队列派生 atom（读写）。
  * 空队列写回时删除 Map entry，避免长时间使用后残留空数组。
  */
 export const agentMessageQueueAtomFamily = atomFamily((sessionId: string) =>
   atom(
-    (get) => get(agentSessionMessageQueueAtom).get(sessionId) ?? [],
+    (get) => get(agentSessionMessageQueueAtom).get(sessionId) ?? EMPTY_MESSAGE_QUEUE,
     (_get, set, update: AgentQueuedMessage[] | ((prev: AgentQueuedMessage[]) => AgentQueuedMessage[])) => {
       set(agentSessionMessageQueueAtom, (prev) => {
-        const current = prev.get(sessionId) ?? []
+        const current = prev.get(sessionId) ?? EMPTY_MESSAGE_QUEUE
         const next = typeof update === 'function' ? update(current) : update
+        if (next === current) return prev
         const map = new Map(prev)
         if (next.length === 0) {
           map.delete(sessionId)
@@ -454,20 +515,18 @@ export const agentSidePanelLayoutMapAtom = atomWithStorage<Record<string, AgentS
   { getOnInit: true },
 )
 
+const DEFAULT_AGENT_SIDE_PANEL_LAYOUT: AgentSidePanelLayout = {
+  width: DEFAULT_AGENT_SIDE_PANEL_WIDTH,
+  hasOpenedWideWorkspace: false,
+  widePanelWidthOverride: null,
+}
+
 /** 指定 Agent Session 的右侧工作区布局。 */
 export const agentSidePanelLayoutAtomFamily = atomFamily((sessionId: string) => atom(
-  (get) => get(agentSidePanelLayoutMapAtom)[sessionId] ?? {
-    width: DEFAULT_AGENT_SIDE_PANEL_WIDTH,
-    hasOpenedWideWorkspace: false,
-    widePanelWidthOverride: null,
-  },
+  (get) => get(agentSidePanelLayoutMapAtom)[sessionId] ?? DEFAULT_AGENT_SIDE_PANEL_LAYOUT,
   (get, set, update: AgentSidePanelLayout | ((previous: AgentSidePanelLayout) => AgentSidePanelLayout)) => {
     set(agentSidePanelLayoutMapAtom, (previous) => {
-      const current = previous[sessionId] ?? {
-        width: DEFAULT_AGENT_SIDE_PANEL_WIDTH,
-        hasOpenedWideWorkspace: false,
-        widePanelWidthOverride: null,
-      }
+      const current = previous[sessionId] ?? DEFAULT_AGENT_SIDE_PANEL_LAYOUT
       const next = typeof update === 'function' ? update(current) : update
       const nextLayouts = { ...previous, [sessionId]: next }
       return Object.keys(nextLayouts).length > MAX_PERSISTED_AGENT_SIDE_PANEL_LAYOUTS
@@ -703,11 +762,13 @@ export const agentSessionComponentOpenMapAtom = atomWithStorage<Record<string, W
   { getOnInit: true },
 )
 
+const EMPTY_COMPONENT_TABS: WorkspaceComponentTab[] = []
+
 export const agentSessionComponentTabsAtomFamily = atomFamily((sessionId: string) => atom(
-  (get) => get(agentSessionComponentOpenMapAtom)[sessionId] ?? [],
+  (get) => get(agentSessionComponentOpenMapAtom)[sessionId] ?? EMPTY_COMPONENT_TABS,
   (_get, set, update: WorkspaceComponentTab[] | ((previous: WorkspaceComponentTab[]) => WorkspaceComponentTab[])) => {
     set(agentSessionComponentOpenMapAtom, (previous) => {
-      const current = previous[sessionId] ?? []
+      const current = previous[sessionId] ?? EMPTY_COMPONENT_TABS
       const next = typeof update === 'function' ? update(current) : update
       if (next === current) return previous
       return { ...previous, [sessionId]: next }
@@ -1032,7 +1093,7 @@ export function applyAgentEvent(
   switch (event.type) {
     case 'tool_start':
       // 工具开始只负责收束 retry/compaction 控制状态；工具展示由 live SDK message 驱动。
-      return { ...clearFinishedCompactionForResumedWork(prev), retrying: undefined }
+      return resumeAgentStreamState(prev)
 
     case 'tool_result':
     case 'task_backgrounded':

@@ -105,7 +105,7 @@ interface TurnFileChangesSummaryProps {
   basePath?: string
 }
 
-export function TurnFileChangesSummary({
+export const TurnFileChangesSummary = React.memo(function TurnFileChangesSummary({
   turnMessages,
   basePath,
 }: TurnFileChangesSummaryProps): React.ReactElement | null {
@@ -124,4 +124,4 @@ export function TurnFileChangesSummary({
       </div>
     </div>
   )
-}
+})

@@ -2416,7 +2416,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
   /** 手动发送 /compact 命令 */
   const handleCompact = React.useCallback((): void => {
-    if (!agentChannelId || streaming) return
+    const isRunning = store.get(agentSessionStreamingStateAtomFamily(sessionId))?.running ?? false
+    if (!agentChannelId || isRunning) return
 
     const streamStartedAt = Date.now()
     const localUuid = crypto.randomUUID()
@@ -2484,7 +2485,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         return map
       })
     })
-  }, [sessionId, agentChannelId, agentModelId, currentWorkspaceId, streaming, setStreamingStates, store])
+  }, [sessionId, agentChannelId, agentModelId, currentWorkspaceId, setStreamingStates, store])
 
   const handleRelinkProjectRoot = React.useCallback(async (): Promise<void> => {
     if (!currentWorkspaceId) return
@@ -2518,10 +2519,12 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
   /** 重试：在当前会话中重新发送最后一条用户消息 */
   const handleRetry = React.useCallback((retryOfErrorUuid?: string): void => {
-    if (!agentChannelId || streaming) return
+    const isRunning = store.get(agentSessionStreamingStateAtomFamily(sessionId))?.running ?? false
+    if (!agentChannelId || isRunning) return
 
+    const currentPersistedMessages = persistedSDKMessagesRef.current
     // 找到最后一条用户消息
-    const lastUserRawMessage = [...persistedSDKMessages]
+    const lastUserRawMessage = [...currentPersistedMessages]
       .reverse()
       .map(getUserTextFromSDKMessage)
       .find((text): text is string => text !== null)
@@ -2531,8 +2534,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
     // 与主进程按 UUID 的原子删除同步更新当前 React 状态和 LRU cache，避免旧错误
     // 在下一轮回复开始前仍被页面渲染。旧会话没有 UUID 时保留历史，由主进程幂等处理。
-    const messagesAfterCleanup = removeRetriedErrorSDKMessage(persistedSDKMessages, retryOfErrorUuid)
-    if (messagesAfterCleanup !== persistedSDKMessages) {
+    const messagesAfterCleanup = removeRetriedErrorSDKMessage(currentPersistedMessages, retryOfErrorUuid)
+    if (messagesAfterCleanup !== currentPersistedMessages) {
       messagesMutationVersionRef.current += 1
       persistedSDKMessagesRef.current = messagesAfterCleanup
       setPersistedSDKMessages(messagesAfterCleanup)
@@ -2573,7 +2576,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       startedAt: streamStartedAt,
       ...(retryOfErrorUuid && { retryOfErrorUuid }),
     }).catch(console.error)
-  }, [persistedSDKMessages, sessionId, agentChannelId, agentModelId, agentChannelProvider, currentWorkspaceId, streaming, setAgentStreamErrors, setStreamingStates, setMessagesCache])
+  }, [sessionId, agentChannelId, agentModelId, agentChannelProvider, currentWorkspaceId, setAgentStreamErrors, setStreamingStates, setMessagesCache, store])
 
   /** 在新对话继续：创建新会话 + 切换 tab + 使用 &session 引用旧会话 */
   const handleRetryInNewSession = React.useCallback(async (): Promise<void> => {

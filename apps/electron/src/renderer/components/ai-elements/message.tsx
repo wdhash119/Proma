@@ -33,7 +33,6 @@ import { ImageLightbox, type LightboxImage } from '@/components/ui/image-lightbo
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { LoadingIndicator } from '@/components/ui/loading-indicator'
@@ -180,7 +179,7 @@ interface MessageActionProps extends ComponentProps<typeof Button> {
   label?: string
 }
 
-/** 单个操作按钮（含可选 Tooltip 包装） */
+/** 单个操作按钮（含可选 Tooltip 包装，复用全局 TooltipProvider） */
 export function MessageAction({
   tooltip,
   children,
@@ -198,14 +197,12 @@ export function MessageAction({
 
   if (tooltip) {
     return (
-      <TooltipProvider disableHoverableContent>
-        <Tooltip>
-          <TooltipTrigger asChild>{button}</TooltipTrigger>
-          <TooltipContent>
-            <p>{tooltip}</p>
-          </TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
+      <Tooltip>
+        <TooltipTrigger asChild>{button}</TooltipTrigger>
+        <TooltipContent>
+          <p>{tooltip}</p>
+        </TooltipContent>
+      </Tooltip>
     )
   }
 
@@ -301,6 +298,11 @@ const AgentHistoryQuoteClickContext = React.createContext<((quote: QuotedSelecti
 export function BasePathsProvider({ basePaths, sessionId, children }: MessagePathResolutionContext & { children: React.ReactNode }): React.ReactElement {
   const value = React.useMemo(() => ({ basePaths, sessionId }), [basePaths, sessionId])
   return <BasePathsContext.Provider value={value}>{children}</BasePathsContext.Provider>
+}
+
+/** 读取消息列表所属的 sessionId（不订阅 activeSessionIdAtom，避免切 Tab 唤醒所有历史消息）。 */
+export function useBasePathsSessionId(): string | undefined {
+  return React.useContext(BasePathsContext)?.sessionId
 }
 
 /** 仅在普通文本中转换旧引用，避免改写 inline code、fenced code 和缩进代码块。 */
@@ -817,7 +819,9 @@ export const MessageResponse = React.memo(
       <div
         className={cn(
           'prose dark:prose-invert max-w-none text-[length:var(--md-preview-font-size,15px)]',
-          'prose-p:my-1.5 prose-p:leading-[1.6] prose-li:leading-[1.6] prose-pre:my-0 prose-headings:my-2 prose-hr:my-3',
+          'prose-p:my-1.5 prose-p:leading-[1.68] prose-li:leading-[1.68] prose-pre:my-0',
+          'prose-headings:my-2.5 prose-headings:font-semibold prose-hr:my-3.5 prose-hr:border-border/50',
+          'prose-blockquote:border-l-primary/35 prose-blockquote:text-muted-foreground',
           '[&_.code-block-wrapper+.code-block-wrapper]:mt-4',
           '[&>*:first-child]:mt-0 [&>*:last-child]:mb-0',
           className
@@ -889,13 +893,13 @@ export const UserMessageContent = React.memo(
     }, [])
 
     return (
-      <div className={cn('relative inline-block max-w-full rounded-[10px] bg-primary/10 px-3.5 py-2.5', className)} {...props}>
+      <div className={cn('relative inline-block max-w-full rounded-2xl rounded-tr-md border border-primary/12 bg-primary/[0.08] dark:bg-primary/[0.13] px-3.5 py-2.5', className)} {...props}>
         <div
           ref={contentRef}
           className={cn(
             'overflow-hidden transition-[max-height] duration-200',
             '[&>*:first-child]:mt-0 [&>*:last-child]:mb-0',
-            shouldCollapse && !isExpanded && 'max-h-[6.5em]'
+            shouldCollapse && !isExpanded && 'max-h-[6.5em] mask-fade-bottom'
           )}
         >
           <AgentHistoryQuoteClickContext.Provider value={onAgentHistoryQuoteClick}>

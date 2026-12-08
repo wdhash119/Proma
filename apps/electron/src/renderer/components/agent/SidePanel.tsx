@@ -46,7 +46,7 @@ import {
   agentNonGitFileChangesAtom,
   agentFileChangesCurrentRunAtom,
   agentSessionComponentTabsAtomFamily,
-  agentSessionStreamingStateAtomFamily,
+  agentSessionRunActivityAtomFamily,
   agentSessionIndicatorMapAtom,
   unviewedCompletedDelegatedSessionIdsAtom,
   isWorkspaceComponentTab,
@@ -902,7 +902,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     setWorkspaceComponentTabs(validTabs)
   }, [isWorkspaceComponentEnabled, setWorkspaceComponentTabs, workspaceComponentTabs])
 
-  const agentStreamState = useAtomValue(agentSessionStreamingStateAtomFamily(sessionId))
+  const agentStreamState = useAtomValue(agentSessionRunActivityAtomFamily(sessionId))
   const memoryChangesMap = useAtomValue(workspaceMemoryChangesAtom)
   const setMemoryNavigationRequest = useSetAtom(memoryFileNavigationAtom)
   const latestMemoryChange = workspaceSlug ? memoryChangesMap.get(workspaceSlug)?.[0] : undefined

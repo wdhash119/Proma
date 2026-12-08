@@ -43,6 +43,7 @@ import { toTranscript } from '@proma/session-core'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { AssistantLogo, MessageGroupRenderer, getGroupId, getGroupPreview, extractUserText, type MessageGroup, type RetryInBranchSource } from './SDKMessageRenderer'
+import { buildToolLookupMaps, ToolLookupProvider } from './ContentBlock'
 import { buildLiveGroupSet } from './live-group-set'
 import { AgentBrowserLinkProvider } from '@/components/browser/AgentBrowserLinkProvider'
 import { AgentHistorySelectionLayer } from './AgentHistorySelectionLayer'
@@ -51,7 +52,7 @@ import { AgentArtifactsBar } from './AgentArtifactsBar'
 import { createMessageGroupRenderCache, filterVisibleMessageGroups, groupMessagesForRendering } from './message-group-rendering'
 import type { AgentEventUsage, RetryAttempt, SDKAssistantMessage, SDKMessage, SDKSystemMessage, SDKTextBlock, SDKThinkingBlock } from '@proma/shared'
 import { getSDKCompactStatus } from '@proma/shared'
-import { agentLiveMessagesAtomFamily, agentSessionStreamingStateAtomFamily, liveCompactShowEventsAtom, type AgentStreamState } from '@/atoms/agent-atoms'
+import { agentLiveMessagesAtomFamily, agentSessionMessagesStreamStateAtomFamily, liveCompactShowEventsAtom, type AgentStreamState } from '@/atoms/agent-atoms'
 import type { QuotedSelection } from '@/atoms/preview-atoms'
 
 function stableStringify(value: unknown): string {
@@ -592,9 +593,9 @@ function AgentRunningIndicator({
     .join(' ')
 
   return (
-    <div className="flex items-center gap-2 min-h-[28px]">
-      <Spinner size="sm" className="text-primary/75" />
-      <span className="text-[13px] font-light text-muted-foreground/75 tabular-nums">{label}</span>
+    <div className="inline-flex items-center gap-2 min-h-[28px] rounded-full bg-muted/40 px-2.5 py-0.5 border border-border/40">
+      <Spinner size="sm" className="text-primary/80" />
+      <span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">{label}</span>
     </div>
   )
 }
@@ -715,7 +716,7 @@ const AgentTranscriptRows = React.memo(function AgentTranscriptRows({
         const groupId = getGroupId(group)
 
         return (
-          <div key={groupId} className="w-full pb-1">
+          <div key={groupId} className="w-full pb-2">
             <MessageGroupRenderer
               group={group}
               allMessages={allMessages}
@@ -908,7 +909,7 @@ export const AgentMessages = React.memo(function AgentMessages({
   historyQuoteNavigation,
 }: AgentMessagesProps): React.ReactElement {
   // 高频 token/live message 状态在历史区内闭环，避免唤醒 AgentView 输入框和工具栏。
-  const streamState = useAtomValue(agentSessionStreamingStateAtomFamily(sessionId))
+  const streamState = useAtomValue(agentSessionMessagesStreamStateAtomFamily(sessionId))
   const liveMessages = useAtomValue(agentLiveMessagesAtomFamily(sessionId))
   const showEvents = useAtomValue(liveCompactShowEventsAtom)
   const streaming = streamState?.running ?? false
@@ -1042,6 +1043,7 @@ export const AgentMessages = React.memo(function AgentMessages({
     for (const message of live) upsert(message)
     return result
   }, [persistedSDKMessages, liveMessages])
+  const toolLookupMaps = React.useMemo(() => buildToolLookupMaps(allSDKMessages), [allSDKMessages])
   const hasContent = allSDKMessages.length > 0
   // 跨 turn task_notification 是历史 Task 卡片唯一需要追踪的外部元数据。
   // 普通 token/live snapshot 不改变此签名，MessageGroupRenderer comparator 因而可忽略全消息数组新引用。
@@ -1187,17 +1189,12 @@ export const AgentMessages = React.memo(function AgentMessages({
   return (
     <BasePathsProvider basePaths={messageBasePaths} sessionId={sessionId}>
       <AgentBrowserLinkProvider sessionId={sessionId}>
+        <ToolLookupProvider value={toolLookupMaps}>
         <div ref={historySelectionRootRef} className="relative flex min-h-0 flex-1 flex-col">
-      <style>{`
-        ::highlight(${AGENT_HISTORY_QUOTE_HIGHLIGHT_NAME}) {
-          background-color: hsl(var(--primary) / 0.28);
-          color: inherit;
-        }
-      `}</style>
           {/* 交付物浮窗置于滚动容器之外（flex 兄弟）：ScrollContent 的 height:100%
               若与浮窗同处根容器，总高会超出根容器，overflow-y-hidden 裁掉底部消息。 */}
           <AgentArtifactsBar sessionId={sessionId} streaming={streaming} basePaths={messageBasePaths} />
-          <Conversation resize="instant" className={ready ? 'opacity-100' : 'opacity-0'}>
+          <Conversation resize="instant" className={cn('transition-opacity duration-150', ready ? 'opacity-100' : 'opacity-0')}>
             <ConversationFollowProvider>
         <ScrollPositionManager id={sessionId} ready={ready} />
         <ConversationContent>
@@ -1274,6 +1271,7 @@ export const AgentMessages = React.memo(function AgentMessages({
             explorationEnabled={explorationEnabled}
           />
         </div>
+        </ToolLookupProvider>
       </AgentBrowserLinkProvider>
     </BasePathsProvider>
   )

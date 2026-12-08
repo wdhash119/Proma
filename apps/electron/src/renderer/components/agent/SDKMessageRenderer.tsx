@@ -13,7 +13,7 @@
 
 import * as React from 'react'
 import { Bot, AlertTriangle, FileText, FileImage, Download, Split, Undo2, RotateCw, RotateCcw, Plus, Minimize2, Wrench, Settings, Cpu, ExternalLink, Quote, Clock, FolderInput, FolderPlus, ListTodo } from 'lucide-react'
-import { useAtomValue, useSetAtom } from 'jotai'
+import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import { cn } from '@/lib/utils'
 import { ImageLightbox, type LightboxImage } from '@/components/ui/image-lightbox'
 import { ContentBlock } from './ContentBlock'
@@ -44,6 +44,7 @@ import {
   MessageResponse,
   UserMessageContent,
   TurnFileMapProvider,
+  useBasePathsSessionId,
 } from '@/components/ai-elements/message'
 import { UserAvatar } from '@/components/ui/user-avatar'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -226,7 +227,7 @@ function extractTurnUsage(turnMessages: SDKMessage[]): { durationMs?: number; us
 
 // ===== 助手头像 =====
 
-export function AssistantLogo({ model }: { model?: string }): React.ReactElement {
+export const AssistantLogo = React.memo(function AssistantLogo({ model }: { model?: string }): React.ReactElement {
   const channels = useAtomValue(channelsAtom)
   if (model) {
     return (
@@ -242,7 +243,7 @@ export function AssistantLogo({ model }: { model?: string }): React.ReactElement
       <Bot size={18} className="text-primary" />
     </div>
   )
-}
+})
 
 // AssistantTurn / MessageGroup 类型已迁移至 @proma/session-core
 
@@ -277,7 +278,8 @@ interface AssistantTurnRendererProps {
 
 function AssistantTurnRenderer({ turn, allMessages, basePath, onFork, onRewind, onCreateTodo, onRetry, onRetryInNewSession, onCompact, onRelinkProjectRoot, onRestoreProjectRoot, isStreaming, stoppedByUser }: AssistantTurnRendererProps): React.ReactElement | null {
   const channels = useAtomValue(channelsAtom)
-  // 收集所有 assistant 消息的内容块，保留 parent_tool_use_id 关联
+  // 收集并归类所有 assistant 消息的内容块：memoize 后保证流式同帧内引用稳定，
+  // 让下游 spineCutEvents / renderItems 的 useMemo 真正命中缓存。
   interface EnrichedBlock {
     block: SDKContentBlock
     parentToolUseId?: string | null
@@ -285,39 +287,95 @@ function AssistantTurnRenderer({ turn, allMessages, basePath, onFork, onRewind, 
     assistantIndex: number
   }
 
-  const enrichedBlocks: EnrichedBlock[] = []
-  let hasError = false
-  let errorContent: SDKAssistantMessage | null = null
+  const {
+    enrichedBlocks,
+    hasError,
+    errorContent,
+    childBlocksMap,
+    topLevelBlocks,
+    topLevelBlockCountsByAssistant,
+    hasTextContent,
+  } = React.useMemo(() => {
+    const collected: EnrichedBlock[] = []
+    let foundError = false
+    let foundErrorContent: SDKAssistantMessage | null = null
 
-  for (const [assistantIndex, aMsg] of turn.assistantMessages.entries()) {
-    const msgAny = aMsg as unknown as Record<string, unknown>
-    // 区分两种错误消息：
-    // 1. Orchestrator 造的纯错误消息（带 _errorCode）：content 里的 text 就是错误摘要，不当正文渲染
-    // 2. Pi 混合消息（只带 error、无 _errorCode）：provider 已吐完正文后收尾报错，content 是真正的 assistant 正文
-    const isPureErrorSummary = typeof msgAny._errorCode === 'string'
-    if (aMsg.error) {
-      hasError = true
-      errorContent = aMsg
-      // 纯错误消息的 content 不当正文渲染（避免错误摘要重复出现两次）
-      if (isPureErrorSummary) continue
-      // Pi 混合消息：继续向下把 content 收集进 enrichedBlocks，保留真正的助手正文
-    }
-    const blocks = aMsg.message?.content
-    if (Array.isArray(blocks)) {
-      for (const block of blocks) {
-        for (const normalizedBlock of normalizeThinkTagsInContentBlocks([block])) {
-          enrichedBlocks.push({
-            block: normalizedBlock,
-            parentToolUseId: aMsg.parent_tool_use_id,
-            assistantIndex,
-          })
+    for (const [assistantIndex, aMsg] of turn.assistantMessages.entries()) {
+      const msgAny = aMsg as unknown as Record<string, unknown>
+      // 区分两种错误消息：
+      // 1. Orchestrator 造的纯错误消息（带 _errorCode）：content 里的 text 就是错误摘要，不当正文渲染
+      // 2. Pi 混合消息（只带 error、无 _errorCode）：provider 已吐完正文后收尾报错，content 是真正的 assistant 正文
+      const isPureErrorSummary = typeof msgAny._errorCode === 'string'
+      if (aMsg.error) {
+        foundError = true
+        foundErrorContent = aMsg
+        if (isPureErrorSummary) continue
+      }
+      const blocks = aMsg.message?.content
+      if (Array.isArray(blocks)) {
+        for (const block of blocks) {
+          for (const normalizedBlock of normalizeThinkTagsInContentBlocks([block])) {
+            collected.push({
+              block: normalizedBlock,
+              parentToolUseId: aMsg.parent_tool_use_id,
+              assistantIndex,
+            })
+          }
         }
       }
     }
-  }
+
+    const agentIds = new Set<string>()
+    for (const eb of collected) {
+      if (eb.block.type === 'tool_use') {
+        const tu = eb.block as { name: string; id: string }
+        if (tu.name === 'Agent' || tu.name === 'Task') {
+          agentIds.add(tu.id)
+        }
+      }
+    }
+
+    const childMap = new Map<string, SDKContentBlock[]>()
+    const topLevel: SDKContentBlock[] = []
+    const topLevelCounts: number[] = []
+
+    for (const eb of collected) {
+      while (topLevelCounts.length <= eb.assistantIndex) {
+        topLevelCounts.push(0)
+      }
+      if (eb.parentToolUseId && agentIds.has(eb.parentToolUseId)) {
+        const children = childMap.get(eb.parentToolUseId) ?? []
+        children.push(eb.block)
+        childMap.set(eb.parentToolUseId, children)
+      } else {
+        topLevel.push(eb.block)
+        topLevelCounts[eb.assistantIndex] = (topLevelCounts[eb.assistantIndex] ?? 0) + 1
+      }
+    }
+    while (topLevelCounts.length < turn.assistantMessages.length) {
+      topLevelCounts.push(0)
+    }
+
+    const hasText = topLevel.some(
+      (b) => b.type === 'text' && 'text' in b && !!(b as { text: string }).text
+    )
+
+    return {
+      enrichedBlocks: collected,
+      hasError: foundError,
+      errorContent: foundErrorContent,
+      childBlocksMap: childMap,
+      topLevelBlocks: topLevel,
+      topLevelBlockCountsByAssistant: topLevelCounts,
+      hasTextContent: hasText,
+    }
+  }, [turn.assistantMessages])
 
   // 从 turnMessages 中提取 result 消息的耗时和用量
-  const { durationMs, usage } = extractTurnUsage(turn.turnMessages)
+  const { durationMs, usage } = React.useMemo(
+    () => extractTurnUsage(turn.turnMessages),
+    [turn.turnMessages],
+  )
 
   // 只在用户点击停止时显示中断徽章。
   // aborted_streaming / aborted_tools 是流式追加消息时的软中断，语义是继续补充信息。
@@ -325,47 +383,6 @@ function AssistantTurnRenderer({ turn, allMessages, basePath, onFork, onRewind, 
 
   // 中断与失败的轮次保持过程展开，并在过程摘要上标注状态，便于回看停下前发生了什么。
   const turnStatusLabel = showStoppedBadge ? '已停止' : hasError ? '运行失败' : undefined
-
-  // 构建 Agent/Task tool_use → 子代理内容块映射
-  const agentToolIds = new Set<string>()
-  for (const eb of enrichedBlocks) {
-    if (eb.block.type === 'tool_use') {
-      const tu = eb.block as { name: string; id: string }
-      if (tu.name === 'Agent' || tu.name === 'Task') {
-        agentToolIds.add(tu.id)
-      }
-    }
-  }
-
-  const childBlocksMap = new Map<string, SDKContentBlock[]>()
-  const topLevelBlocks: SDKContentBlock[] = []
-  // 每条 assistant 消息贡献的顶层块数（按 assistantMessages 顺序）。
-  // groupIntoTurns 里 turnMessages 的 assistant 序列与 assistantMessages 同源同序（isReplay 两边都被跳过），
-  // 累加它就得到切割事件在顶层块序列里的插入锚点，不必去比对时间戳。
-  const topLevelBlockCountsByAssistant: number[] = []
-
-  for (const eb of enrichedBlocks) {
-    while (topLevelBlockCountsByAssistant.length <= eb.assistantIndex) {
-      topLevelBlockCountsByAssistant.push(0)
-    }
-    if (eb.parentToolUseId && agentToolIds.has(eb.parentToolUseId)) {
-      const children = childBlocksMap.get(eb.parentToolUseId) ?? []
-      children.push(eb.block)
-      childBlocksMap.set(eb.parentToolUseId, children)
-    } else {
-      topLevelBlocks.push(eb.block)
-      topLevelBlockCountsByAssistant[eb.assistantIndex] = (topLevelBlockCountsByAssistant[eb.assistantIndex] ?? 0) + 1
-    }
-  }
-  // 没有产出任何块的 assistant 消息（如纯错误摘要）也要占位，保证下标与 assistantMessages 对齐。
-  while (topLevelBlockCountsByAssistant.length < turn.assistantMessages.length) {
-    topLevelBlockCountsByAssistant.push(0)
-  }
-
-  // 检测是否有主要内容（text 块），用于决定 tool/thinking 是否 dimmed
-  const hasTextContent = topLevelBlocks.some(
-    (b) => b.type === 'text' && 'text' in b && !!(b as { text: string }).text
-  )
 
   // 「显示压缩事件」关闭时，从顶层块里排除 spine_recall（原文召回）工具行，与切割通知一并隐藏；
   // 在选段渲染前过滤，保证单独块与过程组聚合一致。
@@ -763,14 +780,16 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, 
     { inlineAgentHistoryQuotes: true },
   )
   const imageFiles = attachedFiles.filter((f) => isImageFile(f.filename))
-  const activeSessionId = useAtomValue(activeSessionIdAtom)
+  const contextSessionId = useBasePathsSessionId()
+  const store = useStore()
   const setSessionPendingFiles = useSetAtom(agentSessionPendingFilesAtom)
   const nonImageFiles = attachedFiles.filter((f) => !isImageFile(f.filename))
   const meta = extractMeta(message as unknown as SDKMessage)
 
   const handleImageEditComplete = React.useCallback((editedDataUrl: string): void => {
     const base64 = editedDataUrl.split(',')[1]
-    if (!base64 || !activeSessionId) return
+    const targetSessionId = contextSessionId ?? store.get(activeSessionIdAtom)
+    if (!base64 || !targetSessionId) return
 
     const id = `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`
     const pending: AgentPendingFile = {
@@ -787,12 +806,12 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, 
     window.__pendingAgentFileData.set(id, base64)
 
     setSessionPendingFiles((prev) => {
-      const sessionFiles = prev.get(activeSessionId) ?? []
+      const sessionFiles = prev.get(targetSessionId) ?? []
       const map = new Map(prev)
-      map.set(activeSessionId, [...sessionFiles, pending])
+      map.set(targetSessionId, [...sessionFiles, pending])
       return map
     })
-  }, [activeSessionId, setSessionPendingFiles])
+  }, [contextSessionId, setSessionPendingFiles, store])
 
   // 共享大图预览状态（多图可左右翻页）
   const [lightboxOpen, setLightboxOpen] = React.useState(false)

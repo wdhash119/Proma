@@ -15,6 +15,7 @@
 
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useStickToBottomContext } from 'use-stick-to-bottom'
+import { useConversationFollow } from '@/components/ai-elements/conversation-follow'
 
 /** 模块级缓存：对话/会话 ID → 距底部像素距离 */
 const scrollPositionCache = new Map<string, number>()
@@ -24,6 +25,7 @@ const scrollPositionCache = new Map<string, number>()
  */
 export function ScrollPositionManager({ id, ready }: { id: string; ready: boolean }): null {
   const { scrollRef, stopScroll, scrollToBottom } = useStickToBottomContext()
+  const follow = useConversationFollow()
   const restoredRef = useRef(false)
   const prevIdRef = useRef(id)
 
@@ -42,16 +44,12 @@ export function ScrollPositionManager({ id, ready }: { id: string; ready: boolea
     return () => el.removeEventListener('scroll', savePosition)
   }, [scrollRef, id, ready])  // ready 作为依赖：确保 ready->true 后重新运行
 
-  // id 变化时重置恢复标记
-  useEffect(() => {
+  // ready 后恢复位置 — useLayoutEffect 在浏览器绘制前执行，配合 opacity=0 无闪烁
+  useLayoutEffect(() => {
     if (id !== prevIdRef.current) {
       prevIdRef.current = id
       restoredRef.current = false
     }
-  }, [id])
-
-  // ready 后恢复位置 — useLayoutEffect 在浏览器绘制前执行，配合 opacity=0 无闪烁
-  useLayoutEffect(() => {
     if (!ready || restoredRef.current) return
     restoredRef.current = true
 
@@ -60,7 +58,8 @@ export function ScrollPositionManager({ id, ready }: { id: string; ready: boolea
 
     const savedDistance = scrollPositionCache.get(id)
     if (savedDistance != null && savedDistance > 5) {
-      // 有保存的非底部位置：停止 StickToBottom 自动滚动，恢复位置
+      // 有保存的非底部位置：同步通知应用层与库脱离跟随，防止 ResizeObserver 拽回底部
+      follow?.detach()
       stopScroll()
       const targetScrollTop = el.scrollHeight - el.clientHeight - savedDistance
       el.scrollTop = Math.max(0, targetScrollTop)
@@ -74,7 +73,7 @@ export function ScrollPositionManager({ id, ready }: { id: string; ready: boolea
       // 无保存位置或在底部：直接跳到底部（无动画）
       scrollToBottom('instant')
     }
-  }, [ready, id, scrollRef, stopScroll, scrollToBottom])
+  }, [ready, id, follow, scrollRef, stopScroll, scrollToBottom])
 
   return null
 }

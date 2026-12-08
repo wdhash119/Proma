@@ -32,8 +32,22 @@ import { getMainRepoRoot, normalizeGitRoot } from './git-diff-service'
 import { collectRepoRootsFromDirs } from './worktree-authorization'
 import { listBuiltinMcpServers } from './builtin-mcp/catalog'
 import { RESERVED_BUILTIN_KEYS } from './builtin-mcp/baseline'
-import { assertWorkspaceArchivable, assertWorkspaceDeletable, migrateWorkspaceKinds } from './workspace-kind-policy'
-export { assertWorkspaceArchivable, assertWorkspaceDeletable, migrateWorkspaceKinds } from './workspace-kind-policy'
+import {
+  assertWorkspaceArchivable,
+  assertWorkspaceDeletable,
+  migrateStewardWorkspaceNameAndOrder,
+  migrateWorkspaceKinds,
+  pinStewardWorkspacesFirst,
+  STEWARD_WORKSPACE_NAME,
+} from './workspace-kind-policy'
+export {
+  assertWorkspaceArchivable,
+  assertWorkspaceDeletable,
+  migrateStewardWorkspaceNameAndOrder,
+  migrateWorkspaceKinds,
+  pinStewardWorkspacesFirst,
+  STEWARD_WORKSPACE_NAME,
+} from './workspace-kind-policy'
 import { inferMcpTransportType, normalizeMcpTransportType } from '@proma/shared'
 import type { AgentWorkspace, AgentWorkspaceKind, CreateAgentWorkspaceInput, WorkspaceMcpConfig, SkillMeta, SkillImportSource, OtherWorkspaceSkillsGroup, WorkspaceCapabilities, SkillFileNode, SkillFileContent, WorkspaceMemorySummary, BulkImportSkillItemResult, BulkImportSkillsResult, BulkImportWorkspaceSelection } from '@proma/shared'
 
@@ -42,7 +56,7 @@ interface AgentWorkspacesIndex {
   workspaces: AgentWorkspace[]
 }
 
-const INDEX_VERSION = 3
+const INDEX_VERSION = 4
 const WINDOWS_RESERVED_SLUGS = new Set([
   'con',
   'prn',
@@ -95,6 +109,11 @@ function migrateIndex(index: AgentWorkspacesIndex): void {
   // v2 → v3: 补齐工作区类型；旧数据一律视为普通项目
   if (oldVersion < 3) {
     migrateWorkspaceKinds(index)
+  }
+
+  // v3 → v4: 「管家」更名为「智能会话」并确保置顶
+  if (oldVersion < 4) {
+    migrateStewardWorkspaceNameAndOrder(index)
   }
 
   index.version = INDEX_VERSION
@@ -166,7 +185,7 @@ export function listAgentWorkspaces(): AgentWorkspace[] {
   const index = readIndex()
   // 根目录状态只能通过异步 I/O 取得；这里保持索引读取的纯同步语义，供
   // 不需要展示状态的内部调用复用，避免一次列表操作扫描所有外部项目根。
-  return index.workspaces.map((workspace) => ({ ...workspace }))
+  return pinStewardWorkspacesFirst(index.workspaces).map((workspace) => ({ ...workspace }))
 }
 
 /** 按 updatedAt 降序（桥接/飞书列表等与旧版内联 sort 一致；渲染进程仍用 listAgentWorkspaces） */
@@ -352,7 +371,8 @@ async function createWorkspaceInternal(
     throw new Error(`创建项目失败: ${(error as Error)?.message ?? '初始化项目目录失败'}`)
   }
 
-  index.workspaces.unshift(workspace)
+  // 新建普通项目排在普通项目最前，但始终位于智能会话工作区之后，避免把智能会话推下去。
+  index.workspaces = pinStewardWorkspacesFirst([workspace, ...index.workspaces])
   writeIndex(index)
 
   console.log(`[Agent 工作区] 已创建工作区: ${name} (slug: ${slug})`)
@@ -364,7 +384,6 @@ export async function createAgentWorkspace(input: string | CreateAgentWorkspaceI
 }
 
 export const STEWARD_WORKSPACE_SLUG = 'steward'
-export const STEWARD_WORKSPACE_NAME = '管家'
 
 /** 读取管家工作区；不存在时返回 undefined。 */
 export function getStewardWorkspace(): AgentWorkspace | undefined {

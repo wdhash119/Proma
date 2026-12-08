@@ -444,3 +444,54 @@ test("a toolResult card still blocks a cut that ends at or left of it (Proma)", 
   ]);
   assert.equal(selectNewestChunk(entries, { engine: "cloud", totalTokens: 60000, drain: true }), null);
 });
+
+test("toolResult pointer card with footer is recognised as checkpoint and acts as floor (Proma #53)", async () => {
+  const { isCardEntry, isCheckpointEntry } = await import("../src/select.ts");
+  const { MARK, POINTER_CARD_FOOTER_LINE } = await import("../src/plan.ts");
+  const pointerText = `${MARK}\n* read "big.ts" (seq 2 -> result 3)\n${POINTER_CARD_FOOTER_LINE}\n本地备份不在这次请求里。`;
+  const pointerEntry = entry({
+    id: "cardPtr",
+    role: "toolResult",
+    text: pointerText,
+    tokens: 120,
+    toolResultFor: "c1",
+    call: { id: "c1", name: "read", command: "big.ts", filePath: "big.ts" },
+  });
+  assert.equal(isCardEntry(pointerEntry), true);
+  assert.equal(isCheckpointEntry(pointerEntry), true);
+  // Fake mention without footer still returns false (#33).
+  assert.equal(
+    isCardEntry(entry({ id: "fakePtr", role: "toolResult", text: `${MARK}\n* bash "echo hi" (seq 1 -> result 2)` })),
+    false,
+  );
+
+  const entries = sequenced([
+    ...base(),
+    entry({ id: "a1", text: "calling", tokens: 100, toolCalls: ["c1"] }),
+    pointerEntry,
+    ...rounds(3, 100, 10),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  assert.equal(selectNewestChunk(entries, { engine: "cloud", totalTokens: 60000, drain: true }), null);
+});
+
+test("monotonicFloor blocks newer long-read cut ahead of >= 8K uncompacted history (Proma #54)", () => {
+  const entries = sequenced([
+    ...base(),
+    entry({ id: "a1", text: "决定采用 Redis 缓存方案。", tokens: 9000, toolCalls: ["c1"] }),
+    entry({ id: "t1", role: "toolResult", text: CODE_TEXT, tokens: 6000, toolResultFor: "c1", call: { id: "c1", name: "bash", command: "npm test", filePath: "" } }),
+    entry({ id: "ar", text: "calling", tokens: 100, toolCalls: ["cr"] }),
+    entry({ id: "tr", role: "toolResult", text: CODE_TEXT, tokens: 5000, toolResultFor: "cr", call: { id: "cr", name: "read", command: "big.ts", filePath: "big.ts" } }),
+    ...rounds(3, 100, 10),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  // Without monotonicFloor, ordinary candidate is vetoed by decision line and long-read wins (freezing a1/t1).
+  const legacyChunk = selectNewestChunk(entries, { engine: "cloud", totalTokens: 60000, drain: true });
+  assert.ok(legacyChunk);
+  assert.equal(entries[legacyChunk.start].id, "ar");
+  // With monotonicFloor, cutting newer long-read ahead of >8K uncompacted history is suppressed.
+  assert.equal(
+    selectNewestChunk(entries, { engine: "cloud", totalTokens: 60000, drain: true, monotonicFloor: true }),
+    null,
+  );
+});

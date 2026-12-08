@@ -79,12 +79,12 @@ afterEach(() => {
   configPaths.resetConfigDirCacheForTests()
 })
 
-describe('管家工作区', () => {
-  test('ensureStewardWorkspace 创建固定 slug 且幂等', async () => {
+describe('智能会话工作区', () => {
+  test('ensureStewardWorkspace 创建固定 slug 且幂等，名称为「智能会话」', async () => {
     const first = await manager.ensureStewardWorkspace()
     expect(first.kind).toBe('steward')
     expect(first.slug).toBe('steward')
-    expect(first.name).toBe('管家')
+    expect(first.name).toBe('智能会话')
 
     const second = await manager.ensureStewardWorkspace()
     expect(second.id).toBe(first.id)
@@ -97,9 +97,9 @@ describe('管家工作区', () => {
     expect(workspace.slug).toBe('default')
   })
 
-  test('管家不能被删除', async () => {
+  test('智能会话不能被删除', async () => {
     const stewardWorkspace = await manager.ensureStewardWorkspace()
-    expect(() => manager.deleteAgentWorkspace(stewardWorkspace.id)).toThrow('管家工作区不能删除')
+    expect(() => manager.deleteAgentWorkspace(stewardWorkspace.id)).toThrow('智能会话工作区不能删除')
   })
 
   test('归档项目保留数据并可恢复', async () => {
@@ -124,12 +124,55 @@ describe('管家工作区', () => {
     expect(archived.archived).toBe(true)
   })
 
-  test('管家工作区不能归档', async () => {
+  test('智能会话工作区不能归档', async () => {
     const stewardWorkspace = await manager.ensureStewardWorkspace()
-    expect(() => manager.archiveAgentWorkspace(stewardWorkspace.id)).toThrow('管家工作区不能归档')
+    expect(() => manager.archiveAgentWorkspace(stewardWorkspace.id)).toThrow('智能会话工作区不能归档')
   })
 
-  test('重排时管家固定第一位', async () => {
+  test('新建项目后智能会话依然固定在第一位，不被推下去', async () => {
+    const stewardWorkspace = await manager.ensureStewardWorkspace()
+    const first = await manager.createAgentWorkspace('项目甲')
+    const second = await manager.createAgentWorkspace('项目乙')
+
+    const listed = manager.listAgentWorkspaces()
+    expect(listed[0]?.id).toBe(stewardWorkspace.id)
+    expect(listed[0]?.kind).toBe('steward')
+    // 最新创建的普通项目排在普通项目最前，但仍在智能会话之后
+    expect(listed.slice(1).map((item) => item.id)).toEqual([second.id, first.id])
+  })
+
+  test('旧版 v3 索引里的「管家」会在读取时迁移为「智能会话」并置顶', () => {
+    const indexPath = configPaths.getAgentWorkspacesIndexPath()
+    mkdirSync(dirname(indexPath), { recursive: true })
+    writeFileSync(indexPath, JSON.stringify({
+      version: 3,
+      workspaces: [
+        { id: 'proj-1', name: '普通项目', slug: 'proj-1', kind: 'project', createdAt: 1, updatedAt: 1 },
+        { id: 'steward-1', name: '管家', slug: 'steward', kind: 'steward', createdAt: 2, updatedAt: 2 },
+      ],
+    }), 'utf-8')
+
+    const listed = manager.listAgentWorkspaces()
+    expect(listed[0]?.id).toBe('steward-1')
+    expect(listed[0]?.name).toBe('智能会话')
+    expect(listed[1]?.id).toBe('proj-1')
+  })
+
+  test('智能会话下未指定标题的新会话默认名为「新智能会话」且可触发自动更名', async () => {
+    const stewardWorkspace = await manager.ensureStewardWorkspace()
+    const normalProject = await manager.createAgentWorkspace('普通项目')
+
+    const smartSession = sessions.createAgentSession(undefined, 'test-channel', stewardWorkspace.id)
+    const normalSession = sessions.createAgentSession(undefined, 'test-channel', normalProject.id)
+
+    expect(smartSession.title).toBe('新智能会话')
+    expect(normalSession.title).toBe('新 Agent 会话')
+    expect(sessions.isDefaultAgentSessionTitle(smartSession.title)).toBe(true)
+    expect(sessions.isDefaultAgentSessionTitle(normalSession.title)).toBe(true)
+    expect(sessions.isDefaultAgentSessionTitle('自定义标题')).toBe(false)
+  })
+
+  test('重排时智能会话固定第一位', async () => {
     await manager.ensureStewardWorkspace()
     const first = await manager.createAgentWorkspace('项目甲')
     const second = await manager.createAgentWorkspace('项目乙')

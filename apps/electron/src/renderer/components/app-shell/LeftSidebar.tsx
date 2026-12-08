@@ -113,6 +113,13 @@ import {
   sortDelegatedChildSessions,
   type AgentSessionTreeItem,
 } from '@/lib/collapsed-agent-rail'
+import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
+import {
+  partitionSidebarProjectGroups,
+  pinStewardWorkspacesFirst,
+  prependWorkspacePreservingStewardTop,
+  resolveStewardOriginSessionId,
+} from '@/lib/steward-sidebar-order'
 import {
   collectAgentSessionTreeIds,
   countSettledDelegatedChildren,
@@ -874,19 +881,25 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       .catch(console.error)
   }, [currentWorkspaceSlug, activeView, capabilitiesVersion])
 
-  /** 置顶 Agent 会话列表（仅活跃模式显示，跨项目展示，排除 draft） */
+  const stewardWorkspaceId = React.useMemo(
+    () => workspaces.find((workspace) => workspace.kind === 'steward' && !workspace.archivedAt)?.id,
+    [workspaces],
+  )
+
+  /** 置顶 Agent 会话列表（仅活跃模式显示，跨项目展示，排除 draft 与已固定在顶端的智能会话） */
   const pinnedAgentSessions = React.useMemo(
     () => {
       if (viewMode !== 'active') return []
       const filtered = agentSessions.filter((s) =>
         s.pinned
+        && s.workspaceId !== stewardWorkspaceId
         && !s.isDraft
         && !draftSessionIds.has(s.id)
         && !hasPinnedVisibleParent(s, agentSessions)
       )
       return sortAgentSessionsByUpdatedAtDesc(filtered)
     },
-    [agentSessions, viewMode, draftSessionIds]
+    [agentSessions, viewMode, draftSessionIds, stewardWorkspaceId]
   )
 
   const pinnedAgentSessionTrees = React.useMemo<AgentSessionTreeItem[]>(
@@ -1058,7 +1071,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       const targetWorkspaceId = workspaceId ?? currentWorkspaceId ?? undefined
       if (targetWorkspaceId && targetWorkspaceId !== currentWorkspaceId) {
         setCurrentWorkspaceId(targetWorkspaceId)
-        window.electronAPI.updateSettings({ agentWorkspaceId: targetWorkspaceId }).catch(console.error)
+        persistAgentWorkspaceSetting(targetWorkspaceId, workspaces, window.electronAPI.updateSettings)
       }
       const meta = await window.electronAPI.createAgentSession(
         undefined,
@@ -1091,7 +1104,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     } catch (error) {
       console.error('[侧边栏] 创建 Agent 会话失败:', error)
     }
-  }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap])
+  }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap, workspaces])
 
   /** 切换当前项目；点击当前已选中工作区标题时则折叠/展开其会话列表 */
   const handleSelectProject = React.useCallback((workspaceId: string): void => {
@@ -1366,8 +1379,11 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       return
     }
 
-    // 构造当前显示顺序的 id 列表（真实项目 + 按当前索引插入的合成组）
-    const baseIds = workspaces.map((workspace) => workspace.id)
+    // 构造当前项目区显示顺序的 id 列表（仅普通项目 + 按当前索引插入的合成组；智能会话不参与排序）
+    const stewardWorkspaces = workspaces.filter((workspace) => workspace.kind === 'steward')
+    const baseIds = workspaces
+      .filter((workspace) => workspace.kind !== 'steward')
+      .map((workspace) => workspace.id)
     const oldAutoIndex = automationGroup
       ? Math.min(Math.max(automationGroupOrder, 0), baseIds.length)
       : -1
@@ -1396,7 +1412,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     setDragProjectId(null)
     setProjectDropIndicator(null)
 
-    // 拆分：合成组的新索引 → settings；真实项目的新顺序 → 后端
+    // 拆分：合成组的新索引 → settings；真实普通项目的新顺序 → 后端（智能会话始终固定在最前）
     const newAutoIndex = reordered.indexOf(AUTOMATION_GROUP_ID)
     const newWorkspaceIds = reordered.filter((id) => id !== AUTOMATION_GROUP_ID)
 
@@ -1407,13 +1423,13 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
     const workspaceOrderChanged = newWorkspaceIds.some((id, i) => id !== baseIds[i])
     if (workspaceOrderChanged) {
-      const reorderedWorkspaces = newWorkspaceIds
+      const reorderedProjects = newWorkspaceIds
         .map((id) => workspaces.find((w) => w.id === id))
         .filter((w): w is AgentWorkspace => !!w)
-      setWorkspaces(reorderedWorkspaces)
+      setWorkspaces(pinStewardWorkspacesFirst([...stewardWorkspaces, ...reorderedProjects]))
       window.electronAPI
         .reorderAgentWorkspaces(newWorkspaceIds)
-        .then(setWorkspaces)
+        .then((next) => setWorkspaces(pinStewardWorkspacesFirst(next)))
         .catch((error) => {
           console.error('[侧边栏] 项目排序失败:', error)
           setWorkspaces(workspaces)
@@ -1450,7 +1466,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         agentChannelId || undefined,
         agentModelId || undefined,
       )
-      setWorkspaces((prev) => [workspace, ...prev])
+      setWorkspaces((prev) => prependWorkspacePreservingStewardTop(prev, workspace))
       setAgentSessions((prev) => [session, ...prev])
       setCurrentWorkspaceId(workspace.id)
       openSession('agent', session.id, session.title)
@@ -1487,7 +1503,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         agentChannelId || undefined,
         agentModelId || undefined,
       )
-      setWorkspaces((prev) => [workspace, ...prev])
+      setWorkspaces((prev) => prependWorkspacePreservingStewardTop(prev, workspace))
       setAgentSessions((prev) => [session, ...prev])
       setCurrentWorkspaceId(workspace.id)
       openSession('agent', session.id, session.title)
@@ -1498,17 +1514,14 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
   }, [agentChannelId, agentModelId, openSession, setAgentSessions, setCurrentWorkspaceId, setWorkspaces])
 
-  /** 首次启用管家：创建工作区并打开首个会话；已启用时幂等复用。 */
+  /** 首次启用智能会话：创建工作区并打开首个会话；已启用时幂等复用。 */
   const handleEnableSteward = React.useCallback(async (): Promise<void> => {
     try {
       const result = await window.electronAPI.enableSteward(
         agentChannelId || undefined,
         agentModelId || undefined,
       )
-      setWorkspaces((prev) => [
-        result.workspace,
-        ...prev.filter((workspace) => workspace.id !== result.workspace.id),
-      ])
+      setWorkspaces((prev) => prependWorkspacePreservingStewardTop(prev, result.workspace))
       setAgentSessions((prev) => [
         result.session,
         ...prev.filter((session) => session.id !== result.session.id),
@@ -1519,8 +1532,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       openSession('agent', result.session.id, result.session.title)
       setActiveView('conversations')
     } catch (error) {
-      console.error('[侧边栏] 启用管家失败:', error)
-      toast.error('启用管家失败，请重试')
+      console.error('[侧边栏] 启用智能会话失败:', error)
+      toast.error('启用智能会话失败，请重试')
     }
   }, [agentChannelId, agentModelId, openSession, setActiveView, setAgentSessions, setCurrentAgentSessionId, setCurrentWorkspaceId, setWorkspaces])
 
@@ -2015,19 +2028,21 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     })
   }
 
-  /** Agent 普通历史按项目分组（排除置顶 / 归档 / draft） */
+  /** Agent 普通历史按项目分组（智能会话保留置顶子会话在组内最前；普通项目排除置顶 / 归档 / draft） */
   const agentProjectGroups = React.useMemo<AgentProjectGroup[]>(
     () => {
+      const orderedWorkspaces = pinStewardWorkspacesFirst(
+        workspaces.filter((workspace) => !workspace.archivedAt),
+      )
       const sessionsByWorkspaceId = new Map<string, AgentSessionMeta[]>()
-      for (const workspace of workspaces) {
-        if (workspace.archivedAt) continue
+      for (const workspace of orderedWorkspaces) {
         sessionsByWorkspaceId.set(workspace.id, [])
       }
 
       const visibleHistory = sortAgentSessionsByUpdatedAtDesc(
         agentSessions.filter((session) =>
           !session.archived
-          && !session.pinned
+          && (!session.pinned || session.workspaceId === stewardWorkspaceId)
           && !session.isDraft
           && !draftSessionIds.has(session.id)
           // 自动任务会话不进入项目列表，统一归到「自动任务」视图
@@ -2037,7 +2052,9 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         )
       )
 
-      const defaultWsId = workspaces.find((ws) => ws.slug === 'default')?.id ?? workspaces[0]?.id
+      const defaultWsId = orderedWorkspaces.find((ws) => ws.slug === 'default')?.id
+        ?? orderedWorkspaces.find((ws) => ws.kind !== 'steward')?.id
+        ?? orderedWorkspaces[0]?.id
       for (const session of visibleHistory) {
         const targetId = session.workspaceId && sessionsByWorkspaceId.has(session.workspaceId)
           ? session.workspaceId
@@ -2046,40 +2063,67 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         sessionsByWorkspaceId.get(targetId)!.push(session)
       }
 
-      return workspaces
-        .filter((workspace) => !workspace.archivedAt)
-        .map((workspace) => ({
-          workspace,
-          sessions: sessionsByWorkspaceId.get(workspace.id) ?? [],
-        }))
+      return orderedWorkspaces.map((workspace) => {
+        const list = sessionsByWorkspaceId.get(workspace.id) ?? []
+        if (workspace.kind === 'steward') {
+          list.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+        }
+        return { workspace, sessions: list }
+      })
     },
-    [agentSessions, draftSessionIds, workspaces],
+    [agentSessions, draftSessionIds, stewardWorkspaceId, workspaces],
+  )
+
+  const { stewardGroup, projectGroups: regularProjectGroups } = React.useMemo(
+    () => partitionSidebarProjectGroups(agentProjectGroups),
+    [agentProjectGroups],
   )
 
   /**
-   * 项目组的最终显示顺序：把合成「自动任务」组按持久化的索引插入真实项目组中
-   * （默认索引 0 = 最靠前）。合成组与真实项目一起参与拖拽排序。
+   * 普通项目区的最终显示顺序：把合成「定时任务」组按持久化的索引插入普通项目组中
+   * （默认索引 0 = 普通项目区最靠前）。智能会话始终固定在顶端，不参与此列表排序。
    */
   const displayProjectGroups = React.useMemo<AgentProjectGroup[]>(
     () => {
-      if (!automationGroup) return agentProjectGroups
-      const idx = Math.min(Math.max(automationGroupOrder, 0), agentProjectGroups.length)
-      const combined = [...agentProjectGroups]
+      if (!automationGroup) return regularProjectGroups
+      const idx = Math.min(Math.max(automationGroupOrder, 0), regularProjectGroups.length)
+      const combined = [...regularProjectGroups]
       combined.splice(idx, 0, automationGroup)
       return combined
     },
-    [agentProjectGroups, automationGroup, automationGroupOrder],
+    [regularProjectGroups, automationGroup, automationGroupOrder],
   )
 
-  /** 中继 IPC 需要一个管家会话作为来源句柄；优先当前会话，否则取首个未归档管家会话。 */
-  const stewardOriginSessionId = React.useMemo<string | null>(() => {
-    const group = agentProjectGroups.find((item) => item.workspace.kind === 'steward')
-    if (!group) return null
-    const active = group.sessions.find((session) => session.id === activeSessionId)
-    if (active) return active.id
-    const visible = group.sessions.find((session) => !session.archived)
-    return visible?.id ?? null
-  }, [activeSessionId, agentProjectGroups])
+  /** 中继 IPC 需要一个智能会话作为来源句柄；优先当前会话，否则取最近更新的未归档智能会话（含已置顶）。 */
+  const stewardOriginSessionId = React.useMemo<string | null>(
+    () => resolveStewardOriginSessionId(stewardWorkspaceId, agentSessions, activeSessionId, draftSessionIds),
+    [activeSessionId, agentSessions, draftSessionIds, stewardWorkspaceId],
+  )
+
+  const [runningStewardRelayCount, setRunningStewardRelayCount] = React.useState(0)
+  React.useEffect(() => {
+    if (!stewardOriginSessionId) {
+      setRunningStewardRelayCount(0)
+      return
+    }
+    let cancelled = false
+    const refreshRunningCount = (): void => {
+      window.electronAPI
+        .listStewardRelays(stewardOriginSessionId, { status: 'running', limit: 20 })
+        .then((list) => {
+          if (!cancelled) setRunningStewardRelayCount(list.length)
+        })
+        .catch(() => {
+          if (!cancelled) setRunningStewardRelayCount(0)
+        })
+    }
+    refreshRunningCount()
+    const unsubscribe = window.electronAPI.onStewardRelaysChanged(refreshRunningCount)
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [stewardOriginSessionId])
 
   /** Agent 归档会话按项目分组；归档列表仍只在进入该视图后按需加载。 */
   const archivedAgentSessionProjectGroups = React.useMemo(() => {
@@ -2453,6 +2497,150 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       }
     }
 
+    const pushProjectGroupRows = (group: AgentProjectGroup): void => {
+      const isAuto = group.workspace.id === AUTOMATION_GROUP_ID
+      const isSteward = group.workspace.kind === 'steward'
+      const collapsed = collapsedWorkspaceIds.has(group.workspace.id)
+      const extraCount = expandedExtraCountMap.get(group.workspace.id) ?? 0
+      const visible = getVisibleAgentProjectSessions({
+        group,
+        activeSessionId,
+        agentIndicatorMap,
+        relativeTimeNow,
+        extraCount,
+      })
+
+      rows.push({
+        id: `agent-project-${group.workspace.id}`,
+        estimateSize: 38,
+        content: (
+          <div className="pl-2">
+            <AgentProjectGroupItem
+              group={group}
+              isAutomationGroup={isAuto}
+              isSteward={isSteward}
+              runningRelayCount={isSteward ? runningStewardRelayCount : 0}
+              workspaceNameMap={isAuto ? workspaceNameMap : undefined}
+              currentWorkspaceId={currentWorkspaceId}
+              expanded={extraCount > 0}
+              extraCount={extraCount}
+              collapsed={collapsed}
+              activeSessionId={activeSessionId}
+              activeDelegationSessionId={activeDelegationSessionId}
+              agentIndicatorMap={agentIndicatorMap}
+              expandedDelegationParentIds={expandedDelegationParentIds}
+              collapsedDelegationParentIds={collapsedDelegationParentIds}
+              relativeTimeNow={relativeTimeNow}
+              dragging={dragProjectId === group.workspace.id}
+              dropPosition={projectDropIndicator?.id === group.workspace.id ? projectDropIndicator.position : null}
+              onShowMore={handleShowMoreSessions}
+              onCollapseExtra={handleCollapseExtraSessions}
+              onSelectProject={isAuto ? handleToggleGroupCollapse : handleSelectProject}
+              onNewSession={isAuto ? noopAsync : createAgentSessionInWorkspace}
+              onDragStart={isAuto || isSteward ? noopVoid : handleProjectDragStart}
+              onDragOver={isAuto || isSteward ? (() => {}) : handleProjectDragOver}
+              onDragLeave={isAuto || isSteward ? (() => {}) : handleProjectDragLeave}
+              onDrop={isAuto || isSteward ? (() => {}) : handleProjectDrop}
+              onDragEnd={isAuto || isSteward ? noopVoid : handleProjectDragEnd}
+              onConfigureProject={isAuto ? noopVoid : handleConfigureProject}
+              onOpenStewardRemoteSettings={handleOpenStewardRemoteSettings}
+              onOpenStewardRelays={handleOpenStewardRelays}
+              onRenameWorkspace={isAuto || isSteward ? noopAsync : handleWorkspaceRename}
+              onRelinkProjectRoot={isAuto || isSteward ? noopAsync : handleRelinkProjectRoot}
+              onRequestRestoreProjectRoot={isAuto || isSteward ? noopVoid : setPendingRestoreProjectRootId}
+              onRequestDeleteWorkspace={isAuto || isSteward ? noopVoid : handleRequestDeleteWorkspace}
+              canDeleteWorkspace={isAuto || isSteward ? false : canDeleteWorkspace(group.workspace)}
+              onSelectSession={handleSelectAgentSession}
+              onRequestDelete={handleRequestDelete}
+              onRequestMove={handleRequestMove}
+              onRename={handleAgentRename}
+              onTogglePin={handleTogglePinAgent}
+              onToggleStar={handleToggleStarAgent}
+              onToggleArchive={handleToggleArchiveAgent}
+              onToggleDelegationParent={handleToggleDelegationParent}
+              hideSessions
+            />
+          </div>
+        ),
+      })
+
+      if (!collapsed) {
+        if (visible.treeItems.length === 0) {
+          rows.push({
+            id: `agent-project-empty-${group.workspace.id}`,
+            estimateSize: 28,
+            content: <div className="ml-[38px] py-0.5 text-[12px] text-muted-foreground/75 select-none">暂无会话</div>,
+          })
+        } else {
+          const dropTargetWorkspaceId = isAuto || isSteward ? undefined : group.workspace.id
+          for (const item of visible.sessions) pushSessionTreeRows(item, isAuto, true, workspaceNameMap, dropTargetWorkspaceId)
+          if (visible.hiddenCount > 0 || extraCount > 0) {
+            rows.push({
+              id: `agent-project-controls-${group.workspace.id}`,
+              estimateSize: 34,
+              content: (
+                <div className="ml-7 flex items-center gap-0.5 pt-0.5">
+                  {visible.hiddenCount > 0 && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label={`显示更多会话，还有 ${visible.hiddenCount} 个`}
+                          onClick={() => handleShowMoreSessions(group.workspace.id)}
+                          className="flex size-7 items-center justify-center rounded-md text-foreground/35 hover:bg-foreground/[0.04] hover:text-foreground/65 transition-colors titlebar-no-drag"
+                        >
+                          <ChevronDown size={14} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="right">{`显示更多会话（还有 ${visible.hiddenCount} 个）`}</TooltipContent>
+                    </Tooltip>
+                  )}
+                  {extraCount > 0 && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label="收起额外会话"
+                          onClick={() => handleCollapseExtraSessions(group.workspace.id)}
+                          className="flex size-7 items-center justify-center rounded-md text-foreground/35 hover:bg-foreground/[0.04] hover:text-foreground/65 transition-colors titlebar-no-drag"
+                        >
+                          <ChevronUp size={14} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="right">收起额外会话</TooltipContent>
+                    </Tooltip>
+                  )}
+                </div>
+              ),
+            })
+          }
+        }
+      }
+    }
+
+    // 固定顶端区：智能会话及其下属会话始终位于最顶端，不会被新建项目、定时任务或置顶推下去。
+    if (stewardGroup) {
+      pushProjectGroupRows(stewardGroup)
+    } else {
+      rows.push({
+        id: 'agent-steward-enable',
+        estimateSize: 40,
+        content: (
+          <div className="pl-2 pr-3 pt-1 pb-1">
+            <button
+              type="button"
+              onClick={() => void handleEnableSteward()}
+              className="flex w-full items-center gap-2 rounded-md border border-dashed border-foreground/15 px-2 py-1.5 text-left text-[13px] text-foreground/55 transition-colors hover:border-primary/40 hover:bg-primary/[0.04] hover:text-foreground/80 titlebar-no-drag"
+            >
+              <ShieldCheck size={14} className="flex-shrink-0 text-primary/70" />
+              <span className="min-w-0 flex-1 truncate">启用智能会话</span>
+              <span className="text-[11px] text-foreground/35">跨项目调度</span>
+            </button>
+          </div>
+        ),
+      })
+    }
+
     if (pinnedAgentSessionTrees.length > 0) {
       rows.push({
         id: 'agent-pinned-heading',
@@ -2465,7 +2653,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
 
     const hasExpandedProject = displayProjectGroups.some((group) => !collapsedWorkspaceIds.has(group.workspace.id))
-    const hasStewardWorkspace = displayProjectGroups.some((group) => group.workspace.kind === 'steward')
 
     rows.push({
       id: 'agent-project-heading',
@@ -2525,26 +2712,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       ),
     })
 
-    if (!hasStewardWorkspace) {
-      rows.push({
-        id: 'agent-steward-enable',
-        estimateSize: 38,
-        content: (
-          <div className="pl-2 pr-3 pb-1">
-            <button
-              type="button"
-              onClick={() => void handleEnableSteward()}
-              className="flex w-full items-center gap-2 rounded-md border border-dashed border-foreground/15 px-2 py-1.5 text-left text-[13px] text-foreground/55 transition-colors hover:border-primary/40 hover:bg-primary/[0.04] hover:text-foreground/80 titlebar-no-drag"
-            >
-              <ShieldCheck size={14} className="flex-shrink-0 text-primary/70" />
-              <span className="min-w-0 flex-1 truncate">启用管家</span>
-              <span className="text-[11px] text-foreground/35">跨项目观察</span>
-            </button>
-          </div>
-        ),
-      })
-    }
-
     if (creatingProject) {
       rows.push({
         id: 'agent-project-create',
@@ -2574,122 +2741,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
 
     for (const group of displayProjectGroups) {
-      const isAuto = group.workspace.id === AUTOMATION_GROUP_ID
-      const isSteward = group.workspace.kind === 'steward'
-      const collapsed = collapsedWorkspaceIds.has(group.workspace.id)
-      const extraCount = expandedExtraCountMap.get(group.workspace.id) ?? 0
-      const visible = getVisibleAgentProjectSessions({
-        group,
-        activeSessionId,
-        agentIndicatorMap,
-        relativeTimeNow,
-        extraCount,
-      })
-
-      rows.push({
-        id: `agent-project-${group.workspace.id}`,
-        estimateSize: 38,
-        content: (
-          <div className="pl-2">
-            <AgentProjectGroupItem
-              group={group}
-              isAutomationGroup={isAuto}
-              isSteward={isSteward}
-              workspaceNameMap={isAuto ? workspaceNameMap : undefined}
-              currentWorkspaceId={currentWorkspaceId}
-              expanded={extraCount > 0}
-              extraCount={extraCount}
-              collapsed={collapsed}
-              activeSessionId={activeSessionId}
-              activeDelegationSessionId={activeDelegationSessionId}
-              agentIndicatorMap={agentIndicatorMap}
-              expandedDelegationParentIds={expandedDelegationParentIds}
-              collapsedDelegationParentIds={collapsedDelegationParentIds}
-              relativeTimeNow={relativeTimeNow}
-              dragging={dragProjectId === group.workspace.id}
-              dropPosition={projectDropIndicator?.id === group.workspace.id ? projectDropIndicator.position : null}
-              onShowMore={handleShowMoreSessions}
-              onCollapseExtra={handleCollapseExtraSessions}
-              onSelectProject={isAuto ? handleToggleGroupCollapse : handleSelectProject}
-              onNewSession={isAuto ? noopAsync : createAgentSessionInWorkspace}
-              onDragStart={isAuto || isSteward ? noopVoid : handleProjectDragStart}
-              onDragOver={isAuto || isSteward ? (() => {}) : handleProjectDragOver}
-              onDragLeave={isAuto || isSteward ? (() => {}) : handleProjectDragLeave}
-              onDrop={isAuto || isSteward ? (() => {}) : handleProjectDrop}
-              onDragEnd={isAuto || isSteward ? noopVoid : handleProjectDragEnd}
-              onConfigureProject={isAuto ? noopVoid : handleConfigureProject}
-              onOpenStewardRemoteSettings={handleOpenStewardRemoteSettings}
-              onOpenStewardRelays={handleOpenStewardRelays}
-              onRenameWorkspace={isAuto || isSteward ? noopAsync : handleWorkspaceRename}
-              onRelinkProjectRoot={isAuto || isSteward ? noopAsync : handleRelinkProjectRoot}
-              onRequestRestoreProjectRoot={isAuto || isSteward ? noopVoid : setPendingRestoreProjectRootId}
-              onRequestDeleteWorkspace={isAuto || isSteward ? noopVoid : handleRequestDeleteWorkspace}
-              canDeleteWorkspace={isAuto || isSteward ? false : canDeleteWorkspace(group.workspace)}
-              onSelectSession={handleSelectAgentSession}
-              onRequestDelete={handleRequestDelete}
-              onRequestMove={handleRequestMove}
-              onRename={handleAgentRename}
-              onTogglePin={handleTogglePinAgent}
-              onToggleStar={handleToggleStarAgent}
-              onToggleArchive={handleToggleArchiveAgent}
-              onToggleDelegationParent={handleToggleDelegationParent}
-              hideSessions
-            />
-          </div>
-        ),
-      })
-
-      if (!collapsed) {
-        if (visible.treeItems.length === 0) {
-          rows.push({
-            id: `agent-project-empty-${group.workspace.id}`,
-            estimateSize: 28,
-            content: <div className="ml-[38px] py-0.5 text-[12px] text-muted-foreground/75 select-none">暂无会话</div>,
-          })
-        } else {
-          for (const item of visible.sessions) pushSessionTreeRows(item, isAuto, true, workspaceNameMap, group.workspace.id)
-          if (visible.hiddenCount > 0 || extraCount > 0) {
-            rows.push({
-              id: `agent-project-controls-${group.workspace.id}`,
-              estimateSize: 34,
-              content: (
-                <div className="ml-7 flex items-center gap-0.5 pt-0.5">
-                  {visible.hiddenCount > 0 && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label={`显示更多会话，还有 ${visible.hiddenCount} 个`}
-                          onClick={() => handleShowMoreSessions(group.workspace.id)}
-                          className="flex size-7 items-center justify-center rounded-md text-foreground/35 hover:bg-foreground/[0.04] hover:text-foreground/65 transition-colors titlebar-no-drag"
-                        >
-                          <ChevronDown size={14} />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent side="right">{`显示更多会话（还有 ${visible.hiddenCount} 个）`}</TooltipContent>
-                    </Tooltip>
-                  )}
-                  {extraCount > 0 && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label="收起额外会话"
-                          onClick={() => handleCollapseExtraSessions(group.workspace.id)}
-                          className="flex size-7 items-center justify-center rounded-md text-foreground/35 hover:bg-foreground/[0.04] hover:text-foreground/65 transition-colors titlebar-no-drag"
-                        >
-                          <ChevronUp size={14} />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent side="right">收起额外会话</TooltipContent>
-                    </Tooltip>
-                  )}
-                </div>
-              ),
-            })
-          }
-        }
-      }
+      pushProjectGroupRows(group)
     }
 
     return rows
@@ -2735,8 +2787,10 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     pinnedAgentSessionTrees,
     projectDropIndicator,
     relativeTimeNow,
+    runningStewardRelayCount,
     sessionHoverPreviewEnabled,
     setPendingRestoreProjectRootId,
+    stewardGroup,
     workspaceNameMap,
     currentWorkspaceId,
     viewMode,
@@ -2997,6 +3051,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         open={stewardRelaysOpen}
         onOpenChange={setStewardRelaysOpen}
         originSessionId={stewardOriginSessionId}
+        onOpenSession={handleSelectAgentSession}
       />
       {restoreProjectRootDialog}
       {moveDialog}
@@ -3765,8 +3820,10 @@ interface AgentProjectGroupItemProps {
   currentWorkspaceId: string | null
   /** 合成「自动任务」只读组：隐藏拖拽 / 新建会话 / 项目菜单等 workspace 专属操作，会话显示来源工作区角标 */
   isAutomationGroup?: boolean
-  /** 管家工作区：固定置顶、禁止拖拽与删除，但保留会话与配置入口。 */
+  /** 智能会话工作区：固定置顶、禁止拖拽与删除，但保留会话与配置入口。 */
   isSteward?: boolean
+  /** 智能会话当前运行中的转发 Worker 数量；>0 时在标题行展示快捷角标。 */
+  runningRelayCount?: number
   /** 工作区 ID → 名称映射，仅合成组用来给跨工作区会话渲染角标 */
   workspaceNameMap?: Map<string, string>
   expanded: boolean
@@ -3817,6 +3874,7 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
   currentWorkspaceId,
   isAutomationGroup = false,
   isSteward = false,
+  runningRelayCount = 0,
   workspaceNameMap,
   expanded,
   collapsed,
@@ -3960,7 +4018,8 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               onSelectProject(group.workspace.id)
             }}
             className={cn(
-              'relative flex-1 min-w-0 flex h-[34px] cursor-grab items-center gap-2 pl-[10px] py-1.5 rounded-md text-left transition-[color,background-color] titlebar-no-drag active:cursor-grabbing hover:bg-foreground/[0.025]',
+              'relative flex-1 min-w-0 flex h-[34px] items-center gap-2 pl-[10px] py-1.5 rounded-md text-left transition-[color,background-color] titlebar-no-drag hover:bg-foreground/[0.025]',
+              isSteward ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing',
               isAutomationGroup ? 'pr-1' : 'pr-12',
               'text-[hsl(var(--sidebar-primary-foreground))] hover:text-[hsl(var(--sidebar-primary-foreground))]',
             )}
@@ -3982,6 +4041,28 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               />
               {isCurrent && (
                 <span className="workspace-selected-triangle flex-shrink-0" aria-hidden="true" />
+              )}
+              {isSteward && runningRelayCount > 0 && (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  title={`有 ${runningRelayCount} 个转发任务执行中，点击查看`}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onOpenStewardRelays()
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      onOpenStewardRelays()
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.2 text-[10px] font-medium text-sky-600 dark:text-sky-400 hover:bg-sky-500/20"
+                >
+                  <Loader2 size={9} className="animate-spin" />
+                  <span>{runningRelayCount}</span>
+                </span>
               )}
             </span>
             <span className="min-w-[4px] flex-1" aria-hidden="true" />
@@ -4056,7 +4137,7 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
                   onSelect={onOpenStewardRemoteSettings}
                 >
                   <ShieldCheck size={14} />
-                  管家远程设置
+                  智能会话远程设置
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   className="text-xs py-1 [&>svg]:size-3.5"

@@ -1877,7 +1877,7 @@ export function useGlobalAgentListeners(): void {
       }
     )
 
-    // 管家归档/恢复项目或移动会话后，项目与会话归属可能同时变化。
+    // 智能会话归档/恢复项目或移动会话后，项目与会话归属可能同时变化。
     const cleanupStewardProjects = window.electronAPI.onStewardProjectsChanged(() => {
       window.electronAPI
         .listAgentSessions()
@@ -1896,6 +1896,45 @@ export function useGlobalAgentListeners(): void {
           }
         })
         .catch(console.error)
+    })
+
+    // 转发 Worker 进入终态（完成/失败）时给出桌面即时反馈与一键跳转，补齐异步闭环。
+    const cleanupStewardRelaySettled = window.electronAPI.onStewardRelaySettled?.((relay) => {
+      if (relay.status !== 'completed' && relay.status !== 'failed') return
+      const rawDetail = relay.status === 'completed'
+        ? (relay.result?.summary ?? relay.note ?? '')
+        : (relay.result?.error ?? relay.note ?? '执行失败')
+      const compactDetail = rawDetail.replace(/\s+/g, ' ').trim()
+      const description = compactDetail.length > 100
+        ? `${compactDetail.slice(0, 100)}…`
+        : compactDetail || undefined
+      const openRelaySession = (): void => {
+        const tabs = store.get(tabsAtom)
+        const result = openTab(tabs, {
+          type: 'agent',
+          sessionId: relay.sessionId,
+          title: relay.sessionTitle,
+        })
+        store.set(tabsAtom, result.tabs)
+        store.set(activeTabIdAtom, result.activeTabId)
+        store.set(currentAgentSessionIdAtom, relay.sessionId)
+        store.set(currentAgentWorkspaceIdAtom, relay.workspaceId)
+      }
+      if (relay.status === 'completed') {
+        toast.success(`转发完成：${relay.sessionTitle}`, {
+          id: `steward-relay-settled-${relay.relayId}`,
+          description,
+          action: { label: '查看会话', onClick: openRelaySession },
+          duration: 6000,
+        })
+      } else {
+        toast.error(`转发失败：${relay.sessionTitle}`, {
+          id: `steward-relay-settled-${relay.relayId}`,
+          description,
+          action: { label: '查看会话', onClick: openRelaySession },
+          duration: 8000,
+        })
+      }
     })
 
     // ===== 4. 标题更新 =====
@@ -2043,6 +2082,7 @@ export function useGlobalAgentListeners(): void {
       cleanupTitleUpdated()
       cleanupActiveWorktreeUpdated()
       cleanupStewardProjects()
+      cleanupStewardRelaySettled?.()
       cleanupWatchedFileChanges()
       cleanupQueuedMessageStatus()
       clearInterval(pruneTimer)

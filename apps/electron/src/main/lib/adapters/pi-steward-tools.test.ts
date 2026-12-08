@@ -431,7 +431,7 @@ describe('管家工具入口', () => {
     const map = buildToolMap(mutableCtx)
     mutableCtx.triggeredBy = 'automation'
     await expect(requireTool(map, 'steward_status').execute('call-1', {}))
-      .rejects.toThrow('自动任务不能使用管家工具')
+      .rejects.toThrow('自动任务不能使用智能会话工具')
   })
 
   test('缺少来源会话时工具不注入，执行层同样拒绝', async () => {
@@ -472,18 +472,18 @@ describe('停用管家后的旧会话', () => {
     const map = buildToolMap(ctx)
     steward.disableSteward()
 
-    await expect(requireTool(map, 'steward_list_projects').execute('call-1', {})).rejects.toThrow('管家已停用')
+    await expect(requireTool(map, 'steward_list_projects').execute('call-1', {})).rejects.toThrow('智能会话已停用')
     await expect(requireTool(map, 'steward_get_project').execute('call-2', { workspaceId: projectA.id }))
-      .rejects.toThrow('管家已停用')
-    await expect(requireTool(map, 'steward_status').execute('call-3', {})).rejects.toThrow('管家已停用')
+      .rejects.toThrow('智能会话已停用')
+    await expect(requireTool(map, 'steward_status').execute('call-3', {})).rejects.toThrow('智能会话已停用')
     await expect(requireTool(map, 'steward_archive_project').execute('call-4', { workspaceId: projectA.id }))
-      .rejects.toThrow('管家已停用')
+      .rejects.toThrow('智能会话已停用')
     await expect(requireTool(map, 'steward_move_session').execute('call-5', {
       sessionId: sessionA.id,
       targetWorkspaceId: projectB.id,
-    })).rejects.toThrow('管家已停用')
+    })).rejects.toThrow('智能会话已停用')
     await expect(requireTool(map, 'steward_archive_session').execute('call-6', { sessionId: sessionA.id }))
-      .rejects.toThrow('管家已停用')
+      .rejects.toThrow('智能会话已停用')
 
     expect(manager.getAgentWorkspace(projectA.id)?.archivedAt).toBeUndefined()
     expect(sessions.getAgentSessionMeta(sessionA.id)?.workspaceId).toBe(projectA.id)
@@ -498,9 +498,9 @@ describe('管辖范围', () => {
     const map = buildToolMap(ctx)
 
     await expect(requireTool(map, 'steward_get_project').execute('call-1', { workspaceId: projectB.id }))
-      .rejects.toThrow('不在管家管辖范围内')
+      .rejects.toThrow('不在智能会话管辖范围内')
     await expect(requireTool(map, 'steward_archive_project').execute('call-2', { workspaceId: projectB.id }))
-      .rejects.toThrow('不在管家管辖范围内')
+      .rejects.toThrow('不在智能会话管辖范围内')
     expect(manager.getAgentWorkspace(projectB.id)?.archivedAt).toBeUndefined()
   })
 
@@ -513,7 +513,7 @@ describe('管辖范围', () => {
     await expect(requireTool(map, 'steward_move_session').execute('call-1', {
       sessionId: outsider.id,
       targetWorkspaceId: projectB.id,
-    })).rejects.toThrow('不在管家管辖范围内')
+    })).rejects.toThrow('不在智能会话管辖范围内')
     expect(sessions.getAgentSessionMeta(outsider.id)?.workspaceId).toBe(projectA.id)
   })
 
@@ -523,7 +523,7 @@ describe('管辖范围', () => {
     steward.updateStewardConfig({ scope: 'selected', workspaceIds: [projectA.id] })
 
     expect(tools.restoreManagedProject(projectA.id).archivedAt).toBeUndefined()
-    expect(() => tools.restoreManagedProject(projectB.id)).toThrow('不在管家管辖范围内')
+    expect(() => tools.restoreManagedProject(projectB.id)).toThrow('不在智能会话管辖范围内')
   })
 
   test('目标项目已归档时拒绝接收会话', async () => {
@@ -606,8 +606,8 @@ describe('IPC 授权', () => {
 
     expect(() => tools.assertStewardOriginSession('')).toThrow('缺少来源会话')
     expect(() => tools.assertStewardOriginSession(undefined)).toThrow('缺少来源会话')
-    expect(() => tools.assertStewardOriginSession('not-exist')).toThrow('不属于已启用的管家')
-    expect(() => tools.assertStewardOriginSession(sessionA.id)).toThrow('不属于已启用的管家')
+    expect(() => tools.assertStewardOriginSession('not-exist')).toThrow('不属于已启用的智能会话')
+    expect(() => tools.assertStewardOriginSession(sessionA.id)).toThrow('不属于已启用的智能会话')
   })
 
   test('合法来源会话通过，停用后立即失效', async () => {
@@ -616,7 +616,7 @@ describe('IPC 授权', () => {
     expect(tools.assertStewardOriginSession(stewardSession.id).id).toBe(stewardSession.id)
 
     steward.disableSteward()
-    expect(() => tools.assertStewardOriginSession(stewardSession.id)).toThrow('管家已停用')
+    expect(() => tools.assertStewardOriginSession(stewardSession.id)).toThrow('智能会话已停用')
   })
 
   test('IPC 复用同一套写操作：范围外、归档目标与执行中都被拦截', async () => {
@@ -624,7 +624,7 @@ describe('IPC 授权', () => {
     steward.updateStewardConfig({ scope: 'selected', workspaceIds: [projectA.id] })
 
     expect(() => tools.assertStewardOriginSession(stewardSession.id)).not.toThrow()
-    expect(() => tools.moveManagedSession(sessionA.id, projectB.id)).toThrow('不在管家管辖范围内')
+    expect(() => tools.moveManagedSession(sessionA.id, projectB.id)).toThrow('不在智能会话管辖范围内')
 
     manager.archiveAgentWorkspace(projectB.id)
     steward.updateStewardConfig({ scope: 'all' })
@@ -835,12 +835,64 @@ describe('steward_list_channels', () => {
     expect(JSON.stringify(result.details)).not.toContain('test-key')
   })
 
-  test('Given 管家已停用 When 列出渠道 Then 拒绝', async () => {
+  test('Given 智能会话已停用 When 列出渠道 Then 拒绝', async () => {
     const { ctx } = await setupSteward()
     // 停用前已拿到的工具表，停用后 execute 必须全部失效
     const map = buildToolMap(ctx)
     await steward.disableSteward()
 
-    await expect(requireTool(map, 'steward_list_channels').execute('call-1', {})).rejects.toThrow('管家已停用')
+    await expect(requireTool(map, 'steward_list_channels').execute('call-1', {})).rejects.toThrow('智能会话已停用')
+  })
+})
+
+describe('Super Agent 并行与取消工具', () => {
+  test('Given 同项目已有运行中转发 When 传 sessionMode="new" Then 创建独立并行 Worker', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+
+    const first = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '任务一',
+    }) as { details: { relay: { relayId: string; assignmentId: string; sessionId: string } } }
+
+    const second = await requireTool(map, 'steward_route').execute('call-2', {
+      workspaceId: projectA.id,
+      message: '任务二',
+      sessionMode: 'new',
+    }) as { details: { relay: { relayId: string; assignmentId: string; sessionId: string } } }
+
+    expect(second.details.relay.assignmentId).not.toBe(first.details.relay.assignmentId)
+    expect(second.details.relay.sessionId).not.toBe(first.details.relay.sessionId)
+  })
+
+  test('Given 运行中转发 When 调用 steward_cancel_relay Then 标记取消并幂等返回', async () => {
+    const { ctx, projectA, stewardWorkspace } = await setupSteward()
+    const mapA = buildToolMap(ctx)
+    const routed = await requireTool(mapA, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '长耗时任务',
+    }) as { details: { relay: { relayId: string } } }
+
+    // 另一智能会话不能取消本会话的转发
+    const sessionB = sessions.createAgentSession('智能会话 B', 'test-channel', stewardWorkspace.id)
+    const mapB = buildToolMap({ ...ctx, sessionId: sessionB.id })
+    await expect(requireTool(mapB, 'steward_cancel_relay').execute('call-2', {
+      relayId: routed.details.relay.relayId,
+    })).rejects.toThrow('转发记录不存在')
+
+    const cancelled = await requireTool(mapA, 'steward_cancel_relay').execute('call-3', {
+      relayId: routed.details.relay.relayId,
+      reason: '方向跑偏',
+    }) as { details: { relay: { status: string; result?: { error?: string } }; alreadySettled: boolean } }
+    expect(cancelled.details.relay.status).toBe('cancelled')
+    expect(cancelled.details.relay.result?.error).toBe('方向跑偏')
+    expect(cancelled.details.alreadySettled).toBe(false)
+
+    // 重复取消保持幂等
+    const repeat = await requireTool(mapA, 'steward_cancel_relay').execute('call-4', {
+      relayId: routed.details.relay.relayId,
+    }) as { details: { relay: { status: string }; alreadySettled: boolean } }
+    expect(repeat.details.relay.status).toBe('cancelled')
+    expect(repeat.details.alreadySettled).toBe(true)
   })
 })

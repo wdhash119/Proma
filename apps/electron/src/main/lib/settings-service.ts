@@ -109,6 +109,8 @@ export function normalizeLiveCompactSettings(input: unknown): LiveCompactSetting
     showEvents: raw.showEvents !== false,
     // 三态：只有显式 'absolute' / 'origin' 才保留，其余（含历史脏值）一律回落按窗口比例。
     lineMode: raw.lineMode === 'absolute' || raw.lineMode === 'origin' ? raw.lineMode : 'ratio',
+    // 压缩策略：缺省 'observation_masking'；只有显式 'spine_cards' 才切回段落抽卡。
+    strategy: raw.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking',
     ratios: normalizeLiveCompactLineRatios(raw.ratios),
     absolute: normalizeLiveCompactLineAbsolute(raw.absolute),
   }

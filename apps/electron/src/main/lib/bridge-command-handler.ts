@@ -55,13 +55,13 @@ export interface BridgeMessageSource {
   directMessage?: boolean
 }
 
-/** 管家拒绝非授权来源时使用的固定回复，不透露白名单、启用状态等内部信息。 */
-/** 拒答回复：附上发送者自己的 ID，便于所有者在管家设置中把自己加入白名单。 */
+/** 智能会话拒绝非授权来源时使用的固定回复，不透露白名单、启用状态等内部信息。 */
+/** 拒答回复：附上发送者自己的 ID，便于所有者在智能会话设置中把自己加入白名单。 */
 function stewardRemoteDeniedReply(source?: BridgeMessageSource): string {
-  const base = '⛔ 管家不接受来自该来源的消息。'
+  const base = '⛔ 智能会话不接受来自该来源的消息。'
   const senderId = source?.senderId?.trim()
-  if (!senderId) return `${base}\n无法识别你的发送者 ID，远程指挥管家不可用。`
-  return `${base}\n你的发送者 ID：${senderId}\n在侧栏管家项目右键「管家远程设置」白名单中添加该 ID 后重试。`
+  if (!senderId) return `${base}\n无法识别你的发送者 ID，远程指挥智能会话不可用。`
+  return `${base}\n你的发送者 ID：${senderId}\n在侧栏「智能会话」菜单「智能会话远程设置」白名单中添加该 ID 后重试。`
 }
 
 /** /ls 每个项目最多展示的会话数；/switch 的序号与展示行一一对应。 */
@@ -543,13 +543,13 @@ export class BridgeCommandHandler {
     lines.push('')
     lines.push(`每个项目最多显示 ${MAX_SESSIONS_PER_WORKSPACE} 条最近会话；使用 /switch <序号> 切换会话`)
 
-    // 未授权来源看不到管家内容：直接告知自己的发送者 ID 与授权入口，避免无从配置。
+    // 未授权来源看不到智能会话内容：直接告知自己的发送者 ID 与授权入口，避免无从配置。
     if (!stewardAccessAllowed && this.getStewardWorkspaceId()) {
       const senderId = source?.senderId?.trim()
       lines.push('')
       lines.push(senderId
-        ? `🔒 管家内容已隐藏：你的发送者 ID ${senderId} 不在白名单。在侧栏管家项目右键「管家远程设置」中添加后可见。`
-        : '🔒 管家内容已隐藏：无法识别你的发送者 ID，远程指挥管家不可用。')
+        ? `🔒 智能会话内容已隐藏：你的发送者 ID ${senderId} 不在白名单。在侧栏「智能会话」菜单「智能会话远程设置」中添加后可见。`
+        : '🔒 智能会话内容已隐藏：无法识别你的发送者 ID，远程指挥智能会话不可用。')
     }
 
     await this.send(chatId, lines.join('\n'), contextData)

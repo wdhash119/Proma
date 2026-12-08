@@ -457,3 +457,19 @@ describe('SettingsSegmentedControl：标签可选', () => {
     expect(appearance).toContain('label="Markdown 字号"')
   })
 })
+
+describe('Live Compact 设置页：压缩模式切换', () => {
+  const settings = readAppFile('src/renderer/components/settings/LiveCompactSettings.tsx')
+
+  test('Given 压缩模式分节 When 检查 Then 位于阈值设置与算法来源之间，且只发 strategy 补丁', () => {
+    const thresholdIndex = settings.indexOf('title="阈值设置"')
+    const strategyIndex = settings.indexOf('title="压缩模式"')
+    const sourceIndex = settings.indexOf('title="算法来源"')
+    expect(thresholdIndex).toBeGreaterThan(-1)
+    expect(strategyIndex).toBeGreaterThan(thresholdIndex)
+    expect(sourceIndex).toBeGreaterThan(strategyIndex)
+    expect(settings).toContain('大结果瘦身（推荐）')
+    expect(settings).toContain('Spine 段落卡片')
+    expect(settings).toContain('liveCompact: { strategy },')
+  })
+})

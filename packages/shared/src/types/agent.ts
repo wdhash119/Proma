@@ -831,6 +831,21 @@ export interface ProjectInstructionSessionState {
   pendingLegacyReminders: { sourcePath: string; text: string }[]
 }
 
+/**
+ * Live Compact 跨进程会话级轻量状态（持久化于 AgentSessionMeta）。
+ */
+export interface LiveCompactSessionState {
+  lastOfficialCompactionId?: string
+  lastOfficialCompactionAt?: number
+  lastLlmActivityAt?: number
+  lastCacheReadTokens?: number
+  lastHostTokens?: number
+  maxTurnGrowth?: number
+  lastCompactedFrontierEntryId?: string
+  lastCompactedFrontierToolCallId?: string
+  hasActiveRecallHistory?: boolean
+}
+
 export interface AgentSessionMeta {
   /** 会话唯一标识 */
   id: string
@@ -855,6 +870,11 @@ export interface AgentSessionMeta {
   }
   /** ChatGPT Codex Fast Mode 开关；仅 Pi + ChatGPT OAuth 的受支持模型实际生效。 */
   codexFastMode?: boolean
+  /**
+   * Live Compact 跨 Utility 进程会话状态（主进程按 sessionId 持久化）。
+   * 用于在每轮重启 Utility 子进程后连续维持官方压缩冷却、单轮增长预测与冷缓存 TTL 判定。
+   */
+  liveCompactState?: LiveCompactSessionState
   /**
    * Live Compact（就地压缩长工具输出）的会话级开关。
    * 全局开关是主闸：全局关闭时本字段无效（硬停所有会话）；

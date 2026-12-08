@@ -17,8 +17,8 @@
  */
 
 import { DEFAULT_CONTEXT_WINDOW, inferContextWindow } from '@proma/shared'
-import type { AgentSessionMeta, ModelCapabilityOverrides } from '@proma/shared'
-import type { LiveCompactLineMode, LiveCompactSettings } from '../../types'
+import type { AgentSessionMeta, LiveCompactSessionState, ModelCapabilityOverrides } from '@proma/shared'
+import type { LiveCompactLineMode, LiveCompactSettings, LiveCompactStrategy } from '../../types'
 import {
   computeLiveCompactThresholds,
   DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE,
@@ -34,6 +34,8 @@ export interface LiveCompactMetaCarrier {
    * undefined = 继承全局（默认启用）；false = 本会话单独关闭；true = 与继承等价。
    */
   liveCompact?: boolean
+  /** 跨进程持久化的 Live Compact 会话状态。 */
+  liveCompactState?: LiveCompactSessionState
 }
 
 /** 参与开关解析的最小设置形状。 */
@@ -81,6 +83,22 @@ export interface LiveCompactQueryInput {
    * 所以由已知确切路径的主进程显式传入。
    */
   configDir: string
+  /** 压缩策略：origin 档位强制走 spine_cards，其余按设置选择（默认 observation_masking）。 */
+  strategy?: LiveCompactStrategy
+  /** 模型上下文窗口大小（用于自适应门控与事件口径）。 */
+  contextWindow?: number
+  /** 从会话元数据恢复的跨进程状态。 */
+  resumeState?: LiveCompactSessionState
+  /** 仅当会话历史上产生过 spine_recall 存档时，即使关闭 Live Compact 也保活 spine_recall 工具注册，稳定工具列表缓存。 */
+  keepRecallTool?: boolean
+}
+
+/** 解析生效的压缩策略。origin 档位（完全复现上游）强制使用 spine_cards；其余默认 observation_masking。 */
+export function resolveLiveCompactStrategy(
+  settings: LiveCompactSettings | undefined,
+): LiveCompactStrategy {
+  if (settings?.lineMode === 'origin') return 'spine_cards'
+  return settings?.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
 }
 
 /**
@@ -167,27 +185,34 @@ export function resolveLiveCompactLineOverrides(
  * extensionFactories 不加入第五个工厂。
  */
 export function buildLiveCompactQueryInput(input: {
-  meta: Pick<AgentSessionMeta, 'liveCompact'> | undefined | null
+  meta: Pick<AgentSessionMeta, 'liveCompact' | 'liveCompactState'> | undefined | null
   settings: LiveCompactSettingsCarrier | undefined | null
   modelId?: string
   modelCapabilities?: ModelCapabilityOverrides
   configDir: string
 }): LiveCompactQueryInput | undefined {
-  if (!resolveLiveCompactEnabled(input.meta, input.settings)) return undefined
+  const enabled = resolveLiveCompactEnabled(input.meta, input.settings)
+  const keepRecallTool = !enabled && input.meta?.liveCompactState?.hasActiveRecallHistory === true
+  if (!enabled && !keepRecallTool) return undefined
 
   const contextWindow = resolveLiveCompactContextWindow({
     modelId: input.modelId,
     modelCapabilities: input.modelCapabilities,
   })
+  const strategy = resolveLiveCompactStrategy(input.settings?.liveCompact)
   try {
     const { lineMode, overrides } = resolveLiveCompactLineOverrides(input.settings?.liveCompact, contextWindow)
     const thresholds = computeLiveCompactThresholds(contextWindow, overrides, { lineMode })
     return {
-      enabled: true,
+      enabled,
       thresholds,
       // 缺省保护：只有设置里显式 false 才关。
       protectCurrentTurn: input.settings?.liveCompact?.protectCurrentTurn !== false,
       configDir: input.configDir,
+      strategy,
+      contextWindow,
+      ...(input.meta?.liveCompactState ? { resumeState: input.meta.liveCompactState } : {}),
+      ...(keepRecallTool ? { keepRecallTool: true } : {}),
     }
   } catch (error) {
     // 阈值不变式失败（例如窗口估算异常、手写比例顺序非法）时宁可本轮不启用，

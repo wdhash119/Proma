@@ -439,6 +439,14 @@ function resolveAgentWorkbenchDir(
   return getAgentSessionWorkspacePath(workspace.slug, sessionId)
 }
 
+export const DEFAULT_AGENT_SESSION_TITLE = '新 Agent 会话'
+export const DEFAULT_STEWARD_SESSION_TITLE = '新智能会话'
+
+/** 判断标题是否仍为未自动更名的默认标题。 */
+export function isDefaultAgentSessionTitle(title: string | undefined): boolean {
+  return title === DEFAULT_AGENT_SESSION_TITLE || title === DEFAULT_STEWARD_SESSION_TITLE
+}
+
 /**
  * 创建新会话
  */
@@ -453,13 +461,17 @@ export function createAgentSession(
 ): AgentSessionMeta {
   const index = readIndex()
   const now = Date.now()
+  const ws = workspaceId ? getAgentWorkspace(workspaceId) : undefined
+  const defaultTitle = ws?.kind === 'steward'
+    ? DEFAULT_STEWARD_SESSION_TITLE
+    : DEFAULT_AGENT_SESSION_TITLE
 
   const settings = getSettings()
   const defaultThinkingLevel = settings.defaultOpenAIThinkingLevel
     ?? resolvePiThinkingLevel(settings, undefined, 'openai-codex')
   const meta: AgentSessionMeta = {
     id: randomUUID(),
-    title: title || '新 Agent 会话',
+    title: title || defaultTitle,
     channelId,
     modelId,
     workspaceId,
@@ -480,13 +492,10 @@ export function createAgentSession(
   getAgentSessionsDir()
 
   // 若有工作区，创建 session 级别子文件夹和 Proma 工作台目录。
-  if (workspaceId) {
-    const ws = getAgentWorkspace(workspaceId)
-    if (ws) {
-      // sessionDir 已由 getAgentSessionWorkspacePath 创建。新会话将私有资料直接
-      // 放在 workbench 根；计划和附件目录按需创建，避免每个会话都有空 `.context/`。
-      getAgentSessionWorkspacePath(ws.slug, meta.id)
-    }
+  if (ws) {
+    // sessionDir 已由 getAgentSessionWorkspacePath 创建。新会话将私有资料直接
+    // 放在 workbench 根；计划和附件目录按需创建，避免每个会话都有空 `.context/`。
+    getAgentSessionWorkspacePath(ws.slug, meta.id)
   }
 
   console.log(`[Agent 会话] 已创建会话: ${meta.title} (${meta.id})`)
@@ -866,7 +875,7 @@ export function readTailSdkMessages(
  */
 export function updateAgentSessionMeta(
   id: string,
-  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
+  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'liveCompactState' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
 ): AgentSessionMeta {
   const index = readIndex()
   const idx = index.sessions.findIndex((s) => s.id === id)
@@ -881,7 +890,7 @@ export function updateAgentSessionMeta(
   const isStarredOnly = updateKeys.every((key) => key === 'starred')
   // PR 状态与检出日志是后台元数据：更新它们不能让会话在侧栏里跳到最前。
   const isBackgroundMetadataOnly = updateKeys.length > 0 && updateKeys.every((key) => (
-    key === 'changeRequests' || key === 'pullRequest' || key === 'checkoutHistory' || key === 'projectInstructionState'
+    key === 'changeRequests' || key === 'pullRequest' || key === 'checkoutHistory' || key === 'projectInstructionState' || key === 'liveCompactState'
   ))
   // 非手动归档操作时，若会话已归档则自动恢复为活跃。
   // 仅更新 stoppedByUser / starred / PR 状态等后台元数据不触发解归档。

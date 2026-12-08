@@ -229,7 +229,7 @@ describe('管家中继', () => {
       const relay = createRelay(workspaceId)
       expect(relay.sessionId).not.toBe(older.id)
       expect(relay.sessionId).not.toBe(newer.id)
-      expect(relay.sessionTitle).toContain('管家转发')
+      expect(relay.sessionTitle).toContain('智能会话转发')
       expect(typeof relay.assignmentId).toBe('string')
       const meta = sessions.getAgentSessionMeta(relay.sessionId)
       expect(meta?.workspaceId).toBe(workspaceId)
@@ -401,7 +401,7 @@ describe('管家中继', () => {
       await steward.enableSteward()
       steward.updateStewardConfig({ scope: 'selected', workspaceIds: [] })
       const project = await manager.createAgentWorkspace('未授权项目')
-      expect(() => createRelay(project.id)).toThrow('不在管家管辖范围内')
+      expect(() => createRelay(project.id)).toThrow('不在智能会话管辖范围内')
 
       steward.updateStewardConfig({ scope: 'all' })
       manager.archiveAgentWorkspace(project.id)
@@ -1297,6 +1297,86 @@ describe('管家中继', () => {
       const updated = relays.getStewardRelay(relay.id)
       expect(updated?.status).toBe('completed')
       expect(updated?.result?.summary).toBe('文件列表：a.ts、b.ts、c.ts')
+    })
+  })
+
+  describe('Super Agent 并行、取消与 Watchdog', () => {
+    test('Given 同项目存在运行中任务 When 传 sessionMode="new" Then 创建新 Worker 并支持并行执行', async () => {
+      const { workspaceId } = await setupProject()
+      const first = createRelay(workspaceId, { message: '修 Bug A' })
+      const second = createRelay(workspaceId, { message: '审 PR B', sessionMode: 'new' })
+
+      expect(second.sessionId).not.toBe(first.sessionId)
+      expect(second.assignmentId).not.toBe(first.assignmentId)
+      expect(runnerCalls).toHaveLength(2)
+
+      // sessionMode="new" 与 assignmentId 互斥
+      expect(() => createRelay(workspaceId, {
+        assignmentId: first.assignmentId,
+        sessionMode: 'new',
+      })).toThrow('不能与 assignmentId 同时传入')
+    })
+
+    test('Given 运行中转发 When cancelStewardRelay Then 落 cancelled 并停止目标会话', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId, { originSessionId: 'steward-origin' })
+
+      const { relay: cancelled, alreadySettled } = relays.cancelStewardRelay(
+        relay.id,
+        'steward-origin',
+        '手动中止',
+      )
+      expect(alreadySettled).toBe(false)
+      expect(cancelled.status).toBe('cancelled')
+      expect(cancelled.result?.error).toBe('手动中止')
+      expect(stopCalls).toContain(relay.sessionId)
+
+      // 迟到的 onComplete 不能把 cancelled 改回 completed
+      completeRun(runnerCalls[0], '迟到结果')
+      await settle()
+      expect(relays.getStewardRelay(relay.id, 'steward-origin')?.status).toBe('cancelled')
+    })
+
+    test('Given Watchdog 阈值与孤儿运行态 When 巡检 Then 准确分级健康度并回收静默失踪的 Worker', async () => {
+      const { workspaceId } = await setupProject()
+      relays.setStewardRelayWatchdogForTests({ slowMs: 1_000, stalledMs: 5_000, orphanGraceMs: 1 })
+      expect(relays.classifyRelayHealth(500)).toBe('healthy')
+      expect(relays.classifyRelayHealth(2_000)).toBe('slow')
+      expect(relays.classifyRelayHealth(6_000)).toBe('stalled')
+
+      const relay = createRelay(workspaceId, { originSessionId: 'steward-origin' })
+      // 第一次巡检观察到目标会话真实忙碌
+      busySessionIds.add(relay.sessionId)
+      expect(relays.runStewardRelayWatchdogSweep()).toBe(0)
+
+      // 模拟后台进程静默退出且未触发 onComplete
+      busySessionIds.delete(relay.sessionId)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(relays.runStewardRelayWatchdogSweep()).toBe(1)
+
+      const recovered = relays.getStewardRelay(relay.id, 'steward-origin')
+      expect(recovered?.status).toBe('failed')
+      expect(recovered?.result?.error).toContain('监控自动回收')
+    })
+
+    test('Given 转发完成 When 落终态 Then 触发脱敏的 onStewardRelaySettled 通知', async () => {
+      const events = await import('./steward-events')
+      const received: Array<{ relayId: string; status: string }> = []
+      const unsubscribe = events.onStewardRelaySettled((dto) => {
+        received.push({ relayId: dto.relayId, status: dto.status })
+        // 脱敏投影绝不暴露 origin 敏感字段
+        expect('origin' in dto).toBe(false)
+      })
+      try {
+        const { workspaceId } = await setupProject()
+        const relay = createRelay(workspaceId)
+        completeRun(runnerCalls[0], '已完成检查')
+        await settle()
+
+        expect(received).toEqual([{ relayId: relay.id, status: 'completed' }])
+      } finally {
+        unsubscribe()
+      }
     })
   })
 })

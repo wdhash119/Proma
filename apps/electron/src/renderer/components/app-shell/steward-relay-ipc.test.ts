@@ -19,28 +19,36 @@ const ipcSource = readAppFile('src/main/ipc.ts')
 const preloadSource = readAppFile('src/preload/index.ts')
 const dialogSource = readAppFile('src/renderer/components/app-shell/StewardRelaysDialog.tsx')
 const sidebarSource = readAppFile('src/renderer/components/app-shell/LeftSidebar.tsx')
+const listenersSource = readAppFile('src/renderer/hooks/useGlobalAgentListeners.ts')
 
-describe('管家中继 IPC main handler', () => {
-  test('LIST / GET 都先校验来源会话属于已启用管家', () => {
+describe('智能会话中继 IPC main handler', () => {
+  test('LIST / GET / CANCEL 都先校验来源会话属于已启用智能会话', () => {
     const listIndex = ipcSource.indexOf('STEWARD_RELAY_IPC_CHANNELS.LIST')
     const getIndex = ipcSource.indexOf('STEWARD_RELAY_IPC_CHANNELS.GET')
+    const cancelIndex = ipcSource.indexOf('STEWARD_RELAY_IPC_CHANNELS.CANCEL')
     expect(listIndex).toBeGreaterThan(-1)
     expect(getIndex).toBeGreaterThan(-1)
+    expect(cancelIndex).toBeGreaterThan(-1)
 
     const listBody = ipcSource.slice(listIndex, listIndex + 700)
     const getBody = ipcSource.slice(getIndex, getIndex + 700)
+    const cancelBody = ipcSource.slice(cancelIndex, cancelIndex + 700)
     expect(listBody).toContain('assertStewardOriginSession(originSessionId)')
     expect(getBody).toContain('assertStewardOriginSession(originSessionId)')
+    expect(cancelBody).toContain('assertStewardOriginSession(originSessionId)')
     // 必须使用主进程已校验的 origin.id，不能回传调用方原始字符串。
     expect(listBody).toContain('originSessionId: origin.id')
     expect(getBody).toContain('getStewardRelayDto(relayId, origin.id)')
+    expect(cancelBody).toContain('cancelStewardRelay(relayId, origin.id, reason)')
     expect(listBody).toContain('listStewardRelayDtos')
     expect(getBody).toContain('getStewardRelayDto')
   })
 
-  test('changed 广播订阅中继事件通道，并在启动阶段先 prune 再恢复 outbox', () => {
+  test('changed / settled 广播订阅中继事件通道，并在启动阶段先 prune 再恢复 outbox', () => {
     expect(ipcSource).toContain('onStewardRelaysChanged(broadcastRelaysChanged)')
     expect(ipcSource).toContain('STEWARD_RELAY_IPC_CHANNELS.CHANGED')
+    expect(ipcSource).toContain('onStewardRelaySettled(broadcastRelaySettled)')
+    expect(ipcSource).toContain('STEWARD_RELAY_IPC_CHANNELS.SETTLED')
     const pruneIndex = ipcSource.indexOf('pruneStewardRelays()')
     const outboxIndex = ipcSource.indexOf('void processRelayDeliveryOutbox()')
     expect(pruneIndex).toBeGreaterThan(-1)
@@ -48,24 +56,35 @@ describe('管家中继 IPC main handler', () => {
   })
 })
 
-describe('管家中继 preload API', () => {
-  test('暴露 typed list/get/changed 方法并转发 originSessionId', () => {
+describe('智能会话中继 preload API', () => {
+  test('暴露 typed list/get/cancel/changed/settled 方法并转发 originSessionId', () => {
     expect(preloadSource).toContain('listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter)')
     expect(preloadSource).toContain('getStewardRelay: (originSessionId: string, relayId: string)')
+    expect(preloadSource).toContain('cancelStewardRelay: (originSessionId: string, relayId: string, reason?: string)')
     expect(preloadSource).toContain('onStewardRelaysChanged: (callback: () => void)')
+    expect(preloadSource).toContain('onStewardRelaySettled: (callback: (relay: StewardRelayDto) => void)')
     expect(preloadSource).toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.LIST, originSessionId, filter)')
     expect(preloadSource).toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.GET, originSessionId, relayId)')
+    expect(preloadSource).toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.CANCEL, originSessionId, relayId, reason)')
     expect(preloadSource).toContain("ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.CHANGED, listener)")
+    expect(preloadSource).toContain("ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.SETTLED, listener)")
   })
 })
 
-describe('管家中继 renderer', () => {
-  test('弹窗只走 preload DTO API，不直接接触 ipcRenderer', () => {
+describe('智能会话中继 renderer', () => {
+  test('弹窗只走 preload DTO API，支持停止与跳转目标会话，不接触敏感字段', () => {
     expect(dialogSource).toContain('window.electronAPI.listStewardRelays(originSessionId')
+    expect(dialogSource).toContain('window.electronAPI.cancelStewardRelay(originSessionId')
     expect(dialogSource).toContain('window.electronAPI.onStewardRelaysChanged')
+    expect(dialogSource).toContain('打开会话')
     expect(dialogSource).not.toContain('ipcRenderer')
     expect(dialogSource).not.toContain('contextToken')
     expect(dialogSource).not.toContain('sessionWebhook')
+  })
+
+  test('桌面全局监听器订阅 onStewardRelaySettled 并在终态弹出可跳转通知', () => {
+    expect(listenersSource).toContain('onStewardRelaySettled')
+    expect(listenersSource).toContain('查看会话')
   })
 
   test('侧栏管家菜单提供「转发记录」入口并传入当前管家会话 ID', () => {

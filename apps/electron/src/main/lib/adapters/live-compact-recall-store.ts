@@ -43,7 +43,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { appendFileSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { RECALL_INLINE_LIMIT } from '@proma/live-compact'
 import type { RecallItem } from '@proma/live-compact'
@@ -96,6 +96,8 @@ export interface LiveCompactRecallStoreOptions {
   maxItemBytes?: number
   /** 原子写实现；默认 `safe-file` 的 temp+rename。 */
   writeText?: (filePath: string, content: string) => void
+  /** 追加写实现；默认 `appendFileSync`。当未自定义 writeText 或显式传入 appendText 时走增量追加路径。 */
+  appendText?: (filePath: string, content: string) => void
   /** 读实现；返回 undefined 表示文件不存在。读取抛错会被当作「sidecar 不可用」降级。 */
   readText?: (filePath: string) => string | undefined
   /** 文件戳实现；返回 undefined 表示文件不存在（或不可 stat）。 */
@@ -111,6 +113,8 @@ interface StoredRecall {
   bytes: number
   /** 原文 sha256（只在 v2 记录里出现；载入校验与重写复用同一份结果）。 */
   sha256: string
+  /** 是否已完成 sha256 与原文一致性校验；v2 载入默认延迟至命中 lookup/冲突检查时校验。 */
+  hashVerified: boolean
 }
 
 /** 按原样保留、不参与取回的行（冲突双方、校验失败记录），带 id 以便自证记录替换它。 */
@@ -159,9 +163,16 @@ function shortErrorLabel(error: unknown): string {
   return 'error'
 }
 
-/** 构造一条内存条目：hash 与字节数只在这里算一次。 */
+/** 构造一条内存条目：新建或全量校验时算好 bytes/sha256。 */
 function storedRecall(item: RecallItem, integrity: RecallIntegrity, raw: string): StoredRecall {
-  return { item, integrity, raw, bytes: utf8Bytes(item.text), sha256: sha256Hex(item.text) }
+  return {
+    item,
+    integrity,
+    raw,
+    bytes: utf8Bytes(item.text),
+    sha256: integrity === 'verified' ? sha256Hex(item.text) : '',
+    hashVerified: true,
+  }
 }
 
 /** 默认读实现：不存在按空档案处理，其余错误上抛给 bind 降级。 */
@@ -199,6 +210,8 @@ export class LiveCompactRecallStore {
   private readonly maxSidecarBytes: number
   private readonly maxItemBytes: number
   private readonly writeText: (filePath: string, content: string) => void
+  private readonly appendText: (filePath: string, content: string) => void
+  private readonly usesCustomWriteText: boolean
   private readonly readText: (filePath: string) => string | undefined
   private readonly statFile: (filePath: string) => RecallSidecarStamp | undefined
 
@@ -226,11 +239,17 @@ export class LiveCompactRecallStore {
   private degraded: RecallLookupReason | null = null
   /** 载入/提交后的 sidecar 文件戳，用于发现外部追写。 */
   private stamp: RecallSidecarStamp | undefined = undefined
+  /** 当前 sidecar 在盘上的估算字节数（用于增量追加容量判定）。 */
+  private sidecarBytes = 0
+  /** 载入文本是否存在未换行结尾或坏行（有则优先全量原子重写一次以清理文件）。 */
+  private requiresRewriteCleanup = false
 
   constructor(options: LiveCompactRecallStoreOptions = {}) {
     this.maxSidecarBytes = options.maxSidecarBytes ?? DEFAULT_RECALL_MAX_SIDECAR_BYTES
     this.maxItemBytes = options.maxItemBytes ?? DEFAULT_RECALL_MAX_ITEM_BYTES
     this.writeText = options.writeText ?? writeTextFileAtomic
+    this.usesCustomWriteText = options.writeText !== undefined && options.appendText === undefined
+    this.appendText = options.appendText ?? ((filePath, content) => appendFileSync(filePath, content, 'utf8'))
     this.readText = options.readText ?? readTextFromDisk
     this.statFile = options.statFile ?? statFromDisk
   }
@@ -271,12 +290,13 @@ export class LiveCompactRecallStore {
     this.reload()
   }
 
-  /** 查一个 ref：命中给条目，未命中给机器可判原因。 */
+  /** 查一个 ref：命中给条目（首次查表时完成延迟 sha256 校验），未命中给机器可判原因。 */
   lookup(ref: string): RecallStoreLookup {
     if (this.degraded) return { reason: this.degraded }
     if (this.conflictedIds.has(ref)) return { reason: 'conflict' }
     if (this.corruptIds.has(ref)) return { reason: 'corrupt' }
-    const entry = this.items.get(ref)
+    const entry = this.verifyStoredEntry(ref)
+    if (this.corruptIds.has(ref)) return { reason: 'corrupt' }
     if (!entry) return { reason: 'missing' }
     return { item: entry.item }
   }
@@ -288,17 +308,40 @@ export class LiveCompactRecallStore {
 
   /** 最近若干条可用的存档（新的在前），用于「没找到」时提示可用 ref。 */
   list(limit = 8): RecallItem[] {
+    if (limit <= 0) return []
     const available: RecallItem[] = []
-    for (const entry of this.items.values()) {
-      if (this.conflictedIds.has(entry.item.id) || this.corruptIds.has(entry.item.id)) continue
+    const keys = Array.from(this.items.keys())
+    for (let index = keys.length - 1; index >= 0; index -= 1) {
+      const id = keys[index]
+      if (!id || this.conflictedIds.has(id) || this.corruptIds.has(id)) continue
+      const entry = this.verifyStoredEntry(id)
+      if (!entry) continue
       available.push(entry.item)
+      if (available.length >= limit) break
     }
-    return available.slice(-limit).reverse()
+    return available
   }
 
   /** 该 ref 的完整性档位：verified（v2 自洽）/ legacy（旧 v1，无完整性证明）。 */
   integrityOf(id: string): RecallIntegrity | undefined {
-    return this.items.get(id)?.integrity
+    return this.verifyStoredEntry(id)?.integrity
+  }
+
+  /**
+   * 延迟 sha256 校验：v2 记录载入时只校字节数与 hex 格式，首次读取/碰撞检查时才算一次 sha256。
+   * 校验不通过则把条目撤出 items、转记为 corrupt 并保留证据行，语义与载入期全量校验完全一致。
+   */
+  private verifyStoredEntry(id: string): StoredRecall | undefined {
+    const entry = this.items.get(id)
+    if (!entry) return undefined
+    if (entry.hashVerified || entry.integrity !== 'verified') return entry
+    if (sha256Hex(entry.item.text) === entry.sha256) {
+      entry.hashVerified = true
+      return entry
+    }
+    this.items.delete(id)
+    this.markCorrupt(id, entry.raw, entry.sha256)
+    return undefined
   }
 
   /**
@@ -321,7 +364,7 @@ export class LiveCompactRecallStore {
     const upgrades = new Set<string>()
     const rescued = new Set<string>()
     for (const item of items) {
-      const existing = this.items.get(item.id)
+      const existing = this.verifyStoredEntry(item.id)
       if (existing) {
         if (existing.item.text === item.text) {
           // 同 id 同内容：幂等去重；legacy 记录顺带升级为 verified（内容已由 hash 背书）。
@@ -357,7 +400,11 @@ export class LiveCompactRecallStore {
 
     const nextItems: StoredRecall[] = []
     for (const entry of this.items.values()) {
-      nextItems.push(upgrades.has(entry.item.id) ? { ...entry, integrity: 'verified', raw: '' } : entry)
+      nextItems.push(
+        upgrades.has(entry.item.id)
+          ? storedRecall(entry.item, 'verified', '')
+          : entry,
+      )
     }
     nextItems.push(...pending.values())
     const nextPreserved = this.preserved.filter((entry) => !rescued.has(entry.id))
@@ -365,6 +412,41 @@ export class LiveCompactRecallStore {
     if (!this.sidecar) {
       // 没有会话文件：内存态（与上游一致）。重启后自然消失，卡片 ref 只在本请求有效。
       this.commitMemory(nextItems, nextPreserved, rescued)
+      return { ok: true, stored: pending.size }
+    }
+
+    const canAppend = !this.usesCustomWriteText
+      && this.stamp !== undefined
+      && !this.requiresRewriteCleanup
+      && upgrades.size === 0
+      && rescued.size === 0
+      && pending.size > 0
+
+    if (canAppend) {
+      const appendLines = Array.from(pending.values(), (entry) => {
+        const line = this.lineFor(entry)
+        entry.raw = line
+        return line
+      })
+      const appendChunk = `${appendLines.join('\n')}\n`
+      const appendBytes = utf8Bytes(appendChunk)
+      if (this.sidecarBytes + appendBytes > this.maxSidecarBytes) {
+        return { ok: false, reason: 'capacity' }
+      }
+      try {
+        this.appendText(this.sidecar, appendChunk)
+      } catch (error) {
+        return { ok: false, reason: 'write_failed', detail: shortErrorLabel(error) }
+      }
+      const expectedBytes = this.sidecarBytes + appendBytes
+      const after = this.currentStamp()
+      if (after && after.size !== expectedBytes) {
+        this.reload()
+        return { ok: true, stored: pending.size }
+      }
+      this.commitMemory(nextItems, nextPreserved, rescued)
+      this.sidecarBytes = after?.size ?? expectedBytes
+      this.stamp = after
       return { ok: true, stored: pending.size }
     }
 
@@ -394,7 +476,9 @@ export class LiveCompactRecallStore {
       entry.raw = rendered.lines[index] ?? this.lineFor(entry)
     })
     this.commitMemory(nextItems, nextPreserved, rescued)
+    this.sidecarBytes = after?.size ?? contentBytes
     this.stamp = after
+    this.requiresRewriteCleanup = false
     return { ok: true, stored: pending.size }
   }
 
@@ -436,6 +520,8 @@ export class LiveCompactRecallStore {
     this.preserved = []
     this.degraded = null
     this.stamp = undefined
+    this.sidecarBytes = 0
+    this.requiresRewriteCleanup = false
     if (!this.sidecar) return true
     // 先取文件戳再读内容：如果别人恰好在这两步之间追写，戳会比内容旧，
     // 下一次 putMany 的 diskChanged 会再校正一次——方向安全（宁可多读一次，也不漏别人的记录）。
@@ -449,7 +535,10 @@ export class LiveCompactRecallStore {
       this.degraded = 'unreadable'
       return false
     }
-    if (text !== undefined) this.load(text)
+    if (text !== undefined) {
+      this.load(text)
+      this.sidecarBytes = before?.size ?? utf8Bytes(text)
+    }
     this.stamp = before
     return true
   }
@@ -505,39 +594,54 @@ export class LiveCompactRecallStore {
    * 也可能只是被人改过，保留但不取回是唯一不需要判断真伪的处理。
    */
   private load(text: string): void {
+    if (text.length > 0 && !text.endsWith('\n')) {
+      this.requiresRewriteCleanup = true
+    }
     for (const line of text.split('\n')) {
       if (line.trim().length === 0) continue
       this.ingest(line)
     }
   }
 
-  /** 单行载入：v2 校验、v1 兼容、幂等去重、冲突判定。 */
+  /** 单行载入：v2 快速结构+字节数检查（sha256 延迟到读取/碰撞时算）、v1 兼容、幂等去重、冲突判定。 */
   private ingest(line: string): void {
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
     } catch {
+      this.requiresRewriteCleanup = true
       return
     }
-    if (!isRecord(parsed)) return
+    if (!isRecord(parsed)) {
+      this.requiresRewriteCleanup = true
+      return
+    }
     const id = typeof parsed.id === 'string' ? parsed.id : ''
     const text = typeof parsed.text === 'string' ? parsed.text : undefined
-    if (id.length === 0 || text === undefined) return
+    if (id.length === 0 || text === undefined) {
+      this.requiresRewriteCleanup = true
+      return
+    }
     const label = typeof parsed.label === 'string' ? parsed.label : ''
 
     let integrity: RecallIntegrity = 'legacy'
+    let parsedSha256 = ''
+    let parsedBytes = 0
     if (parsed.version !== undefined) {
       const sha256 = typeof parsed.sha256 === 'string' ? parsed.sha256 : ''
-      if (parsed.version !== 2) {
+      if (parsed.version !== 2 || !/^[0-9a-f]{64}$/.test(sha256)) {
         this.markCorrupt(id, line, sha256)
         return
       }
       const bytes = typeof parsed.bytes === 'number' ? parsed.bytes : Number.NaN
-      if (!Number.isFinite(bytes) || bytes !== utf8Bytes(text) || sha256 !== sha256Hex(text)) {
+      const actualBytes = utf8Bytes(text)
+      if (!Number.isFinite(bytes) || bytes !== actualBytes) {
         this.markCorrupt(id, line, sha256)
         return
       }
       integrity = 'verified'
+      parsedSha256 = sha256
+      parsedBytes = actualBytes
     }
 
     if (this.conflictedIds.has(id)) {
@@ -546,26 +650,54 @@ export class LiveCompactRecallStore {
       return
     }
 
-    const existing = this.items.get(id)
+    // 遇到已有条目或已损坏条目时，立刻完成既有条目与当前行的 sha256 校验，准确区分冲突/幂等/救回。
+    const hasCollisionOrCorrupt = this.items.has(id) || this.corruptIds.has(id)
+    let incomingHashVerified = integrity !== 'verified'
+    if (integrity === 'verified' && hasCollisionOrCorrupt) {
+      if (parsedSha256 !== sha256Hex(text)) {
+        this.markCorrupt(id, line, parsedSha256)
+        return
+      }
+      incomingHashVerified = true
+    }
+
+    const existing = this.verifyStoredEntry(id)
     if (!existing) {
       if (this.corruptIds.has(id) && integrity === 'verified') {
         // 可自证的新记录可以救回一个此前校验失败的 ref（例如人工修复了 sidecar）：
-        // 坏行按 id 摘掉，否则它会永久占着容量、并在每次载入时重复一遍同样结论。
+        // 坏行按 id 摘掉，并标记需要一次全量重写以把盘上坏行清理掉。
         this.corruptIds.delete(id)
         this.corruptEvidence.delete(id)
         this.preserved = this.preserved.filter((entry) => entry.id !== id)
+        this.requiresRewriteCleanup = true
       }
       if (this.corruptIds.has(id)) {
         this.preserved.push({ id, line })
         return
       }
-      this.items.set(id, storedRecall({ id, label, text }, integrity, line))
+      this.items.set(id, integrity === 'verified'
+        ? {
+            item: { id, label, text },
+            integrity,
+            raw: line,
+            bytes: parsedBytes,
+            sha256: parsedSha256,
+            hashVerified: incomingHashVerified,
+          }
+        : storedRecall({ id, label, text }, integrity, line))
       return
     }
     if (existing.item.text === text) {
       // 同 id 同内容：幂等去重。v2 记录在场时把 legacy 升级为 verified——内容已由 hash 背书。
       if (integrity === 'verified' && existing.integrity === 'legacy') {
-        this.items.set(id, { ...existing, integrity, raw: line })
+        this.items.set(id, {
+          ...existing,
+          integrity,
+          raw: line,
+          bytes: parsedBytes,
+          sha256: parsedSha256,
+          hashVerified: incomingHashVerified,
+        })
       }
       return
     }
@@ -580,6 +712,7 @@ export class LiveCompactRecallStore {
 
   /** 校验失败的记录：不可取回，但按原样保留在 sidecar 里供人工排查。 */
   private markCorrupt(id: string, line: string, evidenceSha?: string): void {
+    this.requiresRewriteCleanup = true
     this.preserved.push({ id, line })
     if (this.items.has(id) || this.conflictedIds.has(id)) return
     this.corruptIds.add(id)

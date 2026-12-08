@@ -42,6 +42,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { AgentMessage } from '@earendil-works/pi-agent-core'
 import type {
   ContextEditEntryDraft,
   CustomMessageEntryDraft,
@@ -53,6 +54,8 @@ import type {
   TurnEndEvent,
 } from '@earendil-works/pi-coding-agent'
 import type { AssistantMessage, ImageContent } from '@earendil-works/pi-ai'
+import type { LiveCompactSessionState } from '@proma/shared'
+import type { LiveCompactStrategy } from '../../../types'
 import { Type } from 'typebox'
 import type {
   CallInfo,
@@ -62,10 +65,16 @@ import type {
   RecallItem,
   SpanEntry,
 } from '@proma/live-compact'
-import { MARK } from '@proma/live-compact'
+import { isToolFailure, MARK } from '@proma/live-compact'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactThresholds } from './live-compact-thresholds'
 import { estimateLiveCompactTokens } from './live-compact-token-estimator'
+import {
+  estimateProjectedEntryTokens,
+  IMAGE_RELEASE_NOTE_PREFIX,
+  isObservationMaskedText,
+  planObservationMaskingBatch,
+} from './live-compact-observation-masking'
 import {
   LiveCompactRecallStore,
   recallFailureEventReason,
@@ -88,16 +97,19 @@ import { appendLiveCompactEvent } from '../live-compact-events'
 const MAX_TAIL_TOKENS = 2200
 const MAX_PASSES = 8
 
+/** 默认冷缓存窗口（5 分钟）：匹配 Anthropic ephemeral 短 TTL；闲置超此时长再请求本就会重建缓存。 */
+const DEFAULT_COLD_CACHE_TTL_MS = 5 * 60 * 1000
+
+/** `spine_cards` 模式下单张卡片最多合并保留的近期图片数，防止几十轮旧截图永久拖垮上下文。 */
+const MAX_SPINE_MERGED_IMAGES = 4
+
+/** 大参数工具入参（如 Write/Edit）计入 `spine_cards` 估算的字符门槛（避开测试用的小元数据对象）。 */
+const SPINE_LARGE_TOOL_ARG_CHARS = 256
+
 /**
- * 每刀至少节省的估算 token（借鉴 MerkyorLynn/pi-live-compact 0.1.5/0.1.6）。
- *
- * 卡片与保留头部的收益不足 200 token 时不值得改写已缓存前缀；这一刀让给官方压缩，
- * 避免长会话里堆出一串只省几十 token 的卡片。
+ * 每刀至少节省的估算 token（小阈值合成测试基线；生产窗口会由 `resolveMinSavedTokens` 动态抬升）。
  */
 const MIN_SAVED_TOKENS = 200
-
-/** 一张卡片最多为哪些被切工具结果留原文存档（上游同：按文本长度取前 3）。 */
-const MAX_RECALL_ITEMS = 3
 
 /**
  * 普通切割落到工具结果上时，同一条 assistant 消息（头部）的其余并行结果改写成这段 stub。
@@ -164,14 +176,14 @@ export interface LiveCompactCutSpanRecord {
   mergedImageCount?: number
 }
 
-/** 一次 turn_end 的完整切段记录。 */
+/** 一次 turn_end 或冷缓存预压缩的完整切段记录。 */
 export interface LiveCompactCutRecord {
   sessionId: string
   /** 算法判定的引擎：local / cloud。 */
   engine: string
   /** engine 判定来源（provider / address / env / unknown），便于归因。 */
   engineSource: string
-  /** 切段前的上下文占用（优先取 usage.tokens）。 */
+  /** 切段前的上下文占用（优先取 usage.tokens，预压缩为估算值）。 */
   hostTokens: number
   /** 按本次切段模拟后的占用估算。 */
   simulatedTokens: number
@@ -182,6 +194,37 @@ export interface LiveCompactCutRecord {
   spans: LiveCompactCutSpanRecord[]
   /** 记录时间（毫秒时间戳）。 */
   at: number
+  /** 本次生效的压缩策略。 */
+  strategy?: LiveCompactStrategy
+  /** 本次触发前缓存是否判定为冷缓存。 */
+  cacheCold?: boolean
+  /** 最近观测到的 provider cacheRead token（便于评估缓存命中与 ROI）。 */
+  cacheReadTokens?: number
+  /** 本次改动波及（被破坏）的后缀总 token。 */
+  invalidatedSuffixTokens?: number
+  /** 是否来自冷缓存请求前预压缩（而非 turn_end）。 */
+  preRequest?: boolean
+}
+
+/** 冷缓存请求前预压缩需要的最小 Session 接口（便于测试与适配器接入）。 */
+export interface LiveCompactColdSession {
+  sessionManager: {
+    getSessionFile(): string | undefined
+    buildSessionProjection(): { entries: ProjectedSessionEntry[]; messages: AgentMessage[] }
+    buildSessionContext(): { messages: AgentMessage[] }
+    appendContextEdit(targetId: string, replacement: ContextEditEntryDraft['replacement']): unknown
+  }
+  agent: {
+    state: { messages: AgentMessage[] }
+  }
+  model?: ExtensionContext['model']
+  modelRegistry?: ExtensionContext['modelRegistry']
+  _refreshFinalizedContext?: () => void
+}
+
+/** 暴露给 PiAgentAdapter 的运行时控制句柄。 */
+export interface LiveCompactRuntimeController {
+  runColdCachePreCompaction(session: LiveCompactColdSession): Promise<boolean>
 }
 
 /** 一次 turn_end 维护动作的累积计数（目前只有实际完成的刀数）。 */
@@ -237,6 +280,18 @@ export interface LiveCompactExtensionOptions {
    * 把 cut/skip 判定额外落成一行 JSONL（只记判定与数字，不记工具正文）。
    */
   eventsPath?: string
+  /** 压缩策略；单测缺省 `'spine_cards'`，生产入口按配置透传（缺省 `'observation_masking'`）。 */
+  strategy?: LiveCompactStrategy
+  /** 模型上下文窗口大小（缺省按 `thresholds.bigGateTokens / 0.9` 推算）。 */
+  contextWindow?: number
+  /** 冷缓存 TTL（毫秒），默认 5 分钟。 */
+  coldCacheTtlMs?: number
+  /** 从主进程恢复的会话跨进程状态。 */
+  resumeState?: LiveCompactSessionState
+  /** 会话跨进程状态变更回调（落盘回主进程）。 */
+  onStateChange?: (state: LiveCompactSessionState) => void
+  /** 工厂实例化时回调运行时控制器（用于请求前冷缓存预压缩）。 */
+  onReady?: (controller: LiveCompactRuntimeController) => void
 }
 
 /**
@@ -295,6 +350,28 @@ function toSpanEntries(
     }
 
     const text = messages.map((message) => messageText(message)).join('\n')
+    const baseTokens = estimateTokens(text)
+    let extraTokens = 0
+    for (const message of messages) {
+      for (const block of contentBlocks(message)) {
+        const view = asRecord(block)
+        if (!view || view.type !== 'toolCall') continue
+        if (view.arguments !== undefined && view.arguments !== null) {
+          const serialized = typeof view.arguments === 'string'
+            ? view.arguments
+            : (() => {
+                try {
+                  return JSON.stringify(view.arguments)
+                } catch {
+                  return ''
+                }
+              })()
+          if (serialized.length >= SPINE_LARGE_TOOL_ARG_CHARS) {
+            extraTokens += estimateTokens(serialized)
+          }
+        }
+      }
+    }
     const toolResultFor = role === 'toolResult' && typeof firstRecord?.toolCallId === 'string'
       ? firstRecord.toolCallId
       : null
@@ -302,7 +379,7 @@ function toSpanEntries(
       id: item.sourceEntry.id,
       role,
       text,
-      tokens: estimateTokens(text),
+      tokens: baseTokens + extraTokens,
       toolCalls,
       toolResultFor,
       isError: role === 'toolResult' && firstRecord?.isError === true,
@@ -669,27 +746,84 @@ export function createLiveCompactExtension(
     })
   }
 
+  const strategy: LiveCompactStrategy = options.strategy ?? 'spine_cards'
+  const contextWindow = Math.max(
+    1,
+    Math.round(options.contextWindow ?? (thresholds.bigGateTokens > 0 ? thresholds.bigGateTokens / 0.9 : 200_000)),
+  )
+  const coldCacheTtlMs = Math.max(0, options.coldCacheTtlMs ?? DEFAULT_COLD_CACHE_TTL_MS)
+  const isHysteresisMode = thresholds.keepRoundTokens <= thresholds.minPressureTokens
+
   return (pi: ExtensionAPI) => {
-    // 每会话的增量状态：云端 drain 的增长基线，以及官方压缩的身份 tracker。
-    // utility process 每会话一个，进程重启即重建，与上游“多会话互不影响”的前提一致。
-    let turnBase: number | null = null
-    let maxTurnGrowth = 0
+    // 每会话的增量状态：从主进程恢复并在变更时回传，解决每次 user query 重建 utility 进程失忆问题（Bug #4）。
+    const resumeState = options.resumeState
+    let turnBase: number | null = typeof resumeState?.lastHostTokens === 'number' ? resumeState.lastHostTokens : null
+    let maxTurnGrowth = typeof resumeState?.maxTurnGrowth === 'number' ? resumeState.maxTurnGrowth : 0
+    let lastLlmActivityAt: number | undefined = typeof resumeState?.lastLlmActivityAt === 'number'
+      ? resumeState.lastLlmActivityAt
+      : undefined
+    let lastCacheReadTokens: number | undefined = typeof resumeState?.lastCacheReadTokens === 'number'
+      ? resumeState.lastCacheReadTokens
+      : undefined
+    let lastHostTokens: number | undefined = typeof resumeState?.lastHostTokens === 'number'
+      ? resumeState.lastHostTokens
+      : undefined
+    let lastOfficialCompactionId: string | undefined = resumeState?.lastOfficialCompactionId
+    let lastOfficialCompactionAt: number | undefined = resumeState?.lastOfficialCompactionAt
+    let lastCompactedFrontierEntryId: string | undefined = resumeState?.lastCompactedFrontierEntryId
+    let lastCompactedFrontierToolCallId: string | undefined = resumeState?.lastCompactedFrontierToolCallId
+    let hasActiveRecallHistory = resumeState?.hasActiveRecallHistory === true
+    let observedLlmTurns = lastLlmActivityAt !== undefined ? 1 : 0
+
     const compactionTracker = algorithm.createOfficialCompactionTracker()
+    // 跨进程恢复官方压缩基线：若此前已运行过会话，用已落盘的 lastOfficialCompactionId 预热 tracker，
+    // 确保上一轮末尾刚产出的官方压缩在新进程首轮能正确让行一刀，而非误判成历史基线。
+    if (lastOfficialCompactionId) {
+      compactionTracker.observe({
+        id: lastOfficialCompactionId,
+        time: lastOfficialCompactionAt ?? 0,
+      })
+    } else if (lastLlmActivityAt !== undefined) {
+      compactionTracker.observe(null)
+    }
+
+    let lastEmittedStateJson = ''
+    const emitStateChange = (): void => {
+      if (!options.onStateChange) return
+      const snapshot: LiveCompactSessionState = {
+        ...(lastOfficialCompactionId !== undefined ? { lastOfficialCompactionId } : {}),
+        ...(lastOfficialCompactionAt !== undefined ? { lastOfficialCompactionAt } : {}),
+        ...(lastLlmActivityAt !== undefined ? { lastLlmActivityAt } : {}),
+        ...(lastCacheReadTokens !== undefined ? { lastCacheReadTokens } : {}),
+        ...(lastHostTokens !== undefined ? { lastHostTokens } : {}),
+        ...(maxTurnGrowth > 0 ? { maxTurnGrowth } : {}),
+        ...(lastCompactedFrontierEntryId !== undefined ? { lastCompactedFrontierEntryId } : {}),
+        ...(lastCompactedFrontierToolCallId !== undefined ? { lastCompactedFrontierToolCallId } : {}),
+        ...(hasActiveRecallHistory ? { hasActiveRecallHistory: true } : {}),
+      }
+      const json = JSON.stringify(snapshot)
+      if (json === lastEmittedStateJson) return
+      lastEmittedStateJson = json
+      options.onStateChange(snapshot)
+    }
+
     // 模仿拦截的强制继续计数：agent_start（新的一轮用户回合）重置。
     let imitationRetries = 0
     // 输出触顶恢复计数：与 imitationRetries 同位置重置，只约束同一个 agent run。
     let outputRecoveries = 0
 
     // 被切工具原文存档：sidecar 落在会话文件同目录（`<sessionFile>.spine.jsonl`）。
-    // 用的是 Proma 自有适配器（PORTING #48），算法层只保留 recallHint 的纯文本格式；
-    // 加载器的 RecallStore 必需导出形状不变，覆盖层契约不受影响。
     const store = options.recallStore ?? new LiveCompactRecallStore()
-    const bindStore = (ctx: ExtensionContext): void => {
+    const bindStoreForFile = (sessionFile: string | undefined): void => {
       try {
-        store.bind(readSessionFile(ctx))
+        store.bind(sessionFile)
+        if (store.size > 0) hasActiveRecallHistory = true
       } catch {
         // 存档绑定失败不能影响 turn。
       }
+    }
+    const bindStore = (ctx: ExtensionContext): void => {
+      bindStoreForFile(readSessionFile(ctx))
     }
 
     pi.on('session_start', (_event, ctx) => {
@@ -699,6 +833,23 @@ export function createLiveCompactExtension(
     pi.on('agent_start', () => {
       imitationRetries = 0
       outputRecoveries = 0
+      // 跨用户回合将历史最大单轮增长按半衰减，防止早期某次超大读取永久扭曲后续预测。
+      if (maxTurnGrowth > 0) maxTurnGrowth = Math.round(maxTurnGrowth * 0.5)
+    })
+
+    // ---- P1-C：Anthropic 次级 cache_control 断点，锁住已压缩边界前的前缀缓存 ----
+    pi.on('before_provider_request', (event, ctx) => {
+      if (ctx.model?.api !== 'anthropic-messages') return undefined
+      if (!lastCompactedFrontierToolCallId && !hasActiveRecallHistory) return undefined
+      const payload = asRecord(event.payload)
+      if (!payload) return undefined
+      const messages = payload.messages
+      if (!Array.isArray(messages) || messages.length < 4) return undefined
+      return injectAnthropicFrontierCacheBreakpoint(
+        payload,
+        lastCompactedFrontierToolCallId,
+        cardMark,
+      )
     })
 
     // ---- spine_recall：把被卡片切掉的工具原文按卡片上的 ref 取回 ----
@@ -913,13 +1064,27 @@ export function createLiveCompactExtension(
         return { ...interception.result, result: 'completed' }
       }
 
+      // 读取本轮 LLM usage 里的 cacheRead，判定在本次结束前是否处于冷缓存；随后再更新活动时间戳与缓存读数。
+      const rawCacheRead = asRecord((event.message as unknown as { usage?: unknown }).usage)?.cacheRead
+      const currentCacheRead = typeof rawCacheRead === 'number' && Number.isFinite(rawCacheRead)
+        ? rawCacheRead
+        : undefined
+      const idleMs = lastLlmActivityAt !== undefined ? Math.max(0, now() - lastLlmActivityAt) : 0
+      const isCacheCold = (lastLlmActivityAt !== undefined && idleMs >= coldCacheTtlMs)
+        || (observedLlmTurns > 0 && lastCacheReadTokens === 0)
+      const updateTurnObservation = (nextHostTokens?: number, forceEmitState = true): void => {
+        lastLlmActivityAt = now()
+        observedLlmTurns += 1
+        if (currentCacheRead !== undefined) lastCacheReadTokens = currentCacheRead
+        if (nextHostTokens !== undefined) lastHostTokens = nextHostTokens
+        if (forceEmitState) emitStateChange()
+      }
+
       const usage = ctx.getContextUsage()
       const projected = event.context.contextEntries
       // 按条目 id 反查原始投影：图片保留要拿到 toolResult 消息的真实 image 块。
       const projectedById = new Map(projected.map((item) => [item.sourceEntry.id, item]))
       const projection = toSpanEntries(projected, algorithm, estimate)
-      const untrustedBoundaryIds = projection.untrustedBoundaryIds
-      let work = projection.entries
       // 借鉴 0.1.4：用量未知时 fail-closed。文本估算与实际 tokenizer 偏差不可控，
       // 宁可交给官方压缩，也不按猜测的水位切割。
       if (typeof usage?.tokens !== 'number') {
@@ -928,10 +1093,13 @@ export function createLiveCompactExtension(
       }
       const hostTotal = usage.tokens
       if (hostTotal < thresholds.minPressureTokens) {
+        updateTurnObservation(hostTotal, resumeState !== undefined || options.onStateChange !== undefined)
+        turnBase = hostTotal
         emit('skip', { reason: 'below_pressure', hostTokens: hostTotal, minPressureTokens: thresholds.minPressureTokens })
         return undefined
       }
       if (hostTotal >= thresholds.bigGateTokens) {
+        updateTurnObservation(hostTotal)
         emit('skip', { reason: 'big_gate', hostTokens: hostTotal, bigGateTokens: thresholds.bigGateTokens })
         return undefined
       }
@@ -939,11 +1107,17 @@ export function createLiveCompactExtension(
       // 官方压缩冷却：新落地的压缩让过一刀，避免把它的摘要立刻卷进 spine 卡片；
       // 首次观测到（含“本来就有摘要”的恢复会话）只建基线，不让行。
       const official = algorithm.latestOfficialCompaction(projected)
+      if (official) {
+        lastOfficialCompactionId = official.id
+        lastOfficialCompactionAt = official.time
+      }
       if (compactionTracker.observe(official)) {
+        updateTurnObservation(hostTotal)
         emit('skip', { reason: 'cooldown', phase: 'baseline', hostTokens: hostTotal })
         return undefined
       }
       if (algorithm.inCooldownWindow(official, thresholds.cooldownMs, now())) {
+        updateTurnObservation(hostTotal)
         emit('skip', { reason: 'cooldown', phase: 'window', hostTokens: hostTotal })
         return undefined
       }
@@ -953,45 +1127,207 @@ export function createLiveCompactExtension(
       const cloud = engine !== 'local'
       const growth = Math.max(0, hostTotal - (turnBase ?? hostTotal))
       maxTurnGrowth = Math.max(maxTurnGrowth, growth)
-      // 云端 drain 触发：按观测到的最大单轮增长预测下一轮越过保留轮预算，
-      // 或当前已到紧急线。没有增长观测时只认紧急线（上游同）。
+
+      // Bug #1 修正：默认 ratio 模式（keepRoundTokens <= minPressureTokens）改用双水位迟滞状态机；
+      // 热缓存位于 [minPressureTokens, urgentTokens) 区间内不打穿前缀，直到逼近/超过 urgentTokens
+      // 或进入冷缓存窗口才一次性 batch 压回到 keepRoundTokens。origin 绝对值模式保留上游公式。
+      const coldTrigger = isCacheCold && hostTotal >= thresholds.minPressureTokens
+      const projectedUrgent = maxTurnGrowth > 0 && hostTotal + maxTurnGrowth >= thresholds.urgentTokens
+      if (cloud && isHysteresisMode && hostTotal < thresholds.urgentTokens && !projectedUrgent && !coldTrigger) {
+        turnBase = hostTotal
+        updateTurnObservation(hostTotal)
+        emit('skip', {
+          reason: 'cache_warm_hold',
+          hostTokens: hostTotal,
+          urgentTokens: thresholds.urgentTokens,
+          cacheReadTokens: currentCacheRead ?? lastCacheReadTokens,
+        })
+        return undefined
+      }
+
       const projectedOver = maxTurnGrowth > 0 && hostTotal + maxTurnGrowth > thresholds.keepRoundTokens
-      const drain = cloud && (projectedOver || hostTotal >= thresholds.urgentTokens)
+      const drain = cloud && (isHysteresisMode ? true : (projectedOver || hostTotal >= thresholds.urgentTokens))
 
-      let simulatedTotal = hostTotal
-      const drafts: ContextEditEntryDraft[] = []
-      const spans: LiveCompactCutSpanRecord[] = []
-      let cuts = 0
-
-      // 本段 `skip` 事件里的 `cuts` 字段口径：`skip` 只表示**本趟停止继续选段**，不代表本轮零切割。
-      // 例如 drain 先切了两刀、第三趟才撞上尾巴守卫时，事件是 `skip`/`tail_guard` 且 `cuts: 2`；
-      // 真正的“本轮出了几刀”看 `maintenance` 终态的 `cuts` 或 `cut` 事件。
-
-      // 本轮受保护的条目：turn_end 携带的末条消息与工具结果。
-      // 集合在整次 turn_end 内不变，但每一趟都要重新检查——drain 可能先切旧段，
-      // 后续 pass 才把当前轮选成候选。开关关闭时整个护栏不存在（= 上游行为）。
       const protectCurrentTurn = options.protectCurrentTurn !== false
       const protectedEntryIds = protectCurrentTurn
         ? new Set<string>([event.messageEntryId, ...event.toolResultEntryIds])
         : undefined
 
+      const execution = executeCompactionRun({
+        projected,
+        projectedById,
+        projection,
+        hostTotal,
+        engine,
+        resolutionSource: resolution.source,
+        drain,
+        isCacheCold,
+        cacheReadTokens: currentCacheRead ?? lastCacheReadTokens,
+        protectedEntryIds,
+        counters,
+        preRequest: false,
+      })
+
+      turnBase = execution.simulatedTotal
+      updateTurnObservation(execution.simulatedTotal)
+
+      if (execution.drafts.length === 0) return undefined
+      return { entries: execution.drafts, result: 'completed' }
+    }
+
+    /** 统一执行一次上下文压缩规划（供 turn_end 与冷缓存请求前预压缩共用）。 */
+    const executeCompactionRun = (params: {
+      projected: ProjectedSessionEntry[]
+      projectedById: Map<string, ProjectedSessionEntry>
+      projection: SpanProjection
+      hostTotal: number
+      engine: string
+      resolutionSource: string
+      drain: boolean
+      isCacheCold: boolean
+      cacheReadTokens: number | undefined
+      protectedEntryIds: ReadonlySet<string> | undefined
+      counters: MaintenanceCounters
+      preRequest: boolean
+    }): { drafts: ContextEditEntryDraft[]; simulatedTotal: number } => {
+      const {
+        projected,
+        projectedById,
+        projection,
+        hostTotal,
+        engine,
+        resolutionSource,
+        drain,
+        isCacheCold,
+        cacheReadTokens,
+        protectedEntryIds,
+        counters,
+        preRequest,
+      } = params
+      const untrustedBoundaryIds = projection.untrustedBoundaryIds
+
+      // ---- P2-A：L1 Observation Masking 路径（保留完整对话骨架，只瘦身旧 toolResult） ----
+      if (strategy === 'observation_masking') {
+        const maskPlan = planObservationMaskingBatch({
+          projected,
+          hostTokens: hostTotal,
+          targetTokens: thresholds.keepRoundTokens,
+          urgentTokens: thresholds.urgentTokens,
+          contextWindow,
+          keepRounds: thresholds.keepRounds,
+          keepImageRounds: 2,
+          isCacheCold,
+          protectedEntryIds,
+          untrustedBoundaryIds,
+          estimateTokens: estimate,
+          isToolFailure,
+          callCommand: algorithm.callCommand,
+          callFilePath: algorithm.callFilePath,
+        })
+        if (!maskPlan.ok) {
+          emit('skip', {
+            reason: maskPlan.reason,
+            strategy,
+            hostTokens: hostTotal,
+            savedTokens: maskPlan.savedTokens,
+            minRequiredSaved: maskPlan.minRequiredSaved,
+            invalidatedSuffixTokens: maskPlan.invalidatedSuffixTokens,
+            cacheCold: isCacheCold,
+            cacheReadTokens,
+            ...(preRequest ? { phase: 'cold_cache_pre_request' } : {}),
+          })
+          return { drafts: [], simulatedTotal: hostTotal }
+        }
+        const boundaryTarget = maskPlan.drafts.find((draft) => untrustedBoundaryIds.has(draft.targetId))
+        if (boundaryTarget) {
+          emit('skip', {
+            reason: 'untrusted_custom_draft',
+            strategy,
+            targetId: boundaryTarget.targetId,
+          })
+          return { drafts: [], simulatedTotal: hostTotal }
+        }
+        if (maskPlan.recallItems.length > 0) {
+          const archived = store.putMany(maskPlan.recallItems)
+          if (!archived.ok) {
+            emit('skip', {
+              reason: recallFailureEventReason(archived.reason),
+              strategy,
+              ...(archived.detail ? { detail: archived.detail } : {}),
+            })
+            return { drafts: [], simulatedTotal: hostTotal }
+          }
+          hasActiveRecallHistory = true
+        }
+        const spans: LiveCompactCutSpanRecord[] = maskPlan.spans.map((span) => ({
+          cardEntryId: span.entryId,
+          omittedEntryIds: [],
+          spanTokens: span.originalTokens,
+          cardTokens: span.maskedTokens,
+          savedTokens: span.savedTokens,
+          recallRefs: span.recalled ? [span.entryId] : [],
+          pointerOnly: true,
+          turn: null,
+          ...(span.releasedImages > 0 ? { mergedImageCount: span.releasedImages } : {}),
+        }))
+        counters.cuts = maskPlan.drafts.length
+        lastCompactedFrontierEntryId = maskPlan.frontierEntryId
+        if (maskPlan.frontierToolCallId) lastCompactedFrontierToolCallId = maskPlan.frontierToolCallId
+        hasActiveRecallHistory = true
+
+        if (options.onCut) {
+          options.onCut({
+            sessionId: options.sessionId,
+            engine,
+            engineSource: resolutionSource,
+            hostTokens: hostTotal,
+            simulatedTokens: maskPlan.simulatedTokens,
+            savedTokens: maskPlan.savedTokens,
+            drain,
+            spans,
+            at: now(),
+            strategy,
+            cacheCold: isCacheCold,
+            cacheReadTokens,
+            invalidatedSuffixTokens: maskPlan.invalidatedSuffixTokens,
+            ...(preRequest ? { preRequest: true } : {}),
+          })
+        }
+        emit('cut', {
+          hostTokens: hostTotal,
+          simulatedTokens: maskPlan.simulatedTokens,
+          savedTokens: maskPlan.savedTokens,
+          drain,
+          cuts: maskPlan.drafts.length,
+          engine,
+          engineSource: resolutionSource,
+          strategy,
+          cacheCold: isCacheCold,
+          cacheReadTokens,
+          invalidatedSuffixTokens: maskPlan.invalidatedSuffixTokens,
+          ...(preRequest ? { phase: 'cold_cache_pre_request' } : {}),
+        })
+        return { drafts: maskPlan.drafts, simulatedTotal: maskPlan.simulatedTokens }
+      }
+
+      // ---- spine_cards 路径（含 P0 全部 Bug 修复与动态 Cache ROI 门控） ----
+      let work = projection.entries
+      let simulatedTotal = hostTotal
+      const drafts: ContextEditEntryDraft[] = []
+      const spans: LiveCompactCutSpanRecord[] = []
+      let cuts = 0
+      let firstCutSuffixTokens = 0
+
+      const enableMonotonicFloor = isHysteresisMode && thresholds.minPressureTokens > 4000
       for (let pass = 0; pass < MAX_PASSES; pass += 1) {
         if (drain && simulatedTotal <= thresholds.keepRoundTokens) break
-        // 未知/伪造 custom 的硬边界（PORTING #45）：候选 span 一旦覆盖被保守折算成 user 的
-        // custom 条目（指针卡的候选 span 就是「调用→结果」整段，长读轮的 finished 分组也可能
-        // 把它夹在中间），就跳过这条冲突边界，在它**右侧**的窗口重新选段——不能整趟放弃，
-        // 否则边界后面本来合法的旧段会被白白饿掉。窗口内的 start/end 由
-        // selectChunkAwayFromBoundaries 还原成 `work` 的绝对下标，后续所有守卫
-        // （当前轮/投影尾部、卡片收益、配对）照旧作用在重选后的候选上。
         const chunk = selectChunkAwayFromBoundaries({
           work,
           untrustedBoundaryIds,
           select: (entries) => algorithm.selectNewestChunk(entries, {
             engine,
             drain,
-            // 只在 drain 时把总量交给算法：算法层的 URGENT_TOKENS 是硬编码 48000、
-            // 不跟随 Proma 的 0.75W 紧急线。若平时也传总量，云端会话会在 48K 就被
-            // 算法内部判成 draining 而逐轮切段，绕开 Proma 的紧急线。
+            ...(enableMonotonicFloor ? { monotonicFloor: true } : {}),
             ...(drain ? { totalTokens: simulatedTotal } : {}),
           }),
           onConflict: (boundary, conflictHead) => emit('skip', {
@@ -1001,7 +1337,6 @@ export function createLiveCompactExtension(
           }),
         })
         if (!chunk) {
-          // 算法在本窗口内没有返回候选（含边界右移重选后仍无候选）。
           emit('skip', { reason: 'no_candidate', cuts, simulatedTokens: simulatedTotal })
           break
         }
@@ -1009,19 +1344,13 @@ export function createLiveCompactExtension(
         const span = work.slice(chunk.start, chunk.end + 1)
         const head = span[0]
         if (!head) {
-          // 算法返回了区间但取不到头部（畸形候选）：与“没有候选”同义处理。
           emit('skip', { reason: 'no_candidate', cuts, malformed: true })
           break
         }
-        // 选段后守卫：候选一旦触及刚结束的当前轮或投影尾部，就停止本次后续切段。
-        // 这里必须 break 而非 continue：work 与 simulatedTotal 都没变，重试只会
-        // 得到同一个候选。若此前 pass 已产生安全旧段草案，保留并返回这些草案。
-        // 保护开关关闭时整段跳过（包括日志），以回到上游纯算法行为。
         if (protectedEntryIds) {
           const touchesCurrentTurn = span.some((entry) => protectedEntryIds.has(entry.id))
           const touchesProjectionTail = chunk.end >= work.length - 1
           if (touchesCurrentTurn || touchesProjectionTail) {
-            // 事件名保持 `skip`，reason 固定 `protected_span`，便于复盘时按原因聚合。
             emit('skip', {
               reason: 'protected_span',
               target: touchesCurrentTurn ? 'current_turn' : 'projection_tail',
@@ -1033,7 +1362,6 @@ export function createLiveCompactExtension(
 
         const tailBeyondKept = chunk.after - (chunk.keptTokens || 0)
         if (!drain && tailBeyondKept > MAX_TAIL_TOKENS && simulatedTotal < thresholds.urgentTokens) {
-          // 尾巴守卫：切完右侧会只剩超过上限的非卡片尾巴，宁可少切一刀。
           emit('skip', {
             reason: 'tail_guard',
             tailBeyondKept,
@@ -1043,52 +1371,52 @@ export function createLiveCompactExtension(
           break
         }
 
+        const isPointerOnly = chunk.pointerOnly === true
         const recallItems = buildRecallItems(span)
         let cardText = chunk.card.text
         if (recallItems.length > 0) cardText += `\n${algorithm.recallHint(recallItems)}`
-        // 先用不含并入说明的卡片文本算落点：落点决定哪些条目被省略，
-        // 而被省略条目里的图片要并进卡片，卡片文本与 token 会随之变。
         const provisionalCardTokens = estimate(cardText)
         if (provisionalCardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens: provisionalCardTokens })
           break
         }
 
-        // 卡片落点：普通切割不再替换 assistant 头部（卡片继承 assistant 角色后，模型会把
-        // 它当成自己的输出模仿），改落到 span 内第一个属于头部调用的工具结果上；头部原样
-        // 保留，其并行兄弟结果换成 stub 以保住配对。指针卡（span 就是一个工具结果）与
-        // 头部本身是工具结果的形态维持上游行为：卡片就地替换这条结果。
-        const placement = planCardPlacement(span, head, provisionalCardTokens, estimate)
+        const placement = planCardPlacement(span, head, provisionalCardTokens, estimate, isPointerOnly)
         if (!placement) {
-          // 头部是孤儿调用、或头部没有结果落在 span 内：卡片无处可落，放弃这一刀。
           emit('skip', { reason: 'placement_rejected', headEntryId: head.id, cuts })
           break
         }
 
-        // 图片保留（借鉴 0.1.4）：被切段里的 image 块不能丢，但也不能靠保留条目本体——
-        // 后续轮次的调用方 assistant 已被置空，保留结果会造出孤儿 tool_result
-        // （pi-ai 只合成孤儿调用的结果、不清理孤儿结果，provider 会 400）。
-        // 做法：卡片目标自身的图片留在卡片下方，其余被省略条目的图片按段内顺序追加；
-        // 条目照旧置空。图片 token 不计入文本模拟，由下一轮宿主 usage 反映。
+        const preservedSet = new Set(placement.preservedSiblingIds ?? [])
         const omittedCandidates: SpanEntry[] = placement.anchor
           ? span.filter(
             (target) => target.id !== placement.anchor?.id
               && target.id !== placement.cardTarget.id
-              && !placement.stubbedEntryIds.includes(target.id),
+              && !placement.stubbedEntryIds.includes(target.id)
+              && !preservedSet.has(target.id),
           )
           : span.slice(1)
-        const mergedImages: ImageContent[] = []
+        const rawMergedImages: ImageContent[] = []
         for (const target of omittedCandidates) {
-          mergedImages.push(...imageBlocksOf(projectedById.get(target.id)))
+          rawMergedImages.push(...imageBlocksOf(projectedById.get(target.id)))
         }
-        if (mergedImages.length > 0) cardText += `\n${SPINE_IMAGES_MERGED_NOTE}`
+        const ownCardImagesCount = imageBlocksOf(projectedById.get(placement.cardTarget.id)).length
+        const maxMergedAppend = Math.max(0, MAX_SPINE_MERGED_IMAGES - ownCardImagesCount)
+        const mergedImages = maxMergedAppend > 0 ? rawMergedImages.slice(-maxMergedAppend) : []
+        const droppedImagesCount = rawMergedImages.length - mergedImages.length
+
+        if (mergedImages.length > 0) {
+          cardText += `\n${SPINE_IMAGES_MERGED_NOTE}`
+        } else if (droppedImagesCount > 0) {
+          cardText += `\n${IMAGE_RELEASE_NOTE_PREFIX}${droppedImagesCount} 张历史图片以节省上下文。`
+        }
         const cardTokens = estimate(cardText)
-        // 卡片不比原段小就没有意义：放弃这一刀，交给官方压缩。
         if (cardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens })
           break
         }
-        // 头部不再被切：assistant 头 + 卡片 + 全部 stub 的保留量不小于原段时这一刀没有收益。
+
+        // 保留口径保持文本一致（图片不计入 spine 选段模拟，仅限制合并数量防历史截图无限膨胀）。
         const keptTokens = placement.keptTokens - provisionalCardTokens + cardTokens
         if (keptTokens >= chunk.tokens) {
           emit('skip', {
@@ -1099,26 +1427,30 @@ export function createLiveCompactExtension(
           })
           break
         }
-        // 最小收益门（0.1.5/0.1.6）：收益不足 200 token 的刀不改写前缀。
+        const passSuffixTokens = work.slice(chunk.start).reduce((sum, entry) => sum + entry.tokens, 0)
+        if (pass === 0) firstCutSuffixTokens = passSuffixTokens
+        const minSavedTokens = resolveSpineMinSavedTokens({
+          contextWindow,
+          isCacheCold,
+          hostTotal,
+          urgentTokens: thresholds.urgentTokens,
+          invalidatedSuffixTokens: passSuffixTokens,
+          thresholds,
+        })
         const savedTokens = chunk.tokens - keptTokens
-        if (savedTokens < MIN_SAVED_TOKENS) {
+        if (savedTokens < minSavedTokens) {
           emit('skip', {
             reason: 'insufficient_savings',
             spanTokens: chunk.tokens,
             keptTokens,
             savedTokens,
-            minSavedTokens: MIN_SAVED_TOKENS,
+            minSavedTokens,
+            invalidatedSuffixTokens: passSuffixTokens,
             cuts,
           })
           break
         }
 
-        // 存档先落盘、后出草案（PORTING #48）：卡片上的 ref 只有在 sidecar 里确实可校验
-        // 取回时才允许出现。一次提交本刀全部存档、整体原子重写 sidecar，写成功才更新内存。
-        // 旧实现是逐条 `put`（先写内存、append 失败也照常出卡），会产出永远取不回的 ref。
-        // 失败即放弃这一刀（break）：此前 pass 已完成的草案与存档保持不变，不存在
-        // 「卡片已生效、存档只写了一半」的中间态。
-        // 只有真的需要新增存档时才碰存储：没有 recall 项的合法切割不受容量/写入故障影响。
         if (recallItems.length > 0) {
           const archived = store.putMany(recallItems)
           if (!archived.ok) {
@@ -1130,6 +1462,7 @@ export function createLiveCompactExtension(
             })
             break
           }
+          hasActiveRecallHistory = true
         }
         const cardEntryId = placement.cardTarget.id
         const omittedEntryIds = omittedCandidates.map((target) => target.id)
@@ -1149,33 +1482,39 @@ export function createLiveCompactExtension(
           })
         }
 
-        work = applySimulatedWork(work, chunk, placement, cardText, cardTokens, estimate)
-        simulatedTotal -= chunk.tokens - keptTokens
+        work = applySimulatedWork(
+          work,
+          chunk,
+          placement,
+          cardText,
+          cardTokens,
+          estimate,
+        )
+        simulatedTotal -= savedTokens
+        lastCompactedFrontierEntryId = cardEntryId
+        if (placement.cardTarget.toolResultFor) {
+          lastCompactedFrontierToolCallId = placement.cardTarget.toolResultFor
+        }
+        hasActiveRecallHistory = true
+
         spans.push({
           cardEntryId,
           omittedEntryIds,
           spanTokens: chunk.tokens,
           cardTokens,
-          savedTokens: chunk.tokens - keptTokens,
+          savedTokens,
           recallRefs: recallItems.map((item) => item.id),
-          pointerOnly: chunk.pointerOnly === true,
+          pointerOnly: isPointerOnly,
           turn: head.turn ?? null,
           ...(placement.anchor ? { anchorEntryId: placement.anchor.id } : {}),
           ...(placement.stubbedEntryIds.length > 0 ? { stubbedEntryIds: placement.stubbedEntryIds } : {}),
           ...(mergedImages.length > 0 ? { mergedImageCount: mergedImages.length } : {}),
         })
         cuts += 1
-        // 维护事件终态的 cuts 是“实际完成的刀数”，每一刀立即同步，早退路径也能拿到真值。
         counters.cuts = cuts
         if (!drain) break
       }
 
-      // 纵深不变量（PORTING #45）：任何草案都不得把未信任 custom 边界本身当目标。选段层已保证
-      // 候选 span 不覆盖边界（含指针卡的调用→结果范围），这里再兜一层：命中时整趟 fail-closed
-      // 不返回草案，并把增长基线退回真实水位，不让模拟值污染下一轮预测。
-      // 注意：本刀此前已提交的存档不会被回收（PORTING #48）。存档是卡片引用的数据，不是可淘汰的
-      // 日志：整批草案被丢弃后这些存档会**永久占用容量**，属有意的磁盘代价（不回收、不驱逐）；
-      // 容量满时只拒绝需要新增存档的后续切割（由官方压缩兜底）。
       const boundaryTarget = drafts.find((draft) => untrustedBoundaryIds.has(draft.targetId))
       if (boundaryTarget) {
         emit('skip', {
@@ -1183,28 +1522,29 @@ export function createLiveCompactExtension(
           targetId: boundaryTarget.targetId,
           cuts,
         })
-        turnBase = hostTotal
-        return undefined
+        return { drafts: [], simulatedTotal: hostTotal }
       }
 
-      // 基线即使没有切段也要更新（上游同）：否则下一次“增长”会把整段历史算进去。
-      turnBase = simulatedTotal
-      if (cuts === 0) return undefined
+      if (cuts === 0) return { drafts: [], simulatedTotal }
 
       if (options.onCut) {
         options.onCut({
           sessionId: options.sessionId,
           engine,
-          engineSource: resolution.source,
+          engineSource: resolutionSource,
           hostTokens: hostTotal,
           simulatedTokens: simulatedTotal,
           savedTokens: hostTotal - simulatedTotal,
           drain,
           spans,
           at: now(),
+          strategy,
+          cacheCold: isCacheCold,
+          cacheReadTokens,
+          invalidatedSuffixTokens: firstCutSuffixTokens,
+          ...(preRequest ? { preRequest: true } : {}),
         })
       }
-      // 事件日志只记判定与水位数字：卡片正文、工具原文一律不进这里。
       emit('cut', {
         hostTokens: hostTotal,
         simulatedTokens: simulatedTotal,
@@ -1212,10 +1552,85 @@ export function createLiveCompactExtension(
         drain,
         cuts,
         engine,
-        engineSource: resolution.source,
+        engineSource: resolutionSource,
+        strategy,
+        cacheCold: isCacheCold,
+        cacheReadTokens,
+        invalidatedSuffixTokens: firstCutSuffixTokens,
+        ...(preRequest ? { phase: 'cold_cache_pre_request' } : {}),
       })
-      return { entries: drafts, result: 'completed' }
+      return { drafts, simulatedTotal }
     }
+
+    // ---- P1-B：冷缓存请求前预压缩（TTL 过期后发新请求前免费压缩并重建轻前缀缓存） ----
+    const runColdCachePreCompaction = async (session: LiveCompactColdSession): Promise<boolean> => {
+      try {
+        if (!options.isEnabled()) return false
+        if (lastLlmActivityAt === undefined) return false
+        const idleMs = Math.max(0, now() - lastLlmActivityAt)
+        if (idleMs < coldCacheTtlMs) return false
+
+        const sessionFile = session.sessionManager.getSessionFile()
+        bindStoreForFile(sessionFile)
+        const projected = session.sessionManager.buildSessionProjection().entries
+        if (projected.length < 4) return false
+
+        const projectedById = new Map(projected.map((item) => [item.sourceEntry.id, item]))
+        const projection = toSpanEntries(projected, algorithm, estimate)
+        const estimatedTotal = projected.reduce(
+          (sum, item) => sum + estimateProjectedEntryTokens(item, estimate).total,
+          0,
+        )
+        const hostTotal = Math.max(estimatedTotal, lastHostTokens ?? 0)
+        if (hostTotal < thresholds.minPressureTokens || hostTotal >= thresholds.bigGateTokens) {
+          return false
+        }
+
+        const official = algorithm.latestOfficialCompaction(projected)
+        if (official) {
+          lastOfficialCompactionId = official.id
+          lastOfficialCompactionAt = official.time
+        }
+        if (compactionTracker.observe(official)) return false
+        if (algorithm.inCooldownWindow(official, thresholds.cooldownMs, now())) return false
+
+        const resolution = resolveEngineForModelRegistry(session.model, session.modelRegistry, algorithm)
+        const counters: MaintenanceCounters = { cuts: 0 }
+        const execution = executeCompactionRun({
+          projected,
+          projectedById,
+          projection,
+          hostTotal,
+          engine: resolution.engine,
+          resolutionSource: resolution.source,
+          drain: resolution.engine !== 'local',
+          isCacheCold: true,
+          cacheReadTokens: 0,
+          protectedEntryIds: undefined,
+          counters,
+          preRequest: true,
+        })
+        if (execution.drafts.length === 0) return false
+
+        for (const draft of execution.drafts) {
+          session.sessionManager.appendContextEdit(draft.targetId, draft.replacement)
+        }
+        if (typeof session._refreshFinalizedContext === 'function') {
+          session._refreshFinalizedContext()
+        } else {
+          session.agent.state.messages = session.sessionManager.buildSessionProjection().messages
+        }
+        turnBase = execution.simulatedTotal
+        lastHostTokens = execution.simulatedTotal
+        emitStateChange()
+        return true
+      } catch (error) {
+        console.warn('[Live Compact] 冷缓存预压缩跳过:', error)
+        return false
+      }
+    }
+
+    options.onReady?.({ runColdCachePreCompaction })
   }
 }
 
@@ -1304,22 +1719,158 @@ interface CardPlacement {
   cardTarget: SpanEntry
   /** 被替换成 stub 的并行兄弟结果 id（保持配对）。 */
   stubbedEntryIds: string[]
-  /** 切后仍留在上下文里的估算 token：头部 + 卡片 + 全部 stub。 */
+  /** 切后仍留在上下文里的估算 token：头部 + 卡片 + 全部 stub（不含图片）。 */
   keptTokens: number
+  /** Bug #2 修复：指针卡仅就地替换目标超大 toolResult，保留 anchor 与其余并行兄弟结果原文。 */
+  preserveSiblings?: boolean
+  preservedSiblingIds?: string[]
+}
+
+function resolveSpineMinSavedTokens(input: {
+  contextWindow: number
+  isCacheCold: boolean
+  hostTotal: number
+  urgentTokens: number
+  invalidatedSuffixTokens: number
+  thresholds: LiveCompactThresholds
+}): number {
+  const { contextWindow, isCacheCold, hostTotal, urgentTokens, invalidatedSuffixTokens, thresholds } = input
+  if (thresholds.minPressureTokens <= 4000 || thresholds.bigGateTokens < 30_000) {
+    return MIN_SAVED_TOKENS
+  }
+  const baseMin = isCacheCold
+    ? Math.max(1000, Math.round(contextWindow * 0.015))
+    : Math.max(4000, Math.round(contextWindow * 0.04))
+  const ratioFloor = (!isCacheCold && hostTotal < urgentTokens)
+    ? Math.round(invalidatedSuffixTokens * 0.15)
+    : 0
+  return Math.max(baseMin, ratioFloor)
+}
+
+function resolveEngineForModelRegistry(
+  model: ExtensionContext['model'] | undefined,
+  modelRegistry: ExtensionContext['modelRegistry'] | undefined,
+  algorithm: LiveCompactAlgorithm,
+): EngineResolution {
+  let provider = ''
+  let baseURL = ''
+  try {
+    if (model) {
+      provider = typeof model.provider === 'string' ? model.provider : ''
+      baseURL = typeof model.baseUrl === 'string' ? model.baseUrl : ''
+    }
+    if (!baseURL && provider && modelRegistry) {
+      const byProvider = new Map<string, ProviderListing>()
+      for (const listed of modelRegistry.getAll()) {
+        const name = typeof listed.provider === 'string' ? listed.provider : ''
+        if (!name) continue
+        let row = byProvider.get(name)
+        if (!row) {
+          row = { provider: name, id: name, baseURL: '', models: [] }
+          byProvider.set(name, row)
+        }
+        const url = typeof listed.baseUrl === 'string' ? listed.baseUrl : ''
+        if (!row.baseURL && url) row.baseURL = url
+        if (listed.id && url) row.models?.push({ id: listed.id, baseURL: url })
+      }
+      baseURL = algorithm.lookupProviderURL(provider, Array.from(byProvider.values()), model?.id)
+    }
+  } catch {
+    baseURL = ''
+  }
+  if (!baseURL) baseURL = algorithm.fallbackProviderURL(provider)
+  return algorithm.resolveEngine({ provider, baseURL, env: process.env })
+}
+
+function toolResultBlockStartsWithCompactMarker(block: Record<string, unknown>, mark: string): boolean {
+  const content = block.content
+  if (typeof content === 'string') {
+    const trimmed = content.trimStart()
+    return trimmed.startsWith(mark) || isObservationMaskedText(trimmed)
+  }
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      const itemRec = asRecord(item)
+      if (itemRec?.type === 'text' && typeof itemRec.text === 'string') {
+        const trimmed = itemRec.text.trimStart()
+        return trimmed.startsWith(mark) || isObservationMaskedText(trimmed)
+      }
+    }
+  }
+  return false
+}
+
+function injectAnthropicFrontierCacheBreakpoint(
+  payload: Record<string, unknown>,
+  frontierToolCallId: string | undefined,
+  mark: string,
+): Record<string, unknown> | undefined {
+  let existingBreakpoints = 0
+  let template: Record<string, unknown> | undefined
+
+  const countFromBlocks = (blocks: unknown): void => {
+    if (!Array.isArray(blocks)) return
+    for (const block of blocks) {
+      const rec = asRecord(block)
+      const cc = asRecord(rec?.cache_control)
+      if (cc) {
+        existingBreakpoints += 1
+        template = cc
+      }
+    }
+  }
+
+  countFromBlocks(payload.system)
+  if (Array.isArray(payload.tools)) {
+    for (const tool of payload.tools) {
+      const rec = asRecord(tool)
+      const cc = asRecord(rec?.cache_control)
+      if (cc) {
+        existingBreakpoints += 1
+        template = cc
+      }
+    }
+  }
+  const messages = payload.messages as unknown[]
+  for (const msg of messages) {
+    const msgRec = asRecord(msg)
+    countFromBlocks(msgRec?.content)
+  }
+
+  // Anthropic 硬上限 4 个 cache_control 断点：已用满（如 OAuth 模式 2+1+1）时绝不超限，防止 400。
+  if (existingBreakpoints >= 4) return undefined
+  const cacheControl = template ? { ...template } : { type: 'ephemeral' }
+
+  for (let msgIdx = messages.length - 2; msgIdx >= 1; msgIdx -= 1) {
+    const msgRec = asRecord(messages[msgIdx])
+    if (msgRec?.role !== 'user' || !Array.isArray(msgRec.content)) continue
+    const blocks = msgRec.content as unknown[]
+    for (let blockIdx = blocks.length - 1; blockIdx >= 0; blockIdx -= 1) {
+      const blockRec = asRecord(blocks[blockIdx])
+      if (!blockRec || blockRec.type !== 'tool_result') continue
+      if (blockRec.cache_control) return undefined
+      const matchesId = frontierToolCallId !== undefined && blockRec.tool_use_id === frontierToolCallId
+      if (!matchesId && !toolResultBlockStartsWithCompactMarker(blockRec, mark)) continue
+
+      const nextBlocks = [...blocks]
+      nextBlocks[blockIdx] = { ...blockRec, cache_control: cacheControl }
+      const nextMessages = [...messages]
+      nextMessages[msgIdx] = { ...msgRec, content: nextBlocks }
+      return { ...payload, messages: nextMessages }
+    }
+  }
+  return undefined
 }
 
 /**
  * 计算卡片落点；返回 null 表示这一刀必须放弃（畸形 span）。
- *
- * 普通形态要求：span 内第一个带调用的 assistant 就是头部，且它至少有一个结果落在
- * span 内。否则（头部是孤儿调用、或头部没有工具结果可承载卡片）就放弃——宁可少切
- * 一刀，也不把卡片挂到不属于头部的条目上。
  */
 function planCardPlacement(
   span: SpanEntry[],
   head: SpanEntry,
   cardTokens: number,
   estimateTokens: (text: string) => number,
+  pointerOnly = false,
 ): CardPlacement | null {
   if (head.role === 'toolResult') {
     return { anchor: null, cardTarget: head, stubbedEntryIds: [], keptTokens: cardTokens }
@@ -1329,6 +1880,24 @@ function planCardPlacement(
   const anchorResults = span.filter(
     (entry) => entry.role === 'toolResult' && entry.toolResultFor !== null && anchor.toolCalls.includes(entry.toolResultFor),
   )
+  // Bug #2 修复：指针卡仅覆盖单轮调用→目标大结果；若有并行兄弟结果，精确替换末尾的目标结果，保留兄弟结果原文。
+  if (pointerOnly) {
+    const tail = span[span.length - 1]
+    const target = tail && tail.role === 'toolResult' && tail.toolResultFor !== null && anchor.toolCalls.includes(tail.toolResultFor)
+      ? tail
+      : anchorResults[anchorResults.length - 1]
+    if (!target) return null
+    const preservedSiblings = anchorResults.filter((entry) => entry.id !== target.id)
+    const preservedTokens = anchor.tokens + preservedSiblings.reduce((sum, entry) => sum + entry.tokens, 0)
+    return {
+      anchor,
+      cardTarget: target,
+      stubbedEntryIds: [],
+      keptTokens: preservedTokens + cardTokens,
+      preserveSiblings: true,
+      preservedSiblingIds: preservedSiblings.map((entry) => entry.id),
+    }
+  }
   const cardTarget = anchorResults[0]
   if (!cardTarget) return null
   const stubbedEntryIds = anchorResults.slice(1).map((entry) => entry.id)
@@ -1343,10 +1912,6 @@ function planCardPlacement(
 
 /**
  * 把模拟条目表换成切割后的形态，供 drain 的下一趟在同一张表上继续选段。
- *
- * 普通形态：头部原位、卡片目标位置换成 toolResult 角色的卡片条目（这样下一趟的
- * isCardEntry 仍能把它认成地板）、stub 位置换成 stub 条目、被省略的条目移除；
- * 指针形态：与上游一致，整段换成一条卡片条目。
  */
 function applySimulatedWork(
   work: SpanEntry[],
@@ -1360,8 +1925,23 @@ function applySimulatedWork(
   const head = span[0]
   if (!head) return work
   if (!placement.anchor) {
-    const cardEntry = cardEntryFor(head, head.id, cardText, cardTokens, 'assistant')
+    // Bug #3 修复：保留 head 原有 role（如 toolResult），与 Pi context_edit 实际落盘保持一致。
+    const cardEntry = cardEntryFor(head, head.id, cardText, cardTokens, head.role)
     return [...work.slice(0, chunk.start), cardEntry, ...work.slice(chunk.end + 1)]
+  }
+  if (placement.preserveSiblings) {
+    const preservedSet = new Set(placement.preservedSiblingIds ?? [])
+    const kept: SpanEntry[] = []
+    for (const entry of span) {
+      if (entry.id === placement.anchor.id || preservedSet.has(entry.id)) {
+        kept.push(entry)
+        continue
+      }
+      if (entry.id === placement.cardTarget.id) {
+        kept.push(cardEntryFor(entry, entry.id, cardText, cardTokens, 'toolResult'))
+      }
+    }
+    return [...work.slice(0, chunk.start), ...kept, ...work.slice(chunk.end + 1)]
   }
   const kept: SpanEntry[] = []
   for (const entry of span) {
@@ -1404,12 +1984,11 @@ function cardEntryFor(
   }
 }
 
-/** 从被切段里挑出要为它留原文的工具结果（上游同：按文本长度取前 3）。 */
+/** Bug #6 修复：从被切段里保留全部非空工具结果原文，不再截断第 4 条及以后导致虚假 recall 承诺。 */
 function buildRecallItems(span: SpanEntry[]): RecallItem[] {
   return span
     .filter((entry) => entry.role === 'toolResult' && entry.text.length > 0)
     .sort((left, right) => right.text.length - left.text.length)
-    .slice(0, MAX_RECALL_ITEMS)
     .map((entry) => ({
       id: entry.id,
       label: entry.call

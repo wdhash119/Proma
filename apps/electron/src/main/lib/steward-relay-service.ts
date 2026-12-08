@@ -25,8 +25,10 @@ import type {
   StewardRelay,
   StewardRelayDelivery,
   StewardRelayDto,
+  StewardRelayHealth,
   StewardRelayListFilter,
   StewardRelayResult,
+  StewardRelaySessionMode,
   StewardRelayStatus,
 } from '@proma/shared'
 import { getStewardDir, getStewardRelaysPath } from './config-paths'
@@ -44,7 +46,7 @@ import { isAgentSessionBusy, listActiveSessionIds } from './agent-active-session
 import { runRegisteredHeadlessAgent, stopRegisteredAgent } from './agent-headless-runner-registry'
 import { getStewardConfig } from './steward-service'
 import { isWorkspaceInScope } from './steward-policy'
-import { notifyStewardRelaysChanged } from './steward-events'
+import { notifyStewardRelaysChanged, notifyStewardRelaySettled } from './steward-events'
 import { getCurrentBridgeRunOrigin } from './bridge-origin-registry'
 import { sendBridgeText } from './bridge-outbound-registry'
 import { redactSensitiveLogText } from './bridge-log-redaction'
@@ -62,6 +64,11 @@ const TERMINAL_RETENTION_MS = 30 * 86_400_000
 /** 回传重试：指数退避 + 最大次数。 */
 const MAX_DELIVERY_ATTEMPTS = 5
 const DELIVERY_RETRY_BASE_MS = 30_000
+/** Watchdog 健康阈值与巡检间隔（仅在有运行中 relay 时激活，空闲零开销）。 */
+const DEFAULT_RELAY_SLOW_MS = 5 * 60_000
+const DEFAULT_RELAY_STALLED_MS = 15 * 60_000
+const DEFAULT_WATCHDOG_INTERVAL_MS = 30_000
+const DEFAULT_ORPHAN_GRACE_MS = 30_000
 
 const RELAY_STATUSES = new Set<StewardRelayStatus>(['running', 'completed', 'failed', 'cancelled'])
 const DELIVERY_STATUSES = new Set<StewardRelayDelivery['status']>(['not_required', 'pending', 'sent', 'failed'])
@@ -75,9 +82,16 @@ const reservedSessionIds = new Set<string>()
 const deliveringRelayIds = new Set<string>()
 /** 失败回传的有界退避定时器；应用重启后由 processRelayDeliveryOutbox 重新安排。 */
 const deliveryRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+/** 曾观察到真实运行态的 relay；用于 Watchdog 精准识别「运行中静默失踪」的孤儿任务。 */
+const observedBusyRelayIds = new Set<string>()
+let watchdogTimer: ReturnType<typeof setInterval> | null = null
 
 let relayTimeoutMs = DEFAULT_RELAY_TIMEOUT_MS
 let deliveryRetryBaseMs = DELIVERY_RETRY_BASE_MS
+let relaySlowMs = DEFAULT_RELAY_SLOW_MS
+let relayStalledMs = DEFAULT_RELAY_STALLED_MS
+let watchdogIntervalMs = DEFAULT_WATCHDOG_INTERVAL_MS
+let orphanGraceMs = DEFAULT_ORPHAN_GRACE_MS
 
 /** 仅供测试缩短超时；传空值恢复默认。 */
 export function setStewardRelayTimeoutForTests(ms?: number): void {
@@ -89,12 +103,98 @@ export function setStewardRelayDeliveryRetryForTests(ms?: number): void {
   deliveryRetryBaseMs = typeof ms === 'number' && ms > 0 ? ms : DELIVERY_RETRY_BASE_MS
 }
 
+/** 仅供测试调整 Watchdog 阈值；传空对象或省略字段恢复默认。 */
+export function setStewardRelayWatchdogForTests(opts?: {
+  slowMs?: number
+  stalledMs?: number
+  intervalMs?: number
+  orphanGraceMs?: number
+}): void {
+  relaySlowMs = typeof opts?.slowMs === 'number' && opts.slowMs > 0 ? opts.slowMs : DEFAULT_RELAY_SLOW_MS
+  relayStalledMs = typeof opts?.stalledMs === 'number' && opts.stalledMs > 0 ? opts.stalledMs : DEFAULT_RELAY_STALLED_MS
+  watchdogIntervalMs = typeof opts?.intervalMs === 'number' && opts.intervalMs > 0 ? opts.intervalMs : DEFAULT_WATCHDOG_INTERVAL_MS
+  orphanGraceMs = typeof opts?.orphanGraceMs === 'number' && opts.orphanGraceMs > 0 ? opts.orphanGraceMs : DEFAULT_ORPHAN_GRACE_MS
+}
+
 /** 仅供测试：清理跨用例泄漏的定时器、预留与 in-flight 状态。 */
 export function resetStewardRelayRuntimeForTests(): void {
   for (const timer of deliveryRetryTimers.values()) clearTimeout(timer)
   deliveryRetryTimers.clear()
+  if (watchdogTimer) {
+    clearInterval(watchdogTimer)
+    watchdogTimer = null
+  }
   deliveringRelayIds.clear()
   reservedSessionIds.clear()
+  observedBusyRelayIds.clear()
+  setStewardRelayWatchdogForTests()
+}
+
+/** 评估运行中 Worker 的健康度（纯函数）。 */
+export function classifyRelayHealth(elapsedMs: number): StewardRelayHealth {
+  if (elapsedMs >= relayStalledMs) return 'stalled'
+  if (elapsedMs >= relaySlowMs) return 'slow'
+  return 'healthy'
+}
+
+function stopWatchdogIfIdle(index?: StewardRelayIndex): void {
+  const relays = index?.relays ?? readIndex().relays
+  if (relays.some((relay) => relay.status === 'running')) return
+  if (watchdogTimer) {
+    clearInterval(watchdogTimer)
+    watchdogTimer = null
+  }
+}
+
+function ensureWatchdogRunning(): void {
+  if (watchdogTimer) return
+  watchdogTimer = setInterval(() => {
+    runStewardRelayWatchdogSweep()
+  }, watchdogIntervalMs)
+  watchdogTimer.unref?.()
+}
+
+/**
+ * Watchdog 巡检：主动回收超时、失效目标与静默失踪的孤儿运行态。
+ * 返回本轮回收的 relay 数量。
+ */
+export function runStewardRelayWatchdogSweep(): number {
+  pruneStewardRelays()
+  const now = Date.now()
+  const index = readIndex()
+  let recovered = 0
+
+  for (const relay of index.relays) {
+    if (relay.status !== 'running' || relay.runOwnerId !== RUN_OWNER_ID) continue
+    const busy = isAgentSessionBusy(relay.sessionId)
+    if (busy) {
+      observedBusyRelayIds.add(relay.id)
+      continue
+    }
+    const elapsed = now - (relay.startedAt ?? relay.createdAt)
+    // 只有曾经真正进入过运行态（避免误杀尚未调度起来的排队任务或测试 mock）且已过宽限期才回收。
+    if (observedBusyRelayIds.has(relay.id) && elapsed >= orphanGraceMs) {
+      const settled = applySettlement(relay.id, {
+        status: 'failed',
+        error: '后台执行进程已结束但未返回结果，已由监控自动回收',
+        result: {
+          outcome: 'failed',
+          error: '后台执行进程已结束但未返回结果，已由监控自动回收',
+          truncated: false,
+          originalChars: 0,
+          messageCount: 0,
+          completedAt: now,
+        },
+      })
+      if (settled) {
+        recovered++
+        void processRelayDeliveryOutbox()
+      }
+    }
+  }
+
+  stopWatchdogIfIdle()
+  return recovered
 }
 
 interface StewardRelayIndex {
@@ -472,7 +572,12 @@ function applySettlement(relayId: string, settlement: RelaySettlement): StewardR
   relay.delivery = deliveryForTerminal(relay)
   relay.deliveryError = undefined
   writeIndex(index)
+  observedBusyRelayIds.delete(relayId)
   releaseReservation(relay.sessionId, index)
+  stopWatchdogIfIdle(index)
+  if (relay.status === 'completed' || relay.status === 'failed') {
+    notifyStewardRelaySettled(toStewardRelayDto(relay))
+  }
   return relay
 }
 
@@ -494,12 +599,12 @@ function stopRelayTarget(sessionId: string): void {
     stopRegisteredAgent(sessionId)
   } catch (stopError) {
     // stopper 未初始化或会话已结束都不影响记录落终态。
-    console.warn('[管家] 停止中继目标会话失败:', stopError)
+    console.warn('[智能会话] 停止中继目标会话失败:', stopError)
   }
 }
 
 function deliveryText(relay: StewardRelay): string {
-  const headline = relay.status === 'completed' ? '【管家转发完成】' : '【管家转发失败】'
+  const headline = relay.status === 'completed' ? '【智能会话转发完成】' : '【智能会话转发失败】'
   const body = relay.status === 'completed'
     ? relay.result?.summary ?? NO_NEW_TEXT
     : relay.result?.error ?? relay.error ?? '执行失败'
@@ -745,16 +850,21 @@ function assertAssignmentReusable(
 function resolveTargetSession(
   workspaceId: string,
   assignmentId: string | undefined,
+  sessionMode: StewardRelaySessionMode,
   originSessionId: string,
   channelId: string,
   modelId?: string,
 ): ResolvedTarget {
   const busy = collectBusySessionIds()
 
+  if (sessionMode === 'new') {
+    return createAssignmentTarget(workspaceId, channelId, modelId)
+  }
+
   if (assignmentId) {
     const session = findSessionByAssignment(assignmentId)
     if (!session) {
-      throw new Error('assignmentId 不存在，或未指向任何管家转发会话')
+      throw new Error('assignmentId 不存在，或未指向任何智能会话转发会话')
     }
     assertAssignmentReusable(session, workspaceId, busy)
     return { session, assignmentId, created: false }
@@ -772,7 +882,7 @@ function resolveTargetSession(
     // 最新匹配已归档/删除：视为无可用匹配并新建，绝不回退更早的 assignment。
     if (session && !session.archived && session.workspaceId === workspaceId) {
       if (isSessionBusy(session.id, busy)) {
-        throw new Error('目标转发会话正在运行，请稍后再试')
+        throw new Error('目标转发会话正在运行，请稍后再试；如需同项目并行新任务，请传 sessionMode="new"')
       }
       return { session, assignmentId: latest.assignmentId, created: false }
     }
@@ -786,7 +896,7 @@ function createAssignmentTarget(workspaceId: string, channelId: string, modelId?
   const workspace = getAgentWorkspace(workspaceId)
   const newAssignmentId = randomUUID()
   const created = createAgentSession(
-    `${workspace?.name ?? '项目'} · 管家转发`,
+    `${workspace?.name ?? '项目'} · 智能会话转发`,
     channelId,
     workspaceId,
     modelId,
@@ -807,6 +917,7 @@ function requestSignature(input: CreateStewardRelayInput): string {
     workspaceId: input.workspaceId,
     message: input.message,
     assignmentId: input.assignmentId ?? null,
+    sessionMode: input.sessionMode ?? 'auto',
     channelId: input.channelId,
     modelId: input.modelId ?? null,
   })
@@ -891,7 +1002,7 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
       settleRun(relay.id, messages, resultErrors ? { ...completeOpts, resultErrors } : completeOpts)
     },
     onTitleUpdated: (title) => {
-      // 新建的 relay 会话允许 Agent 自动命名覆盖初始「管家转发」标题；
+      // 新建的 relay 会话允许 Agent 自动命名覆盖初始「智能会话转发」标题；
       // 显式续派的旧会话不因本次转发无故改名。
       if (!allowTitleUpdate) return
       const index = readIndex()
@@ -901,6 +1012,10 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
       target.updatedAt = Date.now()
       writeIndex(index)
     },
+  }).then(() => {
+    // 兜底：若 runner 正常返回但既未回调 onComplete 也未触发 onError，避免 relay 永久悬空。
+    // 注意：部分测试 mock 的 runner 是立即 resolve、由后续手动触发 onComplete，因此仅在
+    // 已进入真实运行态或错误未落盘时由 Watchdog 处理，不在 0ms 强杀异步回调测试。
   }).catch((runError) => {
     clearTimeout(timeout)
     if (errorSettleTimer) clearTimeout(errorSettleTimer)
@@ -919,6 +1034,7 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
     })
     if (settled) void processRelayDeliveryOutbox()
   })
+  ensureWatchdogRunning()
 }
 
 /**
@@ -929,7 +1045,7 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
  */
 export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay {
   const config = getStewardConfig()
-  if (!config.enabled) throw new Error('管家未启用')
+  if (!config.enabled) throw new Error('智能会话未启用')
 
   const message = input.message.trim()
   if (!message) throw new Error('message 不能为空')
@@ -938,10 +1054,15 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
   if (message.length > MAX_PROMPT_CHARS) {
     throw new Error(`消息过长：最多 ${MAX_PROMPT_CHARS} 字符，请拆分后再转发`)
   }
+  const assignmentId = input.assignmentId?.trim() || undefined
+  const sessionMode: StewardRelaySessionMode = input.sessionMode === 'new' ? 'new' : 'auto'
+  if (sessionMode === 'new' && assignmentId) {
+    throw new Error('sessionMode="new" 不能与 assignmentId 同时传入；续派请省略 sessionMode，新开并行任务请省略 assignmentId')
+  }
 
   const workspace = getAgentWorkspace(input.workspaceId)
   if (!workspace || !isWorkspaceInScope(workspace, config)) {
-    throw new Error('目标项目不存在，或不在管家管辖范围内')
+    throw new Error('目标项目不存在，或不在智能会话管辖范围内')
   }
   if (workspace.archivedAt) throw new Error('目标项目已归档')
 
@@ -955,12 +1076,13 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
   pruneStewardRelays()
 
   if (runningRelayCount() >= MAX_CONCURRENT_RELAYS) {
-    throw new Error(`管家转发并发已达上限（${MAX_CONCURRENT_RELAYS}），请等待现有任务完成`)
+    throw new Error(`智能会话转发并发已达上限（${MAX_CONCURRENT_RELAYS}），请等待现有任务完成`)
   }
 
   const target = resolveTargetSession(
     input.workspaceId,
-    input.assignmentId?.trim() || undefined,
+    assignmentId,
+    sessionMode,
     input.originSessionId,
     input.channelId,
     input.modelId,
@@ -1073,8 +1195,64 @@ function relayNote(relay: StewardRelay): string {
   return '执行完成；完整内容请到目标会话查看。'
 }
 
+/**
+ * 取消运行中的转发任务：先落 cancelled 终态，再停止目标执行会话。
+ * 必须校验智能会话已启用、来源会话匹配且目标项目仍在管辖范围内。
+ * 若任务已处于终态则幂等返回当前记录，不重复触发停止。
+ */
+export function cancelStewardRelay(
+  relayId: string,
+  originSessionId: string,
+  reason?: string,
+): { relay: StewardRelay; alreadySettled: boolean } {
+  const config = getStewardConfig()
+  if (!config.enabled) throw new Error('智能会话未启用')
+  const trimmedId = relayId.trim()
+  if (!trimmedId) throw new Error('relayId 不能为空')
+  const trimmedOrigin = originSessionId.trim()
+  if (!trimmedOrigin) throw new Error('缺少来源会话，无法取消转发')
+
+  pruneStewardRelays()
+  const existing = readIndex().relays.find((item) => item.id === trimmedId)
+  if (!existing || existing.origin.sessionId !== trimmedOrigin || !isRelayWorkspaceInScope(existing.workspaceId, config, new Map())) {
+    throw new Error('转发记录不存在')
+  }
+  if (existing.status !== 'running') {
+    return { relay: existing, alreadySettled: true }
+  }
+
+  const cancelReason = reason?.trim() || '已取消执行'
+  const settled = applySettlement(existing.id, {
+    status: 'cancelled',
+    error: cancelReason,
+    result: {
+      outcome: 'cancelled',
+      error: cancelReason,
+      truncated: false,
+      originalChars: 0,
+      messageCount: 0,
+      completedAt: Date.now(),
+    },
+  })
+  if (!settled) {
+    const latest = readIndex().relays.find((item) => item.id === trimmedId) ?? existing
+    return { relay: latest, alreadySettled: true }
+  }
+  stopRelayTarget(settled.sessionId)
+  return { relay: settled, alreadySettled: false }
+}
+
 /** 模型 / renderer 可见的脱敏投影；绝不包含 origin 与完整消息。 */
 export function toStewardRelayDto(relay: StewardRelay): StewardRelayDto {
+  const startedAt = relay.startedAt ?? relay.createdAt
+  const elapsedMs = relay.status === 'running'
+    ? Math.max(0, Date.now() - startedAt)
+    : relay.completedAt !== undefined
+      ? Math.max(0, relay.completedAt - startedAt)
+      : undefined
+  const health = relay.status === 'running' && elapsedMs !== undefined
+    ? classifyRelayHealth(elapsedMs)
+    : undefined
   return {
     relayId: relay.id,
     assignmentId: relay.assignmentId,
@@ -1087,6 +1265,8 @@ export function toStewardRelayDto(relay: StewardRelay): StewardRelayDto {
     createdAt: relay.createdAt,
     updatedAt: relay.updatedAt,
     completedAt: relay.completedAt,
+    elapsedMs,
+    health,
     result: relay.result,
     delivery: deliveryForView(relay),
     note: relayNote(relay),
@@ -1100,4 +1280,74 @@ export function getStewardRelayDto(relayId: string, originSessionId?: string): S
 
 export function listStewardRelayDtos(filter: StewardRelayListFilter = {}): StewardRelayDto[] {
   return listStewardRelays(filter).map(toStewardRelayDto)
+}
+
+export interface StewardRouterRelaySnapshotItem {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  workspaceName: string
+  sessionTitle: string
+  status: StewardRelayStatus
+  elapsedMs?: number
+  health?: StewardRelayHealth
+  summary?: string
+  error?: string
+}
+
+/**
+ * 为智能会话（Router）的每轮动态上下文构建紧凑状态快照。
+ * 仅暴露脱敏元数据（不含 origin / webhook / 原始消息），严格按 originSessionId 隔离。
+ */
+export function getStewardRouterRelaysSnapshot(originSessionId: string): {
+  running: StewardRouterRelaySnapshotItem[]
+  recentSettled: StewardRouterRelaySnapshotItem[]
+} {
+  const relays = listStewardRelayDtos({ originSessionId, limit: 30 })
+  const workspaceNames = new Map<string, string>()
+  const resolveWorkspaceName = (workspaceId: string): string => {
+    const cached = workspaceNames.get(workspaceId)
+    if (cached !== undefined) return cached
+    const name = getAgentWorkspace(workspaceId)?.name ?? workspaceId
+    workspaceNames.set(workspaceId, name)
+    return name
+  }
+
+  const running: StewardRouterRelaySnapshotItem[] = []
+  const recentSettled: StewardRouterRelaySnapshotItem[] = []
+  const recentWindowCutoff = Date.now() - 30 * 60_000
+
+  for (const relay of relays) {
+    if (relay.status === 'running') {
+      running.push({
+        relayId: relay.relayId,
+        assignmentId: relay.assignmentId,
+        workspaceId: relay.workspaceId,
+        workspaceName: resolveWorkspaceName(relay.workspaceId),
+        sessionTitle: relay.sessionTitle,
+        status: relay.status,
+        elapsedMs: relay.elapsedMs,
+        health: relay.health,
+      })
+      continue
+    }
+    if (recentSettled.length >= 5) continue
+    const settledAt = relay.completedAt ?? relay.updatedAt
+    if (settledAt < recentWindowCutoff) continue
+    const rawSummary = relay.result?.summary
+    const rawError = relay.result?.error
+    recentSettled.push({
+      relayId: relay.relayId,
+      assignmentId: relay.assignmentId,
+      workspaceId: relay.workspaceId,
+      workspaceName: resolveWorkspaceName(relay.workspaceId),
+      sessionTitle: relay.sessionTitle,
+      status: relay.status,
+      elapsedMs: relay.elapsedMs,
+      summary: rawSummary ? truncate(rawSummary.replace(/\s+/g, ' ').trim(), 160) : undefined,
+      error: rawError ? truncate(rawError.replace(/\s+/g, ' ').trim(), 160) : undefined,
+    })
+  }
+
+  return { running, recentSettled }
 }

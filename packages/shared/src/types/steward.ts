@@ -116,6 +116,12 @@ export const STEWARD_PROJECT_IPC_CHANNELS = {
 
 export type StewardRelayStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
+/** 路由目标会话选择模式：auto=优先续派已有 assignment；new=新建独立并发 Worker。 */
+export type StewardRelaySessionMode = 'auto' | 'new'
+
+/** 运行中 Worker 的健康度分类（Watchdog 评估）。 */
+export type StewardRelayHealth = 'healthy' | 'slow' | 'stalled'
+
 export type StewardRelayPlatform = 'wechat' | 'feishu' | 'dingtalk' | 'slack'
 
 /**
@@ -215,6 +221,8 @@ export interface CreateStewardRelayInput {
   message: string
   /** 显式续派句柄；省略时按「来源会话 + 目标项目」历史推断，找不到才新建。 */
   assignmentId?: string
+  /** 目标会话策略：auto=按历史推断续派（默认）；new=显式新建独立 Worker 以支持同项目并行任务。 */
+  sessionMode?: StewardRelaySessionMode
   originSessionId: string
   channelId: string
   modelId?: string
@@ -248,6 +256,10 @@ export interface StewardRelayDto {
   createdAt: number
   updatedAt: number
   completedAt?: number
+  /** 已运行或总耗时（毫秒）。 */
+  elapsedMs?: number
+  /** 运行中 Worker 的健康度；终态为空。 */
+  health?: StewardRelayHealth
   result?: StewardRelayResult
   delivery: StewardRelayDelivery
   /** 给模型 / 用户的轻量说明。 */
@@ -257,5 +269,8 @@ export interface StewardRelayDto {
 export const STEWARD_RELAY_IPC_CHANNELS = {
   LIST: 'steward:list-relays',
   GET: 'steward:get-relay',
+  CANCEL: 'steward:cancel-relay',
   CHANGED: 'steward:relays-changed',
+  /** 转发进入终态（completed / failed）时推送脱敏 DTO，供桌面端即时提醒。 */
+  SETTLED: 'steward:relay-settled',
 } as const

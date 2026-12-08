@@ -90,7 +90,7 @@ export function StewardRemoteSettingsDialog({
       await window.electronAPI.updateStewardConfig({
         remote: toStewardRemotePatch({ directMessageOnly, allowedSenderIdsText: senderIdsText }),
       })
-      toast.success('管家远程设置已保存')
+      toast.success('智能会话远程设置已保存')
       onOpenChange(false)
     } catch (error) {
       toast.error(`保存失败：${getErrorMessage(error)}`)
@@ -108,10 +108,10 @@ export function StewardRemoteSettingsDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <ShieldCheck size={18} className="text-primary/80" />
-            管家远程设置
+            智能会话远程设置
           </DialogTitle>
           <DialogDescription>
-            管家只接受白名单内发送者的远程指挥。除这里授权的发送者外，其他来源一律拒绝。
+            智能会话只接受白名单内发送者的远程指挥。除这里授权的发送者外，其他来源一律拒绝。
           </DialogDescription>
         </DialogHeader>
 
@@ -122,7 +122,7 @@ export function StewardRemoteSettingsDialog({
                 仅接受私聊
               </Label>
               <p className="text-xs leading-5 text-muted-foreground">
-                开启后群聊消息一律拒绝，只有私聊能驱动管家。
+                开启后群聊消息一律拒绝，只有私聊能驱动智能会话。
               </p>
             </div>
             <Switch
@@ -155,7 +155,7 @@ export function StewardRemoteSettingsDialog({
             />
             <p className="text-xs leading-5 text-muted-foreground">
               发送者 ID 可从微信 <code className="rounded bg-foreground/[0.06] px-1 py-0.5">/ls</code>{' '}
-              列表尾部或拒答回复中查看；白名单为空时，管家会拒绝所有远程指挥。
+              列表尾部或拒答回复中查看；白名单为空时，智能会话会拒绝所有远程指挥。
             </p>
             {loadError ? (
               <p className="text-xs leading-5 text-destructive">读取配置失败：{loadError}</p>

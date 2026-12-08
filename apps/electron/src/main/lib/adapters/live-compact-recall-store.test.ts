@@ -628,3 +628,81 @@ describe('原文存档适配器：重启重载', () => {
     expect(second.get('t1')?.text).toBe('cut body A')
   })
 })
+
+describe('原文存档适配器：追加写与延迟校验（P2-B）', () => {
+  test('Given 默认或显式 appendText When 连续 putMany Then 第二次走增量追加而非全量重写', () => {
+    const { sessionFile, sidecar } = createSessionFile()
+    const fullWrites: string[] = []
+    const appends: string[] = []
+    const store = new LiveCompactRecallStore({
+      writeText: (path, content) => {
+        fullWrites.push(content)
+        writeFileSync(path, content)
+      },
+      appendText: (path, content) => {
+        appends.push(content)
+        writeFileSync(path, content, { flag: 'a' })
+      },
+    })
+    store.bind(sessionFile)
+    expect(store.putMany([item('a1', 'alpha')]).ok).toBe(true)
+    expect(fullWrites).toHaveLength(1)
+    expect(appends).toHaveLength(0)
+
+    expect(store.putMany([item('a2', 'beta')]).ok).toBe(true)
+    expect(fullWrites).toHaveLength(1)
+    expect(appends).toHaveLength(1)
+    expect(appends[0]).toContain('"id":"a2"')
+    expect(readLines(sidecar)).toHaveLength(2)
+
+    const reloaded = new LiveCompactRecallStore()
+    reloaded.bind(sessionFile)
+    expect(reloaded.get('a1')?.text).toBe('alpha')
+    expect(reloaded.get('a2')?.text).toBe('beta')
+  })
+
+  test('Given 延迟 sha256 校验与同长度篡改记录 When bind 后 lookup/putMany Then 仍准确判 corrupt 且同文可救回', () => {
+    const { sessionFile, sidecar } = createSessionFile()
+    const original = 'original-secret'
+    const tampered = 'tampered-secret' // same UTF-8 length, wrong sha256
+    expect(Buffer.byteLength(original, 'utf8')).toBe(Buffer.byteLength(tampered, 'utf8'))
+    writeFileSync(sidecar, `${JSON.stringify({
+      version: 2,
+      id: 't1',
+      label: 'bash "echo"',
+      text: tampered,
+      bytes: Buffer.byteLength(original, 'utf8'),
+      sha256: sha256(original),
+    })}\n`)
+
+    const store = new LiveCompactRecallStore()
+    store.bind(sessionFile)
+    expect(store.lookup('t1')).toEqual({ reason: 'corrupt' })
+    expect(store.integrityOf('t1')).toBeUndefined()
+    // 异文提交被拒绝
+    expect(store.putMany([item('t1', 'another body')])).toEqual({ ok: false, reason: 'corrupt' })
+    // 同文自证记录覆盖坏行并恢复
+    expect(store.putMany([item('t1', original)])).toEqual({ ok: true, stored: 1 })
+    expect(store.get('t1')?.text).toBe(original)
+  })
+
+  test('Given 追加写接近 sidecar 容量上限 When 新增记录超限 Then 报 capacity 且不追写', () => {
+    const { sessionFile, sidecar } = createSessionFile()
+    const appends: string[] = []
+    const store = new LiveCompactRecallStore({
+      maxSidecarBytes: 320,
+      writeText: (path, content) => writeFileSync(path, content),
+      appendText: (path, content) => {
+        appends.push(content)
+        writeFileSync(path, content, { flag: 'a' })
+      },
+    })
+    store.bind(sessionFile)
+    expect(store.putMany([item('c1', 'first-short-entry')]).ok).toBe(true)
+    const sizeAfterFirst = Buffer.byteLength(readFileSync(sidecar, 'utf8'), 'utf8')
+    const overflowResult = store.putMany([item('c2', 'x'.repeat(250))])
+    expect(overflowResult).toEqual({ ok: false, reason: 'capacity' })
+    expect(appends).toHaveLength(0)
+    expect(Buffer.byteLength(readFileSync(sidecar, 'utf8'), 'utf8')).toBe(sizeAfterFirst)
+  })
+})

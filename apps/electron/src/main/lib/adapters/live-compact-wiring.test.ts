@@ -238,4 +238,18 @@ describe('Live Compact 接线契约（源码级）', () => {
     expect(source).toContain("const protectCurrentTurn = options.protectCurrentTurn !== false")
     expect(source).toContain('if (protectedEntryIds) {')
   })
+
+  test('Given query 输入含 onLiveCompactState 函数回调 When 跨进程序列化 Then serializeQueryInput 剥离函数且不抛 DataCloneError', async () => {
+    FakeAgentRuntimeClient.reset()
+    const adapter = new PiUtilityAdapter()
+    const inputWithCallback: PiAgentQueryOptions = {
+      ...createQueryInput(liveCompactInput),
+      onLiveCompactState: () => undefined,
+    }
+    for await (const message of adapter.query(inputWithCallback)) {
+      void message
+    }
+    expect(FakeAgentRuntimeClient.queryInput).toBeDefined()
+    expect('onLiveCompactState' in (FakeAgentRuntimeClient.queryInput ?? {})).toBe(false)
+  })
 })

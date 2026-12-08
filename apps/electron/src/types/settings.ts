@@ -304,6 +304,13 @@ export interface ProductivityToolsSettings {
 export type LiveCompactLineMode = 'ratio' | 'absolute' | 'origin'
 
 /**
+ * Live Compact 压缩策略：
+ * - `observation_masking`：L1 大工具结果定向瘦身（默认，保留全部对话骨架、最大化缓存命中率与保真度）
+ * - `spine_cards`：按多轮段落提取 Spine 卡片（兼容上游行为，`lineMode: 'origin'` 强制使用）
+ */
+export type LiveCompactStrategy = 'observation_masking' | 'spine_cards'
+
+/**
  * 比例模式下四条线的窗口占比（0..1）。
  *
  * - `trigger`：起切线（上游 MIN_TOKENS 的 Proma 化），上下文低于它整个 turn 直接返回，缺省 0.5；
@@ -366,6 +373,8 @@ export interface LiveCompactSettings {
    * `origin` 时设置里的 ratios/absolute 仍原样保留（切回自定义时不丢），但阈值一律取上游 Origin。
    */
   lineMode?: LiveCompactLineMode
+  /** 压缩策略；缺省 'observation_masking'（'origin' 阈值档位下运行时强制走 'spine_cards'）。 */
+  strategy?: LiveCompactStrategy
   /** 比例模式的四条线占比；缺失或组内顺序非法时整组回落 0.5 / 0.35 / 0.75 / 0.9。 */
   ratios?: LiveCompactLineRatios
   /** 绝对值模式的四条线 token 数；缺失或三段顺序非法时整组回落 20000 / 32000 / 48000 / 650000。 */

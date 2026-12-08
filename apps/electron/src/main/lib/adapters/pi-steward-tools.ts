@@ -29,6 +29,7 @@ import { isWorkspaceInScope } from '../steward-policy'
 import { notifyStewardProjectsChanged } from '../steward-events'
 import { isAgentSessionBusy } from '../agent-active-session-registry'
 import {
+  cancelStewardRelay,
   createStewardRelay,
   getStewardRelayDto,
   listStewardRelayDtos,
@@ -156,13 +157,13 @@ export function isEnabledStewardWorkspace(workspaceId: string | undefined): bool
   return config.enabled && config.workspaceId === workspaceId && isStewardWorkspaceId(workspaceId)
 }
 
-/** 解析管辖范围内的项目；不存在、管家停用或超出 scope 都直接拒绝。 */
+/** 解析管辖范围内的项目；不存在、智能会话停用或超出 scope 都直接拒绝。 */
 export function resolveManagedWorkspace(workspaceId: string): AgentWorkspace {
   const config = getStewardConfig()
-  if (!config.enabled) throw new Error('管家已停用，不能操作项目')
+  if (!config.enabled) throw new Error('智能会话已停用，不能操作项目')
   const workspace = getAgentWorkspace(workspaceId)
   if (!workspace) throw new Error('项目不存在')
-  if (!isWorkspaceInScope(workspace, config)) throw new Error('项目不在管家管辖范围内')
+  if (!isWorkspaceInScope(workspace, config)) throw new Error('项目不在智能会话管辖范围内')
   return workspace
 }
 
@@ -174,21 +175,21 @@ export function assertSessionNotBusy(sessionId: string, action: string): void {
 }
 
 /**
- * 校验 IPC 来源会话：必须是已启用管家工作区里的会话。
+ * 校验 IPC 来源会话：必须是已启用智能会话工作区里的会话。
  *
  * 渲染进程只是不可信的调用方，originSessionId 需要主进程重新核对归属。
  */
 export function assertStewardOriginSession(originSessionId: unknown): AgentSessionMeta {
   const sessionId = typeof originSessionId === 'string' ? originSessionId.trim() : ''
-  if (!sessionId) throw new Error('缺少来源会话，管家操作必须由管家会话发起')
+  if (!sessionId) throw new Error('缺少来源会话，智能会话操作必须由智能会话发起')
   const config = getStewardConfig()
-  if (!config.enabled) throw new Error('管家已停用，管家操作不可用')
+  if (!config.enabled) throw new Error('智能会话已停用，智能会话操作不可用')
   if (!config.workspaceId || !isStewardWorkspaceId(config.workspaceId)) {
-    throw new Error('管家工作区不存在，管家操作不可用')
+    throw new Error('智能会话工作区不存在，智能会话操作不可用')
   }
   const session = getAgentSessionMeta(sessionId)
   if (!session || session.workspaceId !== config.workspaceId) {
-    throw new Error('来源会话不属于已启用的管家')
+    throw new Error('来源会话不属于已启用的智能会话')
   }
   return session
 }
@@ -215,7 +216,7 @@ export function moveManagedSession(
   const session = getAgentSessionMeta(sourceId)
   if (!session) throw new Error('会话不存在')
   // 无工作区的散落会话同样不在管辖范围内，不能借“没有 workspaceId”绕过 scope。
-  if (!session.workspaceId) throw new Error('会话未归属任何项目，管家不能操作')
+  if (!session.workspaceId) throw new Error('会话未归属任何项目，智能会话不能操作')
   resolveManagedWorkspace(session.workspaceId)
   const targetId = typeof targetWorkspaceId === 'string' ? targetWorkspaceId.trim() : ''
   if (!targetId) throw new Error('targetWorkspaceId 不能为空')
@@ -231,7 +232,7 @@ export function setManagedSessionArchived(sessionId: unknown, archived: boolean)
   if (!sourceId) throw new Error('sessionId 不能为空')
   const session = getAgentSessionMeta(sourceId)
   if (!session) throw new Error('会话不存在')
-  if (!session.workspaceId) throw new Error('会话未归属任何项目，管家不能操作')
+  if (!session.workspaceId) throw new Error('会话未归属任何项目，智能会话不能操作')
   resolveManagedWorkspace(session.workspaceId)
   if (archived) assertSessionNotBusy(sourceId, '归档正在执行的会话')
   return updateAgentSessionMeta(sourceId, { archived })
@@ -239,19 +240,19 @@ export function setManagedSessionArchived(sessionId: unknown, archived: boolean)
 
 function assertSteward(ctx: StewardToolsContext): void {
   if (!hasOriginSessionId(ctx)) {
-    throw new Error('管家工具缺少来源会话，拒绝执行')
+    throw new Error('智能会话工具缺少来源会话，拒绝执行')
   }
   if (ctx.triggeredBy === 'delegation') {
-    throw new Error('委派子会话不能使用管家工具')
+    throw new Error('委派子会话不能使用智能会话工具')
   }
   if (ctx.triggeredBy === 'automation') {
-    throw new Error('自动任务不能使用管家工具')
+    throw new Error('自动任务不能使用智能会话工具')
   }
   if (!isStewardWorkspaceId(ctx.workspaceId)) {
-    throw new Error('该工具只在管家工作区可用')
+    throw new Error('该工具只在智能会话工作区可用')
   }
   if (!isEnabledStewardWorkspace(ctx.workspaceId)) {
-    throw new Error('管家已停用，管家工具不再可用')
+    throw new Error('智能会话已停用，智能会话工具不再可用')
   }
 }
 
@@ -264,7 +265,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     defineTool({
       name: 'steward_list_projects',
       label: '列出管辖项目',
-      description: '列出管家管辖范围内的项目及其会话统计。默认只返回项目与会话元数据，不读取消息正文。需要查看某个项目的会话明细时用 steward_get_project。',
+      description: '列出智能会话管辖范围内的项目及其会话统计。默认只返回项目与会话元数据，不读取消息正文。需要查看某个项目的会话明细时用 steward_get_project。',
       parameters: Type.Object({
         includeSessions: Type.Optional(Type.Boolean({ description: '是否返回每个项目的会话列表；默认 false。' })),
         sessionLimit: Type.Optional(Type.Number({ minimum: 1, maximum: 100, description: '每个项目最多返回的会话数，默认 20。' })),
@@ -307,7 +308,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
           sessionId: typeof input.sessionId === 'string' && input.sessionId.trim() ? input.sessionId.trim() : undefined,
           messageLimit: typeof input.messageLimit === 'number' ? input.messageLimit : undefined,
         })
-        if (!detail) throw new Error('项目不存在，或不在管家管辖范围内')
+        if (!detail) throw new Error('项目不存在，或不在智能会话管辖范围内')
         return jsonToolResult(detail)
       },
     }),
@@ -315,7 +316,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     defineTool({
       name: 'steward_archive_project',
       label: '归档项目',
-      description: '归档管辖范围内的项目：只从主列表隐藏，保留目录、会话、记忆与技能。归档前必须先向用户确认项目名称与影响。默认项目与管家不能归档。',
+      description: '归档管辖范围内的项目：只从主列表隐藏，保留目录、会话、记忆与技能。归档前必须先向用户确认项目名称与影响。默认项目与智能会话不能归档。',
       parameters: Type.Object({
         workspaceId: Type.String({ minLength: 1, description: '要归档的项目 ID；先用 steward_list_projects 查询。' }),
       }),
@@ -406,13 +407,17 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
     defineTool({
       name: 'steward_route',
       label: '转发消息',
-      description: '把用户消息转发到目标项目里由管家创建的 relay 会话；没有可用会话时新建并绑定 assignmentId。立即返回 relay 摘要，执行是异步的。显式续派时传 assignmentId；省略时按当前管家会话与目标项目的历史推断，找不到才新建。普通项目会话不会被复用。用户明确指定渠道/模型时传 channelId/modelId（先用 steward_list_channels 解析名称并确认模型在目标渠道可用）；都省略时继承管家会话的渠道与模型。',
+      description: '把用户消息转发到目标项目的独立执行会话（Worker）；没有可用会话时新建并绑定 assignmentId。立即返回 relay 摘要，执行是异步的。显式续派同一任务时传 assignmentId；省略且 sessionMode="auto" 时按当前智能会话与目标项目的历史推断；需要在同一项目并行开展无关新任务或避免污染旧上下文时传 sessionMode="new"。普通项目会话不会被复用。用户明确指定渠道/模型时传 channelId/modelId（先用 steward_list_channels 解析名称并确认模型在目标渠道可用）；都省略时继承当前智能会话的渠道与模型。',
       parameters: Type.Object({
         message: Type.String({ minLength: 1, description: '要转发的完整消息；保留用户原意，不要自行扩写任务范围。超过执行上限会明确报错，不会静默截断。' }),
-        workspaceId: Type.String({ minLength: 1, description: '目标项目 ID；先用 steward_list_projects 查询。' }),
-        assignmentId: Type.Optional(Type.String({ description: '可选：续派已有的管家转发会话；来自此前 steward_route/steward_get_relay 返回的 assignmentId。省略时按来源会话与目标项目历史推断，找不到才新建。' })),
-        channelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的渠道 ID；先用 steward_list_channels 查询。省略时沿用管家会话渠道。只有用户明确指定渠道时才传。' })),
-        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，必须在最终渠道的启用模型中；省略时继承管家会话模型，若不可用则取目标渠道首个启用模型。只有用户明确指定模型时才传。' })),
+        workspaceId: Type.String({ minLength: 1, description: '目标项目 ID；先用 steward_list_projects 或动态上下文查询。' }),
+        assignmentId: Type.Optional(Type.String({ description: '可选：续派已有的转发执行会话；来自此前 steward_route/steward_get_relay 返回的 assignmentId。与 sessionMode="new" 互斥。' })),
+        sessionMode: Type.Optional(Type.Union([
+          Type.Literal('auto'),
+          Type.Literal('new'),
+        ], { description: '可选：auto=默认按历史推断续派；new=在目标项目新建独立并行 Worker 会话（避免与已有任务串上下文，支持同项目并发）。' })),
+        channelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的渠道 ID；先用 steward_list_channels 查询。省略时沿用当前智能会话渠道。只有用户明确指定渠道时才传。' })),
+        modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，必须在最终渠道的启用模型中；省略时继承当前智能会话模型，若不可用则取目标渠道首个启用模型。只有用户明确指定模型时才传。' })),
       }),
       async execute(toolCallId: string, params: unknown) {
         assertSteward(ctx)
@@ -423,6 +428,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         const requestedChannelId = typeof input.channelId === 'string' && input.channelId.trim() ? input.channelId.trim() : undefined
         const requestedModelId = typeof input.modelId === 'string' && input.modelId.trim() ? input.modelId.trim() : undefined
         const assignmentId = typeof input.assignmentId === 'string' && input.assignmentId.trim() ? input.assignmentId.trim() : undefined
+        const sessionMode = input.sessionMode === 'new' ? 'new' : 'auto'
 
         const effectiveChannelId = requestedChannelId ?? ctx.channelId
         if (!effectiveChannelId) throw new Error('当前会话缺少渠道 ID，无法转发')
@@ -454,6 +460,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
           workspaceId: String(input.workspaceId ?? ''),
           message: String(input.message ?? ''),
           assignmentId,
+          sessionMode,
           originSessionId: ctx.sessionId ?? '',
           channelId: channel.id,
           modelId,
@@ -465,6 +472,33 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
           note: dto.status === 'running'
             ? `已转发到「${dto.sessionTitle}」（assignmentId=${dto.assignmentId}），执行完成后结果会记录在中继里；不要声称任务已经完成。`
             : `相同工具调用已存在 relay（assignmentId=${dto.assignmentId}），未重复启动。`,
+        })
+      },
+    }),
+
+    defineTool({
+      name: 'steward_cancel_relay',
+      label: '取消转发',
+      description: '中止一条正在运行的转发任务并释放目标会话与并发名额。适用于用户要求停止、任务方向跑偏或 Worker 长时间停滞（stalled）时。',
+      parameters: Type.Object({
+        relayId: Type.String({ minLength: 1, description: '要取消的转发 ID；可从 steward_list_relays 或动态上下文获取。' }),
+        reason: Type.Optional(Type.String({ description: '可选：取消原因，写入记录便于追踪。' })),
+      }),
+      async execute(_toolCallId: string, params: unknown) {
+        assertSteward(ctx)
+        const input = params as Record<string, unknown>
+        const { relay, alreadySettled } = cancelStewardRelay(
+          String(input.relayId ?? ''),
+          ctx.sessionId ?? '',
+          typeof input.reason === 'string' ? input.reason : undefined,
+        )
+        const dto = toStewardRelayDto(relay)
+        return jsonToolResult({
+          relay: dto,
+          alreadySettled,
+          note: alreadySettled
+            ? `该转发已处于终态（${dto.status}），无需再次取消。`
+            : `已停止「${dto.sessionTitle}」并标记为已取消。`,
         })
       },
     }),
@@ -545,8 +579,8 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
 
     defineTool({
       name: 'steward_status',
-      label: '读取管家状态',
-      description: '读取管家当前配置：是否启用、管辖范围、验收策略与远程边界。用于确认自己能看什么、不能看什么。',
+      label: '读取智能会话状态',
+      description: '读取智能会话当前配置：是否启用、管辖范围、验收策略与远程边界。用于确认自己能看什么、不能看什么。',
       parameters: Type.Object({}),
       async execute() {
         assertSteward(ctx)
@@ -561,7 +595,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
             allowedSenderCount: config.remote.allowedSenderIds.length,
           },
           note: config.scope === 'selected' && config.workspaceIds.length === 0
-            ? '当前为 selected 但没有配置任何项目，管家看不到任何项目内容。'
+            ? '当前为 selected 但没有配置任何项目，智能会话看不到任何项目内容。'
             : undefined,
         })
       },

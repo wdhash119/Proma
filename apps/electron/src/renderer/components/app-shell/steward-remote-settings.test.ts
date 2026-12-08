@@ -19,25 +19,25 @@ function readAppFile(relativePath: string): string {
 const sidebarSource = readAppFile('src/renderer/components/app-shell/LeftSidebar.tsx')
 const dialogSource = readAppFile('src/renderer/components/app-shell/StewardRemoteSettingsDialog.tsx')
 
-describe('侧栏管家分组菜单', () => {
-  test('Given 管家分组 When 打开项目菜单 Then 出现「管家远程设置」项', () => {
-    expect(sidebarSource).toContain('管家远程设置')
+describe('侧栏智能会话分组菜单', () => {
+  test('Given 智能会话分组 When 打开项目菜单 Then 出现「智能会话远程设置」项', () => {
+    expect(sidebarSource).toContain('智能会话远程设置')
     // 入口必须包在 isSteward 条件里；允许 Fragment 包裹多个菜单项。
-    expect(sidebarSource).toMatch(/isSteward && \(\s*(?:<>\s*)?<DropdownMenuItem[\s\S]{0,240}管家远程设置/)
+    expect(sidebarSource).toMatch(/isSteward && \(\s*(?:<>\s*)?<DropdownMenuItem[\s\S]{0,240}智能会话远程设置/)
   })
 
-  test('Given 非管家分组 When 渲染菜单 Then 不展示管家远程设置', () => {
+  test('Given 非智能会话分组 When 渲染菜单 Then 不展示智能会话远程设置', () => {
     const gateIndex = sidebarSource.indexOf('{isSteward && (')
     // 用下一个独立 gate 作为边界，避免依赖 Fragment 内部第一个 `)}`。
     const gateEnd = sidebarSource.indexOf('{!isSteward && (', gateIndex)
-    const menuLabelIndex = sidebarSource.indexOf('管家远程设置')
+    const menuLabelIndex = sidebarSource.indexOf('智能会话远程设置')
 
     expect(gateIndex).toBeGreaterThan(-1)
     expect(gateEnd).toBeGreaterThan(gateIndex)
     expect(menuLabelIndex).toBeGreaterThan(gateIndex)
     expect(menuLabelIndex).toBeLessThan(gateEnd)
     // 普通项目分支存在且不包含该入口。
-    expect(sidebarSource.slice(gateEnd)).not.toContain('管家远程设置')
+    expect(sidebarSource.slice(gateEnd)).not.toContain('智能会话远程设置')
   })
 
   test('Given 点击菜单项 When 触发回调 Then 打开侧栏受控弹窗', () => {
@@ -77,7 +77,7 @@ describe('管家远程设置弹窗', () => {
 
   test('Given 用户需要找到自己的 ID When 阅读说明 Then 文案指向 /ls 与空白名单后果', () => {
     expect(dialogSource).toContain('/ls')
-    expect(dialogSource).toContain('白名单为空时，管家会拒绝所有远程指挥')
+    expect(dialogSource).toContain('白名单为空时，智能会话会拒绝所有远程指挥')
     expect(dialogSource).toContain('仅接受私聊')
   })
 

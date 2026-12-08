@@ -303,8 +303,8 @@ import {
 import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
 import { permissionService } from './lib/agent-permission-service'
 import { disableSteward, enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
-import { onStewardProjectsChanged, onStewardRelaysChanged } from './lib/steward-events'
-import { getStewardRelayDto, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays } from './lib/steward-relay-service'
+import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled } from './lib/steward-events'
+import { cancelStewardRelay, getStewardRelayDto, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
 import {
   archiveManagedProject,
   assertStewardOriginSession,
@@ -2788,7 +2788,7 @@ export function registerIpcHandlers(): void {
         throw new Error('默认项目不能删除')
       }
       if (deletingWorkspace.kind === 'steward') {
-        throw new Error('管家工作区不能删除')
+        throw new Error('智能会话工作区不能删除')
       }
       if (listAgentWorkspaces().length <= 1) {
         throw new Error('至少需要保留一个项目')
@@ -2869,7 +2869,8 @@ export function registerIpcHandlers(): void {
       const existingSession = listAgentSessions()
         .filter((session) => session.workspaceId === workspace.id && !session.archived && !session.isDraft)
         .sort((a, b) => b.updatedAt - a.updatedAt)[0]
-      const session = existingSession ?? createAgentSession(workspace.name, channelId, workspace.id, modelId)
+      // 启用智能会话：创建工作区并复用或新建首个默认标题会话（新智能会话，首条消息后自动命名）。
+      const session = existingSession ?? createAgentSession(undefined, channelId, workspace.id, modelId)
       broadcastStewardChanged()
       return { config, workspace, session }
     }
@@ -2942,6 +2943,12 @@ export function registerIpcHandlers(): void {
     }
   }
   onStewardRelaysChanged(broadcastRelaysChanged)
+  const broadcastRelaySettled = (relay: import('@proma/shared').StewardRelayDto): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(STEWARD_RELAY_IPC_CHANNELS.SETTLED, relay)
+    }
+  }
+  onStewardRelaySettled(broadcastRelaySettled)
   // 启动时先 reconcile 旧进程遗留的 running / 过期记录，再推进回传 outbox。
   pruneStewardRelays()
   void processRelayDeliveryOutbox()
@@ -2960,6 +2967,15 @@ export function registerIpcHandlers(): void {
     async (_, originSessionId: string, relayId: string): Promise<import('@proma/shared').StewardRelayDto | undefined> => {
       const origin = assertStewardOriginSession(originSessionId)
       return getStewardRelayDto(relayId, origin.id)
+    }
+  )
+
+  ipcMain.handle(
+    STEWARD_RELAY_IPC_CHANNELS.CANCEL,
+    async (_, originSessionId: string, relayId: string, reason?: string): Promise<import('@proma/shared').StewardRelayDto> => {
+      const origin = assertStewardOriginSession(originSessionId)
+      const { relay } = cancelStewardRelay(relayId, origin.id, reason)
+      return toStewardRelayDto(relay)
     }
   )
 

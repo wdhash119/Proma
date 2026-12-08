@@ -3425,3 +3425,314 @@ describe('Live Compact 胶层：切段循环的 skip reason', () => {
     expect(skip?.savedTokens).toBeLessThan(200)
   })
 })
+
+describe('Live Compact P0 + P1 + P2 全面升级回归', () => {
+  test('Bug #1 锯齿迟滞：默认 ratio 阈值下云端热缓存位于 [trigger, urgent) 区间时不切并记 cache_warm_hold', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const pi = createFakePi()
+    const records: LiveCompactCutRecord[] = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-hysteresis',
+      algorithm: bundledAlgorithm,
+      thresholds: computeLiveCompactThresholds(200_000), // 100K / 70K / 150K / 180K
+      strategy: 'observation_masking',
+      contextWindow: 200_000,
+      onCut: (r) => records.push(r),
+      eventsPath,
+    })(pi.api)
+
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', 'build project'),
+      toolCallEntry('a1', 'c1', 'read', 'read 1'),
+      toolResultEntry('t1', 'c1', 'read', bigToolText(40_000)),
+      ...smallToolRounds(3, 2),
+      toolCallEntry('a5', 'c5', 'bash', 'done'),
+    ]
+
+    const turn1Ctx = createFakeContext({
+      tokens: 105_000,
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+    })
+    const turn1Event = createTurnEndEvent(projected, {
+      assistantStopReason: 'stop',
+      assistantUsage: { ...emptyUsage(), cacheRead: 95_000 },
+    })
+    expect(pi.handlers.get('turn_end')?.(turn1Event, turn1Ctx)).toBeUndefined()
+
+    // 即使第二轮再涨 5000 token 到 110K（远低于 urgent 150K），热缓存仍不应因 keepRound=70K 而触发 drain
+    const turn2Ctx = createFakeContext({
+      tokens: 110_000,
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+    })
+    const turn2Event = createTurnEndEvent(projected, {
+      assistantStopReason: 'stop',
+      assistantUsage: { ...emptyUsage(), cacheRead: 102_000 },
+    })
+    expect(pi.handlers.get('turn_end')?.(turn2Event, turn2Ctx)).toBeUndefined()
+    expect(records).toHaveLength(0)
+
+    const holds = readEvents(eventsPath, 'skip').filter((e) => e.reason === 'cache_warm_hold')
+    expect(holds.length).toBeGreaterThanOrEqual(2)
+  })
+
+  test('Bug #2 并行指针卡：不误伤同轮兄弟 toolResult', () => {
+    const pi = createFakePi()
+    const records: LiveCompactCutRecord[] = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-parallel-pointer',
+      algorithm: bundledAlgorithm,
+      thresholds: testThresholds(),
+      protectCurrentTurn: false,
+      strategy: 'spine_cards',
+      onCut: (r) => records.push(r),
+    })(pi.api)
+
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', 'inspect parallel'),
+      parallelCallEntry('a1', ['c1a', 'c1b'], 'calling parallel read'),
+      toolResultEntry('t1a', 'c1a', 'bash', 'small sibling output'),
+      toolResultEntry('t1b', 'c1b', 'read', bigToolText(40_000)),
+      ...smallToolRounds(3, 2),
+      assistantTextEntry('a-end', 'done'),
+    ]
+    const ctx = createFakeContext({ tokens: 60_400, provider: 'ollama', baseUrl: 'http://127.0.0.1:11434' })
+    const result = pi.handlers.get('turn_end')?.(createTurnEndEvent(projected, { messageEntryId: 'a-end' }), ctx) as
+      | { entries: ContextEditEntryDraft[] }
+      | undefined
+    expect(result).toBeDefined()
+    expect(records[0]?.spans[0]?.pointerOnly).toBe(true)
+    expect(result?.entries.map((d) => d.targetId)).toEqual(['t1b'])
+    expectBalancedToolPairs(projected, result?.entries ?? [])
+  })
+
+  test('Bug #4 跨进程恢复官方压缩基线：重启新实例收到新 compaction 时仍让行一次', () => {
+    let savedState: import('@proma/shared').LiveCompactSessionState | undefined
+    const compactionOld: CompactionEntry = {
+      type: 'compaction',
+      id: 'cmp-old',
+      parentId: null,
+      timestamp: '2026-12-08T07:50:00.000Z',
+      summary: 'old summary',
+      firstKeptEntryId: 'u1',
+      tokensBefore: 1000,
+    }
+    const compactionNew: CompactionEntry = {
+      ...compactionOld,
+      id: 'cmp-new',
+      timestamp: '2026-12-08T08:00:00.000Z',
+    }
+    const firstPi = createFakePi()
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-resume',
+      algorithm: bundledAlgorithm,
+      thresholds: testThresholds(),
+      onStateChange: (s) => { savedState = s },
+    })(firstPi.api)
+    const proj1 = [{ sourceEntry: compactionOld, messages: [] }, ...cuttableProjection()]
+    const ctx = createFakeContext({ tokens: 60_400 })
+    // 第一进程首次见到 cmp-old 只建基线、照常切段，并把 cmp-old 存进 savedState
+    const res1 = firstPi.handlers.get('turn_end')?.(createTurnEndEvent(proj1), ctx)
+    expect(res1).toBeDefined()
+    expect(savedState?.lastOfficialCompactionId).toBe('cmp-old')
+
+    // 模拟新 utility 进程启动，带着 resumeState，并在上轮末尾新落地了 cmp-new
+    const secondPi = createFakePi()
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-resume',
+      algorithm: bundledAlgorithm,
+      thresholds: testThresholds(),
+      resumeState: savedState,
+      eventsPath,
+    })(secondPi.api)
+    const proj2 = [{ sourceEntry: compactionNew, messages: [] }, ...cuttableProjection()]
+    const res2 = secondPi.handlers.get('turn_end')?.(createTurnEndEvent(proj2), ctx)
+    expect(res2).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip').map((e) => e.reason)).toContain('cooldown')
+  })
+
+  test('P2-A + Bug #6 Observation Masking 端到端：全量归档超过 3 条结果、保留对话骨架且可用 spine_recall 取回第 5 条', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'obs-session.jsonl')
+    const pi = createFakePi()
+    const records: LiveCompactCutRecord[] = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-obs',
+      algorithm: bundledAlgorithm,
+      thresholds: computeLiveCompactThresholds(200_000),
+      strategy: 'observation_masking',
+      contextWindow: 200_000,
+      onCut: (r) => records.push(r),
+    })(pi.api)
+
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', 'check 6 files'),
+      toolCallEntry('a1', 'c1', 'read', '决定先看 file1'),
+      toolResultEntry('t1', 'c1', 'read', bigToolText(16_000)),
+      toolCallEntry('a2', 'c2', 'read', 'read 2'),
+      toolResultEntry('t2', 'c2', 'read', bigToolText(16_000)),
+      toolCallEntry('a3', 'c3', 'read', 'read 3'),
+      toolResultEntry('t3', 'c3', 'read', bigToolText(16_000)),
+      toolCallEntry('a4', 'c4', 'read', 'read 4'),
+      toolResultEntry('t4', 'c4', 'read', bigToolText(16_000)),
+      toolCallEntry('a5', 'c5', 'read', 'read 5 unique payload'),
+      toolResultEntry('t5', 'c5', 'read', `FIFTH_UNIQUE_MARKER ${bigToolText(16_000)}`),
+      ...smallToolRounds(3, 10),
+      assistantTextEntry('a-end', 'done'),
+    ]
+
+    const ctx = createFakeContext({
+      sessionFile,
+      tokens: 155_000, // 超过 urgent 150K，触发 batch 压缩到 keepRound 70K
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+    })
+    const result = pi.handlers.get('turn_end')?.(createTurnEndEvent(projected, {
+      messageEntryId: 'a-end',
+      assistantStopReason: 'stop',
+      assistantUsage: { ...emptyUsage(), cacheRead: 120_000 },
+    }), ctx) as { entries: ContextEditEntryDraft[] } | undefined
+
+    expect(result).toBeDefined()
+    expect(result?.entries.map((d) => d.targetId)).toEqual(['t1', 't2', 't3', 't4', 't5'])
+    expect(records[0]?.strategy).toBe('observation_masking')
+    expectBalancedToolPairs(projected, result?.entries ?? [])
+
+    // 验证第 5 条也确实入了 recall 库
+    const recallTool = pi.tools[0]
+    if (!recallTool) throw new Error('spine_recall 未注册')
+    const recalled = await recallTool.execute(
+      'rc-5',
+      { ref: 't5' },
+      undefined,
+      undefined,
+      ctx as unknown as ExtensionToolContext,
+    )
+    expect(recalled.details).toEqual({ found: true })
+    const txt = (recalled.content[0] as TextContent).text
+    expect(txt).toContain('FIFTH_UNIQUE_MARKER')
+  })
+
+  test('P1-B + P1-C 冷缓存请求前预压缩与 Anthropic 次级 cache_control 断点注入（含 4 断点上限保护）', async () => {
+    let clock = 1_000_000
+    let controller: import('./pi-live-compact-extension').LiveCompactRuntimeController | undefined
+    const pi = createFakePi()
+    const records: LiveCompactCutRecord[] = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-p1',
+      algorithm: bundledAlgorithm,
+      thresholds: computeLiveCompactThresholds(200_000),
+      strategy: 'observation_masking',
+      contextWindow: 200_000,
+      coldCacheTtlMs: 5 * 60 * 1000,
+      now: () => clock,
+      onCut: (r) => records.push(r),
+      onReady: (c) => { controller = c },
+    })(pi.api)
+
+    // 先经历一轮低压力交互建立 lastLlmActivityAt
+    const smallProj: ProjectedSessionEntry[] = [
+      userEntry('u1', 'start'),
+      assistantTextEntry('a0', 'ok'),
+    ]
+    const warmCtx = createFakeContext({
+      tokens: 10_000,
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+    })
+    pi.handlers.get('turn_end')?.(createTurnEndEvent(smallProj, { messageEntryId: 'a0', assistantStopReason: 'stop' }), warmCtx)
+
+    const edits: Array<{ targetId: string; replacement: unknown }> = []
+    let currentProj: ProjectedSessionEntry[] = [
+      userEntry('u1', 'big context'),
+      toolCallEntry('a1', 'c1', 'read', 'read 1'),
+      toolResultEntry('t1', 'c1', 'read', bigToolText(40_000)),
+      ...smallToolRounds(4, 2),
+      toolCallEntry('a-big', 'c-big', 'read', 'read big'),
+      toolResultEntry('t-big', 'c-big', 'read', bigToolText(40_000)),
+    ]
+    // 补充更多轮次使 t1..t3 达到 105K (> 0.5W trigger=100K)
+    currentProj = [
+      userEntry('u1', 'big context'),
+      toolCallEntry('a1', 'c1', 'read', 'r1'),
+      toolResultEntry('t1', 'c1', 'read', bigToolText(35_000)),
+      toolCallEntry('a2', 'c2', 'read', 'r2'),
+      toolResultEntry('t2', 'c2', 'read', bigToolText(35_000)),
+      toolCallEntry('a3', 'c3', 'read', 'r3'),
+      toolResultEntry('t3', 'c3', 'read', bigToolText(20_000)),
+      toolCallEntry('a4', 'c4', 'read', 'r4'),
+      toolResultEntry('t4', 'c4', 'read', bigToolText(20_000)),
+      toolCallEntry('a5', 'c5', 'read', 'r5'),
+      toolResultEntry('t5', 'c5', 'read', bigToolText(20_000)),
+    ] // ~130K tokens: 位于 [100K trigger, 180K bigGate) 区间，保留最新 3 轮，压缩 t1、t2 约 70K tokens
+    const fakeSession: import('./pi-live-compact-extension').LiveCompactColdSession = {
+      sessionManager: {
+        getSessionFile: () => undefined,
+        buildSessionProjection: () => ({ entries: currentProj, messages: [] }),
+        buildSessionContext: () => ({ messages: [] }),
+        appendContextEdit: (targetId, replacement) => {
+          edits.push({ targetId, replacement })
+          return 'edit-id'
+        },
+      },
+      agent: { state: { messages: [] } },
+      model: { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', id: 'claude-sonnet-4' } as never,
+    }
+
+    // 未超过 5 分钟 TTL：热缓存期不触发预压缩
+    expect(await controller?.runColdCachePreCompaction(fakeSession)).toBe(false)
+    expect(edits).toHaveLength(0)
+
+    // 闲置 6 分钟超过 TTL：免费预压缩
+    clock += 6 * 60 * 1000
+    expect(await controller?.runColdCachePreCompaction(fakeSession)).toBe(true)
+    expect(edits.length).toBeGreaterThan(0)
+    expect(records[0]?.preRequest).toBe(true)
+    expect(records[0]?.cacheCold).toBe(true)
+
+    // 验证 P1-C before_provider_request 次级断点：
+    const beforeReq = pi.handlers.get('before_provider_request')
+    expect(beforeReq).toBeDefined()
+    const payloadWithRoom = {
+      system: [{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral' } }],
+      tools: [{ name: 't', cache_control: { type: 'ephemeral' } }],
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'c2', name: 'read', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2', content: 'compact' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'user', content: [{ type: 'text', text: 'next', cache_control: { type: 'ephemeral' } }] },
+      ],
+    }
+    const anthropicCtx = createFakeContext({ provider: 'anthropic', baseUrl: 'https://api.anthropic.com' })
+    ;(anthropicCtx.model as unknown as { api: string }).api = 'anthropic-messages'
+    const modified = (beforeReq as (e: unknown, c: ExtensionContext) => unknown)(
+      { type: 'before_provider_request', payload: payloadWithRoom },
+      anthropicCtx,
+    ) as typeof payloadWithRoom
+    expect(modified).toBeDefined()
+    const injectedBlock = (modified.messages[2]?.content as Array<Record<string, unknown>>)[0]
+    expect(injectedBlock?.cache_control).toEqual({ type: 'ephemeral' })
+
+    // 当已有 4 个断点（如 OAuth 模式 2 system + 1 tool + 1 last）时，必须安全放弃、不超 4 上限
+    const oauthPayloadFull = {
+      ...payloadWithRoom,
+      system: [
+        { type: 'text', text: 'cc', cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: 'sys', cache_control: { type: 'ephemeral' } },
+      ],
+    }
+    expect((beforeReq as (e: unknown, c: ExtensionContext) => unknown)(
+      { type: 'before_provider_request', payload: oauthPayloadFull },
+      anthropicCtx,
+    )).toBeUndefined()
+  })
+})

@@ -353,3 +353,43 @@ describe('Live Compact 当前轮保护透传', () => {
     expect(input?.protectCurrentTurn).toBe(false)
   })
 })
+
+describe('Live Compact 压缩策略与 recall 工具稳定性（P1/P2）', () => {
+  test('Given 默认与自定义模式 When 组装 Then 默认策略为 observation_masking；origin 模式强制 spine_cards', () => {
+    const defaultInput = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(defaultInput?.strategy).toBe('observation_masking')
+
+    const originInput = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, lineMode: 'origin', strategy: 'observation_masking' } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(originInput?.strategy).toBe('spine_cards')
+  })
+
+  test('Given 关闭 Live Compact 但会话历史上曾生成过 recall 存档 When 组装 Then 下发 keepRecallTool:true 且 enabled:false', () => {
+    const kept = buildLiveCompactQueryInput({
+      meta: { liveCompact: false, liveCompactState: { hasActiveRecallHistory: true } },
+      settings: { liveCompact: { enabled: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(kept?.enabled).toBe(false)
+    expect(kept?.keepRecallTool).toBe(true)
+
+    // 没有历史存档且关闭时仍然严格返回 undefined（零变化契约）
+    const clean = buildLiveCompactQueryInput({
+      meta: { liveCompact: false },
+      settings: { liveCompact: { enabled: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(clean).toBeUndefined()
+  })
+})

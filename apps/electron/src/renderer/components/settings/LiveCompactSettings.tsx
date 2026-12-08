@@ -36,6 +36,7 @@ import { useSetAtom } from 'jotai'
 import type {
   LiveCompactLineMode,
   LiveCompactSettings as LiveCompactSettingsValue,
+  LiveCompactStrategy,
 } from '@/types/settings'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -99,6 +100,10 @@ const PROTECT_HELP =
 /** 显示压缩事件问号：纯渲染层开关，同时管切割通知与原文召回行。 */
 const SHOW_EVENTS_HELP =
   '缺省开启。开启时每次压缩切割在会话流里显示一条通知（切了几段、省多少 token），原文召回（spine_recall）工具行也正常显示；关闭则两者都隐藏（含历史记录）。只影响显示，不影响压缩行为本身，切换即时生效。'
+
+/** 压缩模式问号：L1 大结果瘦身与 Spine 段落卡片的取舍。 */
+const STRATEGY_HELP =
+  '大结果瘦身只压缩旧工具输出、保留完整对话推理与高缓存命中率；Spine 卡片兼容上游按段落抽取卡片（原算法模式自动使用 Spine 卡片）。'
 
 /** 原算法问号：选段旋钮 + 求值时机。 */
 const ORIGIN_COLUMN_HELP =
@@ -200,6 +205,7 @@ export function LiveCompactSettings(): React.ReactElement {
   const [saving, setSaving] = React.useState(false)
   const [protectSaving, setProtectSaving] = React.useState(false)
   const [showEventsSaving, setShowEventsSaving] = React.useState(false)
+  const [strategySaving, setStrategySaving] = React.useState(false)
   /** 四条线与取值来源用显式保存按钮：数值型设置不做即时保存，避免半截输入被写盘。 */
   const [lineSaving, setLineSaving] = React.useState(false)
   /** 取值来源：origin = 上游原算法（只读），custom = 用户自定义四条线。 */
@@ -444,8 +450,33 @@ export function LiveCompactSettings(): React.ReactElement {
   /** 缺省保护：只有显式 false 才算关闭（与主进程归一化一致）。 */
   const protectCurrentTurn = settings.protectCurrentTurn !== false
   const showEvents = settings.showEvents !== false
+  const effectiveStrategy: LiveCompactStrategy = settings.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
   const isCustom = source === 'custom'
   const ratioActive = customMode === 'ratio'
+
+  const updateStrategy = async (strategy: LiveCompactStrategy): Promise<void> => {
+    if (strategy === effectiveStrategy || strategySaving) return
+    const previous = settings
+    patchSettings({ strategy })
+    setStrategySaving(true)
+    try {
+      const result = await window.electronAPI.updateSettings({
+        liveCompact: { strategy },
+      })
+      const saved: LiveCompactStrategy = result.liveCompact?.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
+      patchSettings({ strategy: saved })
+      toast.success(
+        saved === 'observation_masking' ? '已切换为「大结果瘦身」模式' : '已切换为「Spine 段落卡片」模式',
+        { description: '下一条消息生效。' },
+      )
+    } catch (error) {
+      console.error('[Live Compact 设置] 保存压缩模式失败:', error)
+      setSettings(previous)
+      toast.error('保存压缩模式失败', { description: describeError(error) })
+    } finally {
+      setStrategySaving(false)
+    }
+  }
 
   return (
     <div className="w-full space-y-8">
@@ -654,6 +685,44 @@ export function LiveCompactSettings(): React.ReactElement {
                 ))}
               </div>
             )}
+          </SettingsCard>
+        </SettingsSection>
+      )}
+
+      {/* 压缩模式：主开关开启时展示；origin 阈值档位下自动回落 Spine 段落卡片 */}
+      {settings.enabled && (
+        <SettingsSection title="压缩模式">
+          <SettingsCard>
+            <SettingsRow
+              label="策略选择"
+              description={
+                isCustom
+                  ? '控制上下文变长时的压缩粒度与缓存保护策略。'
+                  : '当前使用「原算法（上游默认）」，运行时自动启用 Spine 段落卡片；切回自定义可启用大结果瘦身。'
+              }
+            >
+              <div className="flex items-center gap-1.5">
+                <SettingsHelpTip content={STRATEGY_HELP} label="压缩模式说明" />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={isCustom && effectiveStrategy === 'observation_masking' ? 'default' : 'outline'}
+                  disabled={!isCustom || loading || strategySaving}
+                  onClick={() => void updateStrategy('observation_masking')}
+                >
+                  大结果瘦身（推荐）
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={!isCustom || effectiveStrategy === 'spine_cards' ? 'default' : 'outline'}
+                  disabled={!isCustom || loading || strategySaving}
+                  onClick={() => void updateStrategy('spine_cards')}
+                >
+                  Spine 段落卡片
+                </Button>
+              </div>
+            </SettingsRow>
           </SettingsCard>
         </SettingsSection>
       )}

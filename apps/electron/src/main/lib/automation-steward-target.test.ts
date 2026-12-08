@@ -103,7 +103,7 @@ describe('定时任务与管家工作区', () => {
   test('创建定时任务时不能把管家工作区当目标', async () => {
     const stewardWorkspace = await manager.ensureStewardWorkspace()
     expect(() => automations.createAutomation(createInput(stewardWorkspace.id)))
-      .toThrow('管家工作区不能作为定时任务目标')
+      .toThrow('智能会话工作区不能作为定时任务目标')
   })
 
   test('更新定时任务时不能切换到管家工作区，原目标保持不变', async () => {
@@ -112,7 +112,7 @@ describe('定时任务与管家工作区', () => {
     const created = automations.createAutomation(createInput(project.id))
 
     expect(() => automations.updateAutomation({ id: created.id, workspaceId: stewardWorkspace.id }))
-      .toThrow('管家工作区不能作为定时任务目标')
+      .toThrow('智能会话工作区不能作为定时任务目标')
     expect(automations.getAutomation(created.id)?.workspaceId).toBe(project.id)
   })
 

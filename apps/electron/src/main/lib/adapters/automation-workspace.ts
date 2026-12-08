@@ -14,8 +14,8 @@ export function resolveAutomationWorkspace(
   if (!workspaceId) return undefined
   const workspace = getWorkspace(workspaceId)
   if (!workspace) throw new Error(`目标工作区不存在或已删除: ${workspaceId}；请重新使用 list_workspaces 查询`)
-  // 管家是编排角色，不是执行目标；禁止定时任务把子会话落进管家工作区。
-  if (workspace.kind === 'steward') throw new Error('管家工作区不能作为定时任务目标')
+  // 智能会话是编排角色，不是执行目标；禁止定时任务把子会话落进智能会话工作区。
+  if (workspace.kind === 'steward') throw new Error('智能会话工作区不能作为定时任务目标')
   return workspace
 }
 

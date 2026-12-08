@@ -53,6 +53,7 @@ import {
   isToolFailure,
   keptToolRounds,
   MARK,
+  POINTER_CARD_FOOTER_LINE,
   pointerOnlyText,
   pointerSpanAllowed,
   RAIL_TOKENS,
@@ -127,7 +128,12 @@ export interface Chunk {
 // 「工具输出提到标记造成假边界」的防护。
 export function isCardEntry(entry: SpanEntry): boolean {
   const text = entry.text.replace(/\r\n/g, "\n").trimStart();
-  if (entry.role === "toolResult") return text.startsWith(`${MARK}\n${CARD_HEADER_LINE_2}`);
+  if (entry.role === "toolResult") {
+    if (text.startsWith(`${MARK}\n${CARD_HEADER_LINE_2}`)) return true;
+    // Pointer cards placed on toolResult include POINTER_CARD_FOOTER_LINE; bare/forged mentions still fail #33.
+    if (text.startsWith(`${MARK}\n* `) && text.includes(POINTER_CARD_FOOTER_LINE)) return true;
+    return false;
+  }
   return text === MARK || text.startsWith(`${MARK}\n`);
 }
 
@@ -185,6 +191,8 @@ export interface SelectOptions {
   engine?: string;
   totalTokens?: number;
   drain?: boolean;
+  /** Enforce monotonic compaction frontier: do not cut a newer long-read round ahead of large uncompacted left history. */
+  monotonicFloor?: boolean;
 }
 
 export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}): Chunk | null {
@@ -351,7 +359,22 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     addCandidate(longPicked, true);
   }
 
+  const leftFreezeLimit = Math.max(CHUNK_MIN * 4, 8000);
+  const hasLargeLeftUncompacted = (candidateStart: number): boolean => {
+    if (!opts.monotonicFloor) return false;
+    let leftUncompactedTokens = 0;
+    const scanStart = Math.max(first, floorCard + 1);
+    for (let i = scanStart; i < candidateStart; i += 1) {
+      if (!isCheckpointEntry(entries[i])) leftUncompactedTokens += entries[i].tokens;
+      if (leftUncompactedTokens >= leftFreezeLimit) return true;
+    }
+    return false;
+  };
+
   const evaluate = (picked: CutPick, usedLongCut: boolean): Chunk | null => {
+    if (usedLongCut && longSpan && hasLargeLeftUncompacted(longSpan.start)) {
+      return null;
+    }
     if (picked.pointerOnly) {
       const resultAt = picked.end;
       // 1.1.5 (#33): an identified failed result never goes pointer-only;

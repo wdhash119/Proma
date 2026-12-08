@@ -122,7 +122,7 @@ function isRunnableAutomationTarget(automation: Automation): boolean {
  */
 async function runAutomation(automation: Automation): Promise<void> {
   if (!isRunnableAutomationTarget(automation)) {
-    console.warn(`[定时任务] ${automation.name} 目标工作区不可运行（缺失或管家工作区），跳过本轮`)
+    console.warn(`[定时任务] ${automation.name} 目标工作区不可运行（缺失或智能会话工作区），跳过本轮`)
     appendRun(automation.id, {
       runAt: Date.now(),
       sessionId: '',
@@ -280,7 +280,7 @@ export async function runAutomationNow(id: string): Promise<void> {
     throw new Error('请先为该任务配置模型与项目')
   }
   if (!isRunnableAutomationTarget(automation)) {
-    throw new Error('目标工作区不可运行（缺失或管家工作区）')
+    throw new Error('目标工作区不可运行（缺失或智能会话工作区）')
   }
   await runAutomation(automation)
 }

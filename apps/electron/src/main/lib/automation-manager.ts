@@ -320,12 +320,12 @@ function isAutomationRunnable(a: Pick<Automation, 'channelId' | 'workspaceId'>):
   return workspace !== undefined && workspace.kind !== 'steward'
 }
 
-/** 创建 / 更新时拒绝把管家工作区当执行目标；undefined / 空串表示未选择。 */
+/** 创建 / 更新时拒绝把智能会话工作区当执行目标；undefined / 空串表示未选择。 */
 function assertNotStewardTarget(workspaceId: string | undefined): void {
   if (!workspaceId) return
   const workspace = getAgentWorkspace(workspaceId)
   if (workspace?.kind === 'steward') {
-    throw new Error('管家工作区不能作为定时任务目标')
+    throw new Error('智能会话工作区不能作为定时任务目标')
   }
 }
 

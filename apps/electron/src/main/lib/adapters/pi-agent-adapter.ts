@@ -15,6 +15,7 @@ import type {
   AgentProviderAdapter,
   CodexOAuthCredentials,
   GithubCopilotOAuthCredentials,
+  LiveCompactSessionState,
   XaiOAuthCredentials,
   AgentQueryInput,
   JsonSchemaOutputFormat,
@@ -109,7 +110,7 @@ import {
   withProviderResponseObservation,
 } from './pi-provider-response-observer'
 import { createLiveCompactExtension } from './pi-live-compact-extension'
-import type { LiveCompactCutRecord } from './pi-live-compact-extension'
+import type { LiveCompactCutRecord, LiveCompactRuntimeController } from './pi-live-compact-extension'
 import { loadLiveCompactAlgorithm, validateAlgorithmShape } from './live-compact-algorithm-loader'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
@@ -245,10 +246,12 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
     allowedRoots: string[]
   }
   /**
-   * Live Compact 参数。仅在会话生效开关为 true 时由主进程组装后下发（见 live-compact-settings）；
+   * Live Compact 参数。仅在会话生效开关为 true（或历史 recall 保活）时由主进程组装后下发；
    * 缺省时不会加载第五个 extension factory，也不会注入 SPINE_* env。
    */
   liveCompact?: LiveCompactQueryInput
+  /** Live Compact 跨进程会话状态变更回传主进程持久化。 */
+  onLiveCompactState?: (state: LiveCompactSessionState) => void
 }
 
 interface ActivePiSession {
@@ -275,6 +278,8 @@ interface ActivePiSession {
   liveCompact?: LiveCompactEnabledRef
   /** 本轮加载了 Live Compact 工厂时，开关切换同步调整 Pi 原生 reserve。 */
   updateNativeCompactionReserve?: (enabled: boolean) => void
+  /** Live Compact 运行时控制句柄（用于冷缓存请求前预压缩）。 */
+  liveCompactController?: LiveCompactRuntimeController
 }
 
 /** Live Compact 开关引用；与 Pi extension 共享同一个对象，写入即生效于下一轮。 */
@@ -1539,10 +1544,11 @@ async function loadLiveCompactAlgorithmForQuery(
  * - 未请求时不加载模块，与从前“默认关闭零开销”一致。
  */
 export async function resolveLiveCompactRun(
-  request: { requested: boolean; contextWindow: number; bigGateTokens?: number },
+  request: { requested: boolean; keepRecallTool?: boolean; contextWindow: number; bigGateTokens?: number },
   loadModule: LiveCompactAlgorithmModuleLoader = loadLiveCompactAlgorithm,
 ): Promise<LiveCompactRun> {
-  const algorithm = request.requested ? await loadLiveCompactAlgorithmForQuery(loadModule) : undefined
+  const shouldLoad = request.requested || request.keepRecallTool === true
+  const algorithm = shouldLoad ? await loadLiveCompactAlgorithmForQuery(loadModule) : undefined
   return {
     algorithm,
     reserveTokens: resolveLiveCompactReserveTokens({
@@ -1556,10 +1562,6 @@ export async function resolveLiveCompactRun(
 
 /**
  * 组装 Live Compact 的第五个 extension factory。
- *
- * 算法未就绪（未请求或加载失败）时直接返回空数组：Live Compact 是可选的上下文优化，
- * 宁可本会话不启用，也不能带着 90% 停手线配一个空工厂把上下文顶到溢出。
- * `isEnabled` 读 active 会话上的可变 ref，P4 的中途切换改 ref 即可于下一轮生效。
  */
 export function buildLiveCompactExtensionFactories(
   algorithm: LiveCompactAlgorithm | undefined,
@@ -1567,6 +1569,10 @@ export function buildLiveCompactExtensionFactories(
   session: { liveCompact?: LiveCompactEnabledRef; updateNativeCompactionReserve?: (enabled: boolean) => void },
   sessionId: string,
   emitCutNotice?: (record: LiveCompactCutRecord) => void,
+  runtimeHooks?: {
+    onStateChange?: (state: LiveCompactSessionState) => void
+    onControllerReady?: (controller: LiveCompactRuntimeController) => void
+  },
 ): Array<(pi: ExtensionAPI) => void> {
   if (!algorithm || !liveCompact) return []
   const enabledRef = applyLiveCompactEnabled(session, liveCompact.enabled)
@@ -1577,17 +1583,16 @@ export function buildLiveCompactExtensionFactories(
         sessionId,
         algorithm,
         thresholds: liveCompact.thresholds,
-        // 设置页的保护开关（缺省 true）随查询输入白名单透传，胶层据此门控当前轮护栏。
         protectCurrentTurn: liveCompact.protectCurrentTurn,
-        // 结构化日志保留：前缀固定为 [live-compact]，便于从开发终端/主进程日志里 grep 复盘。
-        // 另外经 emitCutNotice 把切割事件推成会话流 system 消息（spine_cut），
-        // 是否显示由渲染层的「显示压缩事件」开关决定，发射本身不受开关影响。
+        strategy: liveCompact.strategy ?? 'observation_masking',
+        ...(liveCompact.contextWindow !== undefined ? { contextWindow: liveCompact.contextWindow } : {}),
+        ...(liveCompact.resumeState ? { resumeState: liveCompact.resumeState } : {}),
+        ...(runtimeHooks?.onStateChange ? { onStateChange: runtimeHooks.onStateChange } : {}),
+        ...(runtimeHooks?.onControllerReady ? { onReady: runtimeHooks.onControllerReady } : {}),
         onCut: (record) => {
           console.log('[live-compact] ' + JSON.stringify(record))
           emitCutNotice?.(record)
         },
-        // 决策事件日志：与设置/会话数据同目录（`<configDir>/live-compact/events.jsonl`），
-        // 用户在一个地方就能看全、清理时一并删掉；写盘失败由日志模块自己吞掉。
         eventsPath: join(liveCompact.configDir, 'live-compact', 'events.jsonl'),
       }),
     ]
@@ -1696,6 +1701,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       // 先拿真实加载结果，再决定原生压缩保留线：请求开关本身不构成“算法就绪”。
       const liveCompactRun = await resolveLiveCompactRun({
         requested: input.liveCompact?.enabled === true,
+        keepRecallTool: input.liveCompact?.keepRecallTool === true,
         contextWindow: piContextWindow,
         bigGateTokens: liveCompactBigGateTokens,
       })
@@ -1819,6 +1825,11 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 spineSavedTokens: record.savedTokens,
                 spineDrain: record.drain,
               } as unknown as SDKMessage)
+            }, {
+              onStateChange: input.onLiveCompactState,
+              onControllerReady: (controller) => {
+                active.liveCompactController = controller
+              },
             })
           : []),
         // 第六个工厂：provider 响应纯观测，仅向现有 retry UI 补充确定信息。
@@ -2267,6 +2278,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 return
               }
               currentInterrupt?.resolveAccepted()
+              // P1-B：在发出新请求前检测冷缓存窗口（如 >5 分钟闲置导致 TTL 过期），
+              // 若满足压力条件则先无缓存惩罚地批量瘦身，再发请求重建轻前缀缓存。
+              await active.liveCompactController?.runColdCachePreCompaction(session as never)
               await session.prompt(prompt, { source: 'rpc' })
               persistPiEntryBindings()
               if (compactContextRequested) {

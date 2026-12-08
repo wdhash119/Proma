@@ -73,7 +73,7 @@ let settingsService: SettingsService
 let configPaths: ConfigPaths
 
 /** 拒答首行固定；附加行只回显发送者自己的 ID 与授权入口，不透露白名单内容。 */
-const DENIED_PREFIX = '⛔ 管家不接受来自该来源的消息'
+const DENIED_PREFIX = '⛔ 智能会话不接受来自该来源的消息'
 
 function createHandler(options: {
   sent: string[]
@@ -331,17 +331,17 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
     })
     const listReply = sent.at(-1) ?? ''
     expect(listReply).toContain('普通项目')
-    expect(listReply).not.toContain('管家')
+    expect(listReply).not.toContain('智能会话')
 
-    await handler.handleIncomingMessage('chat-list', '/workspace 管家', undefined, undefined, {
+    await handler.handleIncomingMessage('chat-list', '/workspace 智能会话', undefined, undefined, {
       senderId: 'stranger-1',
       directMessage: true,
     })
     const switchReply = sent.at(-1) ?? ''
     expect(switchReply).toContain('未找到项目')
-    // 可用列表里不能出现管家，否则等于把受限工作区枚举给未授权来源。
+    // 可用列表里不能出现智能会话，否则等于把受限工作区枚举给未授权来源。
     expect(switchReply).toContain('可用: 1. 普通项目')
-    expect(switchReply).not.toContain('1. 管家')
+    expect(switchReply).not.toContain('1. 智能会话')
   })
 
   test('未授权来源的 /list 与 /switch 都看不到管家会话', async () => {
@@ -438,7 +438,7 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
     })
     const reply = sent.at(-1) ?? ''
     expect(reply).toContain('stranger-9')
-    expect(reply).toContain('管家远程设置')
+    expect(reply).toContain('智能会话远程设置')
   })
 
   test('Given 白名单发送者绑定在普通项目 When /ls 与 /switch Then 能看到并切到管家会话', async () => {
@@ -455,7 +455,7 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
     })
     const reply = sent.at(-1) ?? ''
     // 授权后不再提示隐藏；管家会话按展示序号可见。
-    expect(reply).not.toContain('管家内容已隐藏')
+    expect(reply).not.toContain('智能会话内容已隐藏')
     const stewardRow = reply
       .split('\n')
       .map((line) => /^  (\d+)\. (.+?) \([0-9a-f]{8}\)/.exec(line))
@@ -481,7 +481,7 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
       senderId: 'owner-1',
       directMessage: true,
     })
-    expect(sent.at(-1) ?? '').not.toContain('管家内容已隐藏')
+    expect(sent.at(-1) ?? '').not.toContain('智能会话内容已隐藏')
   })
 
   test('Given 未授权来源直发管家 When 拒答 Then 回显发送者自己的 ID', async () => {
@@ -496,6 +496,6 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain(DENIED_PREFIX)
     expect(sent[0]).toContain('stranger-9')
-    expect(sent[0]).toContain('管家远程设置')
+    expect(sent[0]).toContain('智能会话远程设置')
   })
 })

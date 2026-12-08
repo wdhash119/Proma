@@ -47,7 +47,7 @@ import { getAdapter, fetchTitle } from '@proma/core'
 import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { recordSkillUsage } from './skill-usage-service'
-import { appendSDKMessages, updateAgentSessionMeta, getAgentSessionMeta, getAgentSessionMessages, removeSDKErrorMessage, updateSDKUserMessageSkillActivations, rewindPiAgentSession, resolveAgentCwd, getActiveWorktreePath, getAgentCwdMode, getSessionWorkbenchLayout, isAgentSessionDeleting } from './agent-session-manager'
+import { appendSDKMessages, updateAgentSessionMeta, getAgentSessionMeta, getAgentSessionMessages, removeSDKErrorMessage, updateSDKUserMessageSkillActivations, rewindPiAgentSession, resolveAgentCwd, getActiveWorktreePath, getAgentCwdMode, getSessionWorkbenchLayout, isAgentSessionDeleting, isDefaultAgentSessionTitle } from './agent-session-manager'
 import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved } from './agent-workspace-manager'
 import { getLocalProjectRootStatus } from './project-root-health'
 import { getMcpApiKeyEnvironment, getMcpOAuthHeaders } from './mcp-oauth-service'
@@ -86,6 +86,9 @@ import { createFallbackTitle, resolveGeneratedTitle, TITLE_PROMPT } from './titl
 import { claimWorkspaceMemoryRefreshOpportunity } from './agent-memory-refresh-service'
 import { browserController } from './browser-controller'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
+import { isEnabledStewardWorkspace } from './adapters/pi-steward-tools'
+import { listStewardProjectDirectorySync } from './steward-service'
+import { getStewardRouterRelaysSnapshot } from './steward-relay-service'
 
 // ===== 类型定义 =====
 
@@ -144,7 +147,7 @@ function isAssistantDeltaSDKMessage(message: SDKMessage): message is SDKMessage 
 }
 
 /** 默认会话标题（用于判断是否需要自动生成） */
-const DEFAULT_SESSION_TITLE = '新 Agent 会话'
+// 默认标题判定已统一收口到 agent-session-manager.ts（支持「新 Agent 会话」与「新智能会话」）。
 
 /** 默认模型 ID */
 const DEFAULT_MODEL_ID = 'claude-sonnet-5'
@@ -408,7 +411,7 @@ export class AgentOrchestrator {
     try {
       const meta = getAgentSessionMeta(sessionId)
       if (!meta) return
-      const isDefaultSessionTitle = meta.title === DEFAULT_SESSION_TITLE
+      const isDefaultSessionTitle = isDefaultAgentSessionTitle(meta.title)
       const isFirstExplorationMessage = Boolean(
         meta.explorationParentSessionId
         && !meta.explorationTitleInitializedAt,
@@ -428,7 +431,7 @@ export class AgentOrchestrator {
 
       // 标题请求是异步的；请求期间用户可能已手动重命名，不能用旧结果覆盖。
       const latestMeta = getAgentSessionMeta(sessionId)
-      const canApplyDefaultTitle = isDefaultSessionTitle && latestMeta?.title === DEFAULT_SESSION_TITLE
+      const canApplyDefaultTitle = isDefaultSessionTitle && latestMeta?.title === meta.title
       const canApplyExplorationTitle = Boolean(
         isFirstExplorationMessage
         && latestMeta?.title === meta.title
@@ -1150,6 +1153,17 @@ export class AgentOrchestrator {
         }
       }
 
+      const isStewardRouterSession = workspace?.kind === 'steward'
+        && input.triggeredBy !== 'delegation'
+        && input.triggeredBy !== 'automation'
+        && isEnabledStewardWorkspace(workspace.id)
+      const stewardDynamicContext = isStewardRouterSession
+        ? {
+            projects: listStewardProjectDirectorySync(20),
+            ...getStewardRouterRelaysSnapshot(sessionId),
+          }
+        : undefined
+
       // 11. 构建动态上下文和最终 prompt
       const dynamicCtx = buildDynamicContext({
         workspaceName: workspace?.name,
@@ -1157,6 +1171,7 @@ export class AgentOrchestrator {
         agentCwd,
         userBrowserContext: browserController.getUserContext(sessionId),
         userVaultContext: vaultUserContext,
+        stewardContext: stewardDynamicContext,
       })
       // 11.5 注入 mention 引用指令（Skill/MCP/会话）— 仅影响 prompt，不影响持久化
       let enrichedMessage = userMessage
@@ -1336,6 +1351,7 @@ export class AgentOrchestrator {
         instructionContext,
         persona: sessionPersona,
         delegationPolicy: delegationPolicySnapshot,
+        isSteward: isStewardRouterSession,
       }) + (automationContext ? `\n\n## 定时任务执行上下文\n\n${automationContext}` : '')
       const startAutoTitleGeneration = (): void => {
         if (titleGenerationStarted) return
@@ -1507,6 +1523,11 @@ export class AgentOrchestrator {
           const latest = getAgentSessionMeta(sessionId)
           if (!latest || latest.legacyTranscript?.continuationRequired) return
           updateAgentSessionMeta(sessionId, { projectInstructionState: state })
+        },
+        onLiveCompactState: (state) => {
+          const latest = getAgentSessionMeta(sessionId)
+          if (!latest || latest.legacyTranscript?.continuationRequired) return
+          updateAgentSessionMeta(sessionId, { liveCompactState: state })
         },
         onModelResolved: handleModelResolved,
         onContextWindow: handleContextWindow,

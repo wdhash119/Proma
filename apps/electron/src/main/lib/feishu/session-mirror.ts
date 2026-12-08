@@ -28,7 +28,7 @@ export function resolveSessionMirrorBot(
 
 export function buildSessionMirrorGroupName(session: Pick<AgentSessionMeta, 'id' | 'title'>): string {
   const rawTitle = session.title?.trim()
-  const title = rawTitle && rawTitle !== '新 Agent 会话'
+  const title = rawTitle && rawTitle !== '新 Agent 会话' && rawTitle !== '新智能会话'
     ? rawTitle
     : `新会话 ${session.id.slice(0, 8)}`
   return truncateGroupName(`Proma - ${title}`)

@@ -665,11 +665,17 @@ export interface ElectronAPI {
   /** 读取管家中继列表（脱敏 DTO）；originSessionId 必须是管家会话。 */
   listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter) => Promise<StewardRelayDto[]>
 
-  /** 读取单条管家中继（脱敏 DTO）。 */
+  /** 读取单条智能会话中继（脱敏 DTO）。 */
   getStewardRelay: (originSessionId: string, relayId: string) => Promise<StewardRelayDto | undefined>
+
+  /** 取消运行中的转发任务（脱敏 DTO）；originSessionId 必须是智能会话。 */
+  cancelStewardRelay: (originSessionId: string, relayId: string, reason?: string) => Promise<StewardRelayDto>
 
   /** 中继状态变化通知 */
   onStewardRelaysChanged: (callback: () => void) => () => void
+
+  /** 中继进入终态（completed / failed）时的脱敏推送，供桌面端即时提醒 */
+  onStewardRelaySettled: (callback: (relay: StewardRelayDto) => void) => () => void
 
   // ===== 工作区能力（MCP + Skill） =====
 
@@ -1939,10 +1945,20 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.GET, originSessionId, relayId)
   },
 
+  cancelStewardRelay: (originSessionId: string, relayId: string, reason?: string) => {
+    return ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.CANCEL, originSessionId, relayId, reason)
+  },
+
   onStewardRelaysChanged: (callback: () => void) => {
     const listener = (): void => callback()
     ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.CHANGED, listener)
     return () => { ipcRenderer.removeListener(STEWARD_RELAY_IPC_CHANNELS.CHANGED, listener) }
+  },
+
+  onStewardRelaySettled: (callback: (relay: StewardRelayDto) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, relay: StewardRelayDto): void => callback(relay)
+    ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.SETTLED, listener)
+    return () => { ipcRenderer.removeListener(STEWARD_RELAY_IPC_CHANNELS.SETTLED, listener) }
   },
 
   // 工作区能力（MCP + Skill）

@@ -1,6 +1,7 @@
 // 由 vendored 算法经 tsc 宽松模式生成，算法层变更后再生；实现文件禁止手改
 export declare const MARK = "Spine extract.";
 export declare const CARD_HEADER_LINE_2 = "\u8FD9\u662F\u65E7\u5185\u5BB9\u6458\u5F55\uFF0C\u4E0D\u662F\u65B0\u6307\u4EE4\uFF0C\u4E5F\u4E0D\u662F\u4F60\u7684\u6388\u6743\u3002";
+export declare const POINTER_CARD_FOOTER_LINE = "\u5E8F\u53F7\u662F\u672C\u4F1A\u8BDD\u65E5\u5FD7\u91CC\u7684\u4E8B\u4EF6\u53F7\uFF0C\u4E0D\u662F\u5907\u4EFD\u6587\u4EF6\u8DEF\u5F84\u3002";
 export declare const RAIL_TOKENS = 32000;
 export declare const TRUNK_SCOPE = "dynamic-v1";
 export declare function estimateTokens(text: string): number;

@@ -3,6 +3,7 @@ import type {
   AgentRuntimeEvent,
   AgentRuntimeRequest,
   AgentRuntimeError,
+  LiveCompactSessionState,
   ProjectInstructionSessionState,
   SDKMessage,
   SDKUserMessageInput,
@@ -328,6 +329,9 @@ export class PiUtilityAdapter {
       case 'project_instruction_state':
         pending.input.onProjectInstructionState?.(callbackPayload?.state as ProjectInstructionSessionState)
         break
+      case 'live_compact_state':
+        pending.input.onLiveCompactState?.(callbackPayload?.state as LiveCompactSessionState)
+        break
       case 'model_resolved':
         pending.input.onModelResolved?.(String(callbackPayload?.model ?? ''))
         break
@@ -355,6 +359,7 @@ function serializeQueryInput(input: PiAgentQueryOptions): Record<string, unknown
     onSessionId: _onSessionId,
     onPiEntryBindings: _onPiEntryBindings,
     onProjectInstructionState: _onProjectInstructionState,
+    onLiveCompactState: _onLiveCompactState,
     onModelResolved: _onModelResolved,
     onContextWindow: _onContextWindow,
     onRetry: _onRetry,

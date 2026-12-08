@@ -40,5 +40,7 @@ export interface SelectOptions {
     engine?: string;
     totalTokens?: number;
     drain?: boolean;
+    /** Enforce monotonic compaction frontier: do not cut a newer long-read round ahead of large uncompacted left history. */
+    monotonicFloor?: boolean;
 }
 export declare function selectNewestChunk(entries: SpanEntry[], opts?: SelectOptions): Chunk | null;

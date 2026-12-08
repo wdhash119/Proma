@@ -7,7 +7,14 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { AgentWorkspace } from '@proma/shared'
-import { assertWorkspaceArchivable, assertWorkspaceDeletable, migrateWorkspaceKinds } from './workspace-kind-policy'
+import {
+  assertWorkspaceArchivable,
+  assertWorkspaceDeletable,
+  migrateStewardWorkspaceNameAndOrder,
+  migrateWorkspaceKinds,
+  pinStewardWorkspacesFirst,
+  STEWARD_WORKSPACE_NAME,
+} from './workspace-kind-policy'
 import { isWorkspaceInScope, normalizeStewardConfig } from './steward-policy'
 
 function workspace(overrides: Partial<AgentWorkspace> = {}): AgentWorkspace {
@@ -47,18 +54,41 @@ describe('工作区删除保护', () => {
     expect(() => assertWorkspaceDeletable(workspace({ slug: 'default' }))).toThrow('默认项目不能删除')
   })
 
-  test('管家工作区不可删除', () => {
-    expect(() => assertWorkspaceDeletable(workspace({ kind: 'steward', slug: 'steward' }))).toThrow('管家工作区不能删除')
+  test('智能会话工作区不可删除', () => {
+    expect(() => assertWorkspaceDeletable(workspace({ kind: 'steward', slug: 'steward' }))).toThrow('智能会话工作区不能删除')
   })
 
   test('普通项目允许进入删除流程', () => {
     expect(() => assertWorkspaceDeletable(workspace({ kind: 'project' }))).not.toThrow()
   })
 
-  test('默认项目与管家不能归档，普通项目可以', () => {
+  test('默认项目与智能会话不能归档，普通项目可以', () => {
     expect(() => assertWorkspaceArchivable(workspace({ slug: 'default' }))).toThrow('默认项目不能归档')
-    expect(() => assertWorkspaceArchivable(workspace({ kind: 'steward', slug: 'steward' }))).toThrow('管家工作区不能归档')
+    expect(() => assertWorkspaceArchivable(workspace({ kind: 'steward', slug: 'steward' }))).toThrow('智能会话工作区不能归档')
     expect(() => assertWorkspaceArchivable(workspace({ kind: 'project' }))).not.toThrow()
+  })
+})
+
+describe('智能会话改名与置顶策略', () => {
+  test('Given 历史「管家」位于普通项目之后 When 执行 v3→v4 迁移 Then 更名为「智能会话」并置顶', () => {
+    const projectA = workspace({ id: 'p-1', name: '项目甲', slug: 'p1', kind: 'project' })
+    const legacySteward = workspace({ id: 's-1', name: '管家', slug: 'steward', kind: 'steward' })
+    const projectB = workspace({ id: 'p-2', name: '项目乙', slug: 'p2', kind: 'project' })
+    const index = { workspaces: [projectA, legacySteward, projectB] }
+
+    migrateStewardWorkspaceNameAndOrder(index)
+
+    expect(index.workspaces.map((item) => item.id)).toEqual(['s-1', 'p-1', 'p-2'])
+    expect(index.workspaces[0]?.name).toBe(STEWARD_WORKSPACE_NAME)
+  })
+
+  test('Given 任意顺序工作区列表 When pinStewardWorkspacesFirst Then 智能会话始终在最前且其余顺序不变', () => {
+    const ordered = pinStewardWorkspacesFirst([
+      workspace({ id: 'p-1', kind: 'project' }),
+      workspace({ id: 'p-2', kind: 'project' }),
+      workspace({ id: 's-1', kind: 'steward' }),
+    ])
+    expect(ordered.map((item) => item.id)).toEqual(['s-1', 'p-1', 'p-2'])
   })
 })
 

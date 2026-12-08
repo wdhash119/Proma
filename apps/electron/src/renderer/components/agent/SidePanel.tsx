@@ -1589,7 +1589,13 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     if (paneTerminal) {
       return (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <TerminalTabContent terminalId={paneTerminal.terminalId} sessionId={sessionId} cwd={paneTerminal.cwd ?? sessionPath ?? undefined} terminateOnUnmount={false} />
+          <TerminalTabContent
+            key={paneTerminal.terminalId}
+            terminalId={paneTerminal.terminalId}
+            sessionId={sessionId}
+            cwd={paneTerminal.cwd ?? sessionPath ?? undefined}
+            terminateOnUnmount={false}
+          />
         </div>
       )
     }

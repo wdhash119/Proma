@@ -65,6 +65,10 @@ export interface TerminalState {
   cwd: string
   profile: TerminalProfile
   pid: number
+  /** PTY 当前实际列数，供前端恢复快照及校准真实尺寸。 */
+  cols?: number
+  /** PTY 当前实际行数，供前端恢复快照及校准真实尺寸。 */
+  rows?: number
 }
 
 export interface TerminalOutputEvent {

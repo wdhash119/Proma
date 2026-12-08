@@ -49,12 +49,14 @@ type ManagedTerminal = {
   droppedOutputChars: number
   nextSequence: number
   inFlight: InFlightOutput | undefined
+  inFlightTimer: ReturnType<typeof setTimeout> | undefined
   flushTimer: ReturnType<typeof setTimeout> | undefined
   exitEvent: TerminalExitEvent | undefined
 }
 
 const MAX_PENDING_OUTPUT_CHARS = 1_000_000
 const OUTPUT_FLUSH_DELAY_MS = 16
+const IN_FLIGHT_ACK_TIMEOUT_MS = 250
 const terminals = new Map<string, ManagedTerminal>()
 const parentPort = (process as typeof process & { parentPort?: ParentPortLike }).parentPort
 let runtimePort: MessagePortLike | undefined
@@ -92,7 +94,13 @@ function handleRequest(raw: unknown): void {
       return
     case 'terminal.resize': {
       const terminal = terminals.get(raw.input.terminalId)
-      if (terminal) terminal.pty.resize(normalizeDimension(raw.input.cols), normalizeDimension(raw.input.rows))
+      if (!terminal) return
+      const cols = normalizeDimension(raw.input.cols)
+      const rows = normalizeDimension(raw.input.rows)
+      if (terminal.state.cols === cols && terminal.state.rows === rows) return
+      terminal.pty.resize(cols, rows)
+      terminal.state.cols = cols
+      terminal.state.rows = rows
       return
     }
     case 'terminal.kill':
@@ -118,10 +126,12 @@ function createTerminal(input: RuntimeTerminalCreateInput): void {
   try {
     const shell = resolveTerminalShell(profile)
     const cwd = getSafeCwd(input.cwd, input.strictCwd === true)
+    const cols = normalizeDimension(input.cols)
+    const rows = normalizeDimension(input.rows)
     const pty = spawn(shell.file, shell.args, {
       name: 'xterm-256color',
-      cols: normalizeDimension(input.cols),
-      rows: normalizeDimension(input.rows),
+      cols,
+      rows,
       cwd,
       env: { ...process.env, TERM: 'xterm-256color' },
     })
@@ -131,6 +141,8 @@ function createTerminal(input: RuntimeTerminalCreateInput): void {
       cwd,
       profile,
       pid: pty.pid,
+      cols,
+      rows,
     }
     const managed: ManagedTerminal = {
       pty,
@@ -139,6 +151,7 @@ function createTerminal(input: RuntimeTerminalCreateInput): void {
       droppedOutputChars: 0,
       nextSequence: 1,
       inFlight: undefined,
+      inFlightTimer: undefined,
       flushTimer: undefined,
       exitEvent: undefined,
     }
@@ -196,13 +209,25 @@ function flushOutput(terminalId: string): void {
   const sequence = terminal.nextSequence
   terminal.nextSequence += 1
   terminal.inFlight = { sequence, data }
+  if (terminal.inFlightTimer) clearTimeout(terminal.inFlightTimer)
+  terminal.inFlightTimer = setTimeout(() => {
+    const active = terminals.get(terminalId)
+    if (!active?.inFlight || active.inFlight.sequence !== sequence) return
+    // 前端切换 Tab/重载或渲染中断未及时回 ACK 时超时解除背压，防止输出彻底卡死。
+    active.inFlight = undefined
+    active.inFlightTimer = undefined
+    flushOutput(terminalId)
+    emitExitWhenDrained(terminalId)
+  }, IN_FLIGHT_ACK_TIMEOUT_MS)
   const event: TerminalOutputEvent = { terminalId, sequence, data }
   runtimePort?.postMessage({ type: 'terminal.output', event })
 }
 
 function acknowledgeOutput(input: TerminalOutputAck): void {
   const terminal = terminals.get(input.terminalId)
-  if (!terminal?.inFlight || terminal.inFlight.sequence !== input.sequence) return
+  if (!terminal?.inFlight || input.sequence < terminal.inFlight.sequence) return
+  if (terminal.inFlightTimer) clearTimeout(terminal.inFlightTimer)
+  terminal.inFlightTimer = undefined
   terminal.inFlight = undefined
   flushOutput(input.terminalId)
   emitExitWhenDrained(input.terminalId)
@@ -211,6 +236,10 @@ function acknowledgeOutput(input: TerminalOutputAck): void {
 function emitExitWhenDrained(terminalId: string): void {
   const terminal = terminals.get(terminalId)
   if (!terminal?.exitEvent || terminal.inFlight || terminal.output || terminal.droppedOutputChars > 0) return
+  if (terminal.flushTimer) clearTimeout(terminal.flushTimer)
+  if (terminal.inFlightTimer) clearTimeout(terminal.inFlightTimer)
+  terminal.flushTimer = undefined
+  terminal.inFlightTimer = undefined
   terminals.delete(terminalId)
   runtimePort?.postMessage({ type: 'terminal.exit', event: terminal.exitEvent })
 }
@@ -219,6 +248,10 @@ function destroyTerminal(terminalId: string): void {
   const terminal = terminals.get(terminalId)
   if (!terminal) return
   flushOutput(terminalId)
+  if (terminal.flushTimer) clearTimeout(terminal.flushTimer)
+  if (terminal.inFlightTimer) clearTimeout(terminal.inFlightTimer)
+  terminal.flushTimer = undefined
+  terminal.inFlightTimer = undefined
   terminals.delete(terminalId)
   try {
     terminal.pty.kill()

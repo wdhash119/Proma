@@ -53,4 +53,15 @@ describe('终端组件 ConPTY 适配契约', () => {
     expect(source).toContain('ipcRenderer.sendSync(TERMINAL_IPC_CHANNELS.GET_WINDOWS_BUILD_NUMBER)')
     expect(source).not.toContain("from 'node:os'")
   })
+
+  test('Given TerminalTabContent 与 runtime When 检查刷新与背压修复 Then 具备全行重绘、真实尺寸校准及 ACK 超时兜底', () => {
+    const tabSource = readFileSync(join(import.meta.dir, '../components/tabs/TerminalTabContent.tsx'), 'utf8')
+    const runtimeSource = readFileSync(join(import.meta.dir, '../../utility/terminal-runtime.ts'), 'utf8')
+    expect(tabSource).toContain('terminal.refresh(0,')
+    expect(tabSource).toContain('resolveInitialPtyDimensions')
+    expect(tabSource).toContain('document.fonts')
+    // 卸载前仍须先 acknowledge 再早退，防止卡死 runtime inFlight 队列。
+    expect(tabSource).toMatch(/acknowledge\(event\.sequence\)\r?\n\s+if \(disposed\) return/)
+    expect(runtimeSource).toContain('IN_FLIGHT_ACK_TIMEOUT_MS')
+  })
 })

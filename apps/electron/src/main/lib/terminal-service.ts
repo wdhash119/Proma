@@ -119,11 +119,16 @@ export async function writeTerminal(input: TerminalInput): Promise<void> {
 export async function resizeTerminal(input: TerminalResizeInput): Promise<void> {
   initialize()
   validateTerminalId(input.terminalId)
-  if (!terminals.has(input.terminalId)) return
+  const existing = terminals.get(input.terminalId)
+  if (!existing) return
+  const cols = normalizeDimension(input.cols)
+  const rows = normalizeDimension(input.rows)
+  existing.cols = cols
+  existing.rows = rows
   await terminalRuntimeClient.resize({
     terminalId: input.terminalId,
-    cols: normalizeDimension(input.cols),
-    rows: normalizeDimension(input.rows),
+    cols,
+    rows,
   })
 }
 

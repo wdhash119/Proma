@@ -10,22 +10,28 @@ const CHANGE_DEBOUNCE_MS = 180
 const MAX_WATCH_DEPTH = 6
 const MAX_WATCHED_DIRECTORIES = 128
 const MAX_TRACKED_FILES = 512
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin'
+const TEMP_MEMORY_FILE_PATTERN = /\.tmp(?:-|$|\.)/i
 
-interface FileSnapshot { signature: string; text?: string }
+interface FileSnapshot { mtimeMs: number; size: number; signature: string; text?: string }
 
 function sha256(value: Buffer | string): string { return createHash('sha256').update(value).digest('hex') }
 function isSafeRelativePath(path: string): boolean { return path !== '' && path !== '.' && !path.startsWith('..') && !isAbsolute(path) }
+function isIgnoredMemoryEntryName(name: string): boolean { return name.startsWith('.') || TEMP_MEMORY_FILE_PATTERN.test(name) }
+function isIgnoredRelativePath(relativePath: string): boolean { return relativePath.split('/').some((segment) => segment.length > 0 && isIgnoredMemoryEntryName(segment)) }
+function matchesFileName(left: string, right: string): boolean { return CASE_INSENSITIVE_FS ? left.toLowerCase() === right.toLowerCase() : left === right }
 function isRegularDirectory(path: string): boolean {
   try { const stat = lstatSync(path); return stat.isDirectory() && !stat.isSymbolicLink() } catch { return false }
 }
-function readSnapshot(path: string): FileSnapshot | undefined {
+function readSnapshot(path: string, previous?: FileSnapshot): FileSnapshot | undefined {
   try {
     const stat = lstatSync(path)
     if (!stat.isFile() || stat.isSymbolicLink()) return undefined
-    if (stat.size > MAX_DIFF_FILE_BYTES) return { signature: `large:${stat.size}:${stat.mtimeMs}` }
+    if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) return previous
+    if (stat.size > MAX_DIFF_FILE_BYTES) return { mtimeMs: stat.mtimeMs, size: stat.size, signature: `large:${stat.size}:${stat.mtimeMs}` }
     const raw = readFileSync(path)
-    if (raw.includes(0)) return { signature: `binary:${sha256(raw)}` }
-    return { signature: sha256(raw), text: raw.toString('utf8') }
+    if (raw.includes(0)) return { mtimeMs: stat.mtimeMs, size: stat.size, signature: `binary:${sha256(raw)}` }
+    return { mtimeMs: stat.mtimeMs, size: stat.size, signature: sha256(raw), text: raw.toString('utf8') }
   } catch { return undefined }
 }
 function firstMeaningfulLine(lines: string[]): string | undefined { return lines.find((line) => line.trim())?.trim().slice(0, 180) }
@@ -77,7 +83,7 @@ class WorkspaceMemoryWatcher {
     const rootName = basename(this.root)
     try {
       this.rootParentWatcher = watch(parent, (_eventType, filename) => {
-        if (!filename || filename.toString() === rootName) this.scheduleRescan()
+        if (!filename || matchesFileName(filename.toString(), rootName)) this.scheduleRescan()
       })
       this.rootParentWatcher.on('error', () => {
         this.rootParentWatcher?.close()
@@ -95,7 +101,9 @@ class WorkspaceMemoryWatcher {
       let entries: import('node:fs').Dirent<string>[]
       try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
       for (const entry of entries) {
-        if (entry.isDirectory() && !entry.isSymbolicLink()) visit(join(directory, entry.name), depth + 1)
+        if (entry.isDirectory() && !entry.isSymbolicLink() && !isIgnoredMemoryEntryName(entry.name)) {
+          visit(join(directory, entry.name), depth + 1)
+        }
       }
     }
     visit(this.root, 0)
@@ -109,7 +117,8 @@ class WorkspaceMemoryWatcher {
       let entries: import('node:fs').Dirent<string>[]
       try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
       for (const entry of entries) {
-        if (count >= MAX_TRACKED_FILES || entry.isSymbolicLink()) break
+        if (count >= MAX_TRACKED_FILES) break
+        if (entry.isSymbolicLink() || isIgnoredMemoryEntryName(entry.name)) continue
         const absolutePath = join(directory, entry.name)
         if (entry.isDirectory()) visit(absolutePath, depth + 1)
         else if (entry.isFile()) {
@@ -136,12 +145,21 @@ class WorkspaceMemoryWatcher {
     for (const directory of desired) {
       if (this.directoryWatchers.has(directory)) continue
       try {
-        const watcher = watch(directory, (_eventType, filename) => {
-          this.scheduleRescan()
-          if (!filename) return
+        const watcher = watch(directory, (eventType, filename) => {
+          if (!filename) {
+            this.scheduleRescan()
+            return
+          }
           const changedPath = resolve(directory, filename.toString())
           const relativePath = relative(this.root, changedPath).split(/\\/g).join('/')
-          if (isSafeRelativePath(relativePath)) this.schedulePath(relativePath)
+          if (!isSafeRelativePath(relativePath) || isIgnoredRelativePath(relativePath)) return
+          // 已跟踪文件的内容变化只需校验单文件，避免普通写入触发整树目录与全量快照扫描。
+          if (eventType === 'change' && this.snapshots.has(relativePath)) {
+            this.schedulePath(relativePath)
+            return
+          }
+          this.scheduleRescan()
+          this.schedulePath(relativePath)
         })
         watcher.on('error', () => {
           if (this.directoryWatchers.get(directory) === watcher) this.directoryWatchers.delete(directory)
@@ -163,10 +181,21 @@ class WorkspaceMemoryWatcher {
       this.rescanObservedAt = undefined
       this.watchRootParent()
       this.reconcileDirectoryWatchers()
-      if (isRegularDirectory(this.root)) this.reconcileTree(observedAt)
+      if (isRegularDirectory(this.root)) {
+        this.reconcileTree(observedAt)
+      } else if (this.snapshots.size > 0) {
+        for (const [relativePath, before] of this.snapshots) {
+          const change = createChange(relativePath, before, undefined, observedAt)
+          if (change) {
+            for (const callback of this.callbacks) callback(change)
+          }
+        }
+        this.snapshots.clear()
+      }
     }, CHANGE_DEBOUNCE_MS)
   }
   private schedulePath(relativePath: string): void {
+    if (isIgnoredRelativePath(relativePath)) return
     const existing = this.pendingPaths.get(relativePath)
     if (existing) clearTimeout(existing.timer)
     const observedAt = existing?.observedAt ?? Date.now()
@@ -177,12 +206,13 @@ class WorkspaceMemoryWatcher {
     this.pendingPaths.set(relativePath, { timer, observedAt })
   }
   private reconcilePath(relativePath: string, observedAt = Date.now()): void {
-    if (this.closed || !isRegularDirectory(this.root)) return
+    if (this.closed || !isRegularDirectory(this.root) || isIgnoredRelativePath(relativePath)) return
     const absolutePath = resolve(this.root, relativePath)
     if (!isSafeRelativePath(relative(this.root, absolutePath))) return
-    const after = readSnapshot(absolutePath)
     const before = this.snapshots.get(relativePath)
+    const after = readSnapshot(absolutePath, before)
     if (!after && !before) return
+    if (after === before) return
     const change = createChange(relativePath, before, after, observedAt)
     if (!change) return
     if (after) this.snapshots.set(relativePath, after); else this.snapshots.delete(relativePath)
@@ -196,7 +226,8 @@ class WorkspaceMemoryWatcher {
       let entries: import('node:fs').Dirent<string>[]
       try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
       for (const entry of entries) {
-        if (count >= MAX_TRACKED_FILES || entry.isSymbolicLink()) break
+        if (count >= MAX_TRACKED_FILES) break
+        if (entry.isSymbolicLink() || isIgnoredMemoryEntryName(entry.name)) continue
         const absolutePath = join(directory, entry.name)
         if (entry.isDirectory()) visit(absolutePath, depth + 1)
         else if (entry.isFile()) { const path = relative(this.root, absolutePath).split(/\\/g).join('/'); if (isSafeRelativePath(path)) { currentFiles.add(path); count += 1 } }
@@ -226,5 +257,14 @@ export function subscribeWorkspaceMemoryChanges(workspaceSlug: string, callback:
   const root = getWorkspaceAutoMemoryDir(workspaceSlug)
   let watcher = watchersByRoot.get(root)
   if (!watcher) { watcher = new WorkspaceMemoryWatcher(root); watchersByRoot.set(root, watcher) }
+  return watcher.subscribe(callback)
+}
+
+/** 仅供单元测试：直接监听指定目录，不依赖真实工作区注册表。 */
+export function createWorkspaceMemoryWatcherForTesting(
+  root: string,
+  callback: (change: WorkspaceMemoryFileChange) => void,
+): () => void {
+  const watcher = new WorkspaceMemoryWatcher(root)
   return watcher.subscribe(callback)
 }

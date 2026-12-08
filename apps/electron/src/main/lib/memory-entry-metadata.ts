@@ -194,23 +194,34 @@ export function readMemoryEntryIdentity(line: string): { identity: string } | { 
   }
 }
 
-function findSameEntryIndex(lines: string[], entry: string, skipIndex?: number): number {
+function findSameEntryIndex(
+  lines: string[],
+  identities: Array<string | undefined>,
+  entry: string,
+  skipIndex?: number,
+): number {
   const identity = entryIdentity(entry)
-  return lines.findIndex((line, index) => {
-    const candidate = line.trim()
-    return index !== skipIndex && candidate.startsWith('- ') && entryIdentity(candidate) === identity
-  })
+  for (let index = 0; index < lines.length; index++) {
+    if (index === skipIndex) continue
+    const candidate = (lines[index] ?? '').trim()
+    if (!candidate.startsWith('- ')) continue
+    const candidateIdentity = identities[index] ?? (identities[index] = entryIdentity(candidate))
+    if (candidateIdentity === identity) return index
+  }
+  return -1
 }
 
 function findSingleMatchIndex(lines: string[], match: string, op: string): number {
   const needle = match.trim()
   if (!needle) throw new MemoryError(`${op} 需要 match`)
-  const indexes = lines
-    .map((line, index) => (line.trim() === needle ? index : -1))
-    .filter((index) => index >= 0)
-  if (indexes.length === 0) throw new MemoryError(`未找到匹配条目：${needle}`)
-  if (indexes.length > 1) throw new MemoryError(`匹配到多条相同条目，请提供更完整的文本：${needle}`)
-  return indexes[0]!
+  let matched = -1
+  for (let index = 0; index < lines.length; index++) {
+    if ((lines[index] ?? '').trim() !== needle) continue
+    if (matched >= 0) throw new MemoryError(`匹配到多条相同条目，请提供更完整的文本：${needle}`)
+    matched = index
+  }
+  if (matched < 0) throw new MemoryError(`未找到匹配条目：${needle}`)
+  return matched
 }
 
 function normalizeExplicitMetadata(operation: MemoryEntryOperation): EntryMetadata {
@@ -239,13 +250,15 @@ export function applyMemoryOperations(
   now: number = Date.now(),
 ): string {
   if (operations.length === 0) throw new MemoryError('operations 不能为空')
-  let lines = content.split('\n')
+  const lines = content.split('\n')
+  const identities = new Array<string | undefined>(lines.length)
   let changed = false
 
   for (const operation of operations) {
     if (operation.op === 'remove') {
       const index = findSingleMatchIndex(lines, operation.match ?? '', 'remove')
-      lines = [...lines.slice(0, index), ...lines.slice(index + 1)]
+      lines.splice(index, 1)
+      identities.splice(index, 1)
       changed = true
       continue
     }
@@ -256,7 +269,7 @@ export function applyMemoryOperations(
     assertNoMetadataConflict(raw, parsed, explicit)
 
     if (operation.op === 'add') {
-      const duplicateIndex = findSameEntryIndex(lines, raw)
+      const duplicateIndex = findSameEntryIndex(lines, identities, raw)
       if (duplicateIndex >= 0) {
         const existing = parseEntry((lines[duplicateIndex] ?? '').trim())
         const wantedSource = explicit.source ?? parsed.metadata.source
@@ -275,13 +288,16 @@ export function applyMemoryOperations(
       const occurredAt = explicit.occurredAt ?? parsed.metadata.occurredAt
       const recordedAt = source || occurredAt ? new Date(now).toISOString() : undefined
       const entry = normalizeEntry(`${parsed.body}${formatMetadata({ source, occurredAt, recordedAt })}`)
+      const nextIdentity = entryIdentity(parsed.body)
       if (operation.after) {
         const anchor = findSingleMatchIndex(lines, operation.after, 'add')
-        lines = [...lines.slice(0, anchor + 1), entry, ...lines.slice(anchor + 1)]
+        lines.splice(anchor + 1, 0, entry)
+        identities.splice(anchor + 1, 0, nextIdentity)
       } else {
         let insertAt = lines.length
         while (insertAt > 0 && lines[insertAt - 1]?.trim() === '') insertAt -= 1
-        lines = [...lines.slice(0, insertAt), entry, ...lines.slice(insertAt)]
+        lines.splice(insertAt, 0, entry)
+        identities.splice(insertAt, 0, nextIdentity)
       }
       changed = true
       continue
@@ -291,11 +307,13 @@ export function applyMemoryOperations(
     const current = parseEntry((lines[index] ?? '').trim())
     const source = explicit.source ?? parsed.metadata.source ?? current.metadata.source
     const occurredAt = explicit.occurredAt ?? parsed.metadata.occurredAt ?? current.metadata.occurredAt
-    const bodyChanged = entryIdentity(parsed.body) !== entryIdentity(current.body)
+    const nextIdentity = entryIdentity(parsed.body)
+    const currentIdentity = identities[index] ?? (identities[index] = entryIdentity(current.body))
+    const bodyChanged = nextIdentity !== currentIdentity
     const metadataChanged = source !== current.metadata.source || occurredAt !== current.metadata.occurredAt
     if (!bodyChanged && !metadataChanged) continue
-    if (bodyChanged && findSameEntryIndex(lines, parsed.body, index) >= 0) {
-      throw new MemoryError(`update 会把条目改成已存在的另一条事实：${entryIdentity(parsed.body)}`)
+    if (bodyChanged && findSameEntryIndex(lines, identities, parsed.body, index) >= 0) {
+      throw new MemoryError(`update 会把条目改成已存在的另一条事实：${nextIdentity}`)
     }
 
     const hasMetadata = Boolean(source || occurredAt || current.metadata.recordedAt)
@@ -304,7 +322,8 @@ export function applyMemoryOperations(
       `${parsed.body}${hasMetadata ? formatMetadata({ source, occurredAt, recordedAt }) : ''}`,
     )
     if (lines[index] === entry) continue
-    lines = [...lines.slice(0, index), entry, ...lines.slice(index + 1)]
+    lines[index] = entry
+    identities[index] = nextIdentity
     changed = true
   }
 

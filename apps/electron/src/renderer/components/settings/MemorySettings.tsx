@@ -138,6 +138,7 @@ export function MemorySettings(): React.ReactElement {
   const [transferBusy, setTransferBusy] = React.useState(false)
   const [pendingImport, setPendingImport] = React.useState<PendingImport | null>(null)
   const initializedRef = React.useRef(false)
+  const lastOverviewTokenRef = React.useRef(-1)
 
   const refreshOverview = React.useCallback(() => setOverviewToken((value) => value + 1), [])
   const refreshDocument = React.useCallback(() => setReloadToken((value) => value + 1), [])
@@ -148,6 +149,9 @@ export function MemorySettings(): React.ReactElement {
   }, [refreshOverview, refreshDocument])
 
   React.useEffect(() => {
+    // 切换当前工作区不再重复全量拉取所有项目概览，仅在首次初始化或 overviewToken 推进时刷新。
+    if (initializedRef.current && lastOverviewTokenRef.current === overviewToken) return
+    lastOverviewTokenRef.current = overviewToken
     let cancelled = false
     window.electronAPI.getMemoryOverview()
       .then((payload) => {
@@ -221,10 +225,6 @@ export function MemorySettings(): React.ReactElement {
       setLoadedDocumentKey('')
     }
     let cancelled = false
-    // 切来源/目标时先卸载旧正文，避免在新上下文里保存上一个文件的内容。
-    setDocument(null)
-    setDraft('')
-    setHistory([])
     Promise.all([
       window.electronAPI.readMemoryTarget(effectiveTarget, workspaceSlug),
       window.electronAPI.listMemoryHistory(effectiveTarget, workspaceSlug, 20),

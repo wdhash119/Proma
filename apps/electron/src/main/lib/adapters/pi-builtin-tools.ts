@@ -1754,23 +1754,30 @@ export async function buildPiBuiltinTools(
     console.error('[Pi 桥接] 注入联网工具失败:', error)
   }
 
-  // 记忆组补充工具：初始化、归档与旧画像整合都会写真实长期记忆，
-  // 因此需要工作区上下文；无人值守会话不获得画像整合能力。
-  try {
-    tools.push(...buildMemoryExtraTools(sdk, {
-      workspaceSlug: ctx.workspaceSlug,
-      projectRoot: ctx.agentCwd,
-      allowProfileMigration: ctx.triggeredBy !== 'automation' && ctx.triggeredBy !== 'delegation',
-    }) as ToolDefinition[])
-  } catch (error) {
-    console.error('[Pi 桥接] 注入记忆补充工具失败:', error)
-  }
-
   // Proma 自操作：只有可见主窗口的会话才有意义——自动化、协作子会话与外部 Bridge
   // 既没有窗口可观察，也无法让用户中断，因此不注入。
   const selfControlAvailable = ctx.triggeredBy !== 'automation'
     && ctx.triggeredBy !== 'delegation'
     && ctx.triggeredBy !== 'external'
+  const instructionContext = ctx.instructionContext ?? resolveInstructionContext({
+    workspaceSlug: ctx.workspaceSlug,
+    sessionId: ctx.sessionId,
+    agentCwd: ctx.agentCwd,
+    triggeredBy: ctx.triggeredBy,
+  })
+
+  // 记忆组补充工具：初始化、归档与旧画像整合都会写真实长期记忆，
+  // 因此需要工作区上下文；无人值守会话与外部 Bridge 不获得画像整合能力。
+  try {
+    tools.push(...buildMemoryExtraTools(sdk, {
+      workspaceSlug: ctx.workspaceSlug,
+      projectRoot: instructionContext?.projectRoot ?? ctx.agentCwd,
+      allowProfileMigration: instructionContext?.allowProfileMigration ?? selfControlAvailable,
+    }) as ToolDefinition[])
+  } catch (error) {
+    console.error('[Pi 桥接] 注入记忆补充工具失败:', error)
+  }
+
   if (selfControlAvailable) {
     try {
       tools.push(...buildPromaSelfTools(sdk, ctx) as ToolDefinition[])
@@ -1781,17 +1788,9 @@ export async function buildPiBuiltinTools(
 
   // 项目规则组：首次能力维护与项目地图复查都要求用户在场的可解释写入，
   // 与自操作工具共用「仅用户主会话」的条件。
-  if (selfControlAvailable) {
+  if (selfControlAvailable && instructionContext) {
     try {
-      const instructionContext = ctx.instructionContext ?? resolveInstructionContext({
-        workspaceSlug: ctx.workspaceSlug,
-        sessionId: ctx.sessionId,
-        agentCwd: ctx.agentCwd,
-        triggeredBy: ctx.triggeredBy,
-      })
-      if (instructionContext) {
-        tools.push(...buildInstructionMigrationTools(sdk, instructionContext) as ToolDefinition[])
-      }
+      tools.push(...buildInstructionMigrationTools(sdk, instructionContext) as ToolDefinition[])
     } catch (error) {
       console.error('[Pi 桥接] 注入项目规则工具失败:', error)
     }

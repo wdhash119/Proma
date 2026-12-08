@@ -7,14 +7,15 @@
  * 也不会自动合并、覆盖或挑选「较新」的条目。
  */
 
-import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { readMemoryEntryIdentity } from './memory-entry-metadata'
 import {
   GLOBAL_PROFILE_TARGET,
   PROJECT_INDEX_TARGET,
   getGlobalMemoryFilePath,
-  getWorkspaceMemoryDirectory,
+  listProjectThemeNames,
+  peekWorkspaceMemoryDirectory,
   readMemoryFileAt,
 } from './memory-service'
 
@@ -129,33 +130,42 @@ function normalizeForSimilarity(text: string): string {
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
+function buildCharCounts(text: string): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const char of text) counts.set(char, (counts.get(char) ?? 0) + 1)
+  return counts
+}
+
+/** 统计两个归一化字符串的字符多重集交集大小，用作编辑距离与覆盖率上界。 */
+function countSharedChars(leftCounts: Map<string, number>, rightCounts: Map<string, number>): number {
+  const [smaller, larger] = leftCounts.size <= rightCounts.size
+    ? [leftCounts, rightCounts]
+    : [rightCounts, leftCounts]
+  let shared = 0
+  for (const [char, count] of smaller) {
+    const other = larger.get(char)
+    if (other) shared += count <= other ? count : other
+  }
+  return shared
+}
+
 /**
  * 相邻窗口内的相似度判断。
  *
- * 字符集合差异过大时直接跳过 Levenshtein 计算，既控制大文件的成本，
- * 也避免把明显不同的事实算成近似。
+ * 结合字符多重集交集上界跳过不可能达标的 Levenshtein 计算，控制大文件审计成本。
  */
-function similarityOf(left: string, right: string): number {
+function similarityOf(
+  left: string,
+  right: string,
+  sharedChars?: number,
+  minThreshold = 0,
+): number {
   if (!left || !right) return 0
   if (left === right) return 1
   const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left]
   if (longer.length >= shorter.length * 2) return 0
+  if (sharedChars !== undefined && sharedChars / longer.length < minThreshold - 1e-12) return 0
   return 1 - levenshteinDistance(shorter, longer) / longer.length
-}
-
-/** 字符集合重合度：两边出现过多少相同字符，忽略顺序与重复次数。 */
-function charCoverage(left: string, right: string): number {
-  if (!left || !right) return 0
-  const counts = new Map<string, number>()
-  for (const char of left) counts.set(char, (counts.get(char) ?? 0) + 1)
-  let shared = 0
-  for (const char of right) {
-    const remaining = counts.get(char) ?? 0
-    if (remaining <= 0) continue
-    shared += 1
-    counts.set(char, remaining - 1)
-  }
-  return (2 * shared) / (left.length + right.length)
 }
 
 function levenshteinDistance(left: string, right: string): number {
@@ -232,33 +242,48 @@ function findEntryPairs(target: string, entries: EntryRecord[]): PairCandidate[]
     .sort((left, right) => (
       IDENTITY_COLLATOR.compare(left.identity, right.identity) || left.line - right.line
     ))
+    .map((entry) => {
+      const normalized = normalizeForSimilarity(entry.identity)
+      return {
+        entry,
+        normalized,
+        negations: negationCount(entry.identity),
+        charCounts: buildCharCounts(normalized),
+      }
+    })
+
   for (let index = 0; index < sortedEntries.length; index++) {
     const left = sortedEntries[index]!
-    const leftNormalized = normalizeForSimilarity(left.identity)
     for (let next = index + 1; next <= index + NEIGHBOR_WINDOW && next < sortedEntries.length; next++) {
       const right = sortedEntries[next]!
-      if (left.identity === right.identity) continue
-      const rightNormalized = normalizeForSimilarity(right.identity)
-      const similarity = similarityOf(leftNormalized, rightNormalized)
-      const negationsDiffer = negationCount(left.identity) !== negationCount(right.identity)
+      if (left.entry.identity === right.entry.identity) continue
+      if (!left.normalized || !right.normalized) continue
+
+      const negationsDiffer = left.negations !== right.negations
+      const totalChars = left.normalized.length + right.normalized.length
+      const shared = countSharedChars(left.charCounts, right.charCounts)
+
       // 否定标记不对称意味着两条事实可能相互否定：宁可报冲突候选，也不报「近似重复」。
-      if (similarity >= NEAR_DUPLICATE_THRESHOLD && !negationsDiffer) {
-        const [first, second] = orderPairByLine(left, right)
-        candidates.push({
-          kind: 'near-duplicate',
-          target,
-          lines: [first.line, second.line],
-          texts: [first.identity, second.identity],
-          similarity: roundSimilarity(similarity),
-        })
+      if (!negationsDiffer) {
+        const similarity = similarityOf(left.normalized, right.normalized, shared, NEAR_DUPLICATE_THRESHOLD)
+        if (similarity >= NEAR_DUPLICATE_THRESHOLD) {
+          const [first, second] = orderPairByLine(left.entry, right.entry)
+          candidates.push({
+            kind: 'near-duplicate',
+            target,
+            lines: [first.line, second.line],
+            texts: [first.identity, second.identity],
+            similarity: roundSimilarity(similarity),
+          })
+        }
         continue
       }
-      if (
-        negationsDiffer
-        && similarity >= POSSIBLE_CONFLICT_THRESHOLD
-        && charCoverage(leftNormalized, rightNormalized) >= POSSIBLE_CONFLICT_CHAR_COVERAGE
-      ) {
-        const [first, second] = orderPairByLine(left, right)
+
+      const coverage = totalChars > 0 ? (2 * shared) / totalChars : 0
+      if (coverage < POSSIBLE_CONFLICT_CHAR_COVERAGE) continue
+      const similarity = similarityOf(left.normalized, right.normalized, shared, POSSIBLE_CONFLICT_THRESHOLD)
+      if (similarity >= POSSIBLE_CONFLICT_THRESHOLD) {
+        const [first, second] = orderPairByLine(left.entry, right.entry)
         candidates.push({
           kind: 'possible-conflict',
           target,
@@ -387,12 +412,12 @@ export function auditMemory(workspaceSlug?: string, limit?: number): MemoryAudit
   let themeNames: string[] = []
   let indexContent = ''
   if (workspaceSlug) {
-    const projectDir = getWorkspaceMemoryDirectory(workspaceSlug)
-    const indexSnapshot = readMemoryFileAt(`${projectDir}/${PROJECT_INDEX_TARGET}`)
+    const projectDir = peekWorkspaceMemoryDirectory(workspaceSlug)
+    const indexSnapshot = readMemoryFileAt(join(projectDir, PROJECT_INDEX_TARGET))
     indexContent = indexSnapshot.content
-    themeNames = listThemeFiles(projectDir)
+    themeNames = listProjectThemeNames(projectDir)
     for (const name of themeNames) {
-      const snapshot = readMemoryFileAt(`${projectDir}/${name}`)
+      const snapshot = readMemoryFileAt(join(projectDir, name))
       if (snapshot.content.trim()) plan.push({ target: name, content: snapshot.content })
     }
   }
@@ -478,18 +503,6 @@ export function auditMemory(workspaceSlug?: string, limit?: number): MemoryAudit
   report.findings = findings
   report.truncatedKinds = truncatedKinds
   return report
-}
-
-function listThemeFiles(projectDir: string): string[] {
-  // 与 memory-service 的主题枚举保持同一口径：只取 memory/ 下直接的 Markdown 文件。
-  try {
-    return readdirSync(projectDir)
-      .filter((name) => name.endsWith('.md'))
-      .filter((name) => name !== PROJECT_INDEX_TARGET && name !== 'user-profile.md' && name !== 'user_profile.md' && name !== 'project-preferences.md')
-      .sort()
-  } catch {
-    return []
-  }
 }
 
 const KIND_ORDER: MemoryAuditFindingKind[] = [

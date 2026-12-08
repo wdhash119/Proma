@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ensureMemoryFiles,
+  getActiveMemoryWriteLockCountForTesting,
   getProjectMemoryPaths,
   hasMemoryAssociation,
   linkProjectMemory,
@@ -261,5 +262,20 @@ describe('记忆写入串行锁', () => {
     })).rejects.toThrow('boom')
 
     await expect(withMemoryWriteLock('k', () => 'ok')).resolves.toBe('ok')
+  })
+
+  test('Given 不同 key 锁全部完成 When 检查锁表 Then 自动回收不泄漏', async () => {
+    await Promise.all([
+      withMemoryWriteLock('leak-a', () => 'a'),
+      withMemoryWriteLock('leak-b', async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return 'b'
+      }),
+      withMemoryWriteLock('leak-c', () => {
+        throw new Error('fail-c')
+      }).catch(() => undefined),
+    ])
+
+    expect(getActiveMemoryWriteLockCountForTesting()).toBe(0)
   })
 })

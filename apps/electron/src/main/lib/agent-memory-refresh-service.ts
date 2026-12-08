@@ -1,5 +1,6 @@
 import { listAgentSessions } from './agent-session-manager'
 import {
+  getAgentWorkspaceBySlug,
   getWorkspaceMemoryReviewLastPromptAt,
   getWorkspaceMemorySummary,
   recordWorkspaceMemoryReviewInvitation,
@@ -25,19 +26,28 @@ export function claimWorkspaceMemoryRefreshOpportunity(
   now = Date.now(),
 ): WorkspaceMemoryRefreshOpportunity | undefined {
   if (!workspaceSlug) return undefined
+  const intervalMs = WORKSPACE_MEMORY_REVIEW_INTERVAL_DAYS * DAY_MS
   const lastPromptAt = getWorkspaceMemoryReviewLastPromptAt(workspaceSlug)
+  // 冷却期未过时直接短路，避免每次前台对话都递归扫描 memory/ 与解析 agent-sessions.json。
+  if (lastPromptAt !== undefined && now - lastPromptAt < intervalMs) return undefined
 
   const summary = getWorkspaceMemorySummary(workspaceSlug)
   const memoryUpdatedAt = summary.autoMemory.updatedAt
-  const sessions = listAgentSessions().filter((session) => session.workspaceId === workspaceSlug)
-  const newerSessions = sessions.filter((session) => session.updatedAt > (memoryUpdatedAt ?? 0))
-  const newestSessionAt = newerSessions[0]?.updatedAt
-  if (!newestSessionAt) return undefined
+  if (memoryUpdatedAt !== undefined && now - memoryUpdatedAt < intervalMs) return undefined
 
-  // Re-prompt no more often than the fixed internal cadence, even if the user skipped it.
-  const cooldownFrom = Math.max(memoryUpdatedAt ?? 0, lastPromptAt ?? 0)
-  if (now - cooldownFrom < WORKSPACE_MEMORY_REVIEW_INTERVAL_DAYS * DAY_MS) return undefined
+  const workspaceId = getAgentWorkspaceBySlug(workspaceSlug)?.id
+  const threshold = memoryUpdatedAt ?? 0
+  let newerSessionCount = 0
+  let newestSessionAt = 0
+  for (const session of listAgentSessions()) {
+    const belongsToWorkspace = session.workspaceId === workspaceSlug
+      || (workspaceId !== undefined && session.workspaceId === workspaceId)
+    if (!belongsToWorkspace || session.updatedAt <= threshold) continue
+    newerSessionCount += 1
+    if (session.updatedAt > newestSessionAt) newestSessionAt = session.updatedAt
+  }
+  if (newerSessionCount === 0) return undefined
 
   recordWorkspaceMemoryReviewInvitation(workspaceSlug, now)
-  return { memoryUpdatedAt, newestSessionAt, newerSessionCount: newerSessions.length }
+  return { memoryUpdatedAt, newestSessionAt, newerSessionCount }
 }

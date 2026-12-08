@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1039,5 +1039,36 @@ describe('来源与时间：match / remove / 搜索 / 历史 / 预算', () => {
     )
 
     expect(readFileSync(result.archivedTo, 'utf8')).toBe(seeded)
+  })
+})
+
+describe('缓存、只读安全性与元数据优化', () => {
+  test('Given 目标已写入 When 查询概览与文档 Then 填充 updatedAt 并在修改后立即失效缓存', () => {
+    const before = memoryService.readMemoryDocument('deploy.md', workspaceSlug)
+    const updated = memoryService.updateMemory({
+      target: 'deploy.md',
+      revision: before.revision,
+      summary: '追加缓存检查',
+      operations: [{ op: 'add', entry: '- 已启用 stat 校验缓存' }],
+    }, workspaceSlug)
+
+    const after = memoryService.readMemoryDocument('deploy.md', workspaceSlug)
+    expect(after.revision).toBe(updated.revision)
+    expect(after.content).toContain('已启用 stat 校验缓存')
+
+    const targets = memoryService.listMemoryTargets(workspaceSlug)
+    const deployMeta = targets.find((item) => item.target === 'deploy.md')
+    expect(typeof deployMeta?.updatedAt).toBe('number')
+    expect(deployMeta!.updatedAt!).toBeGreaterThan(0)
+  })
+
+  test('Given 无快照与无记忆的工作区 When 只读历史列表与重启恢复 Then 不在磁盘创建空目录', () => {
+    const cleanSlug = 'clean-empty-workspace'
+    expect(memoryService.listMemoryHistory('MEMORY.md', cleanSlug)).toEqual([])
+    expect(existsSync(join(projectMemoryRoot, cleanSlug, 'memory', '.revisions'))).toBe(false)
+
+    const recovery = memoryService.recoverPendingMemoryArchives([cleanSlug])
+    expect(recovery).toEqual({ recovered: [], skipped: [] })
+    expect(existsSync(join(projectMemoryRoot, cleanSlug, 'memory'))).toBe(false)
   })
 })

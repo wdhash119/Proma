@@ -386,8 +386,8 @@ import { subscribeWorkspaceMemoryChanges } from './lib/workspace-memory-change-w
 import { confirmWorkspaceMemoryWindowClose, markWorkspaceMemoryWindowReady } from './lib/workspace-memory-window'
 import { deleteMcpCredential, startMcpOAuth, saveMcpApiKey, saveMcpOAuthClientSecret } from './lib/mcp-oauth-service'
 
-/** Renderer-scoped subscriptions; disposed on explicit tab cleanup or renderer destruction. */
-const workspaceMemoryWatchSubscriptions = new Map<number, Map<string, () => void>>()
+/** Renderer-scoped refcounted subscriptions; disposed on explicit tab cleanup or renderer destruction. */
+const workspaceMemoryWatchSubscriptions = new Map<number, Map<string, { count: number; unsubscribe: () => void }>>()
 const workspaceMemoryWatchDestroyedListeners = new Set<number>()
 
 /**
@@ -433,11 +433,15 @@ function isWorkspaceMcpRefreshCurrent(workspaceSlug: string, generation: number)
   return workspaceMcpRefreshGenerations.get(workspaceSlug) === generation
 }
 
-function stopWorkspaceMemoryWatch(webContentsId: number, workspaceSlug: string): void {
+function stopWorkspaceMemoryWatch(webContentsId: number, workspaceSlug: string, force = false): void {
   const subscriptions = workspaceMemoryWatchSubscriptions.get(webContentsId)
-  const unsubscribe = subscriptions?.get(workspaceSlug)
-  if (!unsubscribe) return
-  unsubscribe()
+  const entry = subscriptions?.get(workspaceSlug)
+  if (!entry) return
+  if (!force && entry.count > 1) {
+    entry.count -= 1
+    return
+  }
+  entry.unsubscribe()
   subscriptions?.delete(workspaceSlug)
   if (subscriptions?.size === 0) workspaceMemoryWatchSubscriptions.delete(webContentsId)
 }
@@ -3459,21 +3463,26 @@ export function registerIpcHandlers(): void {
     AGENT_IPC_CHANNELS.START_WORKSPACE_MEMORY_WATCH,
     async (event, workspaceSlug: string): Promise<void> => {
       const webContents = event.sender
-      stopWorkspaceMemoryWatch(webContents.id, workspaceSlug)
+      const existingSubscriptions = workspaceMemoryWatchSubscriptions.get(webContents.id)
+      const existingEntry = existingSubscriptions?.get(workspaceSlug)
+      if (existingEntry) {
+        existingEntry.count += 1
+        return
+      }
       const unsubscribe = subscribeWorkspaceMemoryChanges(workspaceSlug, (change) => {
         if (!webContents.isDestroyed()) {
           webContents.send(AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_FILE_CHANGED, { workspaceSlug, change })
         }
       })
-      const subscriptions = workspaceMemoryWatchSubscriptions.get(webContents.id) ?? new Map<string, () => void>()
-      subscriptions.set(workspaceSlug, unsubscribe)
+      const subscriptions = existingSubscriptions ?? new Map<string, { count: number; unsubscribe: () => void }>()
+      subscriptions.set(workspaceSlug, { count: 1, unsubscribe })
       workspaceMemoryWatchSubscriptions.set(webContents.id, subscriptions)
       if (!workspaceMemoryWatchDestroyedListeners.has(webContents.id)) {
         workspaceMemoryWatchDestroyedListeners.add(webContents.id)
         webContents.once('destroyed', () => {
           const active = workspaceMemoryWatchSubscriptions.get(webContents.id)
           if (active) {
-            for (const stop of active.values()) stop()
+            for (const entry of active.values()) entry.unsubscribe()
             workspaceMemoryWatchSubscriptions.delete(webContents.id)
           }
           workspaceMemoryWatchDestroyedListeners.delete(webContents.id)

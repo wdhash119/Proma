@@ -112,15 +112,24 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
   }, [selected, editText, editBaseText, isDirty, saveConflict])
   const autoSaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const persistInFlightRef = React.useRef<Promise<void> | null>(null)
+  const refreshInFlightRef = React.useRef<Promise<WorkspaceMemorySummary> | null>(null)
+  const lastLocalPersistRef = React.useRef<{ relativePath: string; at: number } | null>(null)
+  const searchContentCacheRef = React.useRef<Map<string, string>>(new Map())
 
   const refreshSummaryAndTree = React.useCallback(async (): Promise<WorkspaceMemorySummary> => {
-    const [nextSummary, files] = await Promise.all([
+    if (refreshInFlightRef.current) return refreshInFlightRef.current
+    const pending = Promise.all([
       window.electronAPI.getWorkspaceMemorySummary(workspaceSlug),
       window.electronAPI.listWorkspaceAutoMemoryFiles(workspaceSlug),
-    ])
-    setSummary(nextSummary)
-    setAutoFiles(files)
-    return nextSummary
+    ]).then(([nextSummary, files]) => {
+      setSummary(nextSummary)
+      setAutoFiles(files)
+      return nextSummary
+    }).finally(() => {
+      refreshInFlightRef.current = null
+    })
+    refreshInFlightRef.current = pending
+    return pending
   }, [workspaceSlug])
 
   /** 底层写入：先核验磁盘仍是打开时的基线，避免自动保存覆盖外部更新。 */
@@ -129,17 +138,27 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
       await window.electronAPI.writeWorkspaceAgentsMd(workspaceSlug, text, baseText)
     } else {
       await window.electronAPI.writeWorkspaceAutoMemoryFile(workspaceSlug, target.relativePath, text, baseText)
+      searchContentCacheRef.current.set(target.relativePath, text)
     }
+    lastLocalPersistRef.current = { relativePath: target.relativePath, at: Date.now() }
     const nextSummary = await refreshSummaryAndTree()
     const nextAbsolute = target.kind === 'agents'
       ? nextSummary.agentsMd.path
       : autoMemoryPath(nextSummary, target.relativePath)
-    // 仅当用户仍停留在同一文件时才回写 absolutePath，避免覆盖已切换到别处的 selected
-    setSelected((prev) => (prev && prev.kind === target.kind && prev.relativePath === target.relativePath
-      ? { ...prev, absolutePath: nextAbsolute }
-      : prev))
-    setEditBaseText(text)
-    setSaveConflict(false)
+    // 仅当用户仍停留在同一文件时才回写 selected 与 editBaseText，避免切文件时污染新文件的基线与冲突状态。
+    const currentSelected = saveStateRef.current.selected
+    const stillSameTarget = Boolean(
+      currentSelected
+      && currentSelected.kind === target.kind
+      && currentSelected.relativePath === target.relativePath,
+    )
+    if (stillSameTarget) {
+      setSelected((prev) => (prev && prev.kind === target.kind && prev.relativePath === target.relativePath
+        ? { ...prev, absolutePath: nextAbsolute }
+        : prev))
+      setEditBaseText(text)
+      setSaveConflict(false)
+    }
   }, [workspaceSlug, refreshSummaryAndTree])
 
   /**
@@ -251,8 +270,18 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
 
   React.useEffect(() => {
     if (!latestMemoryChange) return
+    searchContentCacheRef.current.delete(latestMemoryChange.relativePath)
+    const lastPersist = lastLocalPersistRef.current
+    // 刚由当前页完成持久化并刷新过树摘要时，跳过 watcher 回环触发的第二次重复刷新。
+    if (
+      lastPersist
+      && lastPersist.relativePath === latestMemoryChange.relativePath
+      && Date.now() - lastPersist.at < 1000
+    ) {
+      return
+    }
     void refreshSummaryAndTree().catch((error) => console.error('[工作区记忆] 刷新全局变更失败:', error))
-  }, [latestMemoryChange?.changedAt, refreshSummaryAndTree])
+  }, [latestMemoryChange?.changedAt, latestMemoryChange?.relativePath, refreshSummaryAndTree])
 
   const refresh = React.useCallback(async (): Promise<void> => {
     if (saveStateRef.current.saveConflict) {
@@ -262,6 +291,7 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
     } else {
       await flushPendingSave()
     }
+    searchContentCacheRef.current.clear()
     setLoading(true)
     try {
       const nextSummary = await refreshSummaryAndTree()
@@ -280,6 +310,7 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
 
   React.useEffect(() => {
     let cancelled = false
+    searchContentCacheRef.current.clear()
     setSelected(null)
     setEditText('')
     setEditBaseText('')
@@ -375,7 +406,7 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
   }
 
   // 文件名之外也可按正文内容检索。只在用户主动搜索时读取文本文件，做 180ms 防抖、
-  // 忽略大文件并限制候选数，避免右侧面板的每次输入触发大量 IPC 或重渲染。
+  // 忽略大文件、限制并发并复用工作区内缓存，避免每次按键重复触发大量 IPC。
   React.useEffect(() => {
     const query = effectiveSearch.trim().toLowerCase()
     if (!query) {
@@ -392,18 +423,43 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
     collect(autoFiles)
     let cancelled = false
     const timer = window.setTimeout(() => {
-      void Promise.all(candidates.slice(0, 60).map(async (node) => {
-        try {
-          const file = await window.electronAPI.readWorkspaceAutoMemoryFile(workspaceSlug, node.relativePath)
-          const line = (file.content ?? '').split(/\r?\n/).find((item) => item.toLowerCase().includes(query))
-          return line ? [node.relativePath, line.trim().slice(0, 160)] as const : null
-        } catch {
-          return null
+      void (async () => {
+        const limited = candidates.slice(0, 60)
+        const matches = new Map<string, string>()
+        const uncached: SkillFileNode[] = []
+
+        for (const node of limited) {
+          const cached = searchContentCacheRef.current.get(node.relativePath)
+          if (cached !== undefined) {
+            const line = cached.split(/\r?\n/).find((item) => item.toLowerCase().includes(query))
+            if (line) matches.set(node.relativePath, line.trim().slice(0, 160))
+          } else {
+            uncached.push(node)
+          }
         }
-      })).then((results) => {
-        if (cancelled) return
-        setContentMatches(new Map(results.filter((result): result is readonly [string, string] => result !== null)))
-      })
+
+        const CONCURRENCY = 8
+        for (let offset = 0; offset < uncached.length; offset += CONCURRENCY) {
+          if (cancelled) return
+          const batch = uncached.slice(offset, offset + CONCURRENCY)
+          const results = await Promise.all(batch.map(async (node) => {
+            try {
+              const file = await window.electronAPI.readWorkspaceAutoMemoryFile(workspaceSlug, node.relativePath)
+              const content = file.content ?? ''
+              searchContentCacheRef.current.set(node.relativePath, content)
+              const line = content.split(/\r?\n/).find((item) => item.toLowerCase().includes(query))
+              return line ? [node.relativePath, line.trim().slice(0, 160)] as const : null
+            } catch {
+              return null
+            }
+          }))
+          for (const result of results) {
+            if (result) matches.set(result[0], result[1])
+          }
+        }
+
+        if (!cancelled) setContentMatches(matches)
+      })()
     }, 180)
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [autoFiles, effectiveSearch, workspaceSlug])

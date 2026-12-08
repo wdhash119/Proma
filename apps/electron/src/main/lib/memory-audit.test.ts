@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -414,5 +414,31 @@ describe('候选数量与稳定性', () => {
     expect(report.scannedTargets).toBe(1)
     expect(report.scannedEntries).toBe(2)
     expect(report.findings.filter((finding) => finding.kind === 'exact-duplicate')).toHaveLength(1)
+  })
+
+  test('Given 工作区尚未创建 memory 目录 When 只读审计 Then 返回空项目报告且不建目录', () => {
+    writeGlobal('')
+    const missingSlug = 'missing-memory-dir'
+    const report = auditMemory(missingSlug)
+
+    expect(report.scannedTargets).toBe(0)
+    expect(existsSync(join(projectMemoryRoot, missingSlug, 'memory'))).toBe(false)
+  })
+
+  test('Given 相近事实与否定冲突事实混合 When 审计 Then 字符上界剪枝不漏报近似与冲突候选', () => {
+    writeTheme('prefs.md', [
+      '# 偏好',
+      '',
+      '- 默认使用 TypeScript 编写服务端脚本代码',
+      '- 默认使用 TypeScript 编写服务端的脚本代码',
+      '- 用户允许在本地终端直接运行格式化脚本',
+      '- 用户禁止在本地终端直接运行格式化脚本',
+      '',
+    ].join('\n'))
+    writeIndex('# 索引\n\n- [偏好](prefs.md) — 偏好\n')
+
+    const report = auditMemory(workspaceSlug)
+    expect(report.findings.some((finding) => finding.kind === 'near-duplicate')).toBe(true)
+    expect(report.findings.some((finding) => finding.kind === 'possible-conflict')).toBe(true)
   })
 })

@@ -222,15 +222,14 @@ const writeChains = new Map<string, Promise<unknown>>()
 export async function withMemoryWriteLock<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
   const previous = writeChains.get(key) ?? Promise.resolve()
   const next = previous.then(fn, fn)
-  // 记录链尾但不让它变成未处理的 rejection。
-  writeChains.set(key, next.catch(() => undefined))
+  // 记录链尾但不让它变成未处理的 rejection，并在 finally 中比对同一个 tail 引用以便及时清理。
+  const tail = next.catch(() => undefined)
+  writeChains.set(key, tail)
   try {
     return await next
   } finally {
-    // 链已空时清理，避免长期增长。
-    if (writeChains.get(key) === next || writeChains.size > 64) {
-      const current = writeChains.get(key)
-      if (current === next) writeChains.delete(key)
+    if (writeChains.get(key) === tail) {
+      writeChains.delete(key)
     }
   }
 }
@@ -238,4 +237,9 @@ export async function withMemoryWriteLock<T>(key: string, fn: () => T | Promise<
 /** 供测试清理锁状态。 */
 export function resetMemoryWriteLocksForTesting(): void {
   writeChains.clear()
+}
+
+/** 供测试检查当前活跃写锁键数量。 */
+export function getActiveMemoryWriteLockCountForTesting(): number {
+  return writeChains.size
 }

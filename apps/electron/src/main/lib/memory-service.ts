@@ -61,6 +61,7 @@ const GLOBAL_MEMORY_DIR_NAME = 'memory'
 const REVISIONS_DIR_NAME = '.revisions'
 const MAX_REVISIONS_PER_TARGET = 50
 const MAX_SEARCH_HITS = 40
+const MAX_MEMORY_FILE_CACHE_ENTRIES = 256
 /** 单个记忆文件的硬上限；超过它说明该按主题拆分，而不是继续堆正文。 */
 export const MAX_MEMORY_FILE_BYTES = 512 * 1024
 /** 归档目录名；与主题文件同层，但不参与主题枚举。 */
@@ -101,12 +102,12 @@ const HIDDEN_THEME_NAME_KEYS: ReadonlySet<string> = new Set([
 ])
 
 /** 目标是否为旧画像文件（含大小写变体）。 */
-function isLegacyProfileTargetName(target: string): boolean {
+export function isLegacyProfileTargetName(target: string): boolean {
   return LEGACY_PROFILE_NAME_KEYS.has(memoryNameKey(target))
 }
 
 /** 目标是否为项目索引（含 `Memory.md` 这类大小写变体）。 */
-function isProjectIndexTargetName(target: string): boolean {
+export function isProjectIndexTargetName(target: string): boolean {
   return memoryNameKey(target) === PROJECT_INDEX_NAME_KEY
 }
 
@@ -229,8 +230,86 @@ function hashContent(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex')
 }
 
+const EMPTY_CONTENT_REVISION = hashContent('')
+
 function countChars(content: string): number {
   return content.replace(/\s/g, '').length
+}
+
+interface CachedMemoryFile {
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  ino: number
+  updatedAt: number
+  content: string
+  revision: string
+  chars: number
+  lines?: string[]
+  loweredLines?: string[]
+  asciiTokensByLine?: Array<Set<string> | undefined>
+}
+
+const memoryFileCache = new Map<string, CachedMemoryFile>()
+
+/**
+ * 失效记忆文件内存缓存；不传路径时清空全表。
+ * 所有内部写操作及测试切根都应调用它，避免同毫秒等长覆写命中旧缓存。
+ */
+export function invalidateMemoryFileCache(filePath?: string): void {
+  if (!filePath) {
+    memoryFileCache.clear()
+    return
+  }
+  memoryFileCache.delete(resolve(filePath))
+}
+
+function readCachedMemoryFile(filePath: string): CachedMemoryFile | undefined {
+  const resolvedPath = resolve(filePath)
+  let stats: ReturnType<typeof lstatSync>
+  try {
+    stats = lstatSync(resolvedPath)
+  } catch {
+    memoryFileCache.delete(resolvedPath)
+    return undefined
+  }
+  if (stats.isSymbolicLink()) throw new MemoryError(`记忆符号链接不被接受：${filePath}`)
+  if (!stats.isFile()) throw new MemoryError(`记忆目标不是普通文件：${filePath}`)
+  if (stats.size > MAX_MEMORY_FILE_BYTES) {
+    throw new MemoryError(`记忆文件超过 512 KiB，请先按主题拆分：${filePath}`)
+  }
+
+  const cached = memoryFileCache.get(resolvedPath)
+  if (
+    cached
+    && cached.mtimeMs === stats.mtimeMs
+    && cached.ctimeMs === stats.ctimeMs
+    && cached.size === stats.size
+    && cached.ino === stats.ino
+  ) {
+    // 刷新 LRU 位置，高频读取的目标留在缓存内。
+    memoryFileCache.delete(resolvedPath)
+    memoryFileCache.set(resolvedPath, cached)
+    return cached
+  }
+
+  const content = readFileSync(resolvedPath, 'utf8')
+  const entry: CachedMemoryFile = {
+    mtimeMs: stats.mtimeMs,
+    ctimeMs: stats.ctimeMs,
+    size: stats.size,
+    ino: stats.ino,
+    updatedAt: Math.round(stats.mtimeMs),
+    content,
+    revision: hashContent(content),
+    chars: countChars(content),
+  }
+  if (memoryFileCache.size >= MAX_MEMORY_FILE_CACHE_ENTRIES) {
+    const oldestKey = memoryFileCache.keys().next().value
+    if (oldestKey !== undefined) memoryFileCache.delete(oldestKey)
+  }
+  memoryFileCache.set(resolvedPath, entry)
+  return entry
 }
 
 function slugifyTarget(target: string): string {
@@ -255,6 +334,7 @@ let rootsOverride: MemoryRootsOverride | undefined
 /** 仅供测试：注入隔离的记忆根目录，传 undefined 恢复默认解析。 */
 export function setMemoryRootsForTesting(override: MemoryRootsOverride | undefined): void {
   rootsOverride = override
+  invalidateMemoryFileCache()
 }
 
 function globalMemoryDir(): string {
@@ -315,6 +395,16 @@ function themeTargetsIn(dir: string): string[] {
     .sort()
 }
 
+/** 枚举目录内的项目主题文件名（不含索引与旧画像）；供内部检索与只读审计复用。 */
+export function listProjectThemeNames(projectDir: string): string[] {
+  return themeTargetsIn(projectDir)
+}
+
+/** 只读解析指定工作区的记忆目录，不自动创建目录。 */
+export function peekWorkspaceMemoryDirectory(workspaceSlug: string): string {
+  return peekProjectMemoryDir(workspaceSlug)
+}
+
 /** 全局画像文件路径；供测试与设置页定位实际文件。 */
 export function getGlobalMemoryFilePath(): string {
   return join(globalMemoryDir(), 'user_profile.md')
@@ -330,25 +420,14 @@ export function listMemoryTargets(workspaceSlug?: string): MemoryTargetInfo[] {
   return listTargetsIn(workspaceSlug ? projectMemoryDir(workspaceSlug) : undefined)
 }
 
-/** 目录已知时的目标枚举；不负责创建目录。 */
-function listTargetsIn(projectDir?: string): MemoryTargetInfo[] {
-  const targets: MemoryTargetInfo[] = []
-  targets.push({
-    target: GLOBAL_PROFILE_TARGET,
-    kind: 'global-profile',
-    label: '全局画像',
-    ...readMeta(getGlobalMemoryFilePath()),
-    budgetChars: TARGET_BUDGET_CHARS[GLOBAL_PROFILE_TARGET],
-  })
-
-  if (!projectDir) return targets
-  targets.push({
+function listProjectTargetsIn(projectDir: string): MemoryTargetInfo[] {
+  const targets: MemoryTargetInfo[] = [{
     target: PROJECT_INDEX_TARGET,
     kind: 'project-index',
     label: '项目记忆索引',
     ...readMeta(join(projectDir, PROJECT_INDEX_TARGET)),
     budgetChars: TARGET_BUDGET_CHARS[PROJECT_INDEX_TARGET],
-  })
+  }]
   for (const name of themeTargetsIn(projectDir)) {
     targets.push({
       target: name,
@@ -358,6 +437,18 @@ function listTargetsIn(projectDir?: string): MemoryTargetInfo[] {
     })
   }
   return targets
+}
+
+/** 目录已知时的目标枚举；不负责创建目录。 */
+function listTargetsIn(projectDir?: string): MemoryTargetInfo[] {
+  const globalProfile: MemoryTargetInfo = {
+    target: GLOBAL_PROFILE_TARGET,
+    kind: 'global-profile',
+    label: '全局画像',
+    ...readMeta(getGlobalMemoryFilePath()),
+    budgetChars: TARGET_BUDGET_CHARS[GLOBAL_PROFILE_TARGET],
+  }
+  return projectDir ? [globalProfile, ...listProjectTargetsIn(projectDir)] : [globalProfile]
 }
 
 /**
@@ -370,7 +461,7 @@ export function listMemoryOverview(): MemoryOverviewPayload {
   const projects = listMemoryWorkspaces()
     .map((workspace): MemoryWorkspaceSummary => {
       const projectDir = peekProjectMemoryDir(workspace.slug)
-      const targets = listTargetsIn(projectDir).filter((item) => item.kind !== 'global-profile')
+      const targets = listProjectTargetsIn(projectDir)
       const themes = targets.filter((item) => item.kind === 'project-theme')
       return {
         workspaceId: workspace.id,
@@ -400,9 +491,13 @@ export function listMemoryOverview(): MemoryOverviewPayload {
 }
 
 function readMeta(filePath: string): { chars: number; revision: string; updatedAt?: number } {
-  if (!existsSync(filePath)) return { chars: 0, revision: hashContent('') }
-  const content = readFileSync(filePath, 'utf8')
-  return { chars: countChars(content), revision: hashContent(content) }
+  try {
+    const cached = readCachedMemoryFile(filePath)
+    if (!cached) return { chars: 0, revision: EMPTY_CONTENT_REVISION }
+    return { chars: cached.chars, revision: cached.revision, updatedAt: cached.updatedAt }
+  } catch {
+    return { chars: 0, revision: EMPTY_CONTENT_REVISION }
+  }
 }
 
 function resolveTargetPath(target: string, workspaceSlug?: string): { filePath: string; kind: MemoryTargetKind; label: string } {
@@ -432,13 +527,13 @@ function resolveTargetPath(target: string, workspaceSlug?: string): { filePath: 
 /** 读取单个记忆目标；目标不存在时返回空文档，便于首次创建。 */
 export function readMemoryDocument(target: string, workspaceSlug?: string): MemoryDocument {
   const { filePath, kind } = resolveTargetPath(target, workspaceSlug)
-  const content = existsSync(filePath) ? readFileSync(filePath, 'utf8') : ''
+  const cached = readCachedMemoryFile(filePath)
   return {
     target,
     kind,
-    content,
-    revision: hashContent(content),
-    chars: countChars(content),
+    content: cached?.content ?? '',
+    revision: cached?.revision ?? EMPTY_CONTENT_REVISION,
+    chars: cached?.chars ?? 0,
     path: filePath,
     budgetChars: TARGET_BUDGET_CHARS[target],
   }
@@ -446,8 +541,12 @@ export function readMemoryDocument(target: string, workspaceSlug?: string): Memo
 
 // ===== 版本历史 =====
 
+function peekRevisionsDir(filePath: string): string {
+  return join(dirname(filePath), REVISIONS_DIR_NAME)
+}
+
 function revisionsDir(filePath: string): string {
-  const dir = join(dirname(filePath), REVISIONS_DIR_NAME)
+  const dir = peekRevisionsDir(filePath)
   ensureDirectory(dir)
   return dir
 }
@@ -497,9 +596,14 @@ function pruneRevisions(dir: string, target: string): void {
   }
 }
 
-function readSnapshot(filePath: string, target: string, id: string): { content: string; summary: string; createdAt: number } | null {
+function readSnapshot(
+  filePath: string,
+  target: string,
+  id: string,
+): { content: string; summary: string; createdAt: number; chars: number } | null {
   if (!isValidMemoryRevisionId(target, id)) return null
-  const dir = revisionsDir(filePath)
+  const dir = peekRevisionsDir(filePath)
+  if (!existsSync(dir)) return null
   const fullPath = resolve(dir, `${id}.json`)
   // 双保险：即使文件名校验被绕过，解析后的绝对路径也必须仍位于快照目录内。
   if (dirname(fullPath) !== resolve(dir)) return null
@@ -518,14 +622,19 @@ function readSnapshot(filePath: string, target: string, id: string): { content: 
       content?: unknown
       summary?: unknown
       createdAt?: unknown
+      chars?: unknown
     }
     if (typeof parsed.content !== 'string') return null
     // 快照必须与请求的目标、ID 一致，避免跨目标恢复或伪造文件名。
     if (parsed.id !== id || parsed.target !== target) return null
+    const chars = typeof parsed.chars === 'number' && Number.isFinite(parsed.chars) && parsed.chars >= 0
+      ? parsed.chars
+      : countChars(parsed.content)
     return {
       content: parsed.content,
       summary: typeof parsed.summary === 'string' ? parsed.summary : '',
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : 0,
+      chars,
     }
   } catch {
     return null
@@ -535,7 +644,8 @@ function readSnapshot(filePath: string, target: string, id: string): { content: 
 /** 列出某个记忆目标的历史版本，最新在前。 */
 export function listMemoryHistory(target: string, workspaceSlug?: string, limit = 20): MemoryRevisionSummary[] {
   const { filePath } = resolveTargetPath(target, workspaceSlug)
-  const dir = revisionsDir(filePath)
+  const dir = peekRevisionsDir(filePath)
+  if (!existsSync(dir)) return []
   const prefix = revisionPrefix(target)
   const files = readdirSync(dir)
     .filter((name) => name.startsWith(prefix) && name.endsWith('.json'))
@@ -552,7 +662,7 @@ export function listMemoryHistory(target: string, workspaceSlug?: string, limit 
       target,
       createdAt: snapshot.createdAt,
       summary: snapshot.summary,
-      chars: countChars(snapshot.content),
+      chars: snapshot.chars,
     })
   }
   return revisions
@@ -562,7 +672,7 @@ export function listMemoryHistory(target: string, workspaceSlug?: string, limit 
 export function readMemoryRevision(target: string, id: string, workspaceSlug?: string): { id: string; content: string; summary: string; createdAt: number } | null {
   const { filePath } = resolveTargetPath(target, workspaceSlug)
   const snapshot = readSnapshot(filePath, target, id)
-  return snapshot ? { id, ...snapshot } : null
+  return snapshot ? { id, content: snapshot.content, summary: snapshot.summary, createdAt: snapshot.createdAt } : null
 }
 
 /**
@@ -811,16 +921,37 @@ function buildMemoryQuery(query: string): MemoryQuery {
   return { terms, phrases, totalWeight }
 }
 
+/** 按需构建并缓存在单个缓存文件上的行级检索索引。 */
+function ensureSearchIndex(cached: CachedMemoryFile): {
+  lines: string[]
+  loweredLines: string[]
+  asciiTokensByLine: Array<Set<string> | undefined>
+} {
+  if (!cached.lines || !cached.loweredLines || !cached.asciiTokensByLine) {
+    cached.lines = cached.content.split('\n')
+    cached.loweredLines = cached.lines.map((line) => line.toLowerCase())
+    cached.asciiTokensByLine = new Array<Set<string> | undefined>(cached.lines.length)
+  }
+  return {
+    lines: cached.lines,
+    loweredLines: cached.loweredLines,
+    asciiTokensByLine: cached.asciiTokensByLine,
+  }
+}
+
 /** 单行得分：命中权重 × 覆盖率因子；无命中返回 0。 */
-function scoreMemoryLine(query: MemoryQuery, line: string): number {
+function scoreIndexedMemoryLine(
+  query: MemoryQuery,
+  lowered: string,
+  lineIndex: number,
+  asciiTokensByLine: Array<Set<string> | undefined>,
+): number {
   if (query.totalWeight <= 0) return 0
-  const lowered = line.toLowerCase()
   let matched = 0
-  let tokens: Set<string> | undefined
 
   for (const term of query.terms) {
     if (term.kind === 'ascii-sub') {
-      tokens ??= lineAsciiTokens(lowered)
+      const tokens = asciiTokensByLine[lineIndex] ?? (asciiTokensByLine[lineIndex] = lineAsciiTokens(lowered))
       if (tokens.has(term.text)) matched += term.weight
       continue
     }
@@ -846,6 +977,36 @@ function compareSearchHits(left: MemorySearchHit, right: MemorySearchHit): numbe
   return left.line - right.line
 }
 
+function collectHitsFromFile(
+  filePath: string,
+  meta: { target: string; source: string; workspaceSlug?: string; projectName?: string },
+  memoryQuery: MemoryQuery,
+  hits: MemorySearchHit[],
+): void {
+  let cached: CachedMemoryFile | undefined
+  try {
+    cached = readCachedMemoryFile(filePath)
+  } catch {
+    // 跳过符号链接或超限异常文件，避免单个目标阻断全量检索。
+    return
+  }
+  if (!cached) return
+  const { lines, loweredLines, asciiTokensByLine } = ensureSearchIndex(cached)
+  for (let index = 0; index < lines.length; index++) {
+    const score = scoreIndexedMemoryLine(memoryQuery, loweredLines[index] ?? '', index, asciiTokensByLine)
+    if (score <= 0) continue
+    hits.push({
+      source: meta.source,
+      target: meta.target,
+      line: index + 1,
+      text: (lines[index] ?? '').trim(),
+      score,
+      ...(meta.workspaceSlug ? { workspaceSlug: meta.workspaceSlug } : {}),
+      ...(meta.projectName ? { projectName: meta.projectName } : {}),
+    })
+  }
+}
+
 /**
  * 跨全局画像与项目记忆检索。逐行按词法权重打分，返回得分最高的行片段；
  * 不做模糊纠错与同义词语义联想，避免编造不存在的记忆。
@@ -855,17 +1016,14 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
   if (memoryQuery.totalWeight <= 0) return []
   const maxHits = Math.min(Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 20), MAX_SEARCH_HITS)
 
-  const documents: Array<{
-    target: string
-    source: string
-    content: string
-    workspaceSlug?: string
-    projectName?: string
-  }> = []
-  const globalPath = getGlobalMemoryFilePath()
-  if (existsSync(globalPath)) {
-    documents.push({ target: GLOBAL_PROFILE_TARGET, source: '全局画像', content: readFileSync(globalPath, 'utf8') })
-  }
+  const hits: MemorySearchHit[] = []
+  collectHitsFromFile(
+    getGlobalMemoryFilePath(),
+    { target: GLOBAL_PROFILE_TARGET, source: '全局画像' },
+    memoryQuery,
+    hits,
+  )
+
   if (workspaceSlug) {
     // 检索是只读路径：不能用会创建目录的 projectMemoryDir。
     const projectDir = peekProjectMemoryDir(workspaceSlug)
@@ -873,34 +1031,17 @@ export function searchMemory(query: string, workspaceSlug?: string, limit = 20):
     // 全局命中保持不带 slug，作为「与项目无关」的区分标记。
     const workspace = listMemoryWorkspaces().find((item) => item.slug === workspaceSlug)
     for (const name of [PROJECT_INDEX_TARGET, ...themeTargetsIn(projectDir)]) {
-      const filePath = join(projectDir, name)
-      if (!existsSync(filePath)) continue
-      documents.push({
-        target: name,
-        source: `项目记忆/${name}`,
-        content: readFileSync(filePath, 'utf8'),
-        workspaceSlug,
-        ...(workspace?.name ? { projectName: workspace.name } : {}),
-      })
-    }
-  }
-
-  const hits: MemorySearchHit[] = []
-  for (const document of documents) {
-    const lines = document.content.split('\n')
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index] ?? ''
-      const score = scoreMemoryLine(memoryQuery, line)
-      if (score <= 0) continue
-      hits.push({
-        source: document.source,
-        target: document.target,
-        line: index + 1,
-        text: line.trim(),
-        score,
-        ...(document.workspaceSlug ? { workspaceSlug: document.workspaceSlug } : {}),
-        ...(document.projectName ? { projectName: document.projectName } : {}),
-      })
+      collectHitsFromFile(
+        join(projectDir, name),
+        {
+          target: name,
+          source: `项目记忆/${name}`,
+          workspaceSlug,
+          ...(workspace?.name ? { projectName: workspace.name } : {}),
+        },
+        memoryQuery,
+        hits,
+      )
     }
   }
 
@@ -916,48 +1057,28 @@ export function searchAllMemory(query: string, limit = 20): MemorySearchHit[] {
   if (memoryQuery.totalWeight <= 0) return []
   const maxHits = Math.min(Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 20), MAX_SEARCH_HITS)
 
-  const documents: Array<{
-    target: string
-    source: string
-    content: string
-    workspaceSlug?: string
-    projectName?: string
-  }> = []
-  const globalPath = getGlobalMemoryFilePath()
-  if (existsSync(globalPath)) {
-    documents.push({ target: GLOBAL_PROFILE_TARGET, source: '全局画像', content: readFileSync(globalPath, 'utf8') })
-  }
+  const hits: MemorySearchHit[] = []
+  collectHitsFromFile(
+    getGlobalMemoryFilePath(),
+    { target: GLOBAL_PROFILE_TARGET, source: '全局画像' },
+    memoryQuery,
+    hits,
+  )
+
   for (const workspace of listMemoryWorkspaces()) {
     const projectDir = peekProjectMemoryDir(workspace.slug)
     for (const name of [PROJECT_INDEX_TARGET, ...themeTargetsIn(projectDir)]) {
-      const filePath = join(projectDir, name)
-      if (!existsSync(filePath)) continue
-      documents.push({
-        target: name,
-        source: `${workspace.name}/项目记忆/${name}`,
-        content: readFileSync(filePath, 'utf8'),
-        workspaceSlug: workspace.slug,
-        projectName: workspace.name,
-      })
-    }
-  }
-
-  const hits: MemorySearchHit[] = []
-  for (const document of documents) {
-    const lines = document.content.split('\n')
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index] ?? ''
-      const score = scoreMemoryLine(memoryQuery, line)
-      if (score <= 0) continue
-      hits.push({
-        source: document.source,
-        target: document.target,
-        line: index + 1,
-        text: line.trim(),
-        score,
-        ...(document.workspaceSlug ? { workspaceSlug: document.workspaceSlug } : {}),
-        ...(document.projectName ? { projectName: document.projectName } : {}),
-      })
+      collectHitsFromFile(
+        join(projectDir, name),
+        {
+          target: name,
+          source: `${workspace.name}/项目记忆/${name}`,
+          workspaceSlug: workspace.slug,
+          projectName: workspace.name,
+        },
+        memoryQuery,
+        hits,
+      )
     }
   }
 
@@ -995,12 +1116,11 @@ function assertRegularMemoryFile(filePath: string): void {
 
 /** 读取任意记忆文件；不存在时返回空正文与空正文的 revision。 */
 export function readMemoryFileAt(filePath: string): MemoryFileSnapshot {
-  assertRegularMemoryFile(filePath)
-  if (!existsSync(filePath)) {
-    return { path: filePath, content: '', revision: hashContent(''), chars: 0 }
+  const cached = readCachedMemoryFile(filePath)
+  if (!cached) {
+    return { path: filePath, content: '', revision: EMPTY_CONTENT_REVISION, chars: 0 }
   }
-  const content = readFileSync(filePath, 'utf8')
-  return { path: filePath, content, revision: hashContent(content), chars: countChars(content) }
+  return { path: filePath, content: cached.content, revision: cached.revision, chars: cached.chars }
 }
 
 /** 原子写入任意记忆文件；符号链接与非普通文件拒绝，目录自动创建。 */
@@ -1012,6 +1132,7 @@ export function writeMemoryFileText(filePath: string, content: string): void {
   }
   mkdirSync(dirname(filePath), { recursive: true })
   writeTextFileAtomic(filePath, content)
+  invalidateMemoryFileCache(filePath)
 }
 
 /**
@@ -1179,7 +1300,7 @@ export function recoverPendingMemoryArchives(workspaceSlugs?: string[]): MemoryA
   const skipped: string[] = []
 
   for (const slug of slugs) {
-    const projectDir = projectMemoryDir(slug)
+    const projectDir = peekProjectMemoryDir(slug)
     const journalDir = join(projectDir, ARCHIVE_JOURNAL_DIR_NAME)
     if (!existsSync(journalDir)) continue
     for (const name of readdirSync(journalDir).filter((entry) => entry.endsWith('.json'))) {
@@ -1269,6 +1390,7 @@ export function archiveMemoryTheme(
   })
 
   renameSync(themePath, archivedTo)
+  invalidateMemoryFileCache(themePath)
   let update: MemoryUpdateResult
   try {
     update = updateMemory({
@@ -1281,6 +1403,7 @@ export function archiveMemoryTheme(
     // 索引写不进去就把主题搬回原位，保持「要么都成，要么都没动」。
     try {
       renameSync(archivedTo, themePath)
+      invalidateMemoryFileCache(themePath)
       rmdirSync(dirname(archivedTo))
       clearArchiveJournal(projectDir, target)
     } catch {
@@ -1377,6 +1500,7 @@ function archiveOrphanMemoryTheme(workspaceSlug: string, target: string, revisio
   mkdirSync(archiveRoot, { recursive: true })
   const archivedTo = join(createArchiveDirectory(archiveRoot, Date.now()), target)
   renameSync(themePath, archivedTo)
+  invalidateMemoryFileCache(themePath)
   return archivedTo
 }
 
@@ -1609,10 +1733,14 @@ export function previewMemoryImportBundle(bundle: MemoryExportBundle): MemoryImp
 function collectProjectExportFiles(workspaceSlug: string): MemoryExportFile[] {
   const projectDir = peekProjectMemoryDir(workspaceSlug)
   if (!existsSync(projectDir)) return []
-  return listTargetsIn(projectDir)
-    .filter((item) => item.kind !== 'global-profile')
-    .map((item) => ({ target: item.target, content: readMemoryDocument(item.target, workspaceSlug).content }))
-    .filter((file) => file.content.trim().length > 0)
+  const files: MemoryExportFile[] = []
+  for (const target of [PROJECT_INDEX_TARGET, ...themeTargetsIn(projectDir)]) {
+    const cached = readCachedMemoryFile(join(projectDir, target))
+    if (cached && cached.content.trim().length > 0) {
+      files.push({ target, content: cached.content })
+    }
+  }
+  return files
 }
 
 /** 构建导出包；只读，不触发文件选择对话框。 */

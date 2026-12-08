@@ -8,13 +8,15 @@
  */
 
 import { lstatSync } from 'node:fs'
-import { basename } from 'node:path'
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
 import { Type } from 'typebox'
 import { serializePiToolResultPayload } from './pi-tool-result-json'
 import {
   archiveMemoryTheme,
   GLOBAL_PROFILE_TARGET,
+  hasThemeRouteInIndex,
+  isLegacyProfileTargetName,
+  isProjectIndexTargetName,
   MemoryError,
   PROJECT_INDEX_TARGET,
   type MemoryArchiveResult,
@@ -103,8 +105,9 @@ function shouldSkipNestedArchiveCheck(target: string, indexContent: string): boo
   if (target === GLOBAL_PROFILE_TARGET) return true
   if (target === PROJECT_INDEX_TARGET) return true
   if (!target.endsWith('.md') || target.includes('/') || target.includes('\\') || target.startsWith('.')) return true
+  if (isProjectIndexTargetName(target) || isLegacyProfileTargetName(target)) return true
   if (!indexContent.trim()) return true
-  return indexContent.toLowerCase().includes(basename(target).toLowerCase())
+  return hasThemeRouteInIndex(indexContent, target)
 }
 
 /**
@@ -118,13 +121,14 @@ async function assertThemeRevisionCurrent(
   toolCtx: NestedToolCallContext | undefined,
   target: string,
   expectedRevision: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const executeTool = toolCtx?.executeTool
   if (!executeTool) return
 
   let outcome: NestedToolCallOutcome | undefined
   try {
-    outcome = await executeTool('MemoryInspect', { target })
+    outcome = await executeTool('MemoryInspect', { target }, signal ? { signal } : undefined)
   } catch {
     return
   }
@@ -190,6 +194,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
     defineTool({
       name: 'MemoryInitialize',
       label: '建立必需记忆与项目关联',
+      promptSnippet: '初始化全局画像与当前项目 MEMORY.md，并在项目 AGENTS.md 中建立受管记忆关联',
       description: '确保全局 user_profile.md 与当前项目 MEMORY.md 存在，且只放真实脚手架；随后在项目 AGENTS.md 中追加明确的记忆维护段与绝对路径链接，保留既有规则与 CLAUDE.md 入口。只在可写的项目任务中使用，只读或计划阶段不要调用。完成后按需补充项目事实与已确认的用户事实，不要编造画像。',
       parameters: Type.Object({}),
       async execute(): Promise<AgentToolResult<unknown>> {
@@ -208,6 +213,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
     defineTool({
       name: 'MemoryArchive',
       label: '归档过期记忆主题',
+      promptSnippet: '可恢复地归档已过期项目记忆主题到 .archive 并从 MEMORY.md 移除路由',
       description: '把确实过期或被取代的项目记忆主题（含旧的 project-preferences.md，在其有效规则已并入 AGENTS.md 或主题文件之后）可恢复地归档：把正文移动到 memory/.archive/<时间戳>/ 下，并用带版本校验的 MEMORY.md 覆盖移除它的活跃路由，其他主题入口保持不变。只有核实过证据才用，文件旧不等于过期。全局画像与 MEMORY.md 本身不能用归档处理，应改用 MemoryUpdate 逐条改写。',
       parameters: Type.Object({
         target: Type.String({ description: 'memory/ 下的主题文件名，例如 rollout.md 或 project-preferences.md。' }),
@@ -218,7 +224,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
       async execute(
         _toolCallId: string,
         params: unknown,
-        _signal?: AbortSignal,
+        signal?: AbortSignal,
         _onUpdate?: unknown,
         toolCtx?: NestedToolCallContext,
       ): Promise<AgentToolResult<unknown>> {
@@ -228,7 +234,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
         const revision = readString(input.revision)
         const indexContent = typeof input.indexContent === 'string' ? input.indexContent : ''
         if (!shouldSkipNestedArchiveCheck(target, indexContent)) {
-          await assertThemeRevisionCurrent(toolCtx, target, revision)
+          await assertThemeRevisionCurrent(toolCtx, target, revision, signal)
         }
         const result: MemoryArchiveResult = archiveMemoryTheme(
           workspaceSlug,
@@ -246,6 +252,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
     tools.push(defineTool({
       name: 'MemoryMigrateProfile',
       label: '合并旧画像并更新原项目索引',
+      promptSnippet: '按严格版本锁语义合并待迁移的旧画像并更新来源与当前项目索引',
       description: '先按 knowledge-maintenance 指南与 MemoryInspect(sourceId) 读取旧画像，再语义合并一份旧画像。全局画像只保留简洁核心事实（最多 100 条、5000 UTF-16 码元），保留来源与无关事实，项目专属事实留在来源项目；绝不按文件修改时间裁决冲突。任一 revision 不匹配或超预算时返回 reconciliation_required 且不写入任何内容，此时保留待合并事实、整理后重新提交。挂起迁移用 resumeId 续跑；出现新改动用 replanId 退役旧计划后重新读取并合并。若写入中途目标被外部修改，返回 apply_incomplete（saved:true）并保留 pending 记录，可继续用 resumeId 续跑。migrationIssues、来源或挂起记录未清空时不得声称整合完成。',
       parameters: Type.Object({
         resumeId: Type.Optional(Type.String({ description: '要续跑的挂起迁移 ID。' })),

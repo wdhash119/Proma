@@ -25,6 +25,8 @@ mock.module('electron', () => ({
   shell: {
     openExternal: async () => undefined,
   },
+  // 授权窗口服务经 channel-manager → auto-renew 进入模块图；测试不触发真实窗口。
+  BrowserWindow: class {},
 }))
 
 mock.module('node:os', () => ({
@@ -161,6 +163,7 @@ describe('千问渠道额度查询入口', () => {
     expect(result.supported).toBe(false)
     expect(result.provider).toBe('qianwen-token-plan')
     expect(result.message).toBe('请先在编辑渠道中登录千问账号')
+    expect(result.requiresLogin).toBe(true)
   })
 
   test('Given access token 已过期 When 查询额度 Then 提示重新登录且不发请求', async () => {
@@ -169,6 +172,7 @@ describe('千问渠道额度查询入口', () => {
     const result = await channelManager.getChannelPlanQuota('qianwen-channel')
     expect(result.supported).toBe(false)
     expect(result.message).toBe('千问登录已过期，请重新登录')
+    expect(result.requiresLogin).toBe(true)
   })
 
   test('Given 额度凭据无法解析 When 查询额度 Then 提示重新登录', async () => {
@@ -177,6 +181,7 @@ describe('千问渠道额度查询入口', () => {
     const result = await channelManager.getChannelPlanQuota('qianwen-channel')
     expect(result.supported).toBe(false)
     expect(result.message).toBe('千问登录凭据无效，请重新登录')
+    expect(result.requiresLogin).toBe(true)
   })
 
   test('Given OpenAI 兼容千问渠道 When 查询额度 Then provider 保持原类型', async () => {
@@ -189,6 +194,34 @@ describe('千问渠道额度查询入口', () => {
     const result = await channelManager.getChannelPlanQuota('qianwen-openai')
     expect(result.provider).toBe('qianwen-token-plan-openai')
     expect(result.supported).toBe(false)
+  })
+})
+
+describe('自动续期开关持久化', () => {
+  test('Given 千问渠道 When 开启自动续期 Then 写入配置且不影响凭据', () => {
+    writeChannels([qianwenChannel({ planQuotaCredential: VALID_CREDENTIAL })])
+
+    channelManager.updateChannel('qianwen-channel', { planQuotaAutoRenew: true })
+
+    const channel = channelManager.getChannelById('qianwen-channel')
+    expect(channel?.planQuotaAutoRenew).toBe(true)
+    expect(channel?.planQuotaCredential).toBe(VALID_CREDENTIAL)
+  })
+
+  test('Given 已开启自动续期 When 更新其他字段不传开关 Then 保留设置', () => {
+    writeChannels([qianwenChannel({ planQuotaAutoRenew: true })])
+
+    channelManager.updateChannel('qianwen-channel', { name: '新名字' })
+
+    expect(channelManager.getChannelById('qianwen-channel')?.planQuotaAutoRenew).toBe(true)
+  })
+
+  test('Given 已开启自动续期 When provider 改为非千问 Then 开关一并清除', () => {
+    writeChannels([qianwenChannel({ planQuotaAutoRenew: true })])
+
+    channelManager.updateChannel('qianwen-channel', { provider: 'deepseek', baseUrl: 'https://api.deepseek.com' })
+
+    expect(channelManager.getChannelById('qianwen-channel')?.planQuotaAutoRenew).toBeUndefined()
   })
 })
 

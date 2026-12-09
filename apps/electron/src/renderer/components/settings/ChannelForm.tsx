@@ -30,6 +30,7 @@ import { channelFormDirtyAtom } from '@/atoms/settings-tab'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import {
   PROVIDER_DEFAULT_URLS,
   PROVIDER_LABELS,
@@ -300,6 +301,7 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
   // undefined = 未改动（沿用已保存状态）；string = 本次登录的新凭据；null = 已清除。
   // 只保存明文以立即写入主进程，界面状态只读布尔值。
   const [qianwenCredential, setQianwenCredential] = React.useState<string | null | undefined>(undefined)
+  const [qianwenAutoRenew, setQianwenAutoRenew] = React.useState<boolean | undefined>(undefined)
 
   const setChannelFormDirty = useSetAtom(channelFormDirtyAtom)
   const codexLoggingInRef = React.useRef(false)
@@ -890,6 +892,19 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
     } catch (error) {
       console.error('[模型配置表单] 清除千问账号登录失败:', error)
       toast.error('清除千问账号登录失败，请重试')
+    }
+  }
+
+  /** 自动续期开关：失败回滚界面状态，避免展示与落库不一致。 */
+  const handleQianwenAutoRenewChange = async (value: boolean): Promise<void> => {
+    if (!isEdit || !channel) return
+    setQianwenAutoRenew(value)
+    try {
+      await window.electronAPI.updateChannel(channel.id, { planQuotaAutoRenew: value })
+    } catch (error) {
+      console.error('[模型配置表单] 保存千问自动续期设置失败:', error)
+      setQianwenAutoRenew(!value)
+      toast.error('保存自动续期设置失败，请重试')
     }
   }
 
@@ -1510,9 +1525,24 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
                   </Button>
                 ) : null}
               </div>
+              {qianwenLoggedIn && (
+                <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-medium">凭据过期时自动续期</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      上游没有续期接口，续期需重跑授权；应用内浏览器保留登录态时无感完成，登录态失效时会弹出授权窗口。
+                    </div>
+                  </div>
+                  <Switch
+                    checked={qianwenAutoRenew ?? Boolean(channel?.planQuotaAutoRenew)}
+                    onCheckedChange={(value) => void handleQianwenAutoRenewChange(value)}
+                    aria-label="凭据过期时自动续期"
+                  />
+                </div>
+              )}
               {qianwenDeviceCode && (
                 <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground space-y-2">
-                  <div>在浏览器中打开以下链接完成千问账号授权：</div>
+                  <div>已打开应用内授权窗口；网页登录态有效时会自动完成授权。也可手动打开链接：</div>
                   <a
                     href={qianwenDeviceCode.verificationUri}
                     target="_blank"

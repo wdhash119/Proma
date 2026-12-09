@@ -52,6 +52,7 @@ import { refreshXaiOAuthCredentialsSerial, rememberXaiOAuthCredentials } from '.
 import { parseCodexPlanQuotaResponse } from './codex-plan-quota'
 import { queryGithubCopilotPlanQuota } from './github-copilot-plan-quota'
 import { queryQianwenPlanQuota, invalidateQianwenDerivedToken } from './qianwen-plan-quota'
+import { triggerQianwenAutoRenewIfNeeded } from './qianwen-quota-auto-renew'
 import { listCodexModels, listGithubCopilotModels, listXaiModels } from './adapters/pi-model-registry'
 import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
@@ -693,6 +694,13 @@ export function updateChannel(id: string, input: ChannelUpdateInput): Channel {
   if (planQuotaCredential !== undefined) updated.planQuotaCredential = planQuotaCredential
   else delete updated.planQuotaCredential
 
+  // 自动续期开关只属于千问 Token Plan；provider 改为其他类型时一并清除。
+  const planQuotaAutoRenew = isQianwenTokenPlanProvider(nextProvider)
+    ? input.planQuotaAutoRenew ?? existing.planQuotaAutoRenew
+    : undefined
+  if (planQuotaAutoRenew !== undefined) updated.planQuotaAutoRenew = planQuotaAutoRenew
+  else delete updated.planQuotaAutoRenew
+
   config.channels[index] = updated
   writeConfig(config)
 
@@ -1276,13 +1284,14 @@ function planQuotaResetAt(value?: number | string): Pick<ChannelPlanQuotaWindow,
   return resetAt ? { resetAt } : {}
 }
 
-function createUnsupportedPlanQuota(provider: ProviderType, message: string): ChannelPlanQuotaResult {
+function createUnsupportedPlanQuota(provider: ProviderType, message: string, requiresLogin = false): ChannelPlanQuotaResult {
   return {
     supported: false,
     provider,
     windows: [],
     updatedAt: Date.now(),
     message,
+    ...(requiresLogin ? { requiresLogin: true } : {}),
   }
 }
 
@@ -1867,8 +1876,14 @@ async function queryQianwenChannelPlanQuota(
   channel: Channel,
   provider: 'qianwen-token-plan' | 'qianwen-token-plan-openai',
 ): Promise<ChannelPlanQuotaResult> {
+  // 返回前统一触发自动续期门控（开关关闭/非登录失败/冷却期内均为无操作）。
+  const finish = (result: ChannelPlanQuotaResult): ChannelPlanQuotaResult => {
+    triggerQianwenAutoRenewIfNeeded(channel, result)
+    return result
+  }
+
   if (!channel.planQuotaCredential) {
-    return createUnsupportedPlanQuota(provider, '请先在编辑渠道中登录千问账号')
+    return finish(createUnsupportedPlanQuota(provider, '请先在编辑渠道中登录千问账号', true))
   }
 
   let credentials: QianwenPlanQuotaCredentials | null
@@ -1878,14 +1893,14 @@ async function queryQianwenChannelPlanQuota(
     credentials = null
   }
   if (!credentials) {
-    return createUnsupportedPlanQuota(provider, '千问登录凭据无效，请重新登录')
+    return finish(createUnsupportedPlanQuota(provider, '千问登录凭据无效，请重新登录', true))
   }
 
   try {
     const proxyUrl = await getEffectiveProxyUrl()
-    return await queryQianwenPlanQuota(channel.id, provider, credentials, proxyUrl)
+    return finish(await queryQianwenPlanQuota(channel.id, provider, credentials, proxyUrl))
   } catch {
-    return createUnsupportedPlanQuota(provider, '千问额度查询失败，请稍后重试')
+    return finish(createUnsupportedPlanQuota(provider, '千问额度查询失败，请稍后重试'))
   }
 }
 

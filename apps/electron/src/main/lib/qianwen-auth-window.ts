@@ -1,0 +1,134 @@
+/**
+ * 千问账号授权窗口（应用内续期）。
+ *
+ * 上游 device-flow access token 短时效且无 refresh 契约（官方 CLI 1.13.0 实测确认），
+ * 续期只能重跑 device-code 授权。本服务用**持久 partition** 的 BrowserWindow 打开
+ * 经域名校验的授权页：账号网页登录态存活时页面只需点一次「授权」，这里自动完成
+ * 该点击——用户点击「登录 / 续期」或显式开启自动续期即构成对这次授权的同意。
+ * 登录态失效时窗口保留给用户手动登录，登录态写回同一持久 profile 供下次复用。
+ *
+ * 安全边界：
+ * - 只允许加载 `isQianwenVerificationUri` 通过的固定千问授权域名；
+ * - 自动点击只在同一信任域名下、按钮文案**精确匹配**授权词时执行一次；
+ * - 窗口不开 nodeIntegration，不向页面注入任何凭据或读取页面数据。
+ */
+
+import { BrowserWindow } from 'electron'
+import { isQianwenVerificationUri } from './qianwen-api-routes'
+
+/** 账号级稳定 profile：跨渠道、跨会话复用千问网页登录态。 */
+export const QIANWEN_AUTH_PARTITION = 'persist:proma-qianwen-auth'
+
+/** 自动点击允许的按钮文案（精确匹配，不做模糊/包含匹配）。 */
+const CONSENT_TEXTS = ['授权', '同意授权', '确认授权', 'Authorize', 'Allow'] as const
+
+/**
+ * 在授权页查找并点击一次「授权」按钮。
+ * 只匹配可见元素的完整文案；不读取页面其他内容，不修改 DOM。
+ */
+export const QIANWEN_AUTO_CONSENT_SCRIPT = `(() => {
+  const texts = ${JSON.stringify(CONSENT_TEXTS)};
+  const candidates = document.querySelectorAll('button, [role="button"], a');
+  for (const el of candidates) {
+    const text = (el.textContent || '').trim();
+    if (!texts.includes(text)) continue;
+    if (el.getClientRects().length === 0) continue;
+    el.click();
+    return true;
+  }
+  return false;
+})()`
+
+/** 自动点击只发生在千问授权域名（与授权页校验同一规则）。 */
+export function isQianwenAutoConsentUrl(url: string): boolean {
+  return isQianwenVerificationUri(url)
+}
+
+let authWindow: BrowserWindow | null = null
+let closedHandler: (() => void) | undefined
+
+/** 自动点击重试：页面按钮可能晚于 load 事件渲染。 */
+const AUTO_CONSENT_ATTEMPTS = 6
+const AUTO_CONSENT_RETRY_MS = 500
+
+interface AutoConsentDeps {
+  sleep?: (ms: number) => Promise<void>
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function runAutoConsent(win: BrowserWindow, deps: AutoConsentDeps = {}): Promise<void> {
+  const sleep = deps.sleep ?? defaultSleep
+  for (let attempt = 0; attempt < AUTO_CONSENT_ATTEMPTS; attempt++) {
+    if (win.isDestroyed()) return
+    const url = win.webContents.getURL()
+    if (!isQianwenAutoConsentUrl(url)) return
+    try {
+      const clicked = await win.webContents.executeJavaScript(QIANWEN_AUTO_CONSENT_SCRIPT)
+      if (clicked === true) return
+    } catch {
+      // 页面导航中执行失败属正常，下一轮重试。
+    }
+    if (attempt < AUTO_CONSENT_ATTEMPTS - 1) await sleep(AUTO_CONSENT_RETRY_MS)
+  }
+}
+
+/**
+ * 打开（或复用）千问授权窗口并加载经校验的授权页。
+ *
+ * @param onClosed 用户手动关闭窗口时回调（用于取消进行中的登录）；
+ *                 服务主动 close 不触发，避免误取消后续登录流程。
+ */
+export async function openQianwenAuthWindow(
+  url: string,
+  onClosed?: () => void,
+  deps: AutoConsentDeps = {},
+): Promise<void> {
+  if (!isQianwenVerificationUri(url)) {
+    throw new Error('千问授权页面地址不可信，已拒绝打开')
+  }
+  closedHandler = onClosed
+
+  if (authWindow && !authWindow.isDestroyed()) {
+    authWindow.focus()
+    // did-finish-load 会触发自动授权检查，这里不重复发起。
+    await authWindow.loadURL(url)
+    return
+  }
+
+  const win = new BrowserWindow({
+    width: 520,
+    height: 700,
+    title: '千问账号授权',
+    autoHideMenuBar: true,
+    webPreferences: {
+      partition: QIANWEN_AUTH_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+  authWindow = win
+
+  win.webContents.on('did-finish-load', () => {
+    if (win.isDestroyed()) return
+    if (!isQianwenAutoConsentUrl(win.webContents.getURL())) return
+    void runAutoConsent(win, deps)
+  })
+  win.on('closed', () => {
+    if (authWindow === win) authWindow = null
+    const handler = closedHandler
+    closedHandler = undefined
+    handler?.()
+  })
+
+  await win.loadURL(url)
+}
+
+/** 登录完成（成功或失败）后关闭授权窗口；幂等，不触发 onClosed。 */
+export function closeQianwenAuthWindow(): void {
+  closedHandler = undefined
+  const win = authWindow
+  authWindow = null
+  if (win && !win.isDestroyed()) win.destroy()
+}

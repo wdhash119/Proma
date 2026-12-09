@@ -1,4 +1,4 @@
-import type { Channel, ChannelPlanQuotaResult, ProviderType } from '@proma/shared'
+import type { Channel, ChannelPlanQuotaResult, ProviderType, QianwenOAuthLoginResult } from '@proma/shared'
 
 const PLAN_QUOTA_PROVIDERS = new Set<ProviderType>([
   'anthropic',
@@ -37,6 +37,32 @@ export function supportsChannelPlanQuota(channel: Pick<Channel, 'provider' | 'ba
   if (!channel) return false
   if (PLAN_QUOTA_PROVIDERS.has(channel.provider)) return true
   return channel.baseUrl.includes('api.kimi.com/coding')
+}
+
+/**
+ * 千问额度失败是否可经重新登录恢复（驱动徽标「续期/登录」入口）。
+ * 只认主进程的结构化 requiresLogin 标记，不做文案匹配；
+ * 网络/限流等非登录失败不展示入口，避免误导用户反复授权。
+ */
+export function isQianwenQuotaLoginActionable(
+  quota: ChannelPlanQuotaResult | null,
+  provider: ProviderType,
+): boolean {
+  if (provider !== 'qianwen-token-plan' && provider !== 'qianwen-token-plan-openai') return false
+  return quota !== null && !quota.supported && quota.requiresLogin === true
+}
+
+/**
+ * 一键续期千问额度登录：重跑 device-code 授权（主进程在应用内持久 profile
+ * 窗口打开授权页，网页登录态存活时自动完成），成功后只更新额度凭据，
+ * 不触碰推理用的 sk-sp Key；同时清除额度缓存让徽标立即重查。
+ */
+export async function renewQianwenPlanQuota(channel: Pick<Channel, 'id'>): Promise<QianwenOAuthLoginResult> {
+  const result = await window.electronAPI.qianwenOAuthLogin()
+  if (!result.success || !result.credentials) return result
+  await window.electronAPI.updateChannel(channel.id, { planQuotaCredential: result.credentials })
+  quotaCache.delete(channel.id)
+  return result
 }
 
 const PLAN_QUOTA_CACHE_MS = 60 * 1000

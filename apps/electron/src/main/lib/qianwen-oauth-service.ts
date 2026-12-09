@@ -495,3 +495,8 @@ export function cancelQianwenOAuthLogin(): void {
   activeLoginAbort?.abort()
   activeLoginAbort = undefined
 }
+
+/** 是否有进行中的登录（含手动登录）；自动续期用它避免打断用户正在进行的授权。 */
+export function isQianwenOAuthLoginInProgress(): boolean {
+  return activeLoginAbort !== undefined
+}

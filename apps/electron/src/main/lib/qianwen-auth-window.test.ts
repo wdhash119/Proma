@@ -1,0 +1,212 @@
+import { beforeEach, describe, expect, mock, test } from 'bun:test'
+
+/**
+ * 千问授权窗口的行为契约。
+ *
+ * 用假 BrowserWindow 验证：域名校验、持久 profile、自动授权点击的触发边界、
+ * 窗口复用与关闭回调语义。测试不创建真实窗口、不访问网络。
+ */
+
+const TRUSTED_URL = 'https://account.qianwenai.com/cli/device/verify?code=abc'
+
+/** 模拟页面是否存在可点击的授权按钮；默认存在，脚本执行一次即成功。 */
+let pageHasConsentButton = true
+
+class FakeWebContents {
+  url = ''
+  executed: string[] = []
+  private handlers = new Map<string, Array<() => void>>()
+
+  on(event: string, cb: () => void): void {
+    const list = this.handlers.get(event) ?? []
+    list.push(cb)
+    this.handlers.set(event, list)
+  }
+
+  emit(event: string): void {
+    for (const cb of this.handlers.get(event) ?? []) cb()
+  }
+
+  getURL(): string {
+    return this.url
+  }
+
+  async executeJavaScript(script: string): Promise<boolean> {
+    this.executed.push(script)
+    return pageHasConsentButton
+  }
+
+  async loadURL(url: string): Promise<void> {
+    this.url = url
+    this.emit('did-finish-load')
+  }
+}
+
+class FakeBrowserWindow {
+  static instances: FakeBrowserWindow[] = []
+  webContents = new FakeWebContents()
+  focused = 0
+  destroyed = false
+  opts: Record<string, unknown>
+  private handlers = new Map<string, Array<() => void>>()
+
+  constructor(opts: Record<string, unknown>) {
+    this.opts = opts
+    FakeBrowserWindow.instances.push(this)
+  }
+
+  on(event: string, cb: () => void): void {
+    const list = this.handlers.get(event) ?? []
+    list.push(cb)
+    this.handlers.set(event, list)
+  }
+
+  emit(event: string): void {
+    for (const cb of this.handlers.get(event) ?? []) cb()
+  }
+
+  async loadURL(url: string): Promise<void> {
+    await this.webContents.loadURL(url)
+  }
+
+  focus(): void {
+    this.focused += 1
+  }
+
+  isDestroyed(): boolean {
+    return this.destroyed
+  }
+
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.emit('closed')
+  }
+}
+
+mock.module('electron', () => ({ BrowserWindow: FakeBrowserWindow }))
+
+const {
+  QIANWEN_AUTH_PARTITION,
+  QIANWEN_AUTO_CONSENT_SCRIPT,
+  isQianwenAutoConsentUrl,
+  openQianwenAuthWindow,
+  closeQianwenAuthWindow,
+} = await import('./qianwen-auth-window')
+
+/** 自动授权重试使用注入的即时 sleep，测试不等待真实定时器。 */
+const immediateDeps = { sleep: async () => undefined }
+
+beforeEach(() => {
+  closeQianwenAuthWindow()
+  FakeBrowserWindow.instances = []
+  pageHasConsentButton = true
+})
+
+describe('千问授权窗口：域名校验', () => {
+  test('Given 非信任地址 When 打开窗口 Then 拒绝且不创建窗口', async () => {
+    for (const url of [
+      'http://account.qianwenai.com/verify',
+      'https://evil.example.com/verify',
+      'https://account.qianwenai.com:8443/verify',
+      'https://account.qianwenai.com.evil.example.com/verify',
+      'not-a-url',
+    ]) {
+      await expect(openQianwenAuthWindow(url)).rejects.toThrow('不可信')
+    }
+    expect(FakeBrowserWindow.instances.length).toBe(0)
+  })
+
+  test('Given 信任授权地址 When 判断自动授权 URL Then 通过', () => {
+    expect(isQianwenAutoConsentUrl(TRUSTED_URL)).toBe(true)
+    expect(isQianwenAutoConsentUrl('https://evil.example.com/')).toBe(false)
+  })
+})
+
+describe('千问授权窗口：创建与复用', () => {
+  test('Given 信任地址 When 首次打开 Then 使用持久 profile 创建窗口并加载', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    expect(FakeBrowserWindow.instances.length).toBe(1)
+    const win = FakeBrowserWindow.instances[0]!
+    const prefs = win.opts.webPreferences as Record<string, unknown>
+    expect(prefs.partition).toBe(QIANWEN_AUTH_PARTITION)
+    expect(QIANWEN_AUTH_PARTITION.startsWith('persist:')).toBe(true)
+    expect(prefs.nodeIntegration).toBe(false)
+    expect(prefs.sandbox).toBe(true)
+    expect(win.webContents.url).toBe(TRUSTED_URL)
+  })
+
+  test('Given 已有窗口 When 再次打开 Then 复用并聚焦不新建', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    expect(FakeBrowserWindow.instances.length).toBe(1)
+    expect(FakeBrowserWindow.instances[0]!.focused).toBe(1)
+  })
+})
+
+describe('千问授权窗口：自动授权点击', () => {
+  test('Given 信任授权页 When 加载完成 Then 执行自动授权脚本', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    const win = FakeBrowserWindow.instances[0]!
+    expect(win.webContents.executed.length).toBeGreaterThan(0)
+    expect(win.webContents.executed[0]).toBe(QIANWEN_AUTO_CONSENT_SCRIPT)
+  })
+
+  test('Given 页面跳转到非信任域 When 加载完成 Then 不执行自动授权脚本', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    const win = FakeBrowserWindow.instances[0]!
+    win.webContents.executed = []
+    await win.loadURL('https://evil.example.com/phishing')
+    expect(win.webContents.executed.length).toBe(0)
+  })
+
+  test('Given 授权按钮已点击成功 When 自动授权运行 Then 只执行一次脚本', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    const win = FakeBrowserWindow.instances[0]!
+    // 脚本返回 true 后不应再重试。
+    expect(win.webContents.executed.length).toBe(1)
+  })
+
+  test('Given 页面没有授权按钮 When 自动授权运行 Then 有限重试后停止', async () => {
+    pageHasConsentButton = false
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    // 用一个宏任务 flush 重试循环的全部微任务。
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+    const win = FakeBrowserWindow.instances[0]!
+    expect(win.webContents.executed.length).toBe(6)
+  })
+
+  test('Given 自动授权脚本 When 检查内容 Then 精确匹配授权文案且不注入 DOM', () => {
+    for (const text of ['授权', '同意授权', '确认授权', 'Authorize', 'Allow']) {
+      expect(QIANWEN_AUTO_CONSENT_SCRIPT).toContain(text)
+    }
+    expect(QIANWEN_AUTO_CONSENT_SCRIPT).not.toContain('innerHTML')
+    expect(QIANWEN_AUTO_CONSENT_SCRIPT).not.toContain('eval')
+    expect(QIANWEN_AUTO_CONSENT_SCRIPT).toContain('.trim()')
+  })
+})
+
+describe('千问授权窗口：关闭语义', () => {
+  test('Given 用户手动关窗 When closed 触发 Then 回调 onClosed', async () => {
+    let closed = 0
+    await openQianwenAuthWindow(TRUSTED_URL, () => { closed += 1 }, immediateDeps)
+    FakeBrowserWindow.instances[0]!.destroy()
+    expect(closed).toBe(1)
+  })
+
+  test('Given 登录完成 When 服务主动关闭 Then 不触发 onClosed 且幂等', async () => {
+    let closed = 0
+    await openQianwenAuthWindow(TRUSTED_URL, () => { closed += 1 }, immediateDeps)
+    closeQianwenAuthWindow()
+    closeQianwenAuthWindow()
+    expect(closed).toBe(0)
+    expect(FakeBrowserWindow.instances[0]!.destroyed).toBe(true)
+  })
+
+  test('Given 窗口已关闭 When 再次打开 Then 创建新窗口', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    closeQianwenAuthWindow()
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    expect(FakeBrowserWindow.instances.length).toBe(2)
+  })
+})

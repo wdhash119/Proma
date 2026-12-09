@@ -800,8 +800,15 @@ async function queryTeamVersion(
   }
 }
 
-function unavailable(provider: ProviderType, message: string): ChannelPlanQuotaResult {
-  return { supported: false, provider, windows: [], updatedAt: Date.now(), message }
+function unavailable(provider: ProviderType, message: string, requiresLogin = false): ChannelPlanQuotaResult {
+  return {
+    supported: false,
+    provider,
+    windows: [],
+    updatedAt: Date.now(),
+    message,
+    ...(requiresLogin ? { requiresLogin: true } : {}),
+  }
 }
 
 function failureMessage(failures: QuotaFailure[]): string {
@@ -827,7 +834,7 @@ export async function queryQianwenPlanQuota(
   createTransport: typeof createManagedProxyFetch = createManagedProxyFetch,
 ): Promise<ChannelPlanQuotaResult> {
   if (isQianwenPlanQuotaCredentialExpired(credentials)) {
-    return unavailable(provider, MESSAGES.expiredLogin)
+    return unavailable(provider, MESSAGES.expiredLogin, true)
   }
 
   let transport: ManagedProxyFetch | undefined
@@ -843,7 +850,8 @@ export async function queryQianwenPlanQuota(
     const failures = [personal.failure, team.failure].filter((failure): failure is QuotaFailure => failure !== undefined)
 
     if (windows.length === 0) {
-      return unavailable(provider, failureMessage(failures))
+      // 上游判定登录失效（401/403）时同样可经重新登录恢复。
+      return unavailable(provider, failureMessage(failures), failures.includes('auth'))
     }
 
     const planName = personal.windows.length > 0 && team.windows.length > 0

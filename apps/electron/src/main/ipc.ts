@@ -185,6 +185,7 @@ import { loginCodexOAuth, cancelCodexOAuthLogin } from './lib/codex-oauth-servic
 import { loginGithubCopilotOAuth, cancelGithubCopilotOAuthLogin } from './lib/github-copilot-oauth-service'
 import { loginXaiOAuth, cancelXaiOAuthLogin } from './lib/xai-oauth-service'
 import { loginQianwenOAuth, cancelQianwenOAuthLogin, sanitizeQianwenLoginError } from './lib/qianwen-oauth-service'
+import { openQianwenAuthWindow, closeQianwenAuthWindow } from './lib/qianwen-auth-window'
 import { resolvePiReasoningCapability, resolveModelCapabilitySummary } from './lib/adapters/pi-model-registry'
 import { serializeCodexCredentials, serializeGithubCopilotCredentials, serializeQianwenPlanQuotaCredentials, serializeXaiCredentials } from '@proma/shared'
 import type { ChangeRequestsActionInput } from '@proma/shared'
@@ -1833,6 +1834,8 @@ export function registerIpcHandlers(): void {
 
   // 发起千问账号登录（device-code + PKCE）。
   // 该登录只用于查询 Token Plan 订阅额度，不会写入或覆盖推理用的 sk-sp API Key。
+  // 授权页在应用内持久 profile 窗口打开：网页登录态存活时自动完成授权，
+  // 用户点击「登录/续期」即构成对这次授权的同意；登录态失效时窗口留给用户手动登录。
   ipcMain.handle(
     CHANNEL_IPC_CHANNELS.QIANWEN_OAUTH_LOGIN,
     async (event): Promise<import('@proma/shared').QianwenOAuthLoginResult> => {
@@ -1845,6 +1848,11 @@ export function registerIpcHandlers(): void {
               }
             }).catch(() => console.warn('[OAuth] 发送千问授权链接失败'))
           },
+        }, {
+          // 用户提前关闭授权窗口 = 取消本次登录。
+          openExternal: async (url: string) => {
+            await openQianwenAuthWindow(url, () => cancelQianwenOAuthLogin())
+          },
         })
         return {
           success: true,
@@ -1854,6 +1862,8 @@ export function registerIpcHandlers(): void {
       } catch (error) {
         // 只返回固定文案：登录服务已在本层脱敏，这里再拦一次避免原始异常/路径回显。
         return { success: false, message: sanitizeQianwenLoginError(error) }
+      } finally {
+        closeQianwenAuthWindow()
       }
     },
   )

@@ -467,6 +467,13 @@ export interface Channel {
    * 只用于千问 Token Plan 的订阅额度查询，不参与推理；缺省表示未登录。
    */
   planQuotaCredential?: string
+  /**
+   * 凭据过期时自动续期（仅千问 Token Plan 渠道有效，默认关闭）。
+   *
+   * 上游无 refresh 契约，续期 = 重跑 device-code 授权；开启后额度查询发现
+   * 凭据过期/失效会自动打开应用内授权窗口，浏览器保留登录态时无感完成。
+   */
+  planQuotaAutoRenew?: boolean
 }
 
 /**
@@ -499,6 +506,8 @@ export interface ChannelUpdateInput {
    * undefined 保留已保存的登录；null 清除登录；字符串表示覆盖为新的登录。
    */
   planQuotaCredential?: string | null
+  /** 凭据过期时自动续期；仅千问 Token Plan 渠道有效，undefined 保留已保存设置。 */
+  planQuotaAutoRenew?: boolean
 }
 
 /**
@@ -638,6 +647,11 @@ export interface ChannelPlanQuotaResult {
   updatedAt: number
   /** 不支持或查询失败时的用户可读原因 */
   message?: string
+  /**
+   * 失败原因是凭据缺失/无效/过期/失效，重新登录即可恢复。
+   * 驱动额度徽标的「续期」入口与自动续期门控；其他失败（网络/限流）不置位。
+   */
+  requiresLogin?: boolean
 }
 
 /**

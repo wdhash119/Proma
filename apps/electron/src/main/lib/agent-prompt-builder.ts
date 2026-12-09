@@ -159,6 +159,7 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
   const sessionContextDir = workspace?.sessionContextDir ?? '.context'
   const projectContextDir = workspace?.workspaceContextDir ?? '.context'
   const delegationMode = ctx.delegationPolicy?.effectiveMode ?? 'default'
+  const collaborationModeEnabled = Boolean(ctx.delegationPolicy?.policy)
   const policyModelId = ctx.delegationPolicy?.policy?.modelId
   // 委派上限从第一轮就对 Agent 可见；用户未设置时不额外声明（与历史行为一致）。
   const delegationCap = ctx.delegationPolicy?.policy?.maxConcurrent !== undefined
@@ -174,6 +175,18 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
       : (ctx.currentModelId?.trim()
         ? `委派默认复用当前模型 \`${ctx.currentModelId.trim()}\`；用户指定其他模型时，先查询可用模型。`
         : '未提供当前模型时不自行选择其他模型。') + capRule
+  const collaborationModelLockRule = delegationMode === 'default'
+    ? ''
+    : '\n- 委派模型已由用户策略固定，不要为委派选择模型。'
+  const collaborationSection = ctx.collaborationAvailable
+    ? collaborationModeEnabled
+      ? `## 协作（已开启协作模式）
+- **默认分工**：本会话已开启协作模式，默认由**主模型负责规划、协调和审核**，**委派模型（协作子会话）负责具体执行**。
+- **主模型职责**：理解需求、拆解任务与边界、必要时做少量轻量只读探查以制定计划，通过 \`collaboration\` 工具派发执行子任务（独立任务并行派发，有依赖的任务分阶段派发），处理子会话阻塞问题，调用 \`wait_for_delegations\` 收敛结果，审核子会话的代码、方案与验证结果后向用户汇总交付。
+- **委派执行边界**：凡涉及具体实现、文件修改、批量改动、命令/测试执行、深度调研或长耗时分析等实质性执行工作，默认交给委派子会话完成，不要由主模型直接包办具体执行；简单问答、需求澄清、轻量只读核对（如检查 diff 或关键文件）可直接由主模型处理。
+- **自包含与收敛**：先建可见进度项，委派说明保持自包含（写清背景、范围、授权与验收标准）；收敛并审核结果后更新父任务。子会话不得继续委派。${collaborationModelLockRule}`
+      : '## 协作\n独立并行探索或对抗审查才使用 `collaboration`；先建可见进度项，委派说明保持自包含，收敛结果后更新父任务。子会话不得继续委派。'
+    : undefined
   const canMaintainProjectKnowledge = ctx.projectKnowledgeMaintenanceApproved === true
   const agentsMaintenanceMode = canMaintainProjectKnowledge
     ? '已获明确授权：基于本轮核验过的项目证据主动创建或小幅更新'
@@ -197,11 +210,7 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
 - 一项操作确定需要可见终端时，**优先复用而非新开 Tab**：先用 \`TerminalList\` 查看本会话终端，选择 cwd 一致、仍在运行且你已观察到上一条命令结束的终端，并在 \`TerminalExecute\` 中传入 \`terminalId\`。仅在没有这种安全候选、cwd 或 shell 必须改变、或需要让用户独立观察并行会话时，才新开终端。交互式、长驻或忙碌状态不明的终端不可复用；需要确认完成状态或命令结果时使用 \`TerminalRead\`。`,
     WORKFLOW_PROMPT,
     planningPrompt,
-    ctx.collaborationAvailable
-      ? delegationMode === 'default'
-        ? '## 协作\n独立并行探索或对抗审查才使用 \`collaboration\`；先建可见进度项，委派说明保持自包含，收敛结果后更新父任务。子会话不得继续委派。'
-        : '## 协作\n独立并行探索或对抗审查才使用 \`collaboration\`；先建可见进度项，委派说明保持自包含，收敛结果后更新父任务。子会话不得继续委派。委派模型已由用户策略固定，不要为委派选择模型。'
-      : undefined,
+    collaborationSection,
     workspace
       ? `## 工作区与 Context
 - 项目根：\`${workspace.projectRoot}\`（${workspace.isLocalProject ? '用户本地原始文件' : 'Proma 托管项目文件'}）；cwd：\`${workspace.agentCwd}\`（${workspace.isProjectCwd ? '当前直接在项目根工作' : '会话工作台，不等同项目根'}）。

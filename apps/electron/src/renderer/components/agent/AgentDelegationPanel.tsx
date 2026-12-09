@@ -1,9 +1,10 @@
 /**
- * AgentDelegationPanel - 会话「委派策略」UI
+ * AgentDelegationPanel - 会话「协作」策略 UI
  *
  * 两块导出：
- * - DelegationCheckbox：模型选择器搜索行最右端的「委派」复选框；勾选 = 启用策略
- *   （默认模式为「继承」），取消勾选 = 清除策略（回到默认模式）；
+ * - DelegationCheckbox：模型选择器搜索行最右端的「协作」复选框；勾选 = 开启协作模式
+ *   （主模型负责规划、协调和审核，委派模型负责具体执行；默认模型来源为「继承」），
+ *   取消勾选 = 清除策略（回到默认模式）；
  * - DelegationPanel：模型选择器弹层扩展出的右栏，含模式、委派模型、运行上限、思考强度。
  *
  * 面板内所有控件即改即存，由宿主（AgentView）负责乐观更新与持久化；
@@ -90,7 +91,7 @@ interface DelegationCheckboxProps {
 }
 
 /**
- * 「委派」复选框（搜索行最右端）。
+ * 「协作」复选框（搜索行最右端）。
  *
  * 用 button + role="checkbox" 实现，键盘 Enter/Space 可切换；
  * disabled 时包一层 span 承载 Tooltip（禁用按钮自身不派发鼠标事件）。
@@ -133,7 +134,7 @@ export function DelegationCheckbox({
           </svg>
         ) : null}
       </span>
-      <span>委派</span>
+      <span>协作</span>
     </button>
   )
 
@@ -174,8 +175,9 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
   // 不再需要未选模型的本地过渡态。
   const isInherit = !isSpecified
 
-  /** 当前指定的模型是否已不可用（仅在确实设置了渠道+模型时判断）。 */
-  const targetMissing = isSpecified
+  /** 当前指定的模型是否已不可用（仅在渠道已加载且确实设置了渠道+模型时判断，避免加载前误闪警示条）。 */
+  const targetMissing = channelsLoaded
+    && isSpecified
     && Boolean(policy.channelId && policy.modelId)
     && !isPolicyTargetAvailable(policy, channels)
 
@@ -259,9 +261,9 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
     <div className="flex h-full min-h-0 flex-col text-left">
       {/* 头部 */}
       <div className="shrink-0 border-b border-border/60 px-3.5 py-2.5">
-        <div className="text-sm font-medium text-foreground">委派设置</div>
-        <div className="mt-0.5 text-[11px] text-muted-foreground/70">
-          约束本会话发起的协作子 Agent
+        <div className="text-sm font-medium text-foreground">协作设置</div>
+        <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground/70">
+          主模型负责规划、协调和审核，委派模型负责具体执行
         </div>
       </div>
 

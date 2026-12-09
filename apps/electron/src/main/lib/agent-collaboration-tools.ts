@@ -325,7 +325,7 @@ function assertCanCreateDelegation(
   const runningCount = getRunningDelegationCount(ctx.sessionId)
   const cap = resolveDelegationConcurrencyCap(ctx.delegationPolicy?.policy, MAX_RUNNING_DELEGATIONS_PER_PARENT)
   if (runningCount + requestedCount > cap) {
-    throw new Error(`当前父会话已有 ${runningCount} 个运行中的协作子会话，本会话上限 ${cap} 个（可在模型选择弹窗的「委派」设置中调整）`)
+    throw new Error(`当前父会话已有 ${runningCount} 个运行中的协作子会话，本会话上限 ${cap} 个（可在模型选择弹窗的「协作」设置中调整）`)
   }
 
   if (!ctx.channelId) {
@@ -759,8 +759,9 @@ function startDelegation(
 
   const child = createAgentSession(title, effectiveChannelId, ctx.workspaceId, effectiveModelId)
   // 用户设定的策略思考强度硬覆盖 Agent 传参；未设定时沿用历史优先级。
+  const effectiveThinkingLevel = ctx.delegationPolicy?.policy?.thinkingLevel ?? thinkingLevel
   const childThinkingLevel: AgentThinkingLevel =
-    ctx.delegationPolicy?.policy?.thinkingLevel ?? thinkingLevel ?? child.reasoningLevel ?? 'high'
+    effectiveThinkingLevel ?? child.reasoningLevel ?? 'high'
   const rootSessionId = parent?.rootSessionId ?? parent?.id ?? ctx.sessionId
   updateAgentSessionMeta(child.id, {
     parentSessionId: ctx.sessionId,
@@ -772,7 +773,7 @@ function startDelegation(
     delegationDepth: (parent?.delegationDepth ?? 0) + 1,
     delegationGoal: goal,
     permissionMode,
-    ...(thinkingLevel ? { reasoningLevel: thinkingLevel } : {}),
+    ...(effectiveThinkingLevel ? { reasoningLevel: effectiveThinkingLevel } : {}),
   })
 
   const record: DelegationRecord = {
@@ -918,15 +919,19 @@ export function buildPiCollaborationTools(
     }
   }
 
-  // 委派策略固定模型时，工具文案开头改为策略说明；默认模式（含 specified 降级）沿用原文案。
+  // 委派策略固定模型时，工具文案开头改为策略说明；勾选协作模式时同步声明默认分工。
   const specifiedTarget = ctx.delegationPolicy?.policy
+  const collaborationModeEnabled = Boolean(specifiedTarget)
   // 本会话并发上限：每轮重建 schema，从第一次委派就对 Agent 可见，避免先超额再报错。
   const concurrencyCap = resolveDelegationConcurrencyCap(specifiedTarget, MAX_RUNNING_DELEGATIONS_PER_PARENT)
+  const collaborationLead = collaborationModeEnabled
+    ? '本会话已开启协作模式（主模型负责规划、协调和审核，委派子会话负责具体执行）。'
+    : ''
   const policyLead = effectiveMode === 'inherit'
-    ? `本会话委派模型已固定为当前对话模型（用户设定），同时运行的子会话上限 ${concurrencyCap} 个；参数中不提供 channelId/modelId，不要尝试指定模型。`
+    ? `${collaborationLead}本会话委派模型已固定为当前对话模型（用户设定），同时运行的子会话上限 ${concurrencyCap} 个；参数中不提供 channelId/modelId，不要尝试指定模型。`
     : effectiveMode === 'specified'
-      ? `本会话委派模型已固定为 ${ctx.delegationPolicy?.channelName ?? '既定渠道'} · ${specifiedTarget?.modelId ?? '既定模型'}（用户设定），同时运行的子会话上限 ${concurrencyCap} 个；参数中不提供 channelId/modelId，不要尝试指定模型。`
-      : ''
+      ? `${collaborationLead}本会话委派模型已固定为 ${ctx.delegationPolicy?.channelName ?? '既定渠道'} · ${specifiedTarget?.modelId ?? '既定模型'}（用户设定），同时运行的子会话上限 ${concurrencyCap} 个；参数中不提供 channelId/modelId，不要尝试指定模型。`
+      : collaborationLead
   // 策略固定模型时不再输出「默认继承 / 显式传参」句，避免与策略说明自相矛盾。
   const modelParamsNote = exposeModelParams
     ? '默认继承父会话的渠道与模型；需要让子任务改用其它供应商时显式传 channelId 与 modelId。'
@@ -1049,7 +1054,7 @@ export function buildPiCollaborationTools(
             ctx.delegationPolicy?.policy,
             MAX_RUNNING_DELEGATIONS_PER_PARENT,
           ),
-          delegationPolicy: {
+          delegationPolicy: batch.created[0]?.delegationPolicy ?? {
             mode: ctx.delegationPolicy?.effectiveMode ?? 'default',
             ...(ctx.delegationPolicy?.fallback ? { fallback: ctx.delegationPolicy.fallback } : {}),
           },
@@ -1124,7 +1129,7 @@ export function buildPiCollaborationTools(
           ? items.filter((item) => item.status === 'running')
           : items
         return piJsonResult({
-          maxRunningDelegations: MAX_RUNNING_DELEGATIONS_PER_PARENT,
+          maxRunningDelegations: concurrencyCap,
           runningCount: delegationsResult.filter((item) => item.status === 'running').length,
           delegations: delegationsResult,
         })
@@ -1147,7 +1152,9 @@ export function buildPiCollaborationTools(
     sdk.defineTool({
       name: 'mcp__collaboration__set_delegation_thinking_level',
       label: '设置子会话思考强度',
-      description: '父 Agent 修改自己创建的协作子会话思考强度。当前已运行的 turn 不会中途切换，新强度从下一轮或续跑开始生效。',
+      description: policyThinkingLevel
+        ? `父 Agent 修改自己创建的协作子会话思考强度。注意：本会话已由用户策略固定子会话思考强度为 ${policyThinkingLevel}，无法覆盖。`
+        : '父 Agent 修改自己创建的协作子会话思考强度。当前已运行的 turn 不会中途切换，新强度从下一轮或续跑开始生效。',
       parameters: Type.Object({
         delegationId: Type.String({ description: '要修改的委派 ID' }),
         thinkingLevel: Type.Union([
@@ -1161,6 +1168,9 @@ export function buildPiCollaborationTools(
         ], { description: '新的子会话思考强度' }),
       }),
       async execute(_toolCallId: string, params: unknown) {
+        if (policyThinkingLevel) {
+          throw new Error(`本会话已由用户固定子会话思考强度为 ${policyThinkingLevel}，无法覆盖`)
+        }
         const args = params as { delegationId: string; thinkingLevel: AgentThinkingLevel }
         return piJsonResult(setDelegationThinkingLevel(ctx.sessionId, args.delegationId, args.thinkingLevel))
       },
@@ -1258,16 +1268,26 @@ export function buildPiCollaborationTools(
         if (record.status === 'running') {
           throw new Error(`委派正在运行中，无法追加指令: ${args.delegationId}`)
         }
+        const runningCount = getRunningDelegationCount(ctx.sessionId)
+        if (runningCount + 1 > concurrencyCap) {
+          throw new Error(`当前父会话已有 ${runningCount} 个运行中的协作子会话，本会话上限 ${concurrencyCap} 个（可在模型选择弹窗的「协作」设置中调整）`)
+        }
 
         record.status = 'running'
         record.error = undefined
         record.resultSummary = undefined
         record.completedAt = undefined
+        if (policyThinkingLevel) {
+          record.thinkingLevel = policyThinkingLevel
+        }
         const completionHandle = createDelegationCompletion()
         record.completion = completionHandle.completion
         record.resolveCompletion = completionHandle.resolveCompletion
 
-        updateAgentSessionMeta(record.childSessionId, { delegationStatus: 'running' })
+        updateAgentSessionMeta(record.childSessionId, {
+          delegationStatus: 'running',
+          ...(policyThinkingLevel ? { reasoningLevel: policyThinkingLevel } : {}),
+        })
 
         runRegisteredHeadlessAgent(
           {

@@ -1,8 +1,15 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { isAllowedDownloadUrl, sha256File } from './prepare-flash-sh'
+import {
+  copyLocalAssetVerified,
+  isAllowedDownloadUrl,
+  resolveLocalAssetPath,
+  sha256File,
+  type Asset,
+} from './prepare-flash-sh'
 
 describe('isAllowedDownloadUrl', () => {
   test('接受固定来源使用的 HTTPS GitHub 主机', () => {
@@ -28,6 +35,57 @@ describe('sha256File', () => {
       expect(await sha256File(filePath)).toBe(
         '83ac3738efb0e9015e50d49f44128f5c7d1918508d7511c9826ad5a0c02db276',
       )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('本地 fl-bash 资产复制与校验', () => {
+  test('Given 本地目录存在匹配资产 When 校验复制 Then 原子落盘且内容一致', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prepare-flash-sh-local-'))
+    try {
+      const sourcePath = join(dir, 'LICENSE')
+      const destPath = join(dir, 'out-LICENSE')
+      const tempPath = join(dir, '.tmp-LICENSE')
+      await writeFile(sourcePath, 'flash-sh')
+
+      const asset: Asset = {
+        remoteUrl: 'https://raw.githubusercontent.com/LarryE135/fl-bash/v1.1.0/LICENSE',
+        localPath: 'LICENSE',
+        fileName: 'LICENSE',
+        sha256: '83ac3738efb0e9015e50d49f44128f5c7d1918508d7511c9826ad5a0c02db276',
+        sizeBytes: 8,
+      }
+
+      expect(resolveLocalAssetPath(asset, dir)).toBe(sourcePath)
+      expect(await copyLocalAssetVerified(sourcePath, asset, destPath, tempPath)).toBe(true)
+      expect(await readFile(destPath, 'utf8')).toBe('flash-sh')
+      expect(existsSync(tempPath)).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Given 本地文件哈希不匹配 When 校验复制 Then 拒绝落盘', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prepare-flash-sh-mismatch-'))
+    try {
+      const sourcePath = join(dir, 'LICENSE')
+      const destPath = join(dir, 'out-LICENSE')
+      const tempPath = join(dir, '.tmp-LICENSE')
+      await writeFile(sourcePath, 'tampered')
+
+      const asset: Asset = {
+        remoteUrl: 'https://raw.githubusercontent.com/LarryE135/fl-bash/v1.1.0/LICENSE',
+        localPath: 'LICENSE',
+        fileName: 'LICENSE',
+        sha256: '83ac3738efb0e9015e50d49f44128f5c7d1918508d7511c9826ad5a0c02db276',
+        sizeBytes: 8,
+      }
+
+      expect(await copyLocalAssetVerified(sourcePath, asset, destPath, tempPath)).toBe(false)
+      expect(existsSync(destPath)).toBe(false)
+      expect(existsSync(tempPath)).toBe(false)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

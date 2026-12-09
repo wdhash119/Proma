@@ -1,0 +1,48 @@
+import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const libRoot = join(import.meta.dir)
+const rendererRoot = join(libRoot, '..', '..', 'renderer')
+
+function readLib(file: string): string {
+  return readFileSync(join(libRoot, file), 'utf8')
+}
+
+describe('协作策略与工具契约', () => {
+  test('Given 策略固定思考强度 When 创建子会话 Then 持久化写入子会话 reasoningLevel', () => {
+    const source = readLib('agent-collaboration-tools.ts')
+
+    expect(source).toContain('const effectiveThinkingLevel = ctx.delegationPolicy?.policy?.thinkingLevel ?? thinkingLevel')
+    expect(source).toContain('...(effectiveThinkingLevel ? { reasoningLevel: effectiveThinkingLevel } : {}),')
+  })
+
+  test('Given 策略固定思考强度 When 尝试修改子会话思考强度 Then 拒绝覆盖', () => {
+    const source = readLib('agent-collaboration-tools.ts')
+
+    expect(source).toContain('本会话已由用户固定子会话思考强度为 ${policyThinkingLevel}，无法覆盖')
+  })
+
+  test('Given 策略设置并发上限 When 列出或续跑子会话 Then 统一遵循策略上限', () => {
+    const source = readLib('agent-collaboration-tools.ts')
+
+    expect(source).toContain('maxRunningDelegations: concurrencyCap,')
+    expect(source).toContain('if (runningCount + 1 > concurrencyCap)')
+    expect(source).toContain('可在模型选择弹窗的「协作」设置中调整')
+  })
+
+  test('Given 勾选协作模式 When 构建协作工具描述 Then 声明主从分工默认行为', () => {
+    const source = readLib('agent-collaboration-tools.ts')
+
+    expect(source).toContain('本会话已开启协作模式（主模型负责规划、协调和审核，委派子会话负责具体执行）。')
+  })
+
+  test('Given 模型选择弹窗 When 渲染协作复选框与面板 Then 文案使用协作且加载前不误报目标缺失', () => {
+    const panelSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentDelegationPanel.tsx'), 'utf8')
+
+    expect(panelSource).toContain('<span>协作</span>')
+    expect(panelSource).toContain('协作设置')
+    expect(panelSource).toContain('主模型负责规划、协调和审核，委派模型负责具体执行')
+    expect(panelSource).toContain('const targetMissing = channelsLoaded')
+  })
+})

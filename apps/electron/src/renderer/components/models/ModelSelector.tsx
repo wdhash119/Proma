@@ -114,11 +114,11 @@ interface ModelSelectorProps {
   excludedProviders?: readonly ProviderType[]
   /** 是否使用全局 modelSelectorOpenAtom 控制打开状态（用于外部拉起，如错误提示按钮） */
   useSharedOpenState?: boolean
-  /** 渲染在搜索行最右端的节点（如「委派」复选框） */
+  /** 渲染在搜索行最右端的节点（如「协作」复选框） */
   searchRowEnd?: React.ReactNode
-  /** 提供时弹层扩展为双栏，此节点渲染为右栏（如委派设置面板） */
+  /** 提供时弹层扩展为双栏，此节点渲染为右栏（如协作设置面板） */
   sidePanel?: React.ReactNode
-  /** 触发按钮右上角的状态小标识（如「已配置委派」小圆点） */
+  /** 触发按钮右上角的状态小标识（如「已开启协作」小圆点） */
   triggerBadge?: React.ReactNode
 }
 

@@ -2003,8 +2003,12 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       })
   }, [sessionId, sessionMeta, setAgentSessions])
 
-  /** 委派策略变更：乐观写入会话列表，主进程持久化成功后用返回 meta 覆盖，失败回滚 */
+  /** 协作策略变更请求序号：防止连续快速操作时旧响应覆盖新乐观状态 */
+  const delegationPolicySeqRef = React.useRef(0)
+
+  /** 协作策略变更：乐观写入会话列表，主进程持久化成功后用返回 meta 覆盖，失败回滚 */
   const handleDelegationPolicyChange = React.useCallback((policy: AgentDelegationPolicy | null): void => {
+    const seq = ++delegationPolicySeqRef.current
     const previousSessionMeta = sessionMeta
     setAgentSessions((prev) => prev.map((item) => (
       item.id === sessionId
@@ -2013,14 +2017,16 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     )))
     window.electronAPI.updateAgentSessionDelegationPolicy(sessionId, policy)
       .then((updated) => {
+        if (delegationPolicySeqRef.current !== seq) return
         setAgentSessions((prev) => prev.map((item) => item.id === sessionId ? updated : item))
       })
       .catch((error) => {
-        console.error('[AgentView] 更新委派策略失败:', error)
+        console.error('[AgentView] 更新协作策略失败:', error)
+        if (delegationPolicySeqRef.current !== seq) return
         if (previousSessionMeta) {
           setAgentSessions((prev) => prev.map((item) => item.id === sessionId ? previousSessionMeta : item))
         }
-        toast.error('委派设置更新失败')
+        toast.error('协作设置更新失败')
       })
   }, [sessionId, sessionMeta, setAgentSessions])
 
@@ -3155,7 +3161,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
             <DelegationCheckbox
               enabled={delegationPolicy !== null}
               disabled={isDelegationChildSession}
-              disabledReason="委派子会话不会再继续委派"
+              disabledReason="协作子会话不会再继续发起协作"
               onEnabledChange={(enabled) => handleDelegationPolicyChange(enabled ? { mode: 'inherit' } : null)}
             />
           }

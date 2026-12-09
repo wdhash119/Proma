@@ -3,10 +3,12 @@
  * 准备随 Proma Windows 安装包分发的 flash-sh 二进制与第三方许可文本。
  *
  * flash-sh 是 Windows 上的 bash 兼容 shell，命令结束时用独立 Job Object
- * 回收整棵进程树。本脚本从 dsh-flash-presets 固定 tag 的 raw.githubusercontent.com
- * 取得 Windows x64 二进制，流式校验文件大小与 SHA-256 后原子写入
- * resources/flash-sh/，再把同一份二进制复制为 bash.exe / sh.exe，供 flash-sh 模式
- * 下的 PATH shim 使用（仅在 flash-sh 模式前置到 PATH，避免遮蔽 Git Bash）。
+ * 回收整棵进程树。本脚本支持两种来源（均严格校验文件大小与 SHA-256 后原子写入
+ * resources/flash-sh/）：
+ * 1. 本地源码构建产物（通过 PROMA_FLASH_SH_LOCAL_DIR 指定，或自动探测同级 ../fl-bash 目录）；
+ * 2. 上游固定 tag 的 HTTPS GitHub 资产。
+ * 落盘后再把同一份二进制复制为 bash.exe / sh.exe，供 flash-sh 模式下的 PATH shim 使用
+ * （仅在 flash-sh 模式前置到 PATH，避免遮蔽 Git Bash）。
  *
  * 该目录被 gitignore 覆盖，避免把第三方二进制提交进源码仓库。
  * 只在 Windows x64 主机执行：其他平台打印跳过，Windows 非 x64 直接失败。
@@ -18,29 +20,34 @@ import { copyFile, mkdir, open, readdir, rename, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 /** 上游固定 tag 与二进制实际版本；升级时同步更新 URL、大小与哈希。 */
-const FLASH_SH_TAG = 'v0.3.4'
-const FLASH_SH_VERSION = '0.1.9'
-const ASSET_BASE_URL = `https://raw.githubusercontent.com/LarryE135/dsh-flash-presets/${FLASH_SH_TAG}`
-/** 单文件下载上限，二进制约 1.65 MB，许可文本远小于该值。 */
+const FLASH_SH_TAG = 'v1.1.0'
+const FLASH_SH_VERSION = '1.1.0'
+const RELEASE_BASE_URL = `https://github.com/LarryE135/fl-bash/releases/download/${FLASH_SH_TAG}`
+const RAW_BASE_URL = `https://raw.githubusercontent.com/LarryE135/fl-bash/${FLASH_SH_TAG}`
+/** 单文件下载上限，二进制约 2.5 MB，许可文本远小于该值。 */
 const MAX_DOWNLOAD_SIZE = 8 * 1024 * 1024
 const OUTPUT_DIR = join(resolve(import.meta.dir, '..'), 'resources', 'flash-sh')
+const DEFAULT_LOCAL_SOURCE_DIR = resolve(import.meta.dir, '../../../..', 'fl-bash')
 const TEMP_PREFIX = '.tmp-'
 
-interface Asset {
-  /** 相对 tag 根目录的远程路径 */
-  remotePath: string
+export interface Asset {
+  /** 远程完整下载地址（仅允许 HTTPS GitHub 主机） */
+  remoteUrl: string
+  /** 相对本地 fl-bash 仓库根目录的路径 */
+  localPath: string
   /** 写入 resources/flash-sh/ 的文件名 */
   fileName: string
   sha256: string
   sizeBytes: number
 }
 
-/** 唯一需要下载的可执行文件；bash.exe / sh.exe 由它复制而来。 */
+/** 唯一需要准备的可执行文件；bash.exe / sh.exe 由它复制而来。 */
 const BINARY: Asset = {
-  remotePath: 'vendor/win32-x64/flash-sh.exe',
+  remoteUrl: `${RELEASE_BASE_URL}/flash-sh-windows-x64.exe`,
+  localPath: join('target', 'release', 'flash-sh.exe'),
   fileName: 'flash-sh.exe',
-  sha256: '04c44cee9ad5ebbf8726fc11269f70c9b7f6bcf5d5f55ecb6ba09cac13a60cd1',
-  sizeBytes: 1_725_952,
+  sha256: 'c2a74b3e2d4aefe6679c563a0e7ba19714012a2b5ef14b258cb102a4fbfb24fc',
+  sizeBytes: 2_527_744,
 }
 
 /** PATH shim 文件名：同一份二进制以这两个名字出现在 flash-sh 模式的前置目录。 */
@@ -48,32 +55,35 @@ const SHIM_NAMES = ['bash.exe', 'sh.exe']
 
 /**
  * 随二进制一并分发的许可与声明文件。
- * LICENSE 来自插件目录，NOTICE 与两份第三方声明位于二进制同级目录。
  */
 const LICENSES: Asset[] = [
   {
-    remotePath: 'plugins/flash-sh/LICENSE',
+    remoteUrl: `${RAW_BASE_URL}/LICENSE`,
+    localPath: 'LICENSE',
     fileName: 'LICENSE',
-    sha256: 'bef3fa4eccb0c2ffdff885942e143584bf94c5fa30cd1130268150edb528c5ad',
-    sizeBytes: 1_065,
+    sha256: '58cdc997b1b313cfd9b2a39eb21bda709208d05fee6dacd805a02c3fea5ad308',
+    sizeBytes: 1_066,
   },
   {
-    remotePath: 'vendor/win32-x64/NOTICE',
+    remoteUrl: `${RAW_BASE_URL}/NOTICE`,
+    localPath: 'NOTICE',
     fileName: 'NOTICE',
-    sha256: 'f23457826c7b018ab10cdffe9ee85241d61d4b4f61fa8923623788c9a2f5dc00',
-    sizeBytes: 855,
+    sha256: 'e2641cd3751cc41114b8342d02e9b1f8c319d384661e31f598608fb4cc6ca200',
+    sizeBytes: 880,
   },
   {
-    remotePath: 'vendor/win32-x64/THIRD_PARTY_LICENSES.md',
+    remoteUrl: `${RAW_BASE_URL}/THIRD_PARTY_LICENSES.md`,
+    localPath: 'THIRD_PARTY_LICENSES.md',
     fileName: 'THIRD_PARTY_LICENSES.md',
-    sha256: '493ea0b18b6ff09977337c91e8187153696d1fbeb5134c86cf2b54c02819cf3c',
-    sizeBytes: 2_169,
+    sha256: 'dc5f98a848bf8c083201a13ef6b61d31f2f7925840b1b386d6d2a67053706ca1',
+    sizeBytes: 2_316,
   },
   {
-    remotePath: 'vendor/win32-x64/THIRD_PARTY_LICENSE_TEXTS.txt',
+    remoteUrl: `${RAW_BASE_URL}/THIRD_PARTY_LICENSE_TEXTS.txt`,
+    localPath: 'THIRD_PARTY_LICENSE_TEXTS.txt',
     fileName: 'THIRD_PARTY_LICENSE_TEXTS.txt',
-    sha256: '499aa18759adbc515d18193e87be7cb79bf8f3a88050a423f072840fb0640864',
-    sizeBytes: 15_653,
+    sha256: 'df1d9a964990869eef93528bf0725f5127db217773ff70e7fdb90b3b877c207b',
+    sizeBytes: 17_001,
   },
 ]
 
@@ -132,7 +142,7 @@ export async function verifyExisting(filePath: string, asset: Asset): Promise<bo
 }
 
 async function downloadAndVerify(asset: Asset, destination: string): Promise<void> {
-  const response = await fetchOfficialAsset(`${ASSET_BASE_URL}/${asset.remotePath}`)
+  const response = await fetchOfficialAsset(asset.remoteUrl)
   if (!response.body) fail('下载响应为空')
   const declaredLength = Number(response.headers.get('content-length') ?? 0)
   if (declaredLength > MAX_DOWNLOAD_SIZE) fail('下载文件超过安全大小上限')
@@ -164,6 +174,42 @@ async function downloadAndVerify(asset: Asset, destination: string): Promise<voi
   }
 }
 
+/**
+ * 解析本地 fl-bash 资产路径。
+ *
+ * 优先读取 `PROMA_FLASH_SH_LOCAL_DIR` 环境变量；未设置时自动探测与 Proma 同级的 `../fl-bash`。
+ */
+export function resolveLocalAssetPath(
+  asset: Pick<Asset, 'localPath'>,
+  localSourceDir: string | undefined = process.env.PROMA_FLASH_SH_LOCAL_DIR || DEFAULT_LOCAL_SOURCE_DIR,
+): string | null {
+  if (!localSourceDir) return null
+  const candidate = join(resolve(localSourceDir), asset.localPath)
+  return existsSync(candidate) ? candidate : null
+}
+
+/** 从本地文件复制到临时路径并做大小 + SHA-256 校验，通过后再原子覆盖目标路径。 */
+export async function copyLocalAssetVerified(
+  sourcePath: string,
+  asset: Asset,
+  destination: string,
+  tempPath: string,
+): Promise<boolean> {
+  if (!(await verifyExisting(sourcePath, asset))) return false
+  try {
+    await copyFile(sourcePath, tempPath)
+    if (!(await verifyExisting(tempPath, asset))) {
+      await rm(tempPath, { force: true }).catch(() => {})
+      return false
+    }
+    await rename(tempPath, destination)
+    return true
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
 function temporaryPathFor(fileName: string): string {
   return join(OUTPUT_DIR, `${TEMP_PREFIX}${fileName}-${process.pid}-${Date.now()}`)
 }
@@ -182,12 +228,22 @@ async function cleanupStaleTemps(): Promise<void> {
   }
 }
 
-/** 下载并校验单个资产；已存在的文件只做校验。 */
-async function ensureAsset(asset: Asset): Promise<'verified' | 'downloaded'> {
+/** 准备并校验单个资产：已校验直接复用；否则优先从本地 fl-bash 目录校验复制，最后走 HTTPS 下载。 */
+async function ensureAsset(asset: Asset): Promise<'verified' | 'copied' | 'downloaded'> {
   const outputPath = join(OUTPUT_DIR, asset.fileName)
   if (await verifyExisting(outputPath, asset)) return 'verified'
 
   const temporaryPath = temporaryPathFor(asset.fileName)
+  const localSourcePath = resolveLocalAssetPath(asset)
+  if (localSourcePath) {
+    if (await copyLocalAssetVerified(localSourcePath, asset, outputPath, temporaryPath)) {
+      return 'copied'
+    }
+    if (process.env.PROMA_FLASH_SH_LOCAL_DIR) {
+      fail(`本地资产校验失败（${localSourcePath}）：文件大小或 SHA-256 与清单不匹配`)
+    }
+  }
+
   try {
     await downloadAndVerify(asset, temporaryPath)
     await rename(temporaryPath, outputPath)
@@ -217,6 +273,12 @@ async function ensureShim(shimName: string, sourcePath: string): Promise<'verifi
   }
 }
 
+function formatAssetState(state: 'verified' | 'copied' | 'downloaded'): string {
+  if (state === 'downloaded') return '下载并校验'
+  if (state === 'copied') return '本地复制并校验'
+  return '已校验'
+}
+
 async function main(): Promise<void> {
   if (process.platform !== 'win32') {
     console.log(`[prepare:flash-sh] 跳过：flash-sh 仅在 Windows 分发（当前 ${process.platform}）`)
@@ -231,7 +293,7 @@ async function main(): Promise<void> {
 
   const binaryState = await ensureAsset(BINARY)
   console.log(
-    `[prepare:flash-sh] ${binaryState === 'downloaded' ? '下载并校验' : '已校验'} `
+    `[prepare:flash-sh] ${formatAssetState(binaryState)} `
     + `flash-sh ${FLASH_SH_VERSION}（${FLASH_SH_TAG}，Windows x64）`,
   )
 
@@ -243,7 +305,7 @@ async function main(): Promise<void> {
 
   for (const license of LICENSES) {
     const state = await ensureAsset(license)
-    console.log(`[prepare:flash-sh] ${state === 'downloaded' ? '下载并校验' : '已校验'} ${license.fileName}`)
+    console.log(`[prepare:flash-sh] ${formatAssetState(state)} ${license.fileName}`)
   }
 }
 

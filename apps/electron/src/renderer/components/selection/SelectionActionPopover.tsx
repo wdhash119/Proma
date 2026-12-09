@@ -23,11 +23,16 @@ export function SelectionActionPopover({
   onDismiss,
 }: SelectionActionPopoverProps): React.ReactElement {
   const openSideAssistant = onOpenExplorationBranch ?? onOpenSelectionAgent
-  // Esc 全局关闭：浮层本身不捕获焦点，焦点可能在任意位置，需要 document 级监听。
+  // Esc 关闭只走 document 级监听：浮层本身不捕获焦点，焦点可能在任意位置。
+  // 浮层内不再重复处理 Escape，否则冒泡到 document 会二次调用 onDismiss。
   React.useEffect(() => {
     if (!onDismiss) return
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onDismiss()
+      // 已有消费方（如输入框、菜单）处理过这次 Escape 时让位，避免连锁关闭。
+      if (event.defaultPrevented) return
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      onDismiss()
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
@@ -50,12 +55,6 @@ export function SelectionActionPopover({
       className={`fixed z-[90] ${horizontalTransform} rounded-xl bg-popover/95 px-2 py-1.5 text-popover-foreground shadow-xl ring-1 ring-border/40 backdrop-blur ${openBelow ? 'translate-y-0' : '-translate-y-full'}`}
       style={{ left, top: openBelow ? y + 20 : y }}
       onMouseDown={(event) => event.preventDefault()}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && onDismiss) {
-          event.preventDefault()
-          onDismiss()
-        }
-      }}
     >
       <div className="flex flex-nowrap items-center gap-1 whitespace-nowrap">
         <button

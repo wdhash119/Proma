@@ -26,6 +26,13 @@ describe('isNicknameValid', () => {
     expect(isNicknameValid('张三', 30)).toBe(true)
   })
 
+  test('30 个 emoji 的昵称按码点合法，但 UTF-16 长度是 60（故输入框不用 maxLength 截断）', () => {
+    const nickname = '🎉'.repeat(30)
+    expect(nickname.length).toBe(60)
+    expect(countNicknameCharacters(nickname)).toBe(30)
+    expect(isNicknameValid(nickname, 30)).toBe(true)
+  })
+
   test('字符数超限 → 非法（按码点而非 UTF-16 码元）', () => {
     expect(isNicknameValid('a'.repeat(31), 30)).toBe(false)
     expect(isNicknameValid('🎉'.repeat(31), 30)).toBe(false)

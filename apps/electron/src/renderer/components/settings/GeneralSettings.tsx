@@ -50,11 +50,12 @@ import {
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { isNicknameValid } from '@/lib/nickname-length'
+import { shouldSubmitOnEnter } from '@/lib/enter-submit'
+import { getEffectiveSoundPackId } from '@/lib/notification-sound-selection'
+import type { NotificationSoundId, NotificationSoundType, NotificationSoundSettings, ProductivityToolsSettings } from '@/types/settings'
 
 /** 昵称最大字符数（按 Unicode 码点计） */
 const NICKNAME_MAX_LENGTH = 30
-import { getEffectiveSoundPackId } from '@/lib/notification-sound-selection'
-import type { NotificationSoundId, NotificationSoundType, NotificationSoundSettings, ProductivityToolsSettings } from '@/types/settings'
 
 /** emoji-mart 选择回调的 emoji 对象类型 */
 interface EmojiMartEmoji {
@@ -156,12 +157,26 @@ export function GeneralSettings(): React.ReactElement {
     e.target.value = ''
   }
 
-  /** 保存用户名 */
+  /**
+   * 保存用户名。
+   *
+   * Enter 与失焦共用此入口，因此校验失败时必须回滚输入并退出编辑态：
+   * 否则输入框已失焦却仍停留在编辑态，用户得再点一次名字才能继续改。
+   * 不用 `maxLength` 截断输入，是因为 HTML `maxLength` 按 UTF-16 码元计数，
+   * 会把 30 个 emoji 的昵称误限到 15 个；长度口径统一交给码点校验。
+   */
   const handleSaveName = async (): Promise<void> => {
     const trimmed = nameInput.trim()
-    if (!trimmed) return
+    // 空昵称不合法，但用户常常只是点进编辑态又直接离开，这里静默回滚不弹提示。
+    if (!trimmed) {
+      setNameInput(userProfile.userName)
+      setIsEditingName(false)
+      return
+    }
     if (!isNicknameValid(trimmed, NICKNAME_MAX_LENGTH)) {
       toast.error(`昵称不能超过 ${NICKNAME_MAX_LENGTH} 个字符`)
+      setNameInput(userProfile.userName)
+      setIsEditingName(false)
       return
     }
 
@@ -172,12 +187,15 @@ export function GeneralSettings(): React.ReactElement {
     } catch (error) {
       console.error('[通用设置] 更新用户名失败:', error)
       toast.error('更新昵称失败')
+      // 保存失败同样会卡在失焦的编辑态，回滚到已保存昵称并退出编辑态。
+      setNameInput(userProfile.userName)
+      setIsEditingName(false)
     }
   }
 
   /** 用户名编辑键盘事件 */
   const handleNameKeyDown = (e: React.KeyboardEvent): void => {
-    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+    if (shouldSubmitOnEnter(e)) {
       handleSaveName()
     } else if (e.key === 'Escape') {
       setNameInput(userProfile.userName)

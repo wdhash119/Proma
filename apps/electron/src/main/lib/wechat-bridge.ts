@@ -76,7 +76,7 @@ function isAllowedCdnUrl(url: string): boolean {
 function createLinkedAbort(timeoutMs: number, signal?: AbortSignal): { controller: AbortController; dispose: () => void } {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  // onAbort 只监听事件，signal 已经 abort 时事件不会再触发，需要单独判断
+  // onAbort 对已经中止的 signal 会同步执行 handler，下面的显式 abort 只是幂等兜底（重复 abort 不会再派发事件）。
   const detach = signal ? onAbort(signal, () => controller.abort()) : (): void => {}
   if (signal?.aborted) controller.abort()
   return {

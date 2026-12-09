@@ -317,7 +317,7 @@ export function startScheduler(): void {
       setNextRunAt(automation.id, computeNextRunAt(automation, now))
     }
   }
-  // tick 是同步链路（历史脏数据、索引损坏、磁盘异常都可能抛出）：加兑底避免未捕获异常带崩整个主进程。
+  // tick 是同步链路（历史脏数据、索引损坏、磁盘异常都可能抛出）：兜底避免未捕获异常带崩整个主进程。
   tickTimer = setInterval(() => {
     try {
       tick()

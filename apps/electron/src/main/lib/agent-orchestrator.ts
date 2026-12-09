@@ -1500,9 +1500,12 @@ export class AgentOrchestrator {
             modelId: selectedModelId,
             transport: inferReasoningTransport(channel.provider),
           })?.id.startsWith('openai-reasoning-') && {
-            openAIThinkingLevel: piThinkingLevel!,
+            openAIThinkingLevel: piThinkingLevel,
           }),
-        thinkingLevel: piThinkingLevel!,
+        // resolvePiThinkingLevel 的退化情形会返回 undefined（无档位可请求）。
+        // 这里不加非空断言，让 undefined 按类型契约原样流到 adapter：
+        // 需要档位的分支各自判空跳过，会话层统一回落为 off。
+        thinkingLevel: piThinkingLevel,
         ...(appSettings.agentMaxBudgetUsd != null && appSettings.agentMaxBudgetUsd > 0 && {
           maxBudgetUsd: appSettings.agentMaxBudgetUsd,
         }),

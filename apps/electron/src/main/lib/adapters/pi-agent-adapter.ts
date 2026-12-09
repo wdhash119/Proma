@@ -1874,6 +1874,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         resourceLoader,
         sessionManager,
         model,
+        // 会话层必须有一个具体档位，缺档位时建模为 off。
+        // 单次请求体层不下发 reasoning：openAI/DeepSeek 扩展拿到的仍是 input.thinkingLevel 原值，
+        // undefined 就不写 reasoning 字段，由模型服务端默认接管（不冒充档位）。
         thinkingLevel: input.thinkingLevel ?? 'off',
         noTools: 'builtin',
         customTools,

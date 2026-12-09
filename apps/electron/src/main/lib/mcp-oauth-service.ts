@@ -393,8 +393,11 @@ function decryptCredential(encrypted: string): McpCredential | undefined {
       ...(typeof parsed.refreshToken === 'string' && parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
       ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
     }
-  } catch (err) {
-    console.debug('[MCP 凭据] 解密凭据失败:', err)
+  } catch (error) {
+    // JSON.parse 的错误信息会带出被解析文本的片段，而这里解析的是解密后的凭据明文，
+    // 直接打印 error 会把 accessToken/refreshToken 片段写进日志。只记录错误类型。
+    const errorKind = error instanceof Error ? error.name : typeof error
+    console.debug('[MCP 凭据] 解密凭据失败:', errorKind)
     return undefined
   }
 }

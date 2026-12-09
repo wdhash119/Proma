@@ -68,7 +68,36 @@ function isAllowedCdnUrl(url: string): boolean {
   }
 }
 
-async function fetchMediaWithSizeGuard(url: string, ac: AbortController, label: string): Promise<Buffer> {
+/**
+ * 组合「下载超时」与「外部取消」的 AbortController。
+ *
+ * 任一来源触发都会中止下载；dispose 负责清理定时器与 abort 监听器。
+ */
+function createLinkedAbort(timeoutMs: number, signal?: AbortSignal): { controller: AbortController; dispose: () => void } {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
+  // onAbort 只监听事件，signal 已经 abort 时事件不会再触发，需要单独判断
+  const detach = signal ? onAbort(signal, () => controller.abort()) : (): void => {}
+  if (signal?.aborted) controller.abort()
+  return {
+    controller,
+    dispose: () => {
+      clearTimeout(timeout)
+      detach()
+    },
+  }
+}
+
+/** 外部取消后不再继续后续步骤；错误名保持 AbortError，便于上层区分取消与失败。 */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return
+  const error = new Error('处理已取消')
+  error.name = 'AbortError'
+  throw error
+}
+
+async function fetchMediaWithSizeGuard(url: string, ac: AbortController, label: string, signal?: AbortSignal): Promise<Buffer> {
+  throwIfAborted(signal)
   const resp = await fetch(url, { signal: ac.signal })
   if (!resp.ok) {
     const body = await resp.text().catch(() => '')
@@ -161,6 +190,285 @@ function decryptAesEcbWithKey(ciphertext: Buffer, key: Buffer): Buffer {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()])
 }
 
+// ===== 批处理与游标推进 =====
+
+/**
+ * 游标文件同时保存「当前游标」与「最近成功处理的 message_id」。
+ *
+ * 只靠游标无法应对崩溃重放：服务端会从旧游标重新下发已处理过的消息，
+ * 没有幂等记录就会被二次送进 Agent、二次回复用户。
+ */
+export interface WeChatSyncState {
+  /** iLink get_updates_buf 游标 */
+  get_updates_buf: string
+  /** 最近成功处理的 message_id，最旧在前；旧格式文件没有该字段时为空数组 */
+  recentProcessedIds: string[]
+}
+
+/** 已处理 message_id 环形缓冲容量：足够覆盖崩溃重放窗口，又不让游标文件无限增长。 */
+export const WECHAT_PROCESSED_ID_LIMIT = 200
+
+export interface WeChatDeadLetterRecord {
+  /** 服务端 message_id；缺失时标记为 (无 message_id) */
+  messageId: string
+  /** 实际尝试次数 */
+  attempts: number
+  /** 脱敏后的错误描述 */
+  error: string
+}
+
+export interface WeChatBatchLogger {
+  warn: (message: string, detail?: unknown) => void
+  error: (message: string, detail?: unknown) => void
+}
+
+export interface WeChatBatchOptions {
+  /** 本批待处理消息（服务端下发顺序） */
+  messages: WeChatIncomingMessage[]
+  /** 本批处理完后要推进到的新游标；空字符串表示不推进 */
+  pendingCursor: string
+  /** 当前已持久化的游标状态 */
+  state: WeChatSyncState
+  /** 单条消息处理函数；signal 在超时或外层取消时触发，用于尽量真正中止处理 */
+  handleMessage: (msg: WeChatIncomingMessage, signal: AbortSignal) => Promise<void>
+  /** 外层取消信号（Bridge 停止/登出） */
+  signal?: AbortSignal
+  /** 单条处理超时，默认沿用历史 90s */
+  timeoutMs?: number
+  /** 单条失败后的重试次数，默认 1（总尝试 2 次） */
+  maxRetries?: number
+  logger?: WeChatBatchLogger
+  /** 落盘回调；由调用方决定写哪个文件，便于测试注入 */
+  save?: (state: WeChatSyncState) => void
+}
+
+export interface WeChatBatchResult {
+  /**
+   * 处理后的游标状态。
+   * 中止时游标保持入参 state 的值，但 recentProcessedIds 可能已包含本批已处理的消息。
+   */
+  state: WeChatSyncState
+  /** 成功处理条数 */
+  processed: number
+  /** 被幂等记录跳过的条数 */
+  skippedDuplicates: number
+  /** 最终失败并记入死信的消息 */
+  deadLetters: WeChatDeadLetterRecord[]
+  /** 是否因外层取消而提前退出 */
+  aborted: boolean
+  /** 是否执行了落盘 */
+  saved: boolean
+}
+
+/** 单条处理超时的哨兵错误，用来和业务错误区分。 */
+class WeChatHandlingTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`处理超时（${timeoutMs}ms）`)
+    this.name = 'WeChatHandlingTimeoutError'
+  }
+}
+
+type WeChatAttemptResult =
+  | { kind: 'ok' }
+  | { kind: 'aborted' }
+  | { kind: 'failed'; error: unknown }
+
+/**
+ * 单次尝试：超时或外层取消都会 abort 传入的 signal，让可取消阶段（如下载）真正停下来。
+ *
+ * 注意：timeout 触发后底层任务可能仍在收尾（Agent 运行无法从 Bridge 侧强行终止），
+ * 这里不再等待它，只保证不再阻塞队列。
+ */
+async function attemptHandleMessage(
+  handleMessage: (msg: WeChatIncomingMessage, signal: AbortSignal) => Promise<void>,
+  msg: WeChatIncomingMessage,
+  timeoutMs: number,
+  outerSignal?: AbortSignal,
+): Promise<WeChatAttemptResult> {
+  const controller = new AbortController()
+  const detach = outerSignal ? onAbort(outerSignal, () => controller.abort()) : (): void => {}
+  if (outerSignal?.aborted) controller.abort()
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new WeChatHandlingTimeoutError(timeoutMs))
+    }, timeoutMs)
+  })
+
+  const task = handleMessage(msg, controller.signal)
+  // 超时后底层任务可能稍后才 reject，先挂空 catch 避免未处理的 rejection
+  task.catch(() => {})
+
+  try {
+    await Promise.race([task, timeoutPromise])
+    return { kind: 'ok' }
+  } catch (error) {
+    if (outerSignal?.aborted) return { kind: 'aborted' }
+    return { kind: 'failed', error }
+  } finally {
+    clearTimeout(timer)
+    detach()
+  }
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+/**
+ * 处理一批微信消息并按语义推进游标。
+ *
+ * 语义：
+ * 1. 每条处理前检查取消信号，abort 立即退出且游标不前进；
+ * 2. 已处理 message_id 命中环形缓冲时跳过处理但继续推进游标，避免崩溃重放二次回复；
+ * 3. 单条失败重试 maxRetries 次，仍失败则落一条含 message_id 的死信日志后继续，不阻塞队列，
+ *    也不静默吞掉；
+ * 4. 未 abort 且（有新游标 或 幂等记录发生变化）时落盘一次，游标与已处理记录原子写在一起；
+ * 5. abort 时游标保持旧值（未处理消息重启后可重新拉到），但如果本批已处理过消息，
+ *    只把幂等环落盘——否则重启重放会把已回复的消息再回一遍。
+ */
+export async function runWeChatMessageBatch(options: WeChatBatchOptions): Promise<WeChatBatchResult> {
+  const {
+    messages,
+    pendingCursor,
+    state,
+    handleMessage,
+    signal,
+    timeoutMs = HANDLE_MESSAGE_TIMEOUT_MS,
+    maxRetries = 1,
+    logger = console,
+    save,
+  } = options
+
+  const processedIds = [...state.recentProcessedIds]
+  const known = new Set(processedIds)
+  const deadLetters: WeChatDeadLetterRecord[] = []
+  const attemptsPerMessage = Math.max(0, maxRetries) + 1
+  let processed = 0
+  let skippedDuplicates = 0
+
+  const isRingChanged = (): boolean => processedIds.length !== state.recentProcessedIds.length
+    || processedIds.some((id, index) => id !== state.recentProcessedIds[index])
+
+  /**
+   * 中止收尾：游标保持旧值，只在幂等环确实变化时单独落盘。
+   * 存盘失败只告警，不能把取消流程变成异常。
+   */
+  const finishAborted = (): WeChatBatchResult => {
+    const abortedState: WeChatSyncState = {
+      get_updates_buf: state.get_updates_buf,
+      recentProcessedIds: processedIds,
+    }
+    let saved = false
+    if (save && isRingChanged()) {
+      try {
+        save(abortedState)
+        saved = true
+      } catch (error) {
+        logger.warn('[微信 Bridge] 中止时保存已处理记录失败:', redactSensitiveLogValue(error))
+      }
+    }
+    return { state: abortedState, processed, skippedDuplicates, deadLetters, aborted: true, saved }
+  }
+
+  for (const msg of messages) {
+    if (signal?.aborted) {
+      return finishAborted()
+    }
+
+    const messageId = msg.message_id === undefined ? undefined : String(msg.message_id)
+    if (messageId !== undefined && known.has(messageId)) {
+      skippedDuplicates++
+      logger.warn('[微信 Bridge] 跳过重放的已处理消息:', { messageId })
+      continue
+    }
+
+    let lastError: unknown
+    let succeeded = false
+    for (let attempt = 1; attempt <= attemptsPerMessage; attempt++) {
+      const outcome = await attemptHandleMessage(handleMessage, msg, timeoutMs, signal)
+      if (outcome.kind === 'ok') {
+        succeeded = true
+        break
+      }
+      if (outcome.kind === 'aborted') {
+        return finishAborted()
+      }
+      lastError = outcome.error
+      if (attempt < attemptsPerMessage) {
+        logger.warn('[微信 Bridge] 消息处理失败，准备重试:', {
+          messageId: messageId ?? '(无 message_id)',
+          attempt,
+          error: redactSensitiveLogValue(outcome.error),
+        })
+      }
+    }
+
+    if (succeeded) {
+      processed++
+      if (messageId !== undefined && !known.has(messageId)) {
+        known.add(messageId)
+        processedIds.push(messageId)
+        if (processedIds.length > WECHAT_PROCESSED_ID_LIMIT) {
+          processedIds.splice(0, processedIds.length - WECHAT_PROCESSED_ID_LIMIT)
+        }
+      }
+      continue
+    }
+
+    const deadLetter: WeChatDeadLetterRecord = {
+      messageId: messageId ?? '(无 message_id)',
+      attempts: attemptsPerMessage,
+      error: redactSensitiveLogText(describeError(lastError)),
+    }
+    deadLetters.push(deadLetter)
+    logger.error('[微信 Bridge] 消息处理最终失败，记入死信并继续推进游标:', deadLetter)
+  }
+
+  const ringChanged = isRingChanged()
+  const nextState: WeChatSyncState = {
+    get_updates_buf: pendingCursor || state.get_updates_buf,
+    recentProcessedIds: processedIds,
+  }
+  const shouldSave = Boolean(save) && (pendingCursor !== '' || ringChanged)
+  if (shouldSave) save!(nextState)
+  return {
+    state: nextState,
+    processed,
+    skippedDuplicates,
+    deadLetters,
+    aborted: false,
+    saved: shouldSave,
+  }
+}
+
+/**
+ * 解析游标文件内容，兼容只有 get_updates_buf 的旧格式。
+ *
+ * 字段缺失、类型不符或内容被写坏时都回退到安全默认值，不抛错——
+ * 否则一个坏字段会让 Bridge 无法启动长轮询。
+ */
+export function parseWeChatSyncState(raw: unknown): WeChatSyncState {
+  if (!raw || typeof raw !== 'object') return { get_updates_buf: '', recentProcessedIds: [] }
+  const record = raw as Record<string, unknown>
+  const cursor = typeof record.get_updates_buf === 'string' ? record.get_updates_buf : ''
+  const ids: string[] = []
+  const rawIds = record.recentProcessedIds
+  if (Array.isArray(rawIds)) {
+    for (const item of rawIds) {
+      if (typeof item !== 'string' || item.length === 0 || ids.includes(item)) continue
+      ids.push(item)
+    }
+  }
+  return {
+    get_updates_buf: cursor,
+    recentProcessedIds: ids.slice(-WECHAT_PROCESSED_ID_LIMIT),
+  }
+}
+
 // ===== iLink HTTP 客户端 =====
 
 class ILinkClient {
@@ -242,19 +550,18 @@ class ILinkClient {
    *
    * aes_key 格式不确定，依次尝试 base64→16B / base64→hex→16B / hex→16B。
    */
-  async downloadImage(item: WeChatMessageItem): Promise<Buffer> {
+  async downloadImage(item: WeChatMessageItem, signal?: AbortSignal): Promise<Buffer> {
     const img = item.image_item
     if (!img) throw new Error('缺少 image_item')
 
     // 路径 1: 直接使用 url（须校验域名白名单）
     if (img.url) {
       if (!isAllowedCdnUrl(img.url)) throw new Error(`图片 URL 域名不在白名单: ${img.url}`)
-      const ac = new AbortController()
-      const t = setTimeout(() => ac.abort(), DOWNLOAD_MEDIA_TIMEOUT_MS)
+      const linked = createLinkedAbort(DOWNLOAD_MEDIA_TIMEOUT_MS, signal)
       try {
-        return await fetchMediaWithSizeGuard(img.url, ac, '图片直连下载')
+        return await fetchMediaWithSizeGuard(img.url, linked.controller, '图片直连下载', signal)
       } finally {
-        clearTimeout(t)
+        linked.dispose()
       }
     }
 
@@ -276,13 +583,12 @@ class ILinkClient {
     const url = fullUrl ?? `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(encryptQueryParam!)}`
     if (!isAllowedCdnUrl(url)) throw new Error(`图片 CDN URL 域名不在白名单: ${url}`)
 
-    const ac = new AbortController()
-    const t = setTimeout(() => ac.abort(), DOWNLOAD_MEDIA_TIMEOUT_MS)
+    const linked = createLinkedAbort(DOWNLOAD_MEDIA_TIMEOUT_MS, signal)
     let encrypted: Buffer
     try {
-      encrypted = await fetchMediaWithSizeGuard(url, ac, 'CDN 图片下载')
+      encrypted = await fetchMediaWithSizeGuard(url, linked.controller, 'CDN 图片下载', signal)
     } finally {
-      clearTimeout(t)
+      linked.dispose()
     }
 
     if (!aesKeyBase64) return encrypted
@@ -296,7 +602,7 @@ class ILinkClient {
    *
    * 通过 file_item.media 的 CDN 参数下载并 AES-128-ECB 解密。
    */
-  async downloadFile(item: WeChatMessageItem): Promise<Buffer> {
+  async downloadFile(item: WeChatMessageItem, signal?: AbortSignal): Promise<Buffer> {
     const file = item.file_item
     if (!file) throw new Error('缺少 file_item')
     if (!file.media) throw new Error('file_item 缺少 media')
@@ -311,13 +617,12 @@ class ILinkClient {
     const url = fullUrl ?? `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(encryptQueryParam!)}`
     if (!isAllowedCdnUrl(url)) throw new Error(`文件 CDN URL 域名不在白名单: ${url}`)
 
-    const ac = new AbortController()
-    const t = setTimeout(() => ac.abort(), DOWNLOAD_MEDIA_TIMEOUT_MS)
+    const linked = createLinkedAbort(DOWNLOAD_MEDIA_TIMEOUT_MS, signal)
     let encrypted: Buffer
     try {
-      encrypted = await fetchMediaWithSizeGuard(url, ac, 'CDN 文件下载')
+      encrypted = await fetchMediaWithSizeGuard(url, linked.controller, 'CDN 文件下载', signal)
     } finally {
-      clearTimeout(t)
+      linked.dispose()
     }
 
     if (!aesKeyBase64) return encrypted
@@ -385,6 +690,8 @@ class WeChatBridge {
   private pollAbortController: AbortController | null = null
   private loginAbortController: AbortController | null = null
   private getUpdatesBuf = ''
+  /** 最近成功处理的 message_id（与游标一同落盘，用于重启后跳过重放消息） */
+  private recentProcessedIds: string[] = []
   private polling = false
   private pendingImages = new Map<string, { images: WeChatImageAttachment[]; createdAt: number }>()
   private pendingFiles = new Map<string, { files: WeChatFileAttachment[]; createdAt: number }>()
@@ -647,28 +954,26 @@ class WeChatBridge {
         // 消息还能靠旧游标重新拉到，不会因游标提前推进而永久丢失。
         const pendingCursor = resp.get_updates_buf
 
-        // 处理消息（串行避免同一 chatId 并发创建 session，单条超时保护）
-        for (const msg of resp.msgs) {
-          let timeoutId: ReturnType<typeof setTimeout> | undefined
-          try {
-            await Promise.race([
-              this.handleMessage(msg),
-              new Promise<never>((_, reject) => {
-                timeoutId = setTimeout(() => reject(new Error('handleMessage 超时')), HANDLE_MESSAGE_TIMEOUT_MS)
-              }),
-            ])
-          } catch (error) {
-            console.error('[微信 Bridge] 处理消息失败:', redactSensitiveLogValue(error))
-          } finally {
-            if (timeoutId) clearTimeout(timeoutId)
-          }
-        }
+        // 串行处理避免同一 chatId 并发创建 session；每条前检查取消、重放幂等、
+        // 单条有限重试与死信记录都在 runWeChatMessageBatch 里。
+        const batch = await runWeChatMessageBatch({
+          messages: resp.msgs ?? [],
+          pendingCursor,
+          state: {
+            get_updates_buf: this.getUpdatesBuf,
+            recentProcessedIds: [...this.recentProcessedIds],
+          },
+          signal,
+          handleMessage: (msg, msgSignal) => this.handleMessage(msg, msgSignal),
+          save: (state) => {
+            this.getUpdatesBuf = state.get_updates_buf
+            this.recentProcessedIds = [...state.recentProcessedIds]
+            this.saveSyncBuf()
+          },
+        })
 
-        // 整批处理完毕才落盘游标；abort 退出时不写未处理的游标。
-        if (pendingCursor && !signal.aborted) {
-          this.getUpdatesBuf = pendingCursor
-          this.saveSyncBuf()
-        }
+        // abort 时立即停止轮询，游标保持旧值，重启后仍能重新拉到未处理消息。
+        if (batch.aborted) return
       } catch (error) {
         if (signal.aborted) return
 
@@ -702,7 +1007,9 @@ class WeChatBridge {
   }
 
   /** 处理收到的消息，委托给通用命令处理器 */
-  private async handleMessage(msg: WeChatIncomingMessage): Promise<void> {
+  private async handleMessage(msg: WeChatIncomingMessage, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal)
+
     // 只处理已完成的用户消息
     if (msg.message_type !== WECHAT_MESSAGE_TYPE.USER) return
     if (msg.message_state !== WECHAT_MESSAGE_STATE.FINISH) return
@@ -741,8 +1048,10 @@ class WeChatBridge {
     const imageDownloads: WeChatImageAttachment[] = []
     const msgId = msg.message_id ?? `msg-${Date.now()}`
     for (let idx = 0; idx < imageItems.length; idx++) {
+      // 超时/取消后不再继续下载后续图片
+      throwIfAborted(signal)
       try {
-        const buf = await this.client.downloadImage(imageItems[idx]!)
+        const buf = await this.client.downloadImage(imageItems[idx]!, signal)
         const mediaType = inferImageMediaType(buf)
         if (buf.length > MAX_IMAGE_SIZE) {
           console.warn(`[微信 Bridge] 图片超过大小限制: ${(buf.length / 1024 / 1024).toFixed(1)}MB`)
@@ -751,6 +1060,8 @@ class WeChatBridge {
         }
         imageDownloads.push({ id: `${msgId}-img-${idx}`, data: buf, mediaType })
       } catch (error) {
+        // 取消/超时不是「下载失败」，不能因此给用户发误导消息
+        if (signal?.aborted) throw error
         console.error('[微信 Bridge] 图片下载失败:', redactSensitiveLogValue(error))
         await this.client.sendText(chatId, '⚠️ 一张图片下载失败，已跳过', contextToken)
       }
@@ -759,6 +1070,7 @@ class WeChatBridge {
     // 下载文件
     const fileDownloads: WeChatFileAttachment[] = []
     for (let idx = 0; idx < fileItems.length; idx++) {
+      throwIfAborted(signal)
       const fileItem = fileItems[idx]!
       const fileName = fileItem.file_item!.file_name || `file_${msgId}_${idx}`
       // 预检文件大小（len 字段为字符串形式的字节数）
@@ -769,7 +1081,7 @@ class WeChatBridge {
         continue
       }
       try {
-        const buf = await this.client.downloadFile(fileItem)
+        const buf = await this.client.downloadFile(fileItem, signal)
         if (buf.length > MAX_FILE_SIZE) {
           console.warn(`[微信 Bridge] 文件实际大小超限: ${(buf.length / 1024 / 1024).toFixed(1)}MB, 文件名: ${fileName}`)
           await this.client.sendText(chatId, `⚠️ 文件「${fileName}」超过 20MB 限制，已跳过`, contextToken)
@@ -777,6 +1089,7 @@ class WeChatBridge {
         }
         fileDownloads.push({ id: `${msgId}-file-${idx}`, data: buf, fileName })
       } catch (error) {
+        if (signal?.aborted) throw error
         console.error(`[微信 Bridge] 文件下载失败 (${fileName}):`, redactSensitiveLogValue(error))
         await this.client.sendText(chatId, `⚠️ 文件「${fileName}」下载失败，已跳过`, contextToken)
       }
@@ -830,6 +1143,9 @@ class WeChatBridge {
     const pendingFls = pendingFileEntry ? pendingFileEntry.files : []
     const allFiles = [...pendingFls, ...fileDownloads]
     this.pendingFiles.delete(chatId)
+
+    // 即将交给 Agent 之前最后一次检查取消：避免用户停掉 Bridge 后还新开一轮运行
+    throwIfAborted(signal)
 
     // 无媒体 → 原有纯文本路径
     if (allImages.length === 0 && allFiles.length === 0) {
@@ -907,9 +1223,11 @@ class WeChatBridge {
 
   private loadSyncBuf(): void {
     const syncPath = getWeChatSyncPath()
-    const data = readJsonFileSafe<{ get_updates_buf?: string }>(syncPath)
-    if (data?.get_updates_buf) {
-      this.getUpdatesBuf = data.get_updates_buf
+    // 兼容旧格式：早期文件只有 get_updates_buf，没有已处理记录，此时幂等环为空
+    const state = parseWeChatSyncState(readJsonFileSafe<unknown>(syncPath))
+    this.getUpdatesBuf = state.get_updates_buf
+    this.recentProcessedIds = state.recentProcessedIds
+    if (this.getUpdatesBuf) {
       console.log('[微信 Bridge] 已加载同步游标')
     }
   }
@@ -917,7 +1235,11 @@ class WeChatBridge {
   private saveSyncBuf(): void {
     const syncPath = getWeChatSyncPath()
     try {
-      writeJsonFileAtomic(syncPath, { get_updates_buf: this.getUpdatesBuf })
+      const state: WeChatSyncState = {
+        get_updates_buf: this.getUpdatesBuf,
+        recentProcessedIds: this.recentProcessedIds,
+      }
+      writeJsonFileAtomic(syncPath, state)
     } catch (error) {
       console.warn('[微信 Bridge] 保存同步游标失败:', redactSensitiveLogValue(error))
     }

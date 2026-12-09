@@ -3,6 +3,11 @@
  *
  * 验证游标在整批消息处理完才落盘，崩溃/重启时不丢失未处理消息。
  * 使用临时目录，不依赖 mock.module。
+ *
+ * 说明：原先第 4 例「空游标不写入」是在测试里手写复刻生产分支 `if (pendingCursor)`，
+ * 生产逻辑一改测试仍然绿，等于没覆盖。该场景已移到
+ * wechat-bridge-batch.test.ts（「服务端未返回新游标」用例），直接调用生产函数
+ * runWeChatMessageBatch 验证；本文件只保留原子读写工具的用例。
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test'
@@ -59,18 +64,5 @@ describe('微信同步游标 > Given 游标文件损坏 When 读取 Then 回退�
     const data = readJsonFileSafe<{ get_updates_buf?: string }>(syncPath)
     // .bak 保存的是第一次写入的内容
     expect(data?.get_updates_buf).toBe('cursor-v1')
-  })
-})
-
-describe('微信同步游标 > Given 游标为空字符串 When 落盘 Then 不覆盖有效游标', () => {
-  test('空游标不写入', () => {
-    writeJsonFileAtomic(syncPath, { get_updates_buf: 'cursor-valid' })
-    // 模拟：pendingCursor 为空时不更新
-    const pendingCursor = ''
-    if (pendingCursor) {
-      writeJsonFileAtomic(syncPath, { get_updates_buf: pendingCursor })
-    }
-    const data = readJsonFileSafe<{ get_updates_buf?: string }>(syncPath)
-    expect(data?.get_updates_buf).toBe('cursor-valid')
   })
 })

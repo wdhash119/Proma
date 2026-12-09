@@ -17,6 +17,7 @@ import type {
   WeChatMessageItem,
 } from '@proma/shared'
 import { WECHAT_IPC_CHANNELS, WECHAT_ITEM_TYPE, WECHAT_MESSAGE_TYPE, WECHAT_MESSAGE_STATE } from '@proma/shared'
+import { sleep } from '@proma/shared'
 import { getDecryptedCredentials, saveWeChatCredentials, clearWeChatCredentials, getWeChatConfig, updateWeChatDefaultWorkspace } from './wechat-config'
 import { getWeChatBindingsPath, getWeChatSyncPath } from './config-paths'
 import { BridgeCommandHandler, type BridgeAttachment } from './bridge-command-handler'
@@ -24,13 +25,13 @@ import { createJsonBridgeChatBindingStore } from './bridge-binding-store'
 import { registerBridgeOutbound } from './bridge-outbound-registry'
 import { inferImageMediaType, saveImageToSession, saveFileToSession, inferExtension, MAX_IMAGE_SIZE } from './bridge-attachment-utils'
 import { getAgentWorkspace } from './agent-workspace-manager'
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import * as crypto from 'node:crypto'
 import QRCode from 'qrcode'
 
 import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-redaction'
 import { assertWeChatSendSucceeded } from './wechat-api-utils'
 import { appendWeChatAgentSourceMarker } from './wechat-agent-input'
+import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 
 // ===== iLink API 常量 =====
 
@@ -125,10 +126,6 @@ function generateWechatUIN(): string {
   const buf = crypto.randomBytes(4)
   const n = buf.readUInt32LE()
   return Buffer.from(String(n)).toString('base64')
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /**
@@ -649,11 +646,9 @@ class WeChatBridge {
           continue
         }
 
-        // 更新同步游标
-        if (resp.get_updates_buf) {
-          this.getUpdatesBuf = resp.get_updates_buf
-          this.saveSyncBuf()
-        }
+        // 先暂存新游标，整批消息处理完再落盘：崩溃、重启或单条超时时，未处理的
+        // 消息还能靠旧游标重新拉到，不会因游标提前推进而永久丢失。
+        const pendingCursor = resp.get_updates_buf
 
         // 处理消息（串行避免同一 chatId 并发创建 session，单条超时保护）
         for (const msg of resp.msgs) {
@@ -670,6 +665,12 @@ class WeChatBridge {
           } finally {
             if (timeoutId) clearTimeout(timeoutId)
           }
+        }
+
+        // 整批处理完毕才落盘游标；abort 退出时不写未处理的游标。
+        if (pendingCursor && !signal.aborted) {
+          this.getUpdatesBuf = pendingCursor
+          this.saveSyncBuf()
         }
       } catch (error) {
         if (signal.aborted) return
@@ -909,22 +910,17 @@ class WeChatBridge {
 
   private loadSyncBuf(): void {
     const syncPath = getWeChatSyncPath()
-    if (!existsSync(syncPath)) return
-    try {
-      const data = JSON.parse(readFileSync(syncPath, 'utf-8'))
-      if (data.get_updates_buf) {
-        this.getUpdatesBuf = data.get_updates_buf
-        console.log('[微信 Bridge] 已加载同步游标')
-      }
-    } catch {
-      // 忽略
+    const data = readJsonFileSafe<{ get_updates_buf?: string }>(syncPath)
+    if (data?.get_updates_buf) {
+      this.getUpdatesBuf = data.get_updates_buf
+      console.log('[微信 Bridge] 已加载同步游标')
     }
   }
 
   private saveSyncBuf(): void {
     const syncPath = getWeChatSyncPath()
     try {
-      writeFileSync(syncPath, JSON.stringify({ get_updates_buf: this.getUpdatesBuf }), 'utf-8')
+      writeJsonFileAtomic(syncPath, { get_updates_buf: this.getUpdatesBuf })
     } catch (error) {
       console.warn('[微信 Bridge] 保存同步游标失败:', redactSensitiveLogValue(error))
     }

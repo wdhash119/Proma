@@ -41,7 +41,7 @@ import {
   getWorkspaceCapabilities,
 } from './agent-workspace-manager'
 import { getFeishuBotBindingsPath, getFeishuBotMetadataPath } from './config-paths'
-import { writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 import { registerBridgeOutbound, unregisterBridgeOutbound } from './bridge-outbound-registry'
 import { runWithBridgeOrigin } from './bridge-origin-registry'
@@ -98,6 +98,12 @@ import {
 
 import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-redaction'
 import { getFeishuApiBaseUrl, normalizeFeishuDomain } from './feishu-domain'
+import {
+  isStewardRemoteAllowed,
+  filterStewardWorkspaces,
+  filterStewardSessions,
+  type BridgeMessageSource,
+} from './bridge-steward-remote-guard'
 
 // ===== 类型定义 =====
 
@@ -140,6 +146,41 @@ interface QueuedFeishuMessage {
 
 const MESSAGE_DEBOUNCE_MS = 600
 const DEFAULT_MAX_CONCURRENT_RUNS = 3
+
+/** 飞书网络请求超时（毫秒） */
+const FEISHU_REQUEST_TIMEOUT_MS = 30_000
+/** 飞书文件下载超时（毫秒） */
+const FEISHU_DOWNLOAD_TIMEOUT_MS = 60_000
+/** 飞书请求最大重试次数 */
+const FEISHU_MAX_RETRIES = 2
+
+import { withTimeout as withTimeoutBase } from '@proma/shared'
+
+/** 为 Promise 添加超时，超时后 reject。错误文案保留原「label 超时 (Nms)」格式。 */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return withTimeoutBase(promise, timeoutMs, `${label} 超时 (${timeoutMs}ms)`)
+}
+
+/** 带重试上限的请求包装。 */
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries: number,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await withTimeout(fn(), timeoutMs, label)
+    } catch (error) {
+      lastError = error
+      if (attempt < maxRetries) {
+        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)))
+      }
+    }
+  }
+  throw lastError
+}
 
 // ===== Bridge =====
 
@@ -259,14 +300,18 @@ class FeishuBridge {
 
       // 获取 Bot 自身的 open_id（用于群聊 @Bot 精确检测）
       try {
-        const botInfoResp = await this.client.request<{
-          code?: number
-          bot?: { open_id?: string; app_name?: string }
-          data?: { bot?: { open_id?: string; app_name?: string } }
-        }>({
-          method: 'GET',
-          url: `${apiBaseUrl}/open-apis/bot/v3/info/`,
-        })
+        const botInfoResp = await withTimeout(
+          this.client.request<{
+            code?: number
+            bot?: { open_id?: string; app_name?: string }
+            data?: { bot?: { open_id?: string; app_name?: string } }
+          }>({
+            method: 'GET',
+            url: `${apiBaseUrl}/open-apis/bot/v3/info/`,
+          }),
+          FEISHU_REQUEST_TIMEOUT_MS,
+          '飞书 Bot info 请求',
+        )
         console.log('[飞书 Bridge] Bot info 响应:', redactSensitiveLogValue(botInfoResp))
         // 飞书 API 返回 bot 在顶层，Lark SDK 可能包装在 data 下，兼容两种
         this.botOpenId = botInfoResp?.bot?.open_id ?? botInfoResp?.data?.bot?.open_id ?? null
@@ -417,7 +462,7 @@ class FeishuBridge {
     try {
       const bindings = Array.from(this.chatBindings.values())
       const bindingsPath = getFeishuBotBindingsPath(this.botConfig.id)
-      writeFileSync(bindingsPath, JSON.stringify(bindings, null, 2), 'utf-8')
+      writeJsonFileAtomic(bindingsPath, bindings)
     } catch (error) {
       console.error('[飞书 Bridge] 保存绑定失败:', redactSensitiveLogValue(error))
     }
@@ -677,10 +722,15 @@ class FeishuBridge {
   private async downloadFeishuImage(messageId: string, imageKey: string): Promise<Buffer> {
     if (!this.client) throw new Error('飞书 Client 未初始化')
 
-    const resp = await this.client.im.messageResource.get({
-      path: { message_id: messageId, file_key: imageKey },
-      params: { type: 'image' },
-    })
+    const resp = await withRetry(
+      () => this.client!.im.messageResource.get({
+        path: { message_id: messageId, file_key: imageKey },
+        params: { type: 'image' },
+      }),
+      FEISHU_MAX_RETRIES,
+      FEISHU_DOWNLOAD_TIMEOUT_MS,
+      '飞书图片下载',
+    )
 
     // Lark SDK 返回 { writeFile, getReadableStream, headers } 对象
     const stream = resp.getReadableStream()
@@ -697,10 +747,15 @@ class FeishuBridge {
   private async downloadFeishuFile(messageId: string, fileKey: string): Promise<Buffer> {
     if (!this.client) throw new Error('飞书 Client 未初始化')
 
-    const resp = await this.client.im.messageResource.get({
-      path: { message_id: messageId, file_key: fileKey },
-      params: { type: 'file' },
-    })
+    const resp = await withRetry(
+      () => this.client!.im.messageResource.get({
+        path: { message_id: messageId, file_key: fileKey },
+        params: { type: 'file' },
+      }),
+      FEISHU_MAX_RETRIES,
+      FEISHU_DOWNLOAD_TIMEOUT_MS,
+      '飞书文件下载',
+    )
 
     const stream = resp.getReadableStream()
     const chunks: Buffer[] = []
@@ -1030,6 +1085,13 @@ class FeishuBridge {
     const [command, ...args] = text.split(/\s+/)
     const arg = args.join(' ').trim()
 
+    // 管家远程访问守卫：与钉钉/Slack/企业微信共用同一套 fail-closed 判定。
+    const source: BridgeMessageSource = {
+      senderId: msgCtx.senderOpenId,
+      directMessage: msgCtx.chatType === 'p2p',
+    }
+    const stewardAccessAllowed = isStewardRemoteAllowed(source)
+
     switch (command?.toLowerCase()) {
       case '/help':
       case '/h':
@@ -1043,7 +1105,7 @@ class FeishuBridge {
 
       case '/list':
       case '/ls':
-        await this.handleListCommand(msgCtx)
+        await this.handleListCommand(msgCtx, stewardAccessAllowed)
         break
 
       case '/stop':
@@ -1057,13 +1119,13 @@ class FeishuBridge {
           await this.sendMessage(chatId, '用法: /switch <序号>（先用 /list 查看）')
           return
         }
-        await this.handleSwitchCommand(msgCtx, arg)
+        await this.handleSwitchCommand(msgCtx, arg, stewardAccessAllowed)
         break
       }
 
       case '/workspace':
       case '/ws': {
-        await this.handleWorkspaceCommand(msgCtx, arg || undefined)
+        await this.handleWorkspaceCommand(msgCtx, arg || undefined, stewardAccessAllowed)
         break
       }
 
@@ -1231,10 +1293,12 @@ class FeishuBridge {
     }
   }
 
-  private async handleListCommand(msgCtx: FeishuMessageContext): Promise<void> {
+  private async handleListCommand(msgCtx: FeishuMessageContext, stewardAccessAllowed: boolean): Promise<void> {
     const { chatId } = msgCtx
-    const sessions = listAgentSessions()
-    const workspaces = listAgentWorkspacesByUpdatedAt()
+    const allSessions = listAgentSessions()
+    const allWorkspaces = listAgentWorkspacesByUpdatedAt()
+    const sessions = filterStewardSessions(allSessions, stewardAccessAllowed)
+    const workspaces = filterStewardWorkspaces(allWorkspaces, stewardAccessAllowed)
     const binding = this.chatBindings.get(chatId)
     const currentWorkspaceId = binding?.workspaceId
 
@@ -1291,9 +1355,10 @@ class FeishuBridge {
     await this.sendMessage(chatId, '已停止 Agent')
   }
 
-  private async handleSwitchCommand(msgCtx: FeishuMessageContext, arg: string): Promise<void> {
+  private async handleSwitchCommand(msgCtx: FeishuMessageContext, arg: string, stewardAccessAllowed: boolean): Promise<void> {
     const { chatId } = msgCtx
-    const sessions = listAgentSessions()
+    const allSessions = listAgentSessions()
+    const sessions = filterStewardSessions(allSessions, stewardAccessAllowed)
 
     // 支持序号（如 /switch 1）和 ID 前缀两种方式
     const index = Number(arg)
@@ -1335,9 +1400,10 @@ class FeishuBridge {
     await this.sendMessage(chatId, `已切换到会话: ${match.title} (${match.id.slice(0, 8)})`)
   }
 
-  private async handleWorkspaceCommand(msgCtx: FeishuMessageContext, arg?: string): Promise<void> {
+  private async handleWorkspaceCommand(msgCtx: FeishuMessageContext, arg: string | undefined, stewardAccessAllowed: boolean): Promise<void> {
     const { chatId } = msgCtx
-    const workspaces = listAgentWorkspacesByUpdatedAt()
+    const allWorkspaces = listAgentWorkspacesByUpdatedAt()
+    const workspaces = filterStewardWorkspaces(allWorkspaces, stewardAccessAllowed)
     const binding = this.chatBindings.get(chatId)
     const currentWorkspaceId = binding?.workspaceId
 
@@ -2080,13 +2146,17 @@ class FeishuBridge {
     // 如果 botOpenId 未获取，尝试重新获取
     if (!this.botOpenId && this.client) {
       try {
-        const botInfoResp = await this.client.request<{
-          bot?: { open_id?: string }
-          data?: { bot?: { open_id?: string } }
-        }>({
-          method: 'GET',
-          url: `${getFeishuApiBaseUrl(this.botConfig.domain)}/open-apis/bot/v3/info/`,
-        })
+        const botInfoResp = await withTimeout(
+          this.client.request<{
+            bot?: { open_id?: string }
+            data?: { bot?: { open_id?: string } }
+          }>({
+            method: 'GET',
+            url: `${getFeishuApiBaseUrl(this.botConfig.domain)}/open-apis/bot/v3/info/`,
+          }),
+          FEISHU_REQUEST_TIMEOUT_MS,
+          '飞书 Bot info 延迟请求',
+        )
         this.botOpenId = botInfoResp?.bot?.open_id ?? botInfoResp?.data?.bot?.open_id ?? null
         if (this.botOpenId) {
           console.log(`[飞书 Bridge] 延迟获取 Bot open_id 成功: ${this.botOpenId}`)

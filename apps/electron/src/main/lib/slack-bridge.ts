@@ -334,7 +334,7 @@ export class SlackBridge {
         permissionModeOverride: 'plan',
       }, {
         source: 'slack',
-        onError: (error) => { void this.finalizeRun(binding.sessionId, `⚠️ Proma 运行失败：${error}`) },
+        onError: (error) => { void this.finalizeRun(binding.sessionId, `⚠️ Proma 运行失败：${redactSensitiveLogText(error)}`) },
         onComplete: () => { void this.finalizeRun(binding.sessionId) },
         onTitleUpdated: () => {},
       }))

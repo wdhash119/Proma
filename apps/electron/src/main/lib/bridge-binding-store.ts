@@ -5,9 +5,10 @@
  * 与 Proma Agent sessionId 的映射保存到本地 JSON 文件。
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import type { BridgeChatBinding } from './bridge-command-handler'
 import { redactSensitiveLogValue } from './bridge-log-redaction'
+import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 
 export interface BridgeChatBindingStore {
   load(): BridgeChatBinding[]
@@ -25,8 +26,7 @@ export function loadBridgeChatBindings(filePath: string, logPrefix: string): Bri
   if (!existsSync(filePath)) return []
 
   try {
-    const raw = readFileSync(filePath, 'utf-8')
-    const parsed = JSON.parse(raw) as unknown
+    const parsed = readJsonFileSafe<unknown>(filePath)
     if (!Array.isArray(parsed)) {
       console.warn(`[${logPrefix}] 绑定文件格式无效，已忽略`)
       return []
@@ -41,7 +41,7 @@ export function loadBridgeChatBindings(filePath: string, logPrefix: string): Bri
 
 export function saveBridgeChatBindings(filePath: string, bindings: BridgeChatBinding[], logPrefix: string): void {
   try {
-    writeFileSync(filePath, JSON.stringify(bindings, null, 2), 'utf-8')
+    writeJsonFileAtomic(filePath, bindings)
   } catch (error) {
     console.error(`[${logPrefix}] 保存聊天绑定失败:`, redactSensitiveLogValue(error))
   }

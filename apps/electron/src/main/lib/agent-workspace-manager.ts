@@ -1258,14 +1258,14 @@ function readSkillImportSource(skillDir: string): SkillImportSource | undefined 
   const p = join(skillDir, SOURCE_META_FILE)
   if (!existsSync(p)) return undefined
   try {
-    return JSON.parse(readFileSync(p, 'utf-8')) as SkillImportSource
+    return readJsonFileSafe<SkillImportSource>(p) ?? undefined
   } catch {
     return undefined
   }
 }
 
 function writeSkillImportSource(skillDir: string, source: SkillImportSource): void {
-  writeFileSync(join(skillDir, SOURCE_META_FILE), JSON.stringify(source, null, 2), 'utf-8')
+  writeJsonFileAtomic(join(skillDir, SOURCE_META_FILE), source)
 }
 
 /** 解析 Skill 所在目录（active 或 inactive），不存在则返回 null */

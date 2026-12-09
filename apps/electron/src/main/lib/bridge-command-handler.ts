@@ -14,13 +14,20 @@ import { createAgentSession, listAgentSessions, getAgentSessionMeta } from './ag
 import {
   listAgentWorkspacesByUpdatedAt,
   getAgentWorkspace,
-  getStewardWorkspace,
   getProjectFilesPath,
   getWorkspaceCapabilities,
 } from './agent-workspace-manager'
 import { runAgentHeadless, agentEventBus, stopAgent, isAgentSessionActive } from './agent-service'
 import { getSettings } from './settings-service'
-import { getStewardConfig } from './steward-service'
+import {
+  type BridgeMessageSource,
+  stewardRemoteDeniedReply,
+  isStewardRemoteAllowed as checkStewardRemoteAllowed,
+  isStewardTarget as checkIsStewardTarget,
+  getStewardWorkspaceId,
+  filterStewardWorkspaces,
+  filterStewardSessions,
+} from './bridge-steward-remote-guard'
 import { runWithBridgeOrigin, normalizeBridgeRunOrigin } from './bridge-origin-registry'
 import { buildAttachedFilesBlock, buildSessionFileTree, buildFileTree } from './bridge-attachment-utils'
 import {
@@ -43,26 +50,7 @@ interface BridgePlatformAdapter {
   sendText(chatId: string, text: string, meta?: unknown): Promise<void>
 }
 
-/**
- * 消息来源身份。
- *
- * 管家远程访问按此做 fail-closed 判定：字段缺失等价于「无法确认身份」，一律拒绝。
- */
-export interface BridgeMessageSource {
-  /** 平台侧发送者 ID（微信 from_user_id、钉钉 senderId）。 */
-  senderId?: string
-  /** 是否一对一私聊；群聊必须显式为 false。 */
-  directMessage?: boolean
-}
-
-/** 智能会话拒绝非授权来源时使用的固定回复，不透露白名单、启用状态等内部信息。 */
-/** 拒答回复：附上发送者自己的 ID，便于所有者在智能会话设置中把自己加入白名单。 */
-function stewardRemoteDeniedReply(source?: BridgeMessageSource): string {
-  const base = '⛔ 智能会话不接受来自该来源的消息。'
-  const senderId = source?.senderId?.trim()
-  if (!senderId) return `${base}\n无法识别你的发送者 ID，远程指挥智能会话不可用。`
-  return `${base}\n你的发送者 ID：${senderId}\n在侧栏「智能会话」菜单「智能会话远程设置」白名单中添加该 ID 后重试。`
-}
+export type { BridgeMessageSource } from './bridge-steward-remote-guard'
 
 /** /ls 每个项目最多展示的会话数；/switch 的序号与展示行一一对应。 */
 const MAX_SESSIONS_PER_WORKSPACE = 5
@@ -291,16 +279,6 @@ export class BridgeCommandHandler {
     return this.listBridgeWorkspaces()[0]?.id ?? ''
   }
 
-  /** 管家工作区 ID；管家未创建时返回 undefined。 */
-  private getStewardWorkspaceId(): string | undefined {
-    return getStewardWorkspace()?.id
-  }
-
-  private isStewardWorkspace(workspaceId: string | undefined): boolean {
-    const stewardWorkspaceId = this.getStewardWorkspaceId()
-    return Boolean(workspaceId) && stewardWorkspaceId === workspaceId
-  }
-
   /**
    * 该聊天的消息是否会落到管家工作区。
    *
@@ -308,39 +286,29 @@ export class BridgeCommandHandler {
    * 按更新时间自动挑选的兜底工作区，因为那边已排除管家。
    */
   private isStewardTarget(chatId: string): boolean {
-    if (!this.getStewardWorkspaceId()) return false
     const binding = this.getValidBinding(chatId)
-    const targetWorkspaceId = binding?.workspaceId
-      ?? this.config.getDefaultWorkspaceId?.()
-      ?? getSettings().agentWorkspaceId
-      ?? ''
-    return this.isStewardWorkspace(targetWorkspaceId)
+    return checkIsStewardTarget(
+      binding?.workspaceId,
+      this.config.getDefaultWorkspaceId?.(),
+      getSettings().agentWorkspaceId,
+    )
   }
 
-  /**
-   * 管家远程访问放行判定（fail-closed）：
-   * 管家必须已启用；限定私聊时群聊一律拒绝；白名单为空或发送者无法识别时拒绝；
-   * 只有与白名单项完全相同（去首尾空白后逐字符相等）的发送者才放行。
-   */
   private isStewardRemoteAllowed(source?: BridgeMessageSource): boolean {
-    const config = getStewardConfig()
-    if (!config.enabled) return false
-    if (config.remote.directMessageOnly && source?.directMessage !== true) return false
-    const senderId = source?.senderId?.trim() ?? ''
-    if (!senderId) return false
-    return config.remote.allowedSenderIds.some((allowedId) => allowedId.trim() === senderId)
+    return checkStewardRemoteAllowed(source)
   }
 
   /** 对 Bridge 可见的项目：未授权的来源看不到管家工作区。 */
   private listBridgeWorkspaces(allowSteward = false): AgentWorkspace[] {
-    const workspaces = listAgentWorkspacesByUpdatedAt()
-    return allowSteward ? workspaces : workspaces.filter((workspace) => !this.isStewardWorkspace(workspace.id))
+    return filterStewardWorkspaces(listAgentWorkspacesByUpdatedAt(), allowSteward)
   }
 
   /** 对 Bridge 可见的会话：草稿与已归档不展示（与侧栏一致）；未授权来源看不到管家会话。 */
   private listBridgeSessions(allowSteward = false): AgentSessionMeta[] {
-    const sessions = listAgentSessions().filter((session) => !session.isDraft && !session.archived)
-    return allowSteward ? sessions : sessions.filter((session) => !this.isStewardWorkspace(session.workspaceId))
+    return filterStewardSessions(
+      listAgentSessions().filter((session) => !session.isDraft && !session.archived),
+      allowSteward,
+    )
   }
 
   /**
@@ -544,7 +512,7 @@ export class BridgeCommandHandler {
     lines.push(`每个项目最多显示 ${MAX_SESSIONS_PER_WORKSPACE} 条最近会话；使用 /switch <序号> 切换会话`)
 
     // 未授权来源看不到智能会话内容：直接告知自己的发送者 ID 与授权入口，避免无从配置。
-    if (!stewardAccessAllowed && this.getStewardWorkspaceId()) {
+    if (!stewardAccessAllowed && getStewardWorkspaceId()) {
       const senderId = source?.senderId?.trim()
       lines.push('')
       lines.push(senderId
@@ -965,8 +933,8 @@ export class BridgeCommandHandler {
 
     runWithBridgeOrigin(runOrigin, () => runAgentHeadless(input, {
       onError: (error) => {
-        this.log(`Agent 错误: ${error}`)
-        this.send(chatId, `❌ Agent 错误: ${error}`, contextData).catch((sendError) => console.error(`[${this.config.platformName} Bridge] 发送错误消息失败:`, redactSensitiveLogValue(sendError)))
+        this.log(`Agent 错误: ${redactSensitiveLogText(error)}`)
+        this.send(chatId, `❌ Agent 错误: ${redactSensitiveLogText(error)}`, contextData).catch((sendError) => console.error(`[${this.config.platformName} Bridge] 发送错误消息失败:`, redactSensitiveLogValue(sendError)))
         this.sessionBuffers.delete(binding!.sessionId)
       },
       onComplete: () => {

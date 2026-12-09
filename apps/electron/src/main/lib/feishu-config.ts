@@ -9,11 +9,12 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { safeStorage } from 'electron'
 import { getFeishuConfigPath } from './config-paths'
 import { redactSensitiveLogValue } from './bridge-log-redaction'
 import { normalizeFeishuDomain } from './feishu-domain'
+import { writeJsonFileAtomic } from './safe-file'
 import type {
   FeishuConfig,
   FeishuBotConfig,
@@ -87,7 +88,7 @@ function readRawConfig(): FeishuMultiBotConfig {
     const v1 = data as unknown as FeishuConfig
     const v2 = migrateV1ToV2(v1)
     // 写回迁移后的新格式
-    writeFileSync(configPath, JSON.stringify(v2, null, 2), 'utf-8')
+    writeJsonFileAtomic(configPath, v2)
     console.log('[飞书配置] 已从 v1 迁移到 v2 多 Bot 格式')
     return v2
   } catch (error) {
@@ -98,7 +99,7 @@ function readRawConfig(): FeishuMultiBotConfig {
 
 function writeMultiConfig(config: FeishuMultiBotConfig): void {
   const configPath = getFeishuConfigPath()
-  writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
+  writeJsonFileAtomic(configPath, config)
 }
 
 // ===== 多 Bot API =====

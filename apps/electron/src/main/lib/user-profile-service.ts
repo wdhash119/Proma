@@ -5,10 +5,11 @@
  * 存储在 ~/.proma/user-profile.json
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { getUserProfilePath } from './config-paths'
 import { DEFAULT_USER_AVATAR, DEFAULT_USER_NAME } from '../../types'
 import type { UserProfile } from '../../types'
+import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 
 /**
  * 获取用户档案
@@ -26,11 +27,10 @@ export function getUserProfile(): UserProfile {
   }
 
   try {
-    const raw = readFileSync(filePath, 'utf-8')
-    const data = JSON.parse(raw) as Partial<UserProfile>
+    const data = readJsonFileSafe<Partial<UserProfile>>(filePath)
     return {
-      userName: data.userName || DEFAULT_USER_NAME,
-      avatar: data.avatar || DEFAULT_USER_AVATAR,
+      userName: data?.userName || DEFAULT_USER_NAME,
+      avatar: data?.avatar || DEFAULT_USER_AVATAR,
     }
   } catch (error) {
     console.error('[用户档案] 读取失败:', error)
@@ -56,7 +56,7 @@ export function updateUserProfile(updates: Partial<UserProfile>): UserProfile {
   const filePath = getUserProfilePath()
 
   try {
-    writeFileSync(filePath, JSON.stringify(updated, null, 2), 'utf-8')
+    writeJsonFileAtomic(filePath, updated)
     console.log(`[用户档案] 已更新: ${updated.userName}`)
   } catch (error) {
     console.error('[用户档案] 写入失败:', error)

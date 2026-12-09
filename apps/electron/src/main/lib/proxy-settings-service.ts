@@ -5,10 +5,11 @@
  * 配置文件存储在 ~/.proma/proxy-settings.json。
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import type { ProxyConfig } from '@proma/shared'
 import { getProxySettingsPath } from './config-paths'
 import { detectSystemProxy } from './system-proxy-detector'
+import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 
 /**
  * 默认代理配置
@@ -75,8 +76,8 @@ export async function getProxySettings(): Promise<ProxyConfig> {
   }
 
   try {
-    const raw = readFileSync(configPath, 'utf-8')
-    return JSON.parse(raw) as ProxyConfig
+    const data = readJsonFileSafe<ProxyConfig>(configPath)
+    return data ?? DEFAULT_PROXY_CONFIG
   } catch (error) {
     console.error('[代理配置] 读取配置失败:', error)
     return DEFAULT_PROXY_CONFIG
@@ -92,7 +93,7 @@ export async function saveProxySettings(config: ProxyConfig): Promise<void> {
   const configPath = getProxySettingsPath()
 
   try {
-    writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
+    writeJsonFileAtomic(configPath, config)
     systemProxyCache = undefined
     console.log('[代理配置] 配置已保存:', {
       ...config,

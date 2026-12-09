@@ -6,10 +6,11 @@
  * 数据持久化到 ~/.proma/wechat.json。
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { safeStorage } from 'electron'
 import { getWeChatConfigPath } from './config-paths'
 import { redactSensitiveLogValue } from './bridge-log-redaction'
+import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 import type { WeChatConfig, WeChatCredentials } from '@proma/shared'
 
 /** 默认配置 */
@@ -46,9 +47,8 @@ export function getWeChatConfig(): WeChatConfig {
   const configPath = getWeChatConfigPath()
   if (!existsSync(configPath)) return { ...DEFAULT_CONFIG }
   try {
-    const raw = readFileSync(configPath, 'utf-8')
-    const data = JSON.parse(raw) as Partial<WeChatConfig>
-    return { ...DEFAULT_CONFIG, ...data }
+    const data = readJsonFileSafe<Partial<WeChatConfig>>(configPath)
+    return { ...DEFAULT_CONFIG, ...(data ?? {}) }
   } catch (error) {
     console.error('[微信配置] 读取配置失败:', redactSensitiveLogValue(error))
     return { ...DEFAULT_CONFIG }
@@ -68,7 +68,7 @@ export function saveWeChatCredentials(creds: WeChatCredentials, defaultWorkspace
     },
     defaultWorkspaceId,
   }
-  writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
+  writeJsonFileAtomic(configPath, config)
   console.log('[微信配置] 凭证已保存')
   return config
 }
@@ -87,13 +87,13 @@ export function getDecryptedCredentials(): WeChatCredentials | null {
 export function updateWeChatDefaultWorkspace(workspaceId: string): void {
   const configPath = getWeChatConfigPath()
   const config = getWeChatConfig()
-  writeFileSync(configPath, JSON.stringify({ ...config, defaultWorkspaceId: workspaceId }, null, 2), 'utf-8')
+  writeJsonFileAtomic(configPath, { ...config, defaultWorkspaceId: workspaceId })
 }
 
 /** 清除微信凭证（登出） */
 export function clearWeChatCredentials(): void {
   const configPath = getWeChatConfigPath()
   const config: WeChatConfig = { enabled: false, credentials: null }
-  writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
+  writeJsonFileAtomic(configPath, config)
   console.log('[微信配置] 凭证已清除')
 }

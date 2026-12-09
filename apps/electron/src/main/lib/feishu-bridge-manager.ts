@@ -5,7 +5,7 @@
  * 替代原来的单例 `feishuBridge`。
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import type {
   FeishuBridgeState,
   FeishuChatBinding,
@@ -221,7 +221,7 @@ class FeishuBridgeManager {
           )
         })
         if (retained.length !== bindings.length) {
-          writeFileSync(bindingsPath, JSON.stringify(retained, null, 2), 'utf-8')
+          writeJsonFileAtomic(bindingsPath, retained)
           removed += bindings.length - retained.length
         }
       } catch (error) {

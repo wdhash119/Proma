@@ -317,7 +317,14 @@ export function startScheduler(): void {
       setNextRunAt(automation.id, computeNextRunAt(automation, now))
     }
   }
-  tickTimer = setInterval(tick, TICK_INTERVAL_MS)
+  // tick 是同步链路（历史脏数据、索引损坏、磁盘异常都可能抛出）：加兑底避免未捕获异常带崩整个主进程。
+  tickTimer = setInterval(() => {
+    try {
+      tick()
+    } catch (error) {
+      console.error('[定时任务] 调度 tick 异常:', error)
+    }
+  }, TICK_INTERVAL_MS)
   console.log(`[定时任务] 调度器已启动，tick 周期 ${TICK_INTERVAL_MS / 1000}s`)
 }
 

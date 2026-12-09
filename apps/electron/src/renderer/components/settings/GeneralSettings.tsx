@@ -48,6 +48,11 @@ import {
   updateSessionHoverPreviewEnabled,
 } from '@/atoms/ui-preferences'
 import { cn } from '@/lib/utils'
+import { toast } from 'sonner'
+import { isNicknameValid } from '@/lib/nickname-length'
+
+/** 昵称最大字符数（按 Unicode 码点计） */
+const NICKNAME_MAX_LENGTH = 30
 import { getEffectiveSoundPackId } from '@/lib/notification-sound-selection'
 import type { NotificationSoundId, NotificationSoundType, NotificationSoundSettings, ProductivityToolsSettings } from '@/types/settings'
 
@@ -78,12 +83,15 @@ export function GeneralSettings(): React.ReactElement {
   const [gitAttributionEnabled, setGitAttributionEnabled] = React.useState(true)
   const fileInputRef = React.useRef<HTMLInputElement>(null)
 
-  // 加载归档天数与 Git/PR 标识设置
+  // 加载归档天数与 Git/PR 标识设置；ignore 标记避免组件卸载后仍 setState。
   React.useEffect(() => {
+    let ignore = false
     window.electronAPI.getSettings().then((settings) => {
+      if (ignore) return
       setArchiveAfterDays(settings.archiveAfterDays ?? 7)
       setGitAttributionEnabled(settings.gitAttributionEnabled ?? true)
     }).catch(console.error)
+    return () => { ignore = true }
   }, [])
 
   /** 更新生产力工具开关；失败时回滚，避免界面和持久化设置不一致。 */
@@ -106,6 +114,7 @@ export function GeneralSettings(): React.ReactElement {
     } catch (error) {
       console.error('[通用设置] 更新 Git/PR 标识失败:', error)
       setGitAttributionEnabled(!checked)
+      toast.error('更新 Git/PR 标识失败')
     }
   }
 
@@ -117,6 +126,7 @@ export function GeneralSettings(): React.ReactElement {
       await window.electronAPI.updateSettings({ archiveAfterDays: days })
     } catch (error) {
       console.error('[通用设置] 更新归档天数失败:', error)
+      toast.error('更新归档天数失败')
     }
   }
 
@@ -128,6 +138,7 @@ export function GeneralSettings(): React.ReactElement {
       setShowEmojiPicker(false)
     } catch (error) {
       console.error('[通用设置] 更新头像失败:', error)
+      toast.error('更新头像失败')
     }
   }
 
@@ -149,6 +160,10 @@ export function GeneralSettings(): React.ReactElement {
   const handleSaveName = async (): Promise<void> => {
     const trimmed = nameInput.trim()
     if (!trimmed) return
+    if (!isNicknameValid(trimmed, NICKNAME_MAX_LENGTH)) {
+      toast.error(`昵称不能超过 ${NICKNAME_MAX_LENGTH} 个字符`)
+      return
+    }
 
     try {
       const updated = await window.electronAPI.updateUserProfile({ userName: trimmed })
@@ -156,12 +171,13 @@ export function GeneralSettings(): React.ReactElement {
       setIsEditingName(false)
     } catch (error) {
       console.error('[通用设置] 更新用户名失败:', error)
+      toast.error('更新昵称失败')
     }
   }
 
   /** 用户名编辑键盘事件 */
   const handleNameKeyDown = (e: React.KeyboardEvent): void => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       handleSaveName()
     } else if (e.key === 'Escape') {
       setNameInput(userProfile.userName)
@@ -241,7 +257,6 @@ export function GeneralSettings(): React.ReactElement {
                   onChange={(e) => setNameInput(e.target.value)}
                   onBlur={handleSaveName}
                   onKeyDown={handleNameKeyDown}
-                  maxLength={30}
                   autoFocus
                   className={cn(
                     'text-lg font-semibold text-foreground bg-transparent border-b-2 border-primary',

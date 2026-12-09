@@ -119,7 +119,7 @@ export function PlanningGroupManager({ scope, groups, trigger, itemLabel, getUsa
         </div>
 
         {creating && <div className="mt-3 flex items-center gap-1.5 rounded-md bg-muted/45 p-1.5">
-          <Input autoFocus value={newName} onChange={(event) => setNewName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void createGroup() } else if (event.key === 'Escape') { setCreating(false); setNewName('') } }} placeholder="分组名称" className="h-9 border-0 bg-background px-2 text-sm shadow-none focus-visible:ring-1" />
+          <Input autoFocus value={newName} onChange={(event) => setNewName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void createGroup() } else if (event.key === 'Escape') { setCreating(false); setNewName('') } }} placeholder="分组名称" className="h-9 border-0 bg-background px-2 text-sm shadow-none focus-visible:ring-1" />
           <Button type="button" size="icon" className="size-10" aria-label="确认新建分组" disabled={!newName.trim() || savingAction === 'create'} onClick={() => void createGroup()}><Check size={16} /></Button>
         </div>}
 
@@ -130,7 +130,7 @@ export function PlanningGroupManager({ scope, groups, trigger, itemLabel, getUsa
             return <div key={group.id} className="group flex min-h-10 items-center gap-1 rounded-md px-1.5 hover:bg-muted/55 focus-within:bg-muted/55">
               {renaming ? <>
                 <span className="ml-1 size-2 shrink-0 rounded-full" style={{ backgroundColor: group.color ?? 'currentColor' }} />
-                <Input ref={renameInputRef} value={renameName} onChange={(event) => setRenameName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void renameGroup(group) } else if (event.key === 'Escape') { setRenamingId(null); setRenameName('') } }} aria-label={`重命名 ${group.name}`} className="h-9 min-w-0 flex-1 border-0 bg-background px-2 text-sm shadow-none focus-visible:ring-1" />
+                <Input ref={renameInputRef} value={renameName} onChange={(event) => setRenameName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void renameGroup(group) } else if (event.key === 'Escape') { setRenamingId(null); setRenameName('') } }} aria-label={`重命名 ${group.name}`} className="h-9 min-w-0 flex-1 border-0 bg-background px-2 text-sm shadow-none focus-visible:ring-1" />
                 <Button type="button" variant="ghost" size="icon" className="size-10" aria-label="确认重命名" disabled={savingAction === 'rename' || !renameName.trim()} onClick={() => void renameGroup(group)}><Check size={15} /></Button>
                 <Button type="button" variant="ghost" size="icon" className="size-10" aria-label="取消重命名" disabled={savingAction === 'rename'} onClick={() => { setRenamingId(null); setRenameName('') }}><X size={15} /></Button>
               </> : <>

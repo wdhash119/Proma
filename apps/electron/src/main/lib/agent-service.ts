@@ -29,7 +29,6 @@ import type {
   AgentSubmitOrEnqueueResult,
   AgentQueuedMessageControlInput,
   AgentMoveQueuedMessageInput,
-  PromaPermissionMode,
   AgentExternalRunSource,
   AgentActiveSessionSnapshot,
   AgentQueuedMessageSnapshot,
@@ -281,7 +280,7 @@ export async function runAgent(
   // 草稿标记不能只留在 renderer 内存，否则重启后会重新出现在侧栏。
   try {
     updateAgentSessionMeta(input.sessionId, { completedButUnconfirmed: false, isDraft: false })
-  } catch { /* 新会话可能尚未写入索引 */ }
+  } catch (err) { /* 新会话可能尚未写入索引 */ console.debug('[Agent 服务] 清除完成标记失败:', err) }
   // 自动任务会话"毕业"：用户手动发消息（非定时触发）即视为接管，标记后该会话回到普通项目列表，
   // 调度器也不再复用它注入新的定时运行。
   if (input.triggeredBy !== 'automation') {
@@ -295,7 +294,7 @@ export async function runAgent(
           event: { type: 'automation_graduated' },
         })
       }
-    } catch { /* 新会话可能尚未写入索引 */ }
+    } catch (err) { /* 新会话可能尚未写入索引 */ console.debug('[Agent 服务] 自动化毕业标记失败:', err) }
   }
   try {
     await orchestrator.sendMessage(input, {
@@ -641,15 +640,6 @@ export function stopAllAgents(): void {
   orchestrator.stopAll()
 }
 
-
-/**
- * 运行中动态切换会话的权限模式
- *
- * 同时更新 Proma 侧（canUseTool 动态读取）和 SDK 侧（query.setPermissionMode）。
- */
-export async function updateAgentPermissionMode(sessionId: string, mode: PromaPermissionMode): Promise<void> {
-  await orchestrator.updateSessionPermissionMode(sessionId, mode)
-}
 
 /**
  * 会话级 Live Compact 开关（会话工具栏按钮）。

@@ -47,10 +47,11 @@ export function ChannelSettings(): React.ReactElement {
     agentChannelIdRef.current = agentChannelId
   }, [agentChannelId])
 
-  /** 加载渠道列表 */
-  const loadChannels = React.useCallback(async (): Promise<Channel[]> => {
+  /** 加载渠道列表；isActive 用于 effect 卸载后跳过 setState，避免后到覆盖。 */
+  const loadChannels = React.useCallback(async (isActive: () => boolean = () => true): Promise<Channel[]> => {
     try {
       const list = await window.electronAPI.listChannels()
+      if (!isActive()) return list
       setChannels(list)
       setGlobalChannels(list) // 同步到全局缓存
       return list
@@ -58,12 +59,14 @@ export function ChannelSettings(): React.ReactElement {
       console.error('[渠道设置] 加载渠道列表失败:', error)
       return []
     } finally {
-      setLoading(false)
+      if (isActive()) setLoading(false)
     }
   }, [])
 
   React.useEffect(() => {
-    loadChannels()
+    let ignore = false
+    void loadChannels(() => !ignore)
+    return () => { ignore = true }
   }, [loadChannels])
 
   /** 删除渠道（通过弹窗确认） */

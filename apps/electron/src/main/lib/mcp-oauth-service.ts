@@ -341,7 +341,8 @@ function readCredentialFile(): McpOAuthCredentialFile {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<McpOAuthCredentialFile>
     return { version: 1, credentials: parsed.credentials && typeof parsed.credentials === 'object' ? parsed.credentials : {} }
-  } catch {
+  } catch (err) {
+    console.debug('[MCP 凭据] 读取凭据文件失败，使用空凭据:', err)
     return { version: 1, credentials: {} }
   }
 }
@@ -392,7 +393,8 @@ function decryptCredential(encrypted: string): McpCredential | undefined {
       ...(typeof parsed.refreshToken === 'string' && parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
       ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
     }
-  } catch {
+  } catch (err) {
+    console.debug('[MCP 凭据] 解密凭据失败:', err)
     return undefined
   }
 }

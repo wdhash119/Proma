@@ -10,6 +10,8 @@ interface SelectionActionPopoverProps {
   onOpenExplorationBranch?: () => void | Promise<void>
   /** 文件 / Obsidian 选区：创建或复用右侧带引用的普通 Agent。 */
   onOpenSelectionAgent?: () => void | Promise<void>
+  /** Esc 关闭浮层；由父组件清除选区状态。 */
+  onDismiss?: () => void
 }
 
 export function SelectionActionPopover({
@@ -18,8 +20,18 @@ export function SelectionActionPopover({
   onAddToAgent,
   onOpenExplorationBranch,
   onOpenSelectionAgent,
+  onDismiss,
 }: SelectionActionPopoverProps): React.ReactElement {
   const openSideAssistant = onOpenExplorationBranch ?? onOpenSelectionAgent
+  // Esc 全局关闭：浮层本身不捕获焦点，焦点可能在任意位置，需要 document 级监听。
+  React.useEffect(() => {
+    if (!onDismiss) return
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') onDismiss()
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [onDismiss])
   // 顶部选区若仍向上展开，浮窗会被窗口边缘裁掉；此时改为在选区下方展示。
   const openBelow = y < 72
   // 浮窗有两个不可换行的动作。靠近视口边缘时改为向内对齐，避免 flex item 收缩后中文逐字竖排。
@@ -33,9 +45,17 @@ export function SelectionActionPopover({
   const content = (
     <div
       data-selection-action-popover
+      role="toolbar"
+      aria-label="选区操作"
       className={`fixed z-[90] ${horizontalTransform} rounded-xl bg-popover/95 px-2 py-1.5 text-popover-foreground shadow-xl ring-1 ring-border/40 backdrop-blur ${openBelow ? 'translate-y-0' : '-translate-y-full'}`}
       style={{ left, top: openBelow ? y + 20 : y }}
       onMouseDown={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && onDismiss) {
+          event.preventDefault()
+          onDismiss()
+        }
+      }}
     >
       <div className="flex flex-nowrap items-center gap-1 whitespace-nowrap">
         <button

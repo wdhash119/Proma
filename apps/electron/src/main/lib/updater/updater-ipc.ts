@@ -21,7 +21,11 @@ export function registerUpdaterIpc(): void {
   ipcMain.handle(
     UPDATER_IPC_CHANNELS.CHECK_FOR_UPDATES,
     async (): Promise<void> => {
-      await checkForUpdates()
+      try {
+        await checkForUpdates()
+      } catch (err) {
+        console.error('[更新 IPC] 检查更新失败:', err)
+      }
     }
   )
 

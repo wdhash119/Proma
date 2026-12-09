@@ -129,7 +129,8 @@ async function sessionRepositoryScope(sessionId: string): Promise<RepositoryScop
     const repositories = new Set([repositoryKey(repo)])
     if (upstream) repositories.add(repositoryKey(upstream))
     value = { cwd, repo, upstream, repositories }
-  } catch {
+  } catch (err) {
+    console.debug('[变更请求] 仓库作用域探测失败:', err)
     value = null
   }
   scopeCache.set(sessionId, { cwd, at: now, value })

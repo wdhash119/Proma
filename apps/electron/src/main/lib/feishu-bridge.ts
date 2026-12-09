@@ -100,6 +100,9 @@ import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-re
 import { getFeishuApiBaseUrl, normalizeFeishuDomain } from './feishu-domain'
 import {
   isStewardRemoteAllowed,
+  isStewardTarget,
+  isStewardWorkspace,
+  stewardRemoteDeniedReply,
   filterStewardWorkspaces,
   filterStewardSessions,
   type BridgeMessageSource,
@@ -1043,7 +1046,7 @@ class FeishuBridge {
   private flushMessageBatch(scope: string, batch: QueuedFeishuMessage[]): void {
     if (batch.length === 0) return
     void this.runMergedBatch(scope, batch).catch((error) => {
-      console.error('[飞书 Bridge] flushMessageBatch 异常', { scope, err: error })
+      console.error('[飞书 Bridge] flushMessageBatch 异常', { scope, err: redactSensitiveLogValue(error) })
     })
   }
 
@@ -1086,10 +1089,7 @@ class FeishuBridge {
     const arg = args.join(' ').trim()
 
     // 管家远程访问守卫：与钉钉/Slack/企业微信共用同一套 fail-closed 判定。
-    const source: BridgeMessageSource = {
-      senderId: msgCtx.senderOpenId,
-      directMessage: msgCtx.chatType === 'p2p',
-    }
+    const source = this.toBridgeMessageSource(msgCtx)
     const stewardAccessAllowed = isStewardRemoteAllowed(source)
 
     switch (command?.toLowerCase()) {
@@ -1156,14 +1156,24 @@ class FeishuBridge {
     // 选择工作区：显式指定 > Bot 默认 > 应用设置 > 第一个工作区
     let workspaceId = overrideWorkspaceId ?? this.botConfig.defaultWorkspaceId ?? appSettings.agentWorkspaceId
     if (!workspaceId) {
-      const byTime = listAgentWorkspacesByUpdatedAt()
+      // 兜底只在「对 Bridge 可见」的项目里挑：自动选中管家会让 IM 消息静默进入管家。
+      // 不改 agent-workspace-manager 的通用排序函数，其它调用方（侧栏、Automation）依赖它。
+      const byTime = filterStewardWorkspaces(listAgentWorkspacesByUpdatedAt(), false)
       const def = byTime.find((w) => w.slug === 'default')
       workspaceId = def?.id ?? byTime[0]?.id
+      if (!workspaceId) {
+        await this.sendMessage(chatId, '没有可用项目：智能会话工作区不能由 IM 自动创建会话，请先在 Proma 设置中创建项目。')
+        return
+      }
     }
 
-    if (!workspaceId) {
-      await this.sendMessage(chatId, '请先在 Proma 设置中创建项目。')
-      return
+    // 显式配置指向管家时同样按白名单拒绝：否则未授权来源仍能在管家工作区建出空会话。
+    if (isStewardWorkspace(workspaceId)) {
+      const source = this.toBridgeMessageSource(msgCtx)
+      if (!isStewardRemoteAllowed(source)) {
+        await this.rejectStewardMessage(msgCtx, source)
+        return
+      }
     }
 
     // 渠道/模型：Bot 配置 > 应用设置
@@ -1473,6 +1483,16 @@ class FeishuBridge {
     const { chatId } = msgCtx
     const binding = this.chatBindings.get(chatId)
 
+    // /now 会打印项目根目录与 Skills/MCP 清单：绑定在管家时未授权来源一律拒绝，
+    // 否则等于把管家工作区目录树泄露给任意能向机器人发消息的人。
+    if (binding && isStewardWorkspace(binding.workspaceId)) {
+      const source = this.toBridgeMessageSource(msgCtx)
+      if (!isStewardRemoteAllowed(source)) {
+        await this.rejectStewardMessage(msgCtx, source)
+        return
+      }
+    }
+
     const lines: string[] = []
 
     // 会话信息
@@ -1655,6 +1675,28 @@ class FeishuBridge {
 
   // ===== 用户消息处理 =====
 
+  /**
+   * 飞书消息来源身份。
+   *
+   * 管家远程访问按此做 fail-closed 判定：发送者 ID 取 open_id，群聊必须显式标记为非私聊。
+   */
+  private toBridgeMessageSource(msgCtx: FeishuMessageContext): BridgeMessageSource {
+    return { senderId: msgCtx.senderOpenId, directMessage: msgCtx.chatType === 'p2p' }
+  }
+
+  /**
+   * 拒绝落向管家工作区的非授权消息。
+   *
+   * 回复口径与 BridgeCommandHandler 完全一致：固定拒答 + 发送者自己的 ID + 授权入口，
+   * 不透露白名单内容。
+   */
+  private async rejectStewardMessage(msgCtx: FeishuMessageContext, source: BridgeMessageSource): Promise<void> {
+    console.warn(
+      `[飞书 Bridge] 拒绝非授权来源访问管家工作区: chat=${msgCtx.chatId.slice(0, 8)}..., sender=${source.senderId ?? 'unknown'}`,
+    )
+    await this.sendMessage(msgCtx.chatId, stewardRemoteDeniedReply(source))
+  }
+
   private async handleUserMessage(
     msgCtx: FeishuMessageContext,
     text: string,
@@ -1664,6 +1706,20 @@ class FeishuBridge {
   ): Promise<void> {
     const { chatId } = msgCtx
     let binding = this.chatBindings.get(chatId)
+
+    // 管家守卫（入口）：普通消息是真正的 Agent 执行入口，必须在自动建会话之前判定，
+    // 否则未授权来源会先在管家工作区里建出会话。目标判定与 BridgeCommandHandler 同源：
+    // 已有绑定优先，其次平台默认配置（兜底工作区已排除管家，故不会落在管家）。
+    const source = this.toBridgeMessageSource(msgCtx)
+    const stewardAccessAllowed = isStewardRemoteAllowed(source)
+    if (!stewardAccessAllowed && isStewardTarget(
+      binding?.workspaceId,
+      this.botConfig.defaultWorkspaceId,
+      getSettings().agentWorkspaceId,
+    )) {
+      await this.rejectStewardMessage(msgCtx, source)
+      return
+    }
 
     // 自动创建会话
     if (!binding) {
@@ -1682,6 +1738,11 @@ class FeishuBridge {
     if (!session?.workspaceId) {
       console.error(`[飞书 Bridge] 绑定会话缺少有效项目: sessionId=${binding.sessionId}`)
       await this.sendCardMessage(chatId, buildErrorCard('当前会话项目不可用，请在 Proma 中重新选择会话。'))
+      return
+    }
+    // 守卫（兜底）：历史脏绑定的 workspaceId 可能与真实会话工作区不一致，同步前再校一次。
+    if (!stewardAccessAllowed && isStewardWorkspace(session.workspaceId)) {
+      await this.rejectStewardMessage(msgCtx, source)
       return
     }
     if (binding.workspaceId !== session.workspaceId) {
@@ -1848,11 +1909,13 @@ class FeishuBridge {
         source: 'feishu',
         onError: (error) => {
           const errPrefix = this.resolveContextPrefix(chatId)
+          // 错误文本会直接发进聊天（流式卡或错误卡），先脱敏再落到用户可见消息里。
+          const userVisibleError = redactSensitiveLogText(error)
           // 优先把错误显示到流式卡上；没有流式卡才发独立错误卡
           if (this.streamingCards.has(binding!.sessionId)) {
-            this.markStreamingError(binding!.sessionId, error)
+            this.markStreamingError(binding!.sessionId, userVisibleError)
           } else {
-            this.sendCardMessage(chatId, buildErrorCard(`${errPrefix}${error}`)).catch((sendError) => console.error('[飞书 Bridge] 发送错误卡片失败:', redactSensitiveLogValue(sendError)))
+            this.sendCardMessage(chatId, buildErrorCard(`${errPrefix}${userVisibleError}`)).catch((sendError) => console.error('[飞书 Bridge] 发送错误卡片失败:', redactSensitiveLogValue(sendError)))
           }
           this.sessionBuffers.delete(binding!.sessionId)
           this.streamingCardsUsedSessions.delete(binding!.sessionId)
@@ -1949,13 +2012,15 @@ class FeishuBridge {
       const aMsg = payload.message as SDKAssistantMessage
       if (aMsg.error?.message) {
         const chatId = this.sessionToChat.get(sessionId)
+        // SDK 帧里的错误原文可能带凭证，进入聊天前先脱敏。
+        const userVisibleError = redactSensitiveLogText(aMsg.error.message)
         if (chatId && !this.streamingCardsUsedSessions.has(sessionId)) {
           const prefix = this.resolveContextPrefix(chatId)
-          this.sendCardMessage(chatId, buildErrorCard(`${prefix}${aMsg.error.message}`)).catch((sendError) => console.error('[飞书 Bridge] 发送错误卡片失败:', redactSensitiveLogValue(sendError)))
+          this.sendCardMessage(chatId, buildErrorCard(`${prefix}${userVisibleError}`)).catch((sendError) => console.error('[飞书 Bridge] 发送错误卡片失败:', redactSensitiveLogValue(sendError)))
         }
         this.sessionBuffers.delete(sessionId)
         // 流式卡片同步标记 error（若用过流式卡）
-        this.markStreamingError(sessionId, aMsg.error.message)
+        this.markStreamingError(sessionId, userVisibleError)
       }
     }
 
@@ -1969,7 +2034,8 @@ class FeishuBridge {
     const runState = this.streamingRunStates.get(sessionId)
     const cardStream = this.streamingCards.get(sessionId)
     if (!runState || !cardStream) return
-    const nextState = markError(runState, message)
+    // 流式卡内容直接展示给聊天成员：任何调用方传进来的错误文本都先脱敏。
+    const nextState = markError(runState, redactSensitiveLogText(message))
     const header = this.resolveContextPrefix(this.sessionToChat.get(sessionId) ?? '')
     const headerTitle = (header ? `${header.trim()} · ` : '') + 'Agent 出错'
     void cardStream

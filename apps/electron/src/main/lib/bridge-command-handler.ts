@@ -942,7 +942,7 @@ export class BridgeCommandHandler {
       },
       onTitleUpdated: () => {},
     })).catch((error) => {
-      this.log(`Agent 运行异常: ${error}`)
+      this.log(`Agent 运行异常: ${redactSensitiveLogText(String(error))}`)
     })
   }
 

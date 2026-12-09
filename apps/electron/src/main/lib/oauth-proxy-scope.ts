@@ -32,9 +32,12 @@ export function buildOAuthNoProxy(noProxy = readNoProxyEnvironment()): string {
  * Pi OAuth 内部使用全局 fetch；受管 scope 通过 AsyncLocalStorage 为该异步链路绑定
  * dispatcher，并在操作结束后关闭连接池。外部系统浏览器不属于此网络平面。
  */
-export async function runWithOAuthProxyScope<T>(operation: () => Promise<T>): Promise<T> {
+export async function runWithOAuthProxyScope<T>(
+  operation: () => Promise<T>,
+  deps?: { getProxyUrl?: () => Promise<string | undefined> },
+): Promise<T> {
   return runWithPiRequestProxyScope({
-    proxyUrl: await getEffectiveProxyUrl(),
+    proxyUrl: await (deps?.getProxyUrl ?? getEffectiveProxyUrl)(),
     noProxy: buildOAuthNoProxy(),
   }, operation)
 }

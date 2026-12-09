@@ -1,14 +1,30 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test, mock } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { getWorkspaceMemoryGuidance } from './agent-workspace-manager'
-import { getAgentWorkspacePath, resetConfigDirCacheForTests } from './config-paths'
 
 /**
  * 这些用例把 HOME/USERPROFILE 指向临时目录，从而让 config-paths 把工作区建在测试夹具里，
  * 不触碰真实的 ~/.proma。
+ *
+ * 为什么需要 mock node:os：Bun 的 mock.module 在同一测试进程内跨文件持续生效。
+ * agent-session-manager.test.ts 等文件会 mock node:os 的 homedir() 到固定临时目录，
+ * 该 mock 会污染后续所有依赖 homedir() 的模块（config-paths → getAgentWorkspacePath）。
+ * 这里重新 mock node:os，让 homedir() 跟随当前 process.env.HOME/USERPROFILE，
+ * 使本文件的夹具不受其他文件残留 mock 的影响。
+ *
+ * 为什么用动态 import：静态 import 会被提升到 mock.module 之前，导致 config-paths
+ * 在 mock 生效前就已加载（绑定到旧的 homedir）。必须在 mock 注册后动态加载。
  */
+import * as osFallback from 'node:os'
+mock.module('node:os', () => ({
+  ...osFallback,
+  homedir: () => process.env.HOME || process.env.USERPROFILE || osFallback.homedir(),
+}))
+
+const { getWorkspaceMemoryGuidance } = await import('./agent-workspace-manager')
+const { getAgentWorkspacePath, resetConfigDirCacheForTests } = await import('./config-paths')
+
 const workspaceSlug = 'guidance-workspace'
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE

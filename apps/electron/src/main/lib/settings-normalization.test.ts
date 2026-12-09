@@ -252,13 +252,16 @@ describe('Live Compact 设置写入：补丁合并保留磁盘现值', () => {
 
     expect(mergeLiveCompactSettings(onDisk, {})).toEqual(onDisk)
     expect(mergeLiveCompactSettings(onDisk, undefined)).toEqual(onDisk)
-    expect(mergeLiveCompactSettings(undefined, { protectCurrentTurn: false })).toEqual({
-      enabled: false,
-      protectCurrentTurn: false,
-      showEvents: true,
-      lineMode: 'ratio',
-      ratios: DEFAULT_RATIOS,
-      absolute: DEFAULT_ABSOLUTE,
-    })
+    // 不手工写死整个对象：新增字段时只需与读取侧归一化对齐，避免漏更新。
+    expect(mergeLiveCompactSettings(undefined, { protectCurrentTurn: false })).toEqual(
+      normalizeLiveCompactSettings({ protectCurrentTurn: false }),
+    )
+    const merged = mergeLiveCompactSettings(undefined, { protectCurrentTurn: false })
+    expect(merged.enabled).toBe(false)
+    expect(merged.protectCurrentTurn).toBe(false)
+    expect(merged.showEvents).toBe(true)
+    expect(merged.lineMode).toBe('ratio')
+    expect(merged.ratios).toEqual(DEFAULT_RATIOS)
+    expect(merged.absolute).toEqual(DEFAULT_ABSOLUTE)
   })
 })

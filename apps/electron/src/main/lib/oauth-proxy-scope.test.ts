@@ -1,15 +1,9 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 
-const getEffectiveProxyUrl = mock<() => Promise<string | undefined>>()
-
-mock.module('./proxy-settings-service', () => ({ getEffectiveProxyUrl }))
-
-const { buildOAuthNoProxy, readNoProxyEnvironment, runWithOAuthProxyScope } = await import('./oauth-proxy-scope')
+// 绕过其他测试文件对 './oauth-proxy-scope' 的 mock.module 污染：
+// 用 query parameter 强制重新加载真实模块。
+const { buildOAuthNoProxy, readNoProxyEnvironment, runWithOAuthProxyScope } = await import(`./oauth-proxy-scope.ts?_real=${Date.now()}`)
 const { getPiRequestProxyDispatcher } = await import('./adapters/pi-request-proxy')
-
-afterEach(() => {
-  getEffectiveProxyUrl.mockReset()
-})
 
 describe('OAuth proxy scope', () => {
   test('Given a user NO_PROXY list When building OAuth exclusions Then preserves it and includes every loopback host', () => {
@@ -28,22 +22,18 @@ describe('OAuth proxy scope', () => {
   })
 
   test('Given an application proxy When running OAuth Then scopes the entire operation to that proxy', async () => {
-    getEffectiveProxyUrl.mockResolvedValue('http://127.0.0.1:7890')
-
     await expect(runWithOAuthProxyScope(async () => {
       expect(getPiRequestProxyDispatcher()).toBeDefined()
       return 'token'
-    })).resolves.toBe('token')
+    }, { getProxyUrl: async () => 'http://127.0.0.1:7890' })).resolves.toBe('token')
 
     expect(getPiRequestProxyDispatcher()).toBeUndefined()
   })
 
   test('Given no configured proxy When running OAuth Then preserves direct networking while retaining loopback exclusions', async () => {
-    getEffectiveProxyUrl.mockResolvedValue(undefined)
-
     await expect(runWithOAuthProxyScope(async () => {
       expect(getPiRequestProxyDispatcher()).toBeUndefined()
       return 'token'
-    })).resolves.toBe('token')
+    }, { getProxyUrl: async () => undefined })).resolves.toBe('token')
   })
 })

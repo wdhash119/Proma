@@ -7,5 +7,10 @@
 # 标准测试入口是仓库根 `bun test`：bun 只读取**当前工作目录**的 bunfig.toml，
 # 所以从子包目录（例如 packages/live-compact）直接跑 bun test 不会继承本文件，
 # 那类环境由测试文件自己的前导兜底。
+#
+# 【mock.module 跨文件约束】Bun 的 mock.module 在同一测试进程内跨文件持续生效：
+# 后注册的 mock 会覆盖先注册的，导致先跑的用例拿到错误的依赖（全量跑失败、单跑通过）。
+# 新增测试文件时，不要 mock 已被其他测试文件 mock 的模块；优先用参数注入或动态 import。
+# 检查脚本：`bun run scripts/check-mock-module-conflicts.ts`。
 [test]
 preload = ["./scripts/test-preload.ts"]

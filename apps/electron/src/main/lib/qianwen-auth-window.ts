@@ -14,6 +14,7 @@
  */
 
 import { BrowserWindow } from 'electron'
+import { sleep } from '@proma/shared'
 import { isQianwenVerificationUri } from './qianwen-api-routes'
 
 /** 账号级稳定 profile：跨渠道、跨会话复用千问网页登录态。 */
@@ -55,7 +56,7 @@ interface AutoConsentDeps {
   sleep?: (ms: number) => Promise<void>
 }
 
-const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+const defaultSleep = sleep
 
 async function runAutoConsent(win: BrowserWindow, deps: AutoConsentDeps = {}): Promise<void> {
   const sleep = deps.sleep ?? defaultSleep

@@ -6,6 +6,7 @@
  */
 
 import { computeDiffStats } from './tool-utils'
+import { truncate } from '@proma/shared'
 
 const INTERNAL_TOOL_INPUT_PREFIX = '_'
 
@@ -99,11 +100,6 @@ function skillNameFromEntryPath(path: string): string | null {
   const normalizedPath = path.replace(/\\/g, '/')
   const match = normalizedPath.match(/(?:^|\/)skills\/([^/]+)\/SKILL\.md$/i)
   return match?.[1] ?? null
-}
-
-/** 截断文本（仅作超长输入兜底，视觉截断交给 CSS） */
-function truncate(text: string, max: number): string {
-  return text.length > max ? text.slice(0, max) + '…' : text
 }
 
 /**

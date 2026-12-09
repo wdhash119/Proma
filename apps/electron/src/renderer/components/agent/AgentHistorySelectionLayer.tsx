@@ -454,6 +454,7 @@ export function AgentHistorySelectionLayer({
       x={selection.x}
       y={selection.y}
       onAddToAgent={handleAddToAgent}
+      onDismiss={clearSelection}
       {...(canExplore ? { onOpenExplorationBranch: handleOpenExplorationBranch } : {})}
     />
   )

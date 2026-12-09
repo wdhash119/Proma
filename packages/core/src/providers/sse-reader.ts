@@ -11,6 +11,7 @@
  */
 
 import type { ProviderAdapter, ProviderRequest, StreamEventCallback, ThinkingBlock, ToolCall } from './types.ts'
+import { sleep } from '@proma/shared'
 
 // ===== 流式请求 =====
 
@@ -112,25 +113,6 @@ function isRetriableError(error: unknown): boolean {
   return true
 }
 
-/** 可被 AbortSignal 立即打断的 sleep；abort 时 reject AbortError */
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'))
-      return
-    }
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(new DOMException('Aborted', 'AbortError'))
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
 /**
  * 执行流式 SSE 请求（含首字节前自动重试）
  *
@@ -180,7 +162,7 @@ export async function streamSSE(options: StreamSSEOptions): Promise<StreamSSERes
 
       const msg = error instanceof Error ? error.message : String(error)
       console.warn(`[streamSSE] 首字节前出错，${delay}ms 后第 ${attempt} 次重试: ${msg}`)
-      await sleepWithAbort(delay, signal)
+      await sleep(delay, signal)
     }
   }
 }

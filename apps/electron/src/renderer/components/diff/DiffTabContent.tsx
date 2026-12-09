@@ -1980,6 +1980,7 @@ export function DiffTabContent({ filePath, dirPath, sessionId, gitRoot, previewO
             y={previewSelection.y}
             onAddToAgent={handleAddSelectionToAgent}
             onOpenSelectionAgent={handleOpenSelectionAgent}
+            onDismiss={clearPreviewSelection}
           />
         )}
       </div>

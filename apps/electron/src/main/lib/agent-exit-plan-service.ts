@@ -11,6 +11,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { onAbort } from './abort-utils'
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type {
@@ -92,13 +93,13 @@ class AgentExitPlanService {
         planDirectory: options?.planDirectory,
       })
 
-      signal.addEventListener('abort', () => {
+      onAbort(signal, () => {
         if (this.pendingRequests.has(request.requestId)) {
           console.warn(`[ExitPlanService] AbortSignal 触发，deny: requestId=${request.requestId}`)
           this.pendingRequests.delete(request.requestId)
           resolve({ behavior: 'deny', message: '操作已中止' })
         }
-      }, { once: true })
+      })
     })
   }
 

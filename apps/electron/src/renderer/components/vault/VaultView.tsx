@@ -490,6 +490,7 @@ function VaultMarkdownEditor({
           y={selection.y}
           onAddToAgent={addSelectionToAgent}
           onOpenSelectionAgent={openSelectionAgentFromVault}
+          onDismiss={clearSelection}
         />
       )}
     </div>

@@ -18,8 +18,6 @@ import { VOICE_DICTATION_STATUS_EVENT } from '@/lib/voice-input-focus'
 import { useVoicePressToTalk } from '@/hooks/use-voice-press-to-talk'
 
 interface SpeechButtonProps {
-  /** @deprecated 语音结果统一由全局语音输入回填到当前输入框 */
-  onTranscript?: (text: string) => void
   /** 是否禁用 */
   disabled?: boolean
   className?: string

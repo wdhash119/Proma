@@ -256,7 +256,7 @@ const memoryFileCache = new Map<string, CachedMemoryFile>()
  * 失效记忆文件内存缓存；不传路径时清空全表。
  * 所有内部写操作及测试切根都应调用它，避免同毫秒等长覆写命中旧缓存。
  */
-export function invalidateMemoryFileCache(filePath?: string): void {
+function invalidateMemoryFileCache(filePath?: string): void {
   if (!filePath) {
     memoryFileCache.clear()
     return

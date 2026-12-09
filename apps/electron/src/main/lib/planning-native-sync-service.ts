@@ -4,6 +4,7 @@ import type {
   PlanningNativeSyncStatus,
   PlanningNativeSyncTarget,
 } from '@proma/shared'
+import { withTimeout } from '@proma/shared'
 import { callMacEventKitNativeAddon, subscribeMacEventKitNativeChanges } from './mac-eventkit-native-addon'
 
 type NativePermissionResponse = {
@@ -41,18 +42,6 @@ export async function getPlanningNativeSyncStatus(): Promise<PlanningNativeSyncS
   if (!eventKitSupported()) return { supported: false, calendar: unsupportedPermission('calendar'), reminder: unsupportedPermission('reminder') }
   const [calendar, reminder] = await Promise.all([getPermission('calendar'), getPermission('reminder')])
   return { supported: true, calendar, reminder }
-}
-
-async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), milliseconds) }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
 }
 
 export async function requestPlanningNativeSyncAccess(entity: PlanningNativeSyncEntity): Promise<NativePermissionResponse> {

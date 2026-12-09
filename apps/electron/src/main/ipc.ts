@@ -135,7 +135,6 @@ import type {
   PlanningSyncProfile,
   SavePlanningSyncProfileInput,
   BrowserViewState,
-  BrowserViewLayout,
   BrowserNavigateInput,
   BrowserTabInput,
   BrowserCreateTabInput,
@@ -175,7 +174,6 @@ import {
   updateChannel,
   deleteChannel,
   decryptApiKey,
-  testChannel,
   testChannelDirect,
   fetchModels,
   getChannelById,
@@ -214,7 +212,6 @@ import {
   isValidMemoryRevisionId,
   listMemoryHistory,
   listMemoryOverview,
-  listMemoryTargets,
   normalizeMemoryImportBundle,
   previewMemoryImportBundle,
   readMemoryDocument,
@@ -303,15 +300,11 @@ import {
 } from './lib/agent-session-manager'
 import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
 import { permissionService } from './lib/agent-permission-service'
-import { disableSteward, enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
+import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
 import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled } from './lib/steward-events'
 import { cancelStewardRelay, getStewardRelayDto, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
 import {
-  archiveManagedProject,
   assertStewardOriginSession,
-  moveManagedSession,
-  restoreManagedProject,
-  setManagedSessionArchived,
 } from './lib/adapters/pi-steward-tools'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
 import { askUserService } from './lib/agent-ask-user-service'
@@ -1690,14 +1683,6 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // 测试渠道连接
-  ipcMain.handle(
-    CHANNEL_IPC_CHANNELS.TEST,
-    async (_, channelId: string): Promise<ChannelTestResult> => {
-      return testChannel(channelId)
-    }
-  )
-
   // 直接测试连接（无需已保存渠道，传入明文凭证）
   ipcMain.handle(
     CHANNEL_IPC_CHANNELS.TEST_DIRECT,
@@ -2275,14 +2260,6 @@ export function registerIpcHandlers(): void {
     async (event, sessionId: string): Promise<BrowserViewState | null> => {
       await assertBrowserSessionAccess(event.sender.id, sessionId)
       return browserController.getState(sessionId)
-    },
-  )
-  ipcMain.handle(
-    AGENT_IPC_CHANNELS.SET_BROWSER_LAYOUT,
-    async (event, layout: BrowserViewLayout): Promise<void> => {
-      if (!layout || typeof layout.sessionId !== 'string' || !layout.bounds || !Number.isSafeInteger(layout.revision)) throw new Error('无效的浏览器布局。')
-      await assertBrowserSessionAccess(event.sender.id, layout.sessionId)
-      browserController.setLayout(layout)
     },
   )
   ipcMain.handle(
@@ -2891,15 +2868,6 @@ export function registerIpcHandlers(): void {
   )
 
   ipcMain.handle(
-    STEWARD_IPC_CHANNELS.DISABLE,
-    async (): Promise<import('@proma/shared').StewardConfig> => {
-      const config = disableSteward()
-      broadcastStewardChanged()
-      return config
-    }
-  )
-
-  ipcMain.handle(
     STEWARD_IPC_CHANNELS.UPDATE_CONFIG,
     async (_, input: import('@proma/shared').StewardUpdateConfigInput): Promise<import('@proma/shared').StewardConfig> => {
       const config = updateStewardConfig(input)
@@ -2914,40 +2882,6 @@ export function registerIpcHandlers(): void {
     }
   }
   onStewardProjectsChanged(broadcastProjectsChanged)
-
-  ipcMain.handle(
-    STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE,
-    async (_, originSessionId: string, workspaceId: string): Promise<AgentWorkspace> => {
-      // 渲染进程不可信：先核对来源会话确实属于已启用的管家，再按管辖范围操作
-      assertStewardOriginSession(originSessionId)
-      return archiveManagedProject(workspaceId)
-    }
-  )
-
-  ipcMain.handle(
-    STEWARD_PROJECT_IPC_CHANNELS.RESTORE,
-    async (_, originSessionId: string, workspaceId: string): Promise<AgentWorkspace> => {
-      assertStewardOriginSession(originSessionId)
-      return restoreManagedProject(workspaceId)
-    }
-  )
-
-  ipcMain.handle(
-    STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION,
-    async (_, originSessionId: string, sessionId: string, targetWorkspaceId: string): Promise<AgentSessionMeta> => {
-      assertStewardOriginSession(originSessionId)
-      // 源项目 / 目标项目 / 执行中状态都在共享写操作里校验，与管家工具保持一致
-      return moveManagedSession(sessionId, targetWorkspaceId).session
-    }
-  )
-
-  ipcMain.handle(
-    STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION,
-    async (_, originSessionId: string, sessionId: string, archived: boolean): Promise<AgentSessionMeta> => {
-      assertStewardOriginSession(originSessionId)
-      return setManagedSessionArchived(sessionId, archived)
-    }
-  )
 
   // 管家中继列表 / 详情：与项目 IPC 一样先核实来源会话属于已启用的管家；
   // 只返回脱敏 DTO，绝不把 origin / contextToken 等敏感字段交给 renderer。
@@ -5484,14 +5418,6 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  ipcMain.handle(
-    IPC_CHANNELS.WINDOW_IS_FOCUSED,
-    async (event) => {
-      const win = BrowserWindow.fromWebContents(event.sender)
-      return win && !win.isDestroyed() ? win.isFocused() : false
-    }
-  )
-
   // ===== 任务 / 日程（Planning）=====
 
   const isPlanningTitle = (value: unknown): value is string =>
@@ -5892,10 +5818,6 @@ export function registerIpcHandlers(): void {
   const readOptionalSlug = (value: unknown): string | undefined => (
     typeof value === 'string' && value.trim() ? value.trim() : undefined
   )
-
-  ipcMain.handle(MEMORY_IPC_CHANNELS.LIST_TARGETS, async (_, workspaceSlug: unknown) => (
-    listMemoryTargets(readOptionalSlug(workspaceSlug))
-  ))
 
   ipcMain.handle(MEMORY_IPC_CHANNELS.READ_TARGET, async (_, target: unknown, workspaceSlug: unknown) => {
     if (!isNonEmptyString(target)) throw new Error('target 必填')

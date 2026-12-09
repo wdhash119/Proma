@@ -31,6 +31,7 @@ import type {
   StewardRelaySessionMode,
   StewardRelayStatus,
 } from '@proma/shared'
+import { truncate } from '@proma/shared'
 import { getStewardDir, getStewardRelaysPath } from './config-paths'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 import {
@@ -149,7 +150,11 @@ function stopWatchdogIfIdle(index?: StewardRelayIndex): void {
 function ensureWatchdogRunning(): void {
   if (watchdogTimer) return
   watchdogTimer = setInterval(() => {
-    runStewardRelayWatchdogSweep()
+    try {
+      runStewardRelayWatchdogSweep()
+    } catch (err) {
+      console.error('[智能会话] Watchdog 巡检异常:', err)
+    }
   }, watchdogIntervalMs)
   watchdogTimer.unref?.()
 }
@@ -358,10 +363,6 @@ function normalizeRelayRecord(relay: StewardRelay): StewardRelay {
     result,
     delivery: delivery ?? { status: 'not_required', attempts: 0 },
   }
-}
-
-function truncate(value: string, max: number): string {
-  return value.length > max ? `${value.slice(0, max)}…` : value
 }
 
 /** 回传错误可能夹带 webhook URL 或凭证；持久化与 DTO 都只保留脱敏后的短原因。 */

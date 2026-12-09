@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { onAbort } from './abort-utils'
 import type {
   AskUserRequest,
   AskUserQuestion,
@@ -65,12 +66,12 @@ class AgentAskUserService {
     return new Promise<PermissionResult>((resolve) => {
       this.pendingRequests.set(request.requestId, { resolve, request })
 
-      signal.addEventListener('abort', () => {
+      onAbort(signal, () => {
         if (this.pendingRequests.has(request.requestId)) {
           this.pendingRequests.delete(request.requestId)
           resolve({ behavior: 'deny', message: '操作已中止' })
         }
-      }, { once: true })
+      })
 
       // 先登记再通知，避免事件监听方同步提交答案时找不到 pending request。
       sendToRenderer(request)

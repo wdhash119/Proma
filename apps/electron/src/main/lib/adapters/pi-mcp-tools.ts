@@ -660,22 +660,10 @@ export function stripMcpToolSearchFields(tools: readonly ToolDefinition[]): Tool
   })
 }
 
-interface PiMcpToolDefinitionOptions {
-  /** 见 {@link buildPiMcpToolSearchFields}。 */
-  deferForToolSearch?: boolean
-  /** 仅 `deferForToolSearch` 生效时使用，来自 {@link describePiMcpNamespace}。 */
-  namespaceDescription?: string
-}
-
-function createPiMcpToolDefinition(binding: McpToolBinding, options?: PiMcpToolDefinitionOptions): ToolDefinition {
+function createPiMcpToolDefinition(binding: McpToolBinding): ToolDefinition {
   const toolName = mcpToolName(binding.serverName, binding.originalToolName)
   const description = binding.tool.description || `Call MCP tool ${binding.originalToolName} from server ${binding.serverName}`
   const annotations = toPiToolAnnotations(binding.tool.annotations)
-  const toolSearchFields = buildPiMcpToolSearchFields(
-    binding.serverName,
-    options?.namespaceDescription,
-    options?.deferForToolSearch,
-  )
 
   return {
     name: toolName,
@@ -684,26 +672,12 @@ function createPiMcpToolDefinition(binding: McpToolBinding, options?: PiMcpToolD
     promptSnippet: `${toolName}: ${description}`,
     parameters: toTypeBoxSchema(binding.tool.inputSchema),
     ...(annotations ? { annotations } : {}),
-    ...toolSearchFields,
     async execute(_toolCallId, params, signal) {
       const args = isObjectSchema(params) ? params as Record<string, unknown> : {}
       const result = await binding.manager.callTool(binding.serverName, binding.managerConfig, binding.originalToolName, args, signal)
       return convertMcpResult(result)
     },
   } as ToolDefinition
-}
-
-export interface BuildPiMcpToolsOptions {
-  /**
-   * 为 true 时把每个 MCP 工具标成 `deferred` 并挂上服务器 namespace，交给 `tool_search`
-   * 按需激活（见 {@link buildPiMcpToolSearchFields}）。默认关闭，行为与之前一致。
-   *
-   * @deprecated 不要在 orchestrator 用这个开关。defer 的唯一合法入口是 adapter 的
-   * `deferMcpToolsForToolSearch`（按会话是否配了 MCP 工具判定，任意模型可用）。
-   * 在这里打开而 adapter 又未注册 tool_search 时，MCP 工具会既不声明也无法检索。
-   * 保留参数仅为兼容，新代码不要传。
-   */
-  deferForToolSearch?: boolean
 }
 
 /**
@@ -715,7 +689,6 @@ export interface BuildPiMcpToolsOptions {
 export async function buildPiMcpTools(
   mcpServers: PiMcpServers,
   proxyUrl?: string,
-  options?: BuildPiMcpToolsOptions,
 ): Promise<ToolDefinition[]> {
   const tools: ToolDefinition[] = []
   const proxiedServers = proxyUrl
@@ -755,8 +728,6 @@ export async function buildPiMcpTools(
       continue
     }
     const { serverName, config, mcpTools } = result.value
-    const deferForToolSearch = options?.deferForToolSearch === true
-    const namespaceDescription = deferForToolSearch ? describePiMcpNamespace(serverName, mcpTools) : undefined
     for (const tool of mcpTools) {
       const piToolName = mcpToolName(serverName, tool.name)
       if (seenToolNames.has(piToolName)) {
@@ -770,13 +741,12 @@ export async function buildPiMcpTools(
         tool,
         manager,
         managerConfig: config,
-      }, { deferForToolSearch, namespaceDescription }))
+      }))
     }
   }
 
   if (tools.length > 0) {
-    const deferNote = options?.deferForToolSearch === true ? '（deferred，由 tool_search 按需激活）' : ''
-    console.log(`[Pi MCP] 已桥接 ${tools.length} 个用户 MCP 工具到 Pi customTools${deferNote}`)
+    console.log(`[Pi MCP] 已桥接 ${tools.length} 个用户 MCP 工具到 Pi customTools`)
   }
 
   return tools

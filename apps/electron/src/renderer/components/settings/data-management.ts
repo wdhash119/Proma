@@ -10,6 +10,8 @@
 
 import type { DataMigrationProgress } from '@/types/settings'
 
+export { formatBytes } from '@/lib/format-bytes'
+
 /** 存储统计类目。 */
 export interface StorageCategory {
   label: string
@@ -32,15 +34,6 @@ export const MIGRATION_PHASE_LABELS: Record<DataMigrationProgress['phase'], stri
   verify: '正在校验完整性',
   done: '迁移完成',
   error: '迁移失败',
-}
-
-/** 按 1024 进制格式化字节数。 */
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  if (bytes < 1024) return `${Math.round(bytes)} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
 /**

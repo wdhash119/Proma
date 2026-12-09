@@ -2,28 +2,18 @@
  * Agent 权限服务
  *
  * 核心职责：
- * - 实现 canUseTool 回调（供 SDK query 使用）
  * - 管理 pending 权限请求（Promise + Map 模式）
  * - 维护会话级白名单
- * - 工具/命令分类判断
+ *
+ * 权限交互 IPC 已退役（见 agent-permission-retirement.test.ts）：
+ * canUseTool 审批链由编排层内联实现，本服务只保留应答与清理入口。
  *
  * 参考 Craft Agents OSS 的 Promise + Map 异步等待模式。
  */
 
-import { randomUUID } from 'node:crypto'
 import type {
   PermissionRequest,
-  DangerLevel,
-  AskUserRequest,
   ToolAnnotationHints,
-} from '@proma/shared'
-import {
-  SAFE_TOOLS,
-  isSafeBashCommand,
-  isDangerousCommand,
-  hasDangerousStructure,
-  describeToolAccess,
-  resolveToolAccessKind,
 } from '@proma/shared'
 
 /** SDK PermissionBehavior */
@@ -87,7 +77,7 @@ export interface CanUseToolOptions {
   description?: string
   /**
    * 工具自带的行为注解（Pi `ToolDefinition.annotations`）。
-   * 只被 `buildPermissionRequest` 转到权限提示上做展示，不参与任何审批判定。
+   * 只被权限提示做展示，不参与任何审批判定。
    */
   annotations?: ToolAnnotationHints
 }
@@ -117,84 +107,6 @@ export class AgentPermissionService {
 
   /** 会话级白名单 Map（sessionId → SessionWhitelist） */
   private sessionWhitelists = new Map<string, SessionWhitelist>()
-
-  /**
-   * 创建 canUseTool 回调（auto 模式及 escalation 场景使用）
-   *
-   * SDK 的 auto 模式内置 classifier 自动处理大多数权限决策，仅在 classifier 无法判断时
-   * 才调用此回调（escalation）。返回的函数签名匹配 SDK 的 CanUseTool 类型。
-   */
-  createCanUseTool(
-    sessionId: string,
-    sendToRenderer: (request: PermissionRequest) => void,
-    askUserHandler?: (sessionId: string, input: Record<string, unknown>, signal: AbortSignal, sendToRenderer: (request: AskUserRequest) => void) => Promise<PermissionResult>,
-    sendAskUserToRenderer?: (request: AskUserRequest) => void,
-  ): (toolName: string, input: Record<string, unknown>, options: CanUseToolOptions) => Promise<PermissionResult> {
-    return async (toolName, input, options) => {
-      // AskUserQuestion 拦截：委托给交互式问答服务
-      if (toolName === 'AskUserQuestion' && askUserHandler && sendAskUserToRenderer) {
-        return askUserHandler(sessionId, input, options.signal, sendAskUserToRenderer)
-      }
-
-      const allow = (): PermissionResult => ({ behavior: 'allow' as const, updatedInput: input })
-
-      // Worker（子代理）的工具调用自动批准，避免 UI 等待导致超时死锁
-      if (options.agentID) {
-        return allow()
-      }
-
-      // 会话白名单检查（用户之前选择了"始终允许"）
-      if (this.isWhitelisted(sessionId, toolName, input)) return allow()
-
-      // auto 模式本地 classifier：只读工具（Read/Glob/Grep 及只读 Bash 命令）自动放行
-      // 原因：CLI 的 --permission-prompt-tool stdio 会把每次 tool 调用都转发给 canUseTool，
-      // SDK 的 auto classifier 对只读操作未必真的放行，这里做本地兜底避免用户被无意义的审批打扰
-      if (this.isReadOnlyTool(toolName, input)) return allow()
-
-      // 需要询问用户：构建请求并发送到 UI
-      const request = this.buildPermissionRequest(sessionId, toolName, input, options)
-      sendToRenderer(request)
-
-      return new Promise<PermissionResult>((resolve) => {
-        this.pendingPermissions.set(request.requestId, { resolve, request })
-
-        // 如果 signal 被中止，自动拒绝
-        options.signal.addEventListener('abort', () => {
-          if (this.pendingPermissions.has(request.requestId)) {
-            this.pendingPermissions.delete(request.requestId)
-            resolve({ behavior: 'deny' as const, message: '操作已中止' })
-          }
-        }, { once: true })
-      })
-    }
-  }
-
-  /**
-   * 为破坏性操作创建不可白名单化的单次确认请求。
-   * 即使会话处于 bypassPermissions，调用方也可用此入口保留最后的用户确认边界。
-   */
-  requestSingleApproval(
-    sessionId: string,
-    toolName: string,
-    input: Record<string, unknown>,
-    options: CanUseToolOptions,
-    sendToRenderer: (request: PermissionRequest) => void,
-  ): Promise<PermissionResult> {
-    const request: PermissionRequest = {
-      ...this.buildPermissionRequest(sessionId, toolName, input, options),
-      dangerLevel: 'dangerous',
-      allowAlways: false,
-    }
-    sendToRenderer(request)
-    return new Promise<PermissionResult>((resolve) => {
-      this.pendingPermissions.set(request.requestId, { resolve, request })
-      options.signal.addEventListener('abort', () => {
-        if (!this.pendingPermissions.has(request.requestId)) return
-        this.pendingPermissions.delete(request.requestId)
-        resolve({ behavior: 'deny' as const, message: '操作已中止' })
-      }, { once: true })
-    })
-  }
 
   /**
    * 响应权限请求（由 IPC handler 调用）
@@ -247,49 +159,6 @@ export class AgentPermissionService {
     this.sessionWhitelists.delete(sessionId)
   }
 
-  // ===== 工具分类判断 =====
-
-  /**
-   * 判断工具是否为只读操作（智能模式下自动允许）
-   */
-  private isReadOnlyTool(toolName: string, input: Record<string, unknown>): boolean {
-    // 安全工具白名单
-    if (SAFE_TOOLS.includes(toolName)) return true
-
-    // Bash 工具：检查命令是否匹配安全模式。PowerShell 尚无等价的命令
-    // 分类器，因此全部经用户确认，不能按只读命令自动放行。
-    if (toolName === 'Bash') {
-      const command = typeof input.command === 'string' ? input.command : ''
-      return isSafeBashCommand(command)
-    }
-
-    return false
-  }
-
-  /**
-   * 判断工具/命令是否在会话白名单中
-   */
-  private isWhitelisted(sessionId: string, toolName: string, input: Record<string, unknown>): boolean {
-    const whitelist = this.sessionWhitelists.get(sessionId)
-    if (!whitelist) return false
-
-    // PowerShell 尚未实现命令级白名单和危险命令分类，绝不能把某次
-    // 批准扩展为整个工具的会话授权。
-    if (toolName === 'PowerShell') return false
-
-    // 非 Bash 工具：检查工具名是否在白名单中
-    if (toolName !== 'Bash') {
-      return whitelist.allowedTools.has(toolName)
-    }
-
-    // Bash 工具：即使基础命令在白名单中，也要重新检查完整命令的安全性
-    const command = typeof input.command === 'string' ? input.command : ''
-    if (hasDangerousStructure(command)) return false
-    if (isDangerousCommand(command)) return false
-    const baseCommand = this.extractBaseCommand(command)
-    return whitelist.allowedBashCommands.has(baseCommand)
-  }
-
   /**
    * 将工具/命令加入会话白名单
    */
@@ -335,124 +204,6 @@ export class AgentPermissionService {
       return `${parts[0]} ${parts[1]}`
     }
     return parts[0] ?? ''
-  }
-
-  /**
-   * 构建权限请求对象
-   */
-  private buildPermissionRequest(
-    sessionId: string,
-    toolName: string,
-    input: Record<string, unknown>,
-    options: CanUseToolOptions,
-  ): PermissionRequest {
-    const command = (toolName === 'Bash' || toolName === 'PowerShell') && typeof input.command === 'string'
-      ? input.command
-      : undefined
-    const annotations = options.annotations
-    const accessSummary = resolveToolAccessKind(annotations) === undefined
-      ? undefined
-      : describeToolAccess(annotations)
-
-    return {
-      requestId: randomUUID(),
-      sessionId,
-      toolName,
-      toolInput: input,
-      description: this.buildDescription(toolName, input),
-      command,
-      dangerLevel: this.assessDangerLevel(toolName, input),
-      decisionReason: options.decisionReason,
-      decisionReasonType: options.decisionReasonType,
-      classifierApprovable: options.classifierApprovable,
-      sdkDisplayName: options.displayName,
-      sdkTitle: options.title,
-      sdkDescription: options.description,
-      // 工具注解仅作展示：原样透传供 UI 自行渲染，accessSummary 是同一份推导的文案。
-      ...(annotations && Object.keys(annotations).length > 0 ? { toolAnnotations: annotations } : {}),
-      ...(accessSummary ? { accessSummary } : {}),
-      // PowerShell 目前没有 Bash 等价的命令级白名单和危险分类；每次都要求明确批准。
-      ...(toolName === 'PowerShell' ? { allowAlways: false } : {}),
-    }
-  }
-
-  /**
-   * 生成人类可读的操作描述
-   */
-  private buildDescription(toolName: string, input: Record<string, unknown>): string {
-    switch (toolName) {
-      case 'Bash':
-        return typeof input.command === 'string'
-          ? `执行命令: ${input.command.slice(0, 200)}`
-          : '执行 Bash 命令'
-      case 'PowerShell':
-        return typeof input.command === 'string'
-          ? `执行 PowerShell 命令: ${input.command.slice(0, 200)}`
-          : '执行 PowerShell 命令'
-      case 'Write':
-        return typeof input.file_path === 'string'
-          ? `写入文件: ${input.file_path}`
-          : '写入文件'
-      case 'Edit':
-        return typeof input.file_path === 'string'
-          ? `编辑文件: ${input.file_path}`
-          : '编辑文件'
-      case 'NotebookEdit':
-        return typeof input.notebook_path === 'string'
-          ? `编辑 Notebook: ${input.notebook_path}`
-          : '编辑 Notebook'
-      case 'Task':
-        return typeof input.description === 'string'
-          ? `启动子任务: ${input.description}`
-          : '启动子任务'
-      case 'REPL':
-        return typeof input.description === 'string'
-          ? `执行 REPL: ${input.description}`
-          : '执行 REPL 代码'
-      case 'Workflow':
-        return typeof input.name === 'string'
-          ? `运行工作流: ${input.name}`
-          : '运行工作流'
-      case 'ScheduleWakeup':
-        return typeof input.reason === 'string'
-          ? `安排会话唤醒: ${input.reason}`
-          : '安排会话唤醒'
-      case 'Monitor':
-        return typeof input.description === 'string'
-          ? `启动监控任务: ${input.description}`
-          : '启动监控任务'
-      case 'PushNotification':
-        return typeof input.message === 'string'
-          ? `发送通知: ${input.message}`
-          : '发送通知'
-      default:
-        return `使用工具: ${toolName}`
-    }
-  }
-
-  /**
-   * 评估操作的危险等级
-   */
-  private assessDangerLevel(toolName: string, input: Record<string, unknown>): DangerLevel {
-    if (toolName === 'Bash') {
-      const command = typeof input.command === 'string' ? input.command : ''
-      if (isDangerousCommand(command)) return 'dangerous'
-      if (hasDangerousStructure(command)) return 'normal'
-      return 'normal'
-    }
-
-    // 文件写入操作默认为 normal
-    if (['Write', 'Edit', 'NotebookEdit'].includes(toolName)) return 'normal'
-
-    // Task 工具默认为 normal
-    if (toolName === 'Task') return 'normal'
-
-    // 新 SDK 的后台/定时/通知/脚本能力都可能产生会话外影响，需要明确审批
-    if (['REPL', 'Workflow', 'ScheduleWakeup', 'Monitor', 'PushNotification', 'CronCreate', 'CronDelete', 'RemoteTrigger'].includes(toolName)) {
-      return 'normal'
-    }
-
-    return 'normal'
   }
 }
 

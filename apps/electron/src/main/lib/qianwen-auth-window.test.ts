@@ -210,3 +210,43 @@ describe('千问授权窗口：关闭语义', () => {
     expect(FakeBrowserWindow.instances.length).toBe(2)
   })
 })
+
+describe('千问授权窗口：归属与并发', () => {
+  test('Given 两条流程共用同一窗口 When 先结束的流程关闭句柄 Then 窗口仍供后一条流程使用', async () => {
+    const first = await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    const second = await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    const win = FakeBrowserWindow.instances[0]!
+    expect(FakeBrowserWindow.instances.length).toBe(1)
+
+    first.close()
+    expect(win.destroyed).toBe(false)
+
+    second.close()
+    expect(win.destroyed).toBe(true)
+  })
+
+  test('Given 自己打开的窗口 When 句柄关闭两次 Then 幂等且不触发 onClosed', async () => {
+    let closed = 0
+    const handle = await openQianwenAuthWindow(TRUSTED_URL, () => { closed += 1 }, immediateDeps)
+    handle.close()
+    handle.close()
+    expect(FakeBrowserWindow.instances[0]!.destroyed).toBe(true)
+    expect(closed).toBe(0)
+  })
+
+  test('Given 用户已手动关窗 When 流程结束后关闭句柄 Then 无操作且不报错', async () => {
+    const handle = await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    FakeBrowserWindow.instances[0]!.destroy()
+    expect(() => handle.close()).not.toThrow()
+    expect(FakeBrowserWindow.instances[0]!.destroyed).toBe(true)
+  })
+
+  test('Given 两条流程先后使用窗口 When 用户关窗 Then 只回调最近一次流程的 onClosed', async () => {
+    let firstClosed = 0
+    let secondClosed = 0
+    await openQianwenAuthWindow(TRUSTED_URL, () => { firstClosed += 1 }, immediateDeps)
+    await openQianwenAuthWindow(TRUSTED_URL, () => { secondClosed += 1 }, immediateDeps)
+    FakeBrowserWindow.instances[0]!.destroy()
+    expect({ firstClosed, secondClosed }).toEqual({ firstClosed: 0, secondClosed: 1 })
+  })
+})

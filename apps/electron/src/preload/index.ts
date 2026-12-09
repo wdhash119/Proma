@@ -349,6 +349,12 @@ export interface ElectronAPI {
   /** 查询渠道订阅 Plan 额度 */
   getChannelPlanQuota: (channelId: string) => Promise<ChannelPlanQuotaResult>
 
+  /**
+   * 主进程在后台改写渠道数据（目前只有千问额度凭据自动续期）时通知；
+   * 参数为目标渠道 ID，渲染层据此重拉渠道列表。返回取消订阅函数。
+   */
+  onChannelChanged: (callback: (channelId: string) => void) => () => void
+
   /** 发起 ChatGPT (Codex) OAuth 登录，返回序列化凭据（作为 apiKey 存储） */
   codexOAuthLogin: (method?: import('@proma/shared').CodexOAuthLoginMethod) => Promise<CodexOAuthLoginResult>
 
@@ -1501,6 +1507,12 @@ const electronAPI: ElectronAPI = {
 
   getChannelPlanQuota: (channelId: string) => {
     return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.GET_PLAN_QUOTA, channelId)
+  },
+
+  onChannelChanged: (callback: (channelId: string) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, channelId: string): void => callback(channelId)
+    ipcRenderer.on(CHANNEL_IPC_CHANNELS.CHANGED, listener)
+    return () => ipcRenderer.removeListener(CHANNEL_IPC_CHANNELS.CHANGED, listener)
   },
 
   codexOAuthLogin: (method?: import('@proma/shared').CodexOAuthLoginMethod) => {

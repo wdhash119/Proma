@@ -493,3 +493,27 @@ describe('千问授权路由校验', () => {
     expect(routes.isQianwenVerificationUri('not a url')).toBe(false)
   })
 })
+
+describe('千问登录取消判定', () => {
+  test('Given 用户关窗或点取消 When 判定错误 Then 属于取消', () => {
+    expect(oauth.isQianwenLoginCancelledError(new Error('千问登录已取消'))).toBe(true)
+  })
+
+  test('Given 网络失败/上游拒绝/未知异常 When 判定错误 Then 都属于真实失败', () => {
+    for (const message of [
+      '千问登录请求失败，请检查网络或代理后重试',
+      '千问授权请求超时，请检查网络或代理后重试',
+      // 上游明确拒绝授权是用户的上游选择，按失败处理（写冷却，避免反复弹窗）。
+      '千问授权已被拒绝或取消',
+      '千问授权失败，请稍后重试',
+    ]) {
+      expect(oauth.isQianwenLoginCancelledError(new Error(message))).toBe(false)
+    }
+  })
+
+  test('Given 非 Error 值 When 判定错误 Then 不误判为取消', () => {
+    expect(oauth.isQianwenLoginCancelledError('千问登录已取消')).toBe(false)
+    expect(oauth.isQianwenLoginCancelledError(undefined)).toBe(false)
+    expect(oauth.isQianwenLoginCancelledError(null)).toBe(false)
+  })
+})

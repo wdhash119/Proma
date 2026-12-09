@@ -9,17 +9,35 @@
  * 防打扰与安全门控：
  * - 同一渠道同一时刻只跑一次（in-flight 去重）；
  * - 失败后 15 分钟冷却，避免额度徽标轮询反复弹窗；
+ * - 任意两次尝试之间至少间隔 5 分钟，即使上一次成功：额度查询结果可能仍是
+ *   续期前发出的那一次（陈旧 requiresLogin），没有最小间隔就会连着重开授权窗口；
+ * - 用户取消（关窗、被新一次登录 abort）不算失败，不写冷却；
  * - 手动登录进行中不触发，避免打断用户正在完成的授权。
  */
 
 import type { Channel, ChannelPlanQuotaResult } from '@proma/shared'
 import { serializeQianwenPlanQuotaCredentials } from '@proma/shared'
-import { loginQianwenOAuth, isQianwenOAuthLoginInProgress } from './qianwen-oauth-service'
-import { openQianwenAuthWindow, closeQianwenAuthWindow } from './qianwen-auth-window'
+import {
+  loginQianwenOAuth,
+  isQianwenOAuthLoginInProgress,
+  cancelQianwenOAuthLogin,
+  isQianwenLoginCancelledError,
+} from './qianwen-oauth-service'
+import { openQianwenAuthWindow } from './qianwen-auth-window'
+import type { QianwenAuthWindowHandle } from './qianwen-auth-window'
 import { invalidateQianwenDerivedToken } from './qianwen-plan-quota'
 
 /** 失败后的冷却时长：额度徽标 60s 轮询，冷却防止反复弹出授权窗口。 */
 export const QIANWEN_AUTO_RENEW_COOLDOWN_MS = 15 * 60_000
+
+/**
+ * 任意两次自动续期尝试的最小间隔。
+ *
+ * 额度查询是异步的，续期成功前发出的查询会在续期后返回「requiresLogin」，
+ * 若只看失败冷却，这个陈旧结果会立刻再触发一次授权窗口。间隔同时兜住
+ * 「用户刚取消，下一次轮询又弹窗」的场景。
+ */
+export const QIANWEN_AUTO_RENEW_MIN_INTERVAL_MS = 5 * 60_000
 
 export interface QianwenAutoRenewGateInput {
   enabled: boolean
@@ -27,6 +45,8 @@ export interface QianwenAutoRenewGateInput {
   inflight: boolean
   loginActive: boolean
   lastFailedAt: number | undefined
+  /** 上一次尝试（无论成功、失败还是取消）的发起时刻。 */
+  lastAttemptAt?: number
 }
 
 /** 纯门控：全部条件满足才允许发起自动续期。 */
@@ -34,26 +54,38 @@ export function shouldAutoRenew(input: QianwenAutoRenewGateInput, now: number): 
   if (!input.enabled || !input.requiresLogin) return false
   if (input.inflight || input.loginActive) return false
   if (input.lastFailedAt !== undefined && now - input.lastFailedAt < QIANWEN_AUTO_RENEW_COOLDOWN_MS) return false
+  if (input.lastAttemptAt !== undefined && now - input.lastAttemptAt < QIANWEN_AUTO_RENEW_MIN_INTERVAL_MS) return false
   return true
 }
 
 export interface QianwenAutoRenewDeps {
   login?: typeof loginQianwenOAuth
-  openWindow?: (url: string) => Promise<void>
-  closeWindow?: () => void
+  /**
+   * 打开授权窗口。必须接收 onClosed 并转发给窗口服务，否则用户关窗后
+   * 登录服务会继续轮询 device token 直到 300s 超时。
+   */
+  openWindow?: (url: string, onClosed: () => void) => Promise<QianwenAuthWindowHandle | void>
+  /** 取消进行中的续期登录（用户手动关窗时由 onClosed 触发）。 */
+  cancelLogin?: () => void
   saveCredential?: (channelId: string, credentialsJson: string) => Promise<unknown>
   invalidateDerived?: (channelId: string) => void
+  /** 凭据写入磁盘后的变更通知；默认广播给所有窗口刷新渠道列表与额度徽标。 */
+  notifyChanged?: (channelId: string) => void | Promise<void>
   isLoginActive?: () => boolean
+  /** 判定错误是否属于「用户取消」，取消不写失败冷却。 */
+  isCancelled?: (error: unknown) => boolean
   now?: () => number
 }
 
 const inflight = new Set<string>()
 const lastFailedAt = new Map<string, number>()
+const lastAttemptAt = new Map<string, number>()
 
 /** 仅供测试重置模块级去重/冷却状态。 */
 export function resetQianwenAutoRenewState(): void {
   inflight.clear()
   lastFailedAt.clear()
+  lastAttemptAt.clear()
 }
 
 async function defaultSaveCredential(channelId: string, credentialsJson: string): Promise<unknown> {
@@ -63,8 +95,23 @@ async function defaultSaveCredential(channelId: string, credentialsJson: string)
 }
 
 /**
+ * 默认变更通知：广播 channel:changed。
+ * 同样用动态导入，避免本模块的纯逻辑单测被 electron 依赖拖带进来。
+ */
+async function defaultNotifyChanged(channelId: string): Promise<void> {
+  try {
+    const { broadcastChannelChanged } = await import('./channel-events')
+    broadcastChannelChanged(channelId)
+  } catch {
+    // 广播失败只是界面刷新被推迟到下一轮轮询，不能算作一次续期失败。
+  }
+}
+
+/**
  * 额度查询返回后触发自动续期（fire-and-forget）。
- * 本次查询结果不变；续期成功后渠道 updatedAt 变化，徽标下一轮轮询自然取到新凭据。
+ *
+ * 本次查询结果不变；续期成功后主进程广播 channel:changed，
+ * 渲染层重拉渠道列表（updatedAt 变化）后徽标按新凭据重新查询。
  */
 export function triggerQianwenAutoRenewIfNeeded(
   channel: Pick<Channel, 'id' | 'planQuotaAutoRenew'>,
@@ -78,25 +125,44 @@ export function triggerQianwenAutoRenewIfNeeded(
     inflight: inflight.has(channel.id),
     loginActive: (deps.isLoginActive ?? isQianwenOAuthLoginInProgress)(),
     lastFailedAt: lastFailedAt.get(channel.id),
+    lastAttemptAt: lastAttemptAt.get(channel.id),
   }
   if (!shouldAutoRenew(gate, now())) return
 
   inflight.add(channel.id)
+  lastAttemptAt.set(channel.id, now())
   void (async () => {
+    const login = deps.login ?? loginQianwenOAuth
+    const cancelLogin = deps.cancelLogin ?? cancelQianwenOAuthLogin
+    const isCancelled = deps.isCancelled ?? isQianwenLoginCancelledError
+    const openWindow = deps.openWindow ?? openQianwenAuthWindow
+    let windowHandle: QianwenAuthWindowHandle | undefined
     try {
-      const login = deps.login ?? loginQianwenOAuth
-      const openWindow = deps.openWindow ?? ((url: string) => openQianwenAuthWindow(url))
-      const credentials = await login({}, { openExternal: openWindow })
+      const credentials = await login({}, {
+        openExternal: async (url: string) => {
+          // 用户手动关窗 = 取消本次续期；否则后台会继续轮询到 device code 过期。
+          const handle = await openWindow(url, () => cancelLogin())
+          windowHandle = handle ?? undefined
+        },
+      })
       const save = deps.saveCredential ?? defaultSaveCredential
       await save(channel.id, serializeQianwenPlanQuotaCredentials(credentials))
       ;(deps.invalidateDerived ?? invalidateQianwenDerivedToken)(channel.id)
       lastFailedAt.delete(channel.id)
-    } catch {
-      // 失败只记冷却时间；错误文案已由登录服务脱敏，这里不回显、不落日志凭据。
-      lastFailedAt.set(channel.id, now())
+      // 后台改了磁盘上的渠道：没有 invoke 能把新值回传给渲染层，必须主动广播。
+      try {
+        await (deps.notifyChanged ?? defaultNotifyChanged)(channel.id)
+      } catch {
+        // 广播失败只是界面刷新延迟，不影响续期结果，也不能算作一次续期失败。
+      }
+    } catch (error) {
+      // 用户取消/被新登录 abort 不是失败：写冷却会让后续 15 分钟内无法自动续期。
+      // 错误文案已由登录服务脱敏，这里不回显、不落日志凭据。
+      if (!isCancelled(error)) lastFailedAt.set(channel.id, now())
     } finally {
       inflight.delete(channel.id)
-      ;(deps.closeWindow ?? closeQianwenAuthWindow)()
+      // 只关自己打开的窗口：并发的手动登录/其它渠道续期可能正在复用同一窗口。
+      windowHandle?.close()
     }
   })()
 }

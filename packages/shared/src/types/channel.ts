@@ -676,6 +676,11 @@ export const CHANNEL_IPC_CHANNELS = {
   TEST_DIRECT: 'channel:test-direct',
   /** 查询订阅 Plan 额度 */
   GET_PLAN_QUOTA: 'channel:get-plan-quota',
+  /**
+   * 渠道数据在后台被主进程改写（目前只有千问额度凭据自动续期），
+   * 主进程推送给所有窗口，参数为目标渠道 ID，渲染层据此重拉渠道列表。
+   */
+  CHANGED: 'channel:changed',
   /** 发起 ChatGPT (Codex) OAuth 登录，返回加密凭据与账号信息 */
   CODEX_OAUTH_LOGIN: 'channel:codex-oauth-login',
   /** 取消进行中的 ChatGPT OAuth 登录流程 */

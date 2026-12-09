@@ -497,6 +497,16 @@ export function cancelQianwenOAuthLogin(): void {
   activeLoginAbort = undefined
 }
 
+/**
+ * 错误是否表示“登录被取消”（用户关窗、点了取消，或被新一次登录 abort）。
+ *
+ * 取消是用户的主动选择，不是上游/网络失败：调用方不应因此进入失败冷却。
+ * 上游明确拒绝授权（denied）仍按失败处理。
+ */
+export function isQianwenLoginCancelledError(error: unknown): boolean {
+  return error instanceof Error && error.message === MESSAGES.cancelled
+}
+
 /** 是否有进行中的登录（含手动登录）；自动续期用它避免打断用户正在进行的授权。 */
 export function isQianwenOAuthLoginInProgress(): boolean {
   return activeLoginAbort !== undefined

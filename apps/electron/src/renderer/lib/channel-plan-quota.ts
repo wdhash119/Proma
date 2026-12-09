@@ -61,7 +61,7 @@ export async function renewQianwenPlanQuota(channel: Pick<Channel, 'id'>): Promi
   const result = await window.electronAPI.qianwenOAuthLogin()
   if (!result.success || !result.credentials) return result
   await window.electronAPI.updateChannel(channel.id, { planQuotaCredential: result.credentials })
-  quotaCache.delete(channel.id)
+  invalidateChannelPlanQuota(channel.id)
   return result
 }
 
@@ -77,6 +77,16 @@ interface CachedPlanQuota {
 const quotaCache = new Map<string, CachedPlanQuota>()
 const inflightRequests = new Map<string, Promise<ChannelPlanQuotaResult>>()
 const currentVersions = new Map<string, number | undefined>()
+
+/**
+ * 丢弃某渠道的额度缓存。
+ *
+ * 主进程在后台换了凭据（自动续期）时没有任何 IPC 返回值带回新额度，
+ * 订阅 channel:changed 的界面要先清缓存再重查，否则会命中 60s 内的旧结果。
+ */
+export function invalidateChannelPlanQuota(channelId: string): void {
+  quotaCache.delete(channelId)
+}
 
 function getCacheTtl(result: ChannelPlanQuotaResult): number {
   return result.supported ? PLAN_QUOTA_CACHE_MS : PLAN_QUOTA_ERROR_CACHE_MS

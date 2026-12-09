@@ -184,7 +184,8 @@ import { loginCodexOAuth, cancelCodexOAuthLogin } from './lib/codex-oauth-servic
 import { loginGithubCopilotOAuth, cancelGithubCopilotOAuthLogin } from './lib/github-copilot-oauth-service'
 import { loginXaiOAuth, cancelXaiOAuthLogin } from './lib/xai-oauth-service'
 import { loginQianwenOAuth, cancelQianwenOAuthLogin, sanitizeQianwenLoginError } from './lib/qianwen-oauth-service'
-import { openQianwenAuthWindow, closeQianwenAuthWindow } from './lib/qianwen-auth-window'
+import { openQianwenAuthWindow } from './lib/qianwen-auth-window'
+import type { QianwenAuthWindowHandle } from './lib/qianwen-auth-window'
 import { resolvePiReasoningCapability, resolveModelCapabilitySummary } from './lib/adapters/pi-model-registry'
 import { serializeCodexCredentials, serializeGithubCopilotCredentials, serializeQianwenPlanQuotaCredentials, serializeXaiCredentials } from '@proma/shared'
 import type { ChangeRequestsActionInput } from '@proma/shared'
@@ -1825,6 +1826,9 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     CHANNEL_IPC_CHANNELS.QIANWEN_OAUTH_LOGIN,
     async (event): Promise<import('@proma/shared').QianwenOAuthLoginResult> => {
+      // 授权窗口是进程内单例，但归属本次登录：只关自己打开的窗口，
+      // 不误关自动续期/另一条登录正在复用的窗口。
+      let authWindowHandle: QianwenAuthWindowHandle | undefined
       try {
         const credentials = await loginQianwenOAuth({
           onDeviceCode: (deviceCode: QianwenOAuthDeviceCode) => {
@@ -1837,7 +1841,7 @@ export function registerIpcHandlers(): void {
         }, {
           // 用户提前关闭授权窗口 = 取消本次登录。
           openExternal: async (url: string) => {
-            await openQianwenAuthWindow(url, () => cancelQianwenOAuthLogin())
+            authWindowHandle = await openQianwenAuthWindow(url, () => cancelQianwenOAuthLogin())
           },
         })
         return {
@@ -1849,7 +1853,7 @@ export function registerIpcHandlers(): void {
         // 只返回固定文案：登录服务已在本层脱敏，这里再拦一次避免原始异常/路径回显。
         return { success: false, message: sanitizeQianwenLoginError(error) }
       } finally {
-        closeQianwenAuthWindow()
+        authWindowHandle?.close()
       }
     },
   )

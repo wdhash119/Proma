@@ -5,7 +5,7 @@ import { Loader2 } from 'lucide-react'
 import type { Channel } from '@proma/shared'
 import { cn } from '@/lib/utils'
 import { channelsAtom } from '@/atoms/channel-atoms'
-import { supportsChannelPlanQuota, fetchChannelPlanQuota, isQianwenQuotaLoginActionable, renewQianwenPlanQuota } from '@/lib/channel-plan-quota'
+import { supportsChannelPlanQuota, fetchChannelPlanQuota, isQianwenQuotaLoginActionable, renewQianwenPlanQuota, invalidateChannelPlanQuota } from '@/lib/channel-plan-quota'
 import { currentPlanQuota, getPlanQuotaDisplay, planQuotaChannelKey } from '@/lib/channel-plan-quota-display'
 import type { LoadedPlanQuota } from '@/lib/channel-plan-quota-display'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -47,6 +47,17 @@ export function ChannelPlanQuotaBadge({
       window.clearInterval(timer)
     }
   }, [supported, channel.id, channel.provider, channel.baseUrl, channel.updatedAt, channelKey])
+
+  // 主进程在后台续期成功时没有任何 invoke 回传结果，只改了磁盘上的渠道；
+  // 订阅 channel:changed 清缓存并重拉列表，updatedAt 变化会让上面的 effect 立即重查额度，
+  // 否则徽标会一直停在「额度不可用」直到用户重新打开模型选择器。
+  React.useEffect(() => {
+    return window.electronAPI.onChannelChanged((changedId) => {
+      if (changedId !== channel.id) return
+      invalidateChannelPlanQuota(channel.id)
+      window.electronAPI.listChannels().then(setChannels).catch(console.error)
+    })
+  }, [channel.id, setChannels])
 
   /** 一键续期：授权在应用内持久 profile 窗口完成，成功后刷新渠道与额度。 */
   const handleRenew = async (event: React.MouseEvent): Promise<void> => {

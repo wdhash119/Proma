@@ -47,6 +47,8 @@ export function isQianwenAutoConsentUrl(url: string): boolean {
 
 let authWindow: BrowserWindow | null = null
 let closedHandler: (() => void) | undefined
+/** 当前窗口的归属流程标识：只允许打开它的流程关闭它。 */
+let windowOwner: symbol | null = null
 
 /** 自动点击重试：页面按钮可能晚于 load 事件渲染。 */
 const AUTO_CONSENT_ATTEMPTS = 6
@@ -75,26 +77,51 @@ async function runAutoConsent(win: BrowserWindow, deps: AutoConsentDeps = {}): P
 }
 
 /**
+ * 打开授权窗口后返回的句柄。
+ *
+ * 窗口是进程内单例（持久 profile 只能有一个），手动登录与自动续期可能短时间并发；
+ * 各流程只能通过自己的句柄关闭窗口，避免先结束的流程把另一条流程正在用的窗口关掉。
+ */
+export interface QianwenAuthWindowHandle {
+  /** 只关闭自己打开且仍归自己所有的窗口；已销毁、或已被后续流程接管时是无操作。 */
+  close: () => void
+}
+
+/** 关闭指定归属流程持有的窗口；归属不匹配时不做任何事（不误关别人的窗口）。 */
+function closeOwnedWindow(owner: symbol): void {
+  if (windowOwner !== owner) return
+  windowOwner = null
+  closedHandler = undefined
+  const win = authWindow
+  authWindow = null
+  if (win && !win.isDestroyed()) win.destroy()
+}
+
+/**
  * 打开（或复用）千问授权窗口并加载经校验的授权页。
  *
  * @param onClosed 用户手动关闭窗口时回调（用于取消进行中的登录）；
  *                 服务主动 close 不触发，避免误取消后续登录流程。
+ * @returns 只代表本流程的窗口句柄；正常结束流程时用它关闭窗口。
  */
 export async function openQianwenAuthWindow(
   url: string,
   onClosed?: () => void,
   deps: AutoConsentDeps = {},
-): Promise<void> {
+): Promise<QianwenAuthWindowHandle> {
   if (!isQianwenVerificationUri(url)) {
     throw new Error('千问授权页面地址不可信，已拒绝打开')
   }
+  const owner = Symbol('qianwen-auth-window')
   closedHandler = onClosed
+  windowOwner = owner
+  const handle: QianwenAuthWindowHandle = { close: () => closeOwnedWindow(owner) }
 
   if (authWindow && !authWindow.isDestroyed()) {
     authWindow.focus()
     // did-finish-load 会触发自动授权检查，这里不重复发起。
     await authWindow.loadURL(url)
-    return
+    return handle
   }
 
   const win = new BrowserWindow({
@@ -117,18 +144,28 @@ export async function openQianwenAuthWindow(
     void runAutoConsent(win, deps)
   })
   win.on('closed', () => {
-    if (authWindow === win) authWindow = null
+    if (authWindow === win) {
+      authWindow = null
+      windowOwner = null
+    }
     const handler = closedHandler
     closedHandler = undefined
     handler?.()
   })
 
   await win.loadURL(url)
+  return handle
 }
 
-/** 登录完成（成功或失败）后关闭授权窗口；幂等，不触发 onClosed。 */
+/**
+ * 强制关闭当前授权窗口（进程退出、测试清理等兜底场景）。
+ *
+ * 正常业务流程请使用 `openQianwenAuthWindow` 返回的句柄，只关自己打开的窗口。
+ * 幂等，不触发 onClosed。
+ */
 export function closeQianwenAuthWindow(): void {
   closedHandler = undefined
+  windowOwner = null
   const win = authWindow
   authWindow = null
   if (win && !win.isDestroyed()) win.destroy()

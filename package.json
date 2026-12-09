@@ -18,7 +18,8 @@
     "dist:linux": "bun run --filter='@proma/electron' dist:linux",
     "build": "bun run --filter='*' build",
     "typecheck": "bun run --filter='*' typecheck",
-    "test": "bun test"
+    "test": "bun test",
+    "test:mock-conflicts": "bun scripts/check-mock-module-conflicts.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

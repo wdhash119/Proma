@@ -8,15 +8,32 @@ import { describe, expect, mock, test } from 'bun:test'
  * 纯函数测试，不访问真实授权服务。
  */
 
+// 形状对齐仓内其它测试的 electron mock：mock.module 与模块实例在测试进程内跨文件共享，
+// 先注册的 mock 会成为其它文件 import 时校验的导出来源，缺导出（dialog/app 等）会让
+// 后加载的文件整文件报 ExportNotFound。这里给出最常见的完整表面，具体行为只保留本文件用到的。
 mock.module('electron', () => ({
+  app: { isPackaged: true, getPath: () => '/tmp', getName: () => 'Proma' },
+  BrowserWindow: class {},
+  clipboard: {},
+  dialog: {},
+  ipcMain: { handle: () => undefined, on: () => undefined },
+  nativeImage: {},
+  nativeTheme: {},
+  powerMonitor: {},
+  powerSaveBlocker: {},
+  screen: {},
+  shell: { openExternal: async () => undefined },
+  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
   safeStorage: {
     isEncryptionAvailable: () => false,
     encryptString: (value: string) => Buffer.from(value),
     decryptString: (value: Buffer) => value.toString('utf-8'),
   },
-  shell: { openExternal: async () => undefined },
 }))
-mock.module('./config-paths', () => ({ getMcpOAuthCredentialsPath: () => '/tmp/proma-mcp-oauth-test.json' }))
+// 不 mock './config-paths'：本文件只测纯函数 parseOAuthTokenResponse，凭据路径只在
+// save/load 流程里才被读取。partial mock 会缺 getProxySettingsPath 等导出，
+// 其它测试文件（如 oauth-proxy-scope）经 proxy-settings-service 真实加载该模块时
+// 会在链接期直接抛 SyntaxError；同时同目录 persona-manager.test.ts 已 mock 它。
 mock.module('./oauth-proxy-scope', () => ({ runWithOAuthProxyScope: <T>(fn: () => Promise<T>) => fn() }))
 
 // 静态 import 会被提升到 mock.module 之前，导致加载真实 electron；必须在 mock 后动态加载。

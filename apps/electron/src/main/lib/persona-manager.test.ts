@@ -3,16 +3,34 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BUILTIN_DEFAULT_PERSONA_ID, BUILTIN_PERSONAS } from '@proma/shared'
+import * as configPathsActual from './config-paths'
 
 // 人设服务只依赖 electron dialog 与配置路径；重定向到临时目录，避免触碰真实 ~/.proma。
 let openDialogResult: { canceled: boolean; filePaths: string[] } = { canceled: true, filePaths: [] }
 let saveDialogResult: { canceled: boolean; filePath?: string } = { canceled: true }
 
+// 形状对齐仓内其它测试的 electron mock：mock.module 跨文件生效，后加载的文件会校验
+// 这些导出；缺 safeStorage/shell 等会让它们整文件报 ExportNotFound。
 mock.module('electron', () => ({
   app: { isPackaged: true, getPath: () => join(tmpdir(), 'proma-persona-electron'), getName: () => 'Proma' },
+  BrowserWindow: class {},
+  clipboard: {},
   dialog: {
     showOpenDialog: async () => openDialogResult,
     showSaveDialog: async () => saveDialogResult,
+  },
+  ipcMain: { handle: () => undefined, on: () => undefined },
+  nativeImage: {},
+  nativeTheme: {},
+  powerMonitor: {},
+  powerSaveBlocker: {},
+  screen: {},
+  shell: { openExternal: async () => undefined },
+  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
+  safeStorage: {
+    isEncryptionAvailable: () => false,
+    encryptString: (value: string) => Buffer.from(value),
+    decryptString: (value: Buffer) => value.toString('utf-8'),
   },
 }))
 
@@ -20,7 +38,10 @@ let root: string
 let personasPath: string
 let legacyPath: string
 
+// 除被重定向的两个路径外转出真实实现：其它测试链路（proxy-settings-service 等）会调用
+// getProxySettingsPath 等其余导出，partial mock 会让模块链接期直接抛 SyntaxError。
 mock.module('./config-paths', () => ({
+  ...configPathsActual,
   getPersonasPath: () => personasPath,
   getSystemPromptsPath: () => legacyPath,
 }))

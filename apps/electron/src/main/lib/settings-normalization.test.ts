@@ -23,6 +23,7 @@ describe('Live Compact 设置归一化：旧配置回落', () => {
     expect(settings.enabled).toBe(true)
     expect(settings.protectCurrentTurn).toBe(true)
     expect(settings.showEvents).toBe(true)
+    expect(settings.strategy).toBe('observation_masking')
     expect(settings.lineMode).toBe('ratio')
     expect(settings.ratios).toEqual(DEFAULT_RATIOS)
     expect(settings.absolute).toEqual(DEFAULT_ABSOLUTE)
@@ -34,6 +35,7 @@ describe('Live Compact 设置归一化：旧配置回落', () => {
       expect(settings.enabled).toBe(false)
       expect(settings.protectCurrentTurn).toBe(true)
       expect(settings.showEvents).toBe(true)
+      expect(settings.strategy).toBe('observation_masking')
       expect(settings.lineMode).toBe('ratio')
       expect(settings.ratios).toEqual(DEFAULT_RATIOS)
       expect(settings.absolute).toEqual(DEFAULT_ABSOLUTE)
@@ -252,14 +254,13 @@ describe('Live Compact 设置写入：补丁合并保留磁盘现值', () => {
 
     expect(mergeLiveCompactSettings(onDisk, {})).toEqual(onDisk)
     expect(mergeLiveCompactSettings(onDisk, undefined)).toEqual(onDisk)
-    // 不手工写死整个对象：新增字段时只需与读取侧归一化对齐，避免漏更新。
-    expect(mergeLiveCompactSettings(undefined, { protectCurrentTurn: false })).toEqual(
-      normalizeLiveCompactSettings({ protectCurrentTurn: false }),
-    )
+    // 空补丁的默认值逐个字段断言：不要写成与 normalizeLiveCompactSettings 同源的等式，
+    // 那样只是把实现抄一遍，实现写错时断言会跟着错。
     const merged = mergeLiveCompactSettings(undefined, { protectCurrentTurn: false })
     expect(merged.enabled).toBe(false)
     expect(merged.protectCurrentTurn).toBe(false)
     expect(merged.showEvents).toBe(true)
+    expect(merged.strategy).toBe('observation_masking')
     expect(merged.lineMode).toBe('ratio')
     expect(merged.ratios).toEqual(DEFAULT_RATIOS)
     expect(merged.absolute).toEqual(DEFAULT_ABSOLUTE)

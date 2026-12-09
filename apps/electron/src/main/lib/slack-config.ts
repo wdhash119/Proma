@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { safeStorage } from 'electron'
 import type { SlackBotConfig, SlackBotConfigInput, SlackConfig, SlackBotSettingsConfig, SlackSettingsConfig } from '@proma/shared'
 import { getSlackConfigPath } from './config-paths'
@@ -56,12 +57,22 @@ function resolveSlackBotName(rawName: string): string {
 }
 
 const store = createBotConfigStore<SlackBotConfig, SlackBotConfigInput, SlackConfig>({
+  label: 'Slack 配置',
   botNotFound: (id) => `Slack Bot ${id} 不存在`,
   configPath: getSlackConfigPath,
   emptyConfig: () => ({ version: 1, bots: [] }),
-  readFile: (path) => readJsonFileSafe<unknown>(path),
+  readFile: (path) => {
+    const data = readJsonFileSafe<unknown>(path)
+    // readJsonFileSafe 覆盖主文件/.tmp/.bak 三层，仍返回 null 说明这些来源全都不可用。
+    // 显式记日志，避免用户在无提示的情况下拿到空配置并随后保存覆盖旧文件。
+    if (data === null && existsSync(path)) {
+      console.warn('[Slack 配置] 配置文件存在但无法解析，本次按空配置处理；未写盘以免覆盖原文件')
+    }
+    return data
+  },
 
   parseStored(data): SlackConfig | null {
+    if (!data || typeof data !== 'object') return null
     const candidate = data as Partial<SlackConfig>
     if (candidate.version !== 1 || !Array.isArray(candidate.bots)) return null
     return { version: 1, bots: candidate.bots.filter(isSlackBotConfig) }

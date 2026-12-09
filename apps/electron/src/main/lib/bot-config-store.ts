@@ -11,6 +11,8 @@
  * - 写盘一律走 safe-file 的 writeJsonFileAtomic（原子写 + .bak 备份）；
  * - 默认读盘为 readFileSync + JSON.parse，坏数据抛错后由 store 捕获回落空配置；
  *   需要 .tmp/.bak 容错链的平台可覆盖 readFile（如 Slack 用 readJsonFileSafe）；
+ *   覆盖 readFile 后由它自己表达「文件不存在」（返回 null/undefined），
+ *   store 不再用 existsSync 提前拦截，否则 .bak/.tmp 恢复链会被跳过；
  * - 迁移写盘不可逆：一旦写盘，文件即为新版格式。
  */
 
@@ -120,13 +122,18 @@ export interface BotConfigStoreOptions<
   migrate?: (data: unknown) => TStored
   /**
    * 读取后的规范化钩子（如钉钉稳定 Bot ID、Slack 字段白名单）。
-   * 返回 true 触发写盘；返回字符串时作为写盘日志消息（附加 label 前缀）。
+   * 只有 false / undefined 表示未变更；其余返回值（含 true、空字符串）都触发写盘，
+   * 字符串且非空时作为写盘日志消息（附加 label 前缀），否则用默认文案。
    * data 为磁盘原始 JSON，供与规范化前内容比较。
    */
   normalize?: (config: TStored, data: unknown) => boolean | string
   /** Bot 未找到的错误文案；默认 `Bot ${id} 不存在` */
   botNotFound?: (id: string) => string
-  /** 自定义读盘；默认 readFileSync + JSON.parse（损坏抛错，由 store 捕获回落） */
+  /**
+   * 自定义读盘；默认 readFileSync + JSON.parse（损坏抛错，由 store 捕获回落）。
+   * 提供后由实现表达「文件不存在」：返回 null/undefined 即视作无配置，
+   * store 不会再先用 existsSync 拦截（否则 .bak/.tmp 恢复链失效）。
+   */
   readFile?: (path: string) => unknown
   /** 更新时由 existing 与 input 合成下一个 Bot；config 为内存中的完整集合（供 id 冲突判断等） */
   buildUpdated: (existing: TBot, input: TInput, config: TStored) => TBot
@@ -161,18 +168,26 @@ export function createBotConfigStore<
 >(options: BotConfigStoreOptions<TBot, TInput, TStored>): BotConfigStore<TBot, TInput, TStored> {
   function read(): TStored {
     const configPath = options.configPath()
-    if (!existsSync(configPath)) return options.emptyConfig()
+    const readFile = options.readFile
+    // existsSync 守卫只在默认读盘时生效：自定义 readFile（如 readJsonFileSafe）本身具备
+    // .tmp/.bak 恢复能力，主文件缺失时仍可恢复，提前 return 会把整条恢复链挡掉。
+    if (!readFile && !existsSync(configPath)) return options.emptyConfig()
 
     try {
-      const data = (options.readFile ?? defaultReadFile)(configPath)
+      const data = readFile ? readFile(configPath) : defaultReadFile(configPath)
+      // null/undefined 表示「没有可用配置」：回落空配置，不做迁移或规范化写盘
+      if (data === null || data === undefined) return options.emptyConfig()
+
       const stored = options.parseStored(data)
 
       if (stored !== null) {
         const note = options.normalize?.(stored, data)
-        if (note) {
+        // 只有 false / undefined 表示未变更：空字符串等真值以外的返回值仍视为「已规范化」
+        if (note !== false && note !== undefined) {
           writeJsonFileAtomic(configPath, stored)
           if (options.label) {
-            console.log(`[${options.label}] ${typeof note === 'string' ? note : '配置已规范化'}`)
+            const message = typeof note === 'string' && note ? note : '配置已规范化'
+            console.log(`[${options.label}] ${message}`)
           }
         }
         return stored

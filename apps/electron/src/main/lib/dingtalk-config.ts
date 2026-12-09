@@ -105,6 +105,7 @@ const store = createBotConfigStore<DingTalkBotConfig, DingTalkBotConfigInput, Di
   emptyConfig: () => ({ version: 2, bots: [] }),
 
   parseStored(data): DingTalkMultiBotConfig | null {
+    if (!data || typeof data !== 'object') return null
     const candidate = data as DingTalkMultiBotConfig
     if (candidate.version === 2 && Array.isArray(candidate.bots)) return candidate
     return null

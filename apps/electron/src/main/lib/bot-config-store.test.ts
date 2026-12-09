@@ -12,6 +12,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, tes
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { readJsonFileSafe } from './safe-file'
 import type { BotConfigStore, BotConfigStoreOptions, BotInputLike, BotLike } from './bot-config-store'
 
 type BotConfigStoreModule = typeof import('./bot-config-store')
@@ -206,6 +207,43 @@ describe('createBotConfigStore：空列表与坏数据回落', () => {
     expect(config).toEqual({ version: 2, bots: [] })
   })
 
+  test('Given 主文件缺失但 .bak 仍在 When 自定义 readFile 为 readJsonFileSafe Then 从备份恢复', () => {
+    // 依赖 safe-file 的恢复链：主文件缺失时依次尝试 .tmp 残留与 .bak。
+    const backup = { version: 2, bots: [{ id: 'from-bak', name: '备份助手', secret: 's' }] }
+    writeFileSync(`${configPath}.bak`, JSON.stringify(backup, null, 2), 'utf-8')
+    const store = makeStore({ readFile: (path) => readJsonFileSafe<unknown>(path) })
+
+    const config = store.load()
+
+    expect(config.bots).toHaveLength(1)
+    expect(config.bots[0]!.id).toBe('from-bak')
+    // .bak 恢复会顺带回填主文件，后续读取不再依赖备份
+    expect(existsSync(configPath)).toBe(true)
+    expect(readRawJson().bots[0]!.id).toBe('from-bak')
+  })
+
+  test('Given 主文件与 .bak 都缺失 When 自定义 readFile 返回 null Then 回落空配置且不写盘', () => {
+    const store = makeStore({ readFile: () => null })
+
+    expect(store.load()).toEqual({ version: 2, bots: [] })
+    expect(existsSync(configPath)).toBe(false)
+  })
+
+  test('Given 文件内容是 JSON null When load Then 回落空配置且不迁移、不写盘', () => {
+    writeRawJson('null')
+    let migrated = false
+    const store = makeStore({
+      migrate: () => {
+        migrated = true
+        return { version: 2, bots: [] }
+      },
+    })
+
+    expect(store.load()).toEqual({ version: 2, bots: [] })
+    expect(migrated).toBe(false)
+    expect(readFileSync(configPath, 'utf-8')).toBe('null')
+  })
+
   test('Given 坏 JSON When load Then 回落空配置且不覆盖原文件', () => {
     writeRawJson('{ broken json')
     const store = makeStore()
@@ -359,5 +397,19 @@ describe('createBotConfigStore：规范化写盘钩子', () => {
     store.load()
 
     expect(readRawJson().bots[0]!.name).toBe('A')
+  })
+
+  test('Given normalize 返回空字符串 When load Then 仍视为已规范化并写盘', () => {
+    writeRawJson(JSON.stringify({ version: 2, bots: [{ id: 'b1', name: 'A', secret: 's' }] }))
+    const store = makeStore({
+      normalize(config) {
+        config.bots[0]!.name = 'D'
+        // 空字符串是「有变更但没有日志文案」，不能被真值判断当成未变更
+        return ''
+      },
+    })
+
+    expect(store.load().bots[0]!.name).toBe('D')
+    expect(readRawJson().bots[0]!.name).toBe('D')
   })
 })

@@ -28,6 +28,7 @@ const store = createBotConfigStore<FeishuBotConfig, FeishuBotConfigInput, Feishu
   emptyConfig: () => ({ version: 2, bots: [] }),
 
   parseStored(data): FeishuMultiBotConfig | null {
+    if (!data || typeof data !== 'object') return null
     const candidate = data as FeishuMultiBotConfig
     if (candidate.version === 2 && Array.isArray(candidate.bots)) return candidate
     return null

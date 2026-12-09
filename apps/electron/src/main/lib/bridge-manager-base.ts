@@ -117,7 +117,9 @@ export abstract class BridgeManagerBase<TBot, TBridge, TStatus> {
 
   /** 重启单个 Bot：先停再起。飞书用默认实现；钉钉（复用版 startBot 即可）与 Slack（await 异步 stopBot）覆写。 */
   async restartBot(botId: string): Promise<void> {
-    this.stopBot(botId)
+    // stopBot 在基类签名声明为同步 void，但 Slack 子类覆写为异步实现；
+    // 显式 Promise.resolve 包裹后 await，两种形态都能等到真正停完再启动。
+    await Promise.resolve(this.stopBot(botId))
     await this.startBot(botId)
   }
 

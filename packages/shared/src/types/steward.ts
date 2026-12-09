@@ -97,18 +97,13 @@ export const STEWARD_IPC_CHANNELS = {
   GET_CONFIG: 'steward:get-config',
   /** 启用管家：创建管家工作区与首个会话。 */
   ENABLE: 'steward:enable',
-  /** 停用管家：只关闭功能，不删除工作区与台账。 */
-  DISABLE: 'steward:disable',
   /** 更新管辖范围、验收策略与远程边界。 */
   UPDATE_CONFIG: 'steward:update-config',
   /** 配置或工作区发生变化，通知渲染进程刷新。 */
   CHANGED: 'steward:changed',
 } as const
 export const STEWARD_PROJECT_IPC_CHANNELS = {
-  ARCHIVE: 'steward:archive-project',
-  RESTORE: 'steward:restore-project',
-  MOVE_SESSION: 'steward:move-session',
-  ARCHIVE_SESSION: 'steward:archive-session',
+  /** 项目或会话归属变化（归档/恢复/移动只经管家工具执行，不再暴露专用 IPC）。 */
   CHANGED: 'steward:projects-changed',
 } as const
 

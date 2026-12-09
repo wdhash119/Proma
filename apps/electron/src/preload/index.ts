@@ -192,7 +192,6 @@ import type {
   SessionArtifact,
   ChangeRequestBinding,
   ChangeRequestsActionInput,
-  MemoryTargetSummary,
   MemoryDocumentPayload,
   MemoryRevisionItem,
   MemorySearchResultItem,
@@ -337,9 +336,6 @@ export interface ElectronAPI {
 
   /** 解密获取明文 API Key（仅在用户查看时调用） */
   decryptApiKey: (channelId: string) => Promise<string>
-
-  /** 测试渠道连接 */
-  testChannel: (channelId: string) => Promise<ChannelTestResult>
 
   /** 直接测试连接（无需已保存渠道，传入明文凭证） */
   testChannelDirect: (input: ChannelDirectTestInput) => Promise<ChannelTestResult>
@@ -638,26 +634,11 @@ export interface ElectronAPI {
   /** 启用管家并返回首个会话 */
   enableSteward: (channelId?: string, modelId?: string) => Promise<StewardEnableResult>
 
-  /** 停用管家，不删除工作区与台账 */
-  disableSteward: () => Promise<StewardConfig>
-
   /** 更新管辖范围、验收策略与远程边界 */
   updateStewardConfig: (input: StewardUpdateConfigInput) => Promise<StewardConfig>
 
   /** 管家配置或工作区变化 */
   onStewardChanged: (callback: () => void) => () => void
-
-  /** 归档项目；目录、会话与记忆保留。originSessionId 必须是管家会话，主进程会重新校验归属。 */
-  archiveStewardProject: (originSessionId: string, workspaceId: string) => Promise<AgentWorkspace>
-
-  /** 恢复归档项目 */
-  restoreStewardProject: (originSessionId: string, workspaceId: string) => Promise<AgentWorkspace>
-
-  /** 移动会话到另一个项目；执行中的会话会被拒绝 */
-  moveStewardSession: (originSessionId: string, sessionId: string, targetWorkspaceId: string) => Promise<AgentSessionMeta>
-
-  /** 归档或恢复会话；归档执行中的会话会被拒绝 */
-  archiveStewardSession: (originSessionId: string, sessionId: string, archived: boolean) => Promise<AgentSessionMeta>
 
   /** 项目或会话归属变化 */
   onStewardProjectsChanged: (callback: () => void) => () => void
@@ -1313,7 +1294,6 @@ export interface ElectronAPI {
   // ===== 记忆维护（全局画像 + 项目记忆） =====
 
   getMemoryOverview: () => Promise<MemoryOverviewPayload>
-  listMemoryTargets: (workspaceSlug?: string) => Promise<MemoryTargetSummary[]>
   readMemoryTarget: (target: string, workspaceSlug?: string) => Promise<MemoryDocumentPayload>
   searchMemory: (query: string, workspaceSlug?: string, limit?: number) => Promise<MemorySearchResultItem[]>
   searchAllMemory: (query: string, limit?: number) => Promise<MemorySearchResultItem[]>
@@ -1505,10 +1485,6 @@ const electronAPI: ElectronAPI = {
 
   decryptApiKey: (channelId: string) => {
     return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.DECRYPT_KEY, channelId)
-  },
-
-  testChannel: (channelId: string) => {
-    return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.TEST, channelId)
   },
 
   testChannelDirect: (input: ChannelDirectTestInput) => {
@@ -1901,10 +1877,6 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.ENABLE, channelId, modelId)
   },
 
-  disableSteward: () => {
-    return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.DISABLE)
-  },
-
   updateStewardConfig: (input: StewardUpdateConfigInput) => {
     return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.UPDATE_CONFIG, input)
   },
@@ -1913,22 +1885,6 @@ const electronAPI: ElectronAPI = {
     const listener = (): void => callback()
     ipcRenderer.on(STEWARD_IPC_CHANNELS.CHANGED, listener)
     return () => { ipcRenderer.removeListener(STEWARD_IPC_CHANNELS.CHANGED, listener) }
-  },
-
-  archiveStewardProject: (originSessionId: string, workspaceId: string) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE, originSessionId, workspaceId)
-  },
-
-  restoreStewardProject: (originSessionId: string, workspaceId: string) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.RESTORE, originSessionId, workspaceId)
-  },
-
-  moveStewardSession: (originSessionId: string, sessionId: string, targetWorkspaceId: string) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.MOVE_SESSION, originSessionId, sessionId, targetWorkspaceId)
-  },
-
-  archiveStewardSession: (originSessionId: string, sessionId: string, archived: boolean) => {
-    return ipcRenderer.invoke(STEWARD_PROJECT_IPC_CHANNELS.ARCHIVE_SESSION, originSessionId, sessionId, archived)
   },
 
   onStewardProjectsChanged: (callback: () => void) => {
@@ -2936,8 +2892,6 @@ const electronAPI: ElectronAPI = {
   // ===== 记忆维护（全局画像 + 项目记忆） =====
   getMemoryOverview: () =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.OVERVIEW),
-  listMemoryTargets: (workspaceSlug?: string) =>
-    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.LIST_TARGETS, workspaceSlug),
   readMemoryTarget: (target: string, workspaceSlug?: string) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.READ_TARGET, target, workspaceSlug),
   searchMemory: (query: string, workspaceSlug?: string, limit?: number) =>

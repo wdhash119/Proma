@@ -668,8 +668,6 @@ export const CHANNEL_IPC_CHANNELS = {
   DELETE: 'channel:delete',
   /** 解密获取明文 API Key */
   DECRYPT_KEY: 'channel:decrypt-key',
-  /** 测试渠道连接 */
-  TEST: 'channel:test',
   /** 从供应商拉取可用模型列表 */
   FETCH_MODELS: 'channel:fetch-models',
   /** 解析模型能力自动检测摘要（供设置界面展示默认值与识别状态） */

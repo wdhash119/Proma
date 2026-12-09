@@ -135,6 +135,7 @@ import type {
   PlanningSyncProfile,
   SavePlanningSyncProfileInput,
   BrowserViewState,
+  BrowserViewLayout,
   BrowserNavigateInput,
   BrowserTabInput,
   BrowserCreateTabInput,
@@ -2260,6 +2261,16 @@ export function registerIpcHandlers(): void {
     async (event, sessionId: string): Promise<BrowserViewState | null> => {
       await assertBrowserSessionAccess(event.sender.id, sessionId)
       return browserController.getState(sessionId)
+    },
+  )
+  // 受管浏览器是原生 WebContentsView，位置与可见性只能由 renderer 的 BrowserSlot 通过本通道驱动；
+  // 缺了它浏览器面板会一直空白。
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.SET_BROWSER_LAYOUT,
+    async (event, layout: BrowserViewLayout): Promise<void> => {
+      if (!layout || typeof layout.sessionId !== 'string' || !layout.bounds || !Number.isSafeInteger(layout.revision)) throw new Error('无效的浏览器布局。')
+      await assertBrowserSessionAccess(event.sender.id, layout.sessionId)
+      browserController.setLayout(layout)
     },
   )
   ipcMain.handle(
@@ -5415,6 +5426,14 @@ export function registerIpcHandlers(): void {
     async (event) => {
       const win = BrowserWindow.fromWebContents(event.sender)
       return win && !win.isDestroyed() ? win.isMaximized() : false
+    }
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.WINDOW_IS_FOCUSED,
+    async (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender)
+      return win && !win.isDestroyed() ? win.isFocused() : false
     }
   )
 

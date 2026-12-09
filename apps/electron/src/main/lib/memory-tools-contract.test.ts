@@ -94,7 +94,6 @@ describe('记忆工具契约', () => {
     const preload = readAppFile('src/preload/index.ts')
 
     for (const api of [
-      'listMemoryTargets',
       'readMemoryTarget',
       'searchMemory',
       'searchAllMemory',
@@ -111,6 +110,9 @@ describe('记忆工具契约', () => {
     }
     // 读取历史版本正文没有渲染层调用方，IPC 入口已退役；主进程函数保留供安全回归测试使用。
     expect(preload).not.toContain('readMemoryRevision')
+    // 记忆目标清单同样没有渲染层调用方（设置页走 getMemoryOverview 的 targets），IPC 入口已退役；
+    // 主进程 listMemoryTargets 服务函数仍被 Agent 记忆工具链使用。
+    expect(preload).not.toContain('listMemoryTargets')
     expect(preload).toContain('MEMORY_IPC_CHANNELS')
   })
 

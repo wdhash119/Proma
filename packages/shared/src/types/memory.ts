@@ -210,8 +210,6 @@ export interface MemoryImportApplyResult {
 export const MEMORY_IPC_CHANNELS = {
   /** 列出全局画像与所有项目的记忆概况 */
   OVERVIEW: 'memory:overview',
-  /** 列出全局画像与当前工作区的记忆目标 */
-  LIST_TARGETS: 'memory:list-targets',
   /** 读取单个记忆目标正文 */
   READ_TARGET: 'memory:read-target',
   /** 跨全局画像与项目记忆检索 */

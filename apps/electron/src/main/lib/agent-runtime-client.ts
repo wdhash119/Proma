@@ -6,6 +6,7 @@ import {
   type UtilityProcess,
 } from 'electron'
 import { startUtilityProcessWithRetry } from './utility-process-startup'
+import { onAbort } from './abort-utils'
 import {
   AGENT_RUNTIME_BOOTSTRAP_ID,
   AGENT_RUNTIME_METHODS,
@@ -295,8 +296,7 @@ export class AgentRuntimeClient {
           abort()
           return
         }
-        options.signal.addEventListener('abort', abort, { once: true })
-        removeAbortListener = () => options.signal?.removeEventListener('abort', abort)
+        removeAbortListener = onAbort(options.signal, abort)
       }
 
       try {

@@ -38,6 +38,7 @@ import {
   createSkillActivationFromPath,
 } from '@proma/shared'
 import type { CanUseToolOptions, PermissionResult } from '../agent-permission-service'
+import { onAbort as attachAbort } from '../abort-utils'
 import { getUserAgentsSkillsDir } from '../config-paths'
 import { isDisabledUserGlobalSkill } from '../user-global-skill-filter'
 
@@ -1275,7 +1276,7 @@ function createWslBashOperations(runtimeEnv: AgentRuntimeEnv): BashOperations {
             killChild()
           }, options.timeout * 1000)
         }
-        options.signal?.addEventListener('abort', onAbort, { once: true })
+        if (options.signal) attachAbort(options.signal, onAbort)
       })
     },
   }

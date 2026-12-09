@@ -3,6 +3,7 @@ import path from 'node:path'
 import { realpath, stat } from 'node:fs/promises'
 import type { BrowserExecutionSource, BrowserOperationStatus, BrowserSessionClosed, BrowserTabFocusChange, BrowserTraceAction, BrowserTraceItem, BrowserViewLayout, BrowserViewState, BrowserTabState } from '@proma/shared'
 import { AGENT_IPC_CHANNELS } from '@proma/shared'
+import { onAbort } from './abort-utils'
 import { assertSafeBrowserDestination, assertSafeBrowserDestinationWithFallback, assertSafeBrowserDownloadUrl, assertSafeBrowserUrl, isSupportedBrowserPopupUrl, isTransientBrowserPopupUrl, USER_NEW_TAB_URL } from './browser-policy'
 import { createAuthorizedPreviewUrl, isAuthorizedPreviewProtocol } from './browser-preview-service'
 import { handlePromaFileRequest } from './local-file-protocol'
@@ -1599,7 +1600,7 @@ class BrowserController {
           resolve()
         }, 250)
         const abort = () => { clearTimeout(timer); reject(new BrowserOperationAbortedError()) }
-        operationSignal?.addEventListener('abort', abort, { once: true })
+        if (operationSignal) onAbort(operationSignal, abort)
       })
     }
     this.trace(browserSession, tab, 'wait', `等待${condition.kind}条件超时`, 'failed')

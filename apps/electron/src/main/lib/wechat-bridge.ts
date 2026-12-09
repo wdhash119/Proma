@@ -23,6 +23,7 @@ import { getWeChatBindingsPath, getWeChatSyncPath } from './config-paths'
 import { BridgeCommandHandler, type BridgeAttachment } from './bridge-command-handler'
 import { createJsonBridgeChatBindingStore } from './bridge-binding-store'
 import { registerBridgeOutbound } from './bridge-outbound-registry'
+import { onAbort } from './abort-utils'
 import { inferImageMediaType, saveImageToSession, saveFileToSession, inferExtension, MAX_IMAGE_SIZE } from './bridge-attachment-utils'
 import { getAgentWorkspace } from './agent-workspace-manager'
 import * as crypto from 'node:crypto'
@@ -330,10 +331,9 @@ class ILinkClient {
     const timeout = setTimeout(() => controller.abort(), timeoutMs)
 
     // 合并外部 signal，并确保清理监听器
-    let onAbort: (() => void) | null = null
+    let detachAbort: (() => void) | null = null
     if (signal && !signal.aborted) {
-      onAbort = () => controller.abort()
-      signal.addEventListener('abort', onAbort)
+      detachAbort = onAbort(signal, () => controller.abort())
     } else if (signal?.aborted) {
       clearTimeout(timeout)
       throw new Error('Request aborted')
@@ -360,9 +360,7 @@ class ILinkClient {
       return await resp.json() as T
     } finally {
       clearTimeout(timeout)
-      if (onAbort && signal) {
-        signal.removeEventListener('abort', onAbort)
-      }
+      detachAbort?.()
     }
   }
 }
@@ -528,15 +526,14 @@ class WeChatBridge {
       try {
         const controller = new AbortController()
         const timeout = setTimeout(() => controller.abort(), 40_000)
-        const onAbort = (): void => controller.abort()
-        signal.addEventListener('abort', onAbort)
+        const detachAbort = onAbort(signal, () => controller.abort())
 
         let resp: Response
         try {
           resp = await fetch(QR_STATUS_URL + qrcode, { signal: controller.signal })
         } finally {
           clearTimeout(timeout)
-          signal.removeEventListener('abort', onAbort)
+          detachAbort()
         }
 
         if (!resp.ok) {

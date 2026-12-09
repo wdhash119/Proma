@@ -10,6 +10,7 @@
 
 import { extractHtmlTitle, htmlToMarkdown } from './html-to-markdown'
 import { decodeResponseBody, readBoundedBody } from './response-body-reader'
+import { onAbort as attachAbort } from './abort-utils'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 const MAX_BYTES = 3 * 1024 * 1024
@@ -77,7 +78,7 @@ export async function fetchPageAsMarkdown(input: string, options: WebFetchOption
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const onAbort = (): void => controller.abort()
-  options.signal?.addEventListener('abort', onAbort, { once: true })
+  if (options.signal) attachAbort(options.signal, onAbort)
 
   try {
     let current = url

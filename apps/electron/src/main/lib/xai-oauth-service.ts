@@ -9,6 +9,7 @@
 import { shell } from 'electron'
 import type { XaiOAuthCredentials, XaiOAuthDeviceCode } from '@proma/shared'
 import { runWithOAuthProxyScope } from './oauth-proxy-scope'
+import { onAbort } from './abort-utils'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type OAuthCredential = XaiOAuthCredentials & { type: 'oauth'; [key: string]: unknown }
@@ -83,8 +84,8 @@ export async function loginXaiOAuth(callbacks?: XaiLoginCallbacks): Promise<XaiO
         // 以便上游未来增加交互时不会无限挂起。
         prompt: async (prompt) => new Promise<string>((_resolve, reject) => {
           const cancel = () => reject(new Error('登录已取消'))
-          prompt.signal?.addEventListener('abort', cancel, { once: true })
-          abort.signal.addEventListener('abort', cancel, { once: true })
+          if (prompt.signal) onAbort(prompt.signal, cancel)
+          onAbort(abort.signal, cancel)
         }),
         notify: (event) => {
           if (event.type === 'device_code') {

@@ -19,6 +19,7 @@ import type { QianwenOAuthDeviceCode, QianwenPlanQuotaCredentials } from '@proma
 import { getConfigDir } from './config-paths'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { createManagedProxyFetch } from './proxy-fetch'
+import { onAbort as attachAbort } from './abort-utils'
 import type { ManagedProxyFetch } from './proxy-fetch'
 import { writeJsonFileAtomic } from './safe-file'
 import {
@@ -329,7 +330,7 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener('abort', onAbort)
       resolve()
     }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
+    attachAbort(signal, onAbort)
   })
 }
 

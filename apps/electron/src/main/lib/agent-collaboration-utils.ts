@@ -12,6 +12,7 @@ import {
   type AgentSessionMeta,
   type PromaPermissionMode,
 } from '@proma/shared'
+import { onAbort } from './abort-utils'
 
 export const MAX_RUNNING_DELEGATIONS_PER_PARENT = 50
 /**
@@ -48,15 +49,14 @@ export async function waitForDelegationCompletion(
   if (signal?.aborted) return 'aborted'
 
   let timer: ReturnType<typeof setTimeout> | undefined
-  let abortListener: (() => void) | undefined
+  let detachAbort: (() => void) | undefined
 
   const timeout = new Promise<DelegationWaitOutcome>((resolve) => {
     timer = setTimeout(() => resolve('timeout'), timeoutMs)
   })
   const aborted = new Promise<DelegationWaitOutcome>((resolve) => {
     if (!signal) return
-    abortListener = () => resolve('aborted')
-    signal.addEventListener('abort', abortListener, { once: true })
+    detachAbort = onAbort(signal, () => resolve('aborted'))
   })
   const settled = completion.then<DelegationWaitOutcome>(() => 'settled')
 
@@ -64,7 +64,7 @@ export async function waitForDelegationCompletion(
     return await Promise.race([settled, timeout, aborted])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
-    if (signal && abortListener) signal.removeEventListener('abort', abortListener)
+    detachAbort?.()
   }
 }
 

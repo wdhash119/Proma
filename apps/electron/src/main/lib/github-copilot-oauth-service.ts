@@ -9,6 +9,7 @@
 import { shell } from 'electron'
 import type { GithubCopilotOAuthCredentials, GithubCopilotOAuthDeviceCode } from '@proma/shared'
 import { runWithOAuthProxyScope } from './oauth-proxy-scope'
+import { onAbort } from './abort-utils'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type OAuthCredential = GithubCopilotOAuthCredentials & { type: 'oauth'; [key: string]: unknown }
@@ -91,8 +92,8 @@ export async function loginGithubCopilotOAuth(options?: GithubCopilotLoginOption
           if (prompt.type === 'text') return options?.enterpriseUrl?.trim() ?? ''
           return new Promise<string>((_resolve, reject) => {
             const cancel = () => reject(new Error('登录已取消'))
-            prompt.signal?.addEventListener('abort', cancel, { once: true })
-            abort.signal.addEventListener('abort', cancel, { once: true })
+            if (prompt.signal) onAbort(prompt.signal, cancel)
+            onAbort(abort.signal, cancel)
           })
         },
         notify: (event) => {

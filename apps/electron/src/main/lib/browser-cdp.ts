@@ -1,3 +1,5 @@
+import { onAbort as attachAbort } from './abort-utils'
+
 const BROWSER_CDP_COMMAND_TIMEOUT_MS = 8_000
 export const BROWSER_OBSERVE_TIMEOUT_MS = 5_000
 const BROWSER_OBSERVE_AX_DEPTH = 8
@@ -47,7 +49,7 @@ export function withBrowserCdpTimeout<T>(command: () => Promise<T>, method: stri
     const onAbort = () => settle(() => reject(new BrowserOperationAbortedError()))
     const timer = setTimeout(() => settle(() => reject(new BrowserCdpTimeoutError(method, timeoutMs))), timeoutMs)
     if (signal?.aborted) { onAbort(); return }
-    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal) attachAbort(signal, onAbort)
 
     void Promise.resolve()
       .then(command)

@@ -12,6 +12,7 @@
 
 import { decodeHtmlEntities } from './html-entities'
 import { readBoundedBody } from './response-body-reader'
+import { onAbort as attachAbort } from './abort-utils'
 import { normalizeFetchUrl } from './web-fetch-service'
 
 const SEARCH_TIMEOUT_MS = 15_000
@@ -121,7 +122,7 @@ export async function defaultFetcher(url: string, signal?: AbortSignal): Promise
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS)
   const onAbort = (): void => controller.abort()
-  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal) attachAbort(signal, onAbort)
 
   try {
     const response = await fetch(url, {

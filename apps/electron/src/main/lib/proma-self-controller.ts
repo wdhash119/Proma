@@ -12,6 +12,7 @@
 
 import type { WebContents } from 'electron'
 import { getMainWindow } from './main-window-store'
+import { onAbort } from './abort-utils'
 import {
   BROWSER_OBSERVE_TIMEOUT_MS,
   BrowserOperationAbortedError,
@@ -920,7 +921,7 @@ export class PromaSelfController {
           clearTimeout(timer)
           reject(new BrowserOperationAbortedError())
         }
-        signal.addEventListener('abort', abort, { once: true })
+        onAbort(signal, abort)
       })
     }
     // 超时后带回当前可见文本：让模型知道自己等的东西和屏幕上的东西不一致，

@@ -10,6 +10,7 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
+import { onAbort as attachAbort } from '../abort-utils'
 import { mergeRuntimeEnv } from '../agent-runtime-env'
 
 /**
@@ -211,7 +212,7 @@ export function createFlashShBashOperations(
             killProcessTree()
           }, watchdogDelayMs)
         }
-        options.signal?.addEventListener('abort', onAbort, { once: true })
+        if (options.signal) attachAbort(options.signal, onAbort)
 
         if (invocation.stdin !== undefined) {
           child.stdin?.end(invocation.stdin)

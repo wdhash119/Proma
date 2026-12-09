@@ -14,6 +14,7 @@
 import { shell } from 'electron'
 import type { CodexOAuthCredentials, CodexOAuthDeviceCode, CodexOAuthLoginMethod } from '@proma/shared'
 import { runWithOAuthProxyScope } from './oauth-proxy-scope'
+import { onAbort } from './abort-utils'
 /** Pi 0.80.10 将 OAuth 流程收敛到 ModelRuntime。保持动态 import，避免 Electron 主包将 Pi runtime 内联。 */
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 
@@ -107,8 +108,8 @@ export async function loginCodexOAuth(options?: CodexLoginOptions): Promise<Code
         prompt: async (prompt) => {
           if (prompt.type === 'select') return method
           return new Promise<string>((_resolve, reject) => {
-            prompt.signal?.addEventListener('abort', () => reject(new Error('登录已取消')), { once: true })
-            abort.signal.addEventListener('abort', () => reject(new Error('登录已取消')), { once: true })
+            if (prompt.signal) onAbort(prompt.signal, () => reject(new Error('登录已取消')))
+            onAbort(abort.signal, () => reject(new Error('登录已取消')))
           })
         },
         notify: (event) => {

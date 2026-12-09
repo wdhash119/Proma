@@ -5,8 +5,20 @@
  * flash-sh 是 Windows 上的 bash 兼容 shell，命令结束时用独立 Job Object
  * 回收整棵进程树。本脚本支持两种来源（均严格校验文件大小与 SHA-256 后原子写入
  * resources/flash-sh/）：
- * 1. 本地源码构建产物（通过 PROMA_FLASH_SH_LOCAL_DIR 指定，或自动探测同级 ../fl-bash 目录）；
+ * 1. 本地源码构建产物（`fl-bash` 仓库的 target/release 与仓库根文本文件）；
  * 2. 上游固定 tag 的 HTTPS GitHub 资产。
+ *
+ * 本地源探测顺序（确定性，重复目录会被去重）：
+ * a. `PROMA_FLASH_SH_LOCAL_DIR` 环境变量——优先级最高，指向本地 fl-bash 仓库根；
+ *    该目录下的资产校验失败时直接终止，不静默回落下载（用户意图明确）。
+ * b. git 主检出同级的 `fl-bash`：用 `git rev-parse --git-common-dir` 拿到主仓库的
+ *    `.git`，其父目录即主检出根。worktree（`Proma/.worktrees/<name>`）与主检出共享
+ *    common dir，因此在这里开发时仍能定位到主检出旁边的 `fl-bash`；git 不可用或
+ *    命令失败时静默跳过该候选。
+ * c. 脚本相对路径 `../../../../fl-bash`：只在主检出（`Proma/` 与 `fl-bash/` 同级）
+ *    成立，worktree 下会解析到 `.worktrees` 而必然落空，仅作为最后的兜底。
+ * 全部候选都未命中时才回落到 HTTPS 下载；下载失败会打印上游未发布提示与
+ * `PROMA_FLASH_SH_LOCAL_DIR` 的用法，本地候选校验失败会先打印路径与期望/实际哈希。
  * 落盘后再把同一份二进制复制为 bash.exe / sh.exe，供 flash-sh 模式下的 PATH shim 使用
  * （仅在 flash-sh 模式前置到 PATH，避免遮蔽 Git Bash）。
  *
@@ -22,11 +34,14 @@ import { join, resolve } from 'node:path'
 /** 上游固定 tag 与二进制实际版本；升级时同步更新 URL、大小与哈希。 */
 const FLASH_SH_TAG = 'v1.1.0'
 const FLASH_SH_VERSION = '1.1.0'
-const RELEASE_BASE_URL = `https://github.com/LarryE135/fl-bash/releases/download/${FLASH_SH_TAG}`
-const RAW_BASE_URL = `https://raw.githubusercontent.com/LarryE135/fl-bash/${FLASH_SH_TAG}`
+const RELEASE_BASE_URL = `https://github.com/wdhash119/fl-bash/releases/download/${FLASH_SH_TAG}`
+const RAW_BASE_URL = `https://raw.githubusercontent.com/wdhash119/fl-bash/${FLASH_SH_TAG}`
 /** 单文件下载上限，二进制约 2.5 MB，许可文本远小于该值。 */
 const MAX_DOWNLOAD_SIZE = 8 * 1024 * 1024
 const OUTPUT_DIR = join(resolve(import.meta.dir, '..'), 'resources', 'flash-sh')
+/** Proma 仓库根：scripts → apps/electron → apps → 根。 */
+const REPO_ROOT = resolve(import.meta.dir, '../../..')
+/** 兜底候选：仅在主检出成立（Proma/ 与 fl-bash/ 同级），worktree 下必然落空。 */
 const DEFAULT_LOCAL_SOURCE_DIR = resolve(import.meta.dir, '../../../..', 'fl-bash')
 const TEMP_PREFIX = '.tmp-'
 
@@ -116,7 +131,13 @@ async function fetchOfficialAsset(url: string): Promise<Response> {
       target = new URL(location, target)
       continue
     }
-    if (!response.ok) fail(`下载失败：HTTP ${response.status}`)
+    if (!response.ok) {
+      fail(
+        `下载失败：HTTP ${response.status}（${target}）\n`
+        + `上游 release 可能尚未发布 ${FLASH_SH_TAG}；可设置 PROMA_FLASH_SH_LOCAL_DIR `
+        + '指向本地 fl-bash 仓库根（含 target/release 构建产物）后重试。',
+      )
+    }
     return response
   }
   fail('下载重定向次数过多')
@@ -174,18 +195,127 @@ async function downloadAndVerify(asset: Asset, destination: string): Promise<voi
   }
 }
 
+/** 本地 fl-bash 目录候选的来源，取值决定校验失败时的处理方式。 */
+export type LocalSourceOrigin = 'env' | 'git-common-dir' | 'relative'
+
+/** 一个本地 fl-bash 目录候选。 */
+export interface LocalSourceProbe {
+  /** 候选 fl-bash 仓库根目录（绝对路径） */
+  dir: string
+  /** 候选来源，用于日志与排障 */
+  origin: LocalSourceOrigin
+}
+
+/**
+ * 解析 git 主检出的仓库根。
+ *
+ * `git rev-parse --git-common-dir` 在普通检出与 worktree 下都返回主仓库的 `.git`
+ * （worktree 与主检出共享 common dir），其父目录即主检出根，于是
+ * `Proma/.worktrees/<name>` 里的开发也能定位到主检出同级的 `fl-bash`。
+ * 非 git 环境、git 未安装或命令失败时返回 null，由调用方静默跳过。
+ */
+export function detectMainCheckoutRoot(repoDir: string = REPO_ROOT): string | null {
+  try {
+    const result = Bun.spawnSync(
+      ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { cwd: repoDir, stdout: 'pipe', stderr: 'ignore' },
+    )
+    if (!result.success) return null
+    const commonDir = new TextDecoder().decode(result.stdout).trim()
+    if (!commonDir) return null
+    // `.git` 的父目录即主检出根；worktree 下它指向主仓库而非 worktree 自身。
+    return resolve(commonDir, '..')
+  } catch {
+    return null
+  }
+}
+
+/** 目录比较键：Windows 路径大小写不敏感，去重时统一小写。 */
+function pathKey(dir: string): string {
+  const normalized = resolve(dir)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+/**
+ * 按优先级规划本地源候选目录，纯函数便于测试（不触达文件系统与 git）。
+ *
+ * 顺序固定为：`PROMA_FLASH_SH_LOCAL_DIR` → git 主检出同级 `fl-bash` → 脚本相对路径兜底。
+ * 完全相同的目录只保留首次出现的候选，因此主检出场景下 git 候选与相对路径候选会合并。
+ */
+export function planLocalSourceDirs(options: {
+  /** 显式指定的本地 fl-bash 目录（通常来自环境变量），空白值忽略 */
+  envDir?: string | undefined
+  /** 脚本相对路径兜底候选 */
+  relativeDir: string
+  /** git 解析出的主检出根；解析失败传 null/undefined */
+  mainCheckoutDir?: string | null
+}): LocalSourceProbe[] {
+  const probes: LocalSourceProbe[] = []
+  const seen = new Set<string>()
+  const push = (dir: string, origin: LocalSourceOrigin): void => {
+    if (!dir.trim()) return
+    const key = pathKey(dir)
+    if (seen.has(key)) return
+    seen.add(key)
+    probes.push({ dir: resolve(dir), origin })
+  }
+
+  push(options.envDir ?? '', 'env')
+  if (options.mainCheckoutDir) {
+    push(resolve(options.mainCheckoutDir, '..', 'fl-bash'), 'git-common-dir')
+  }
+  push(options.relativeDir, 'relative')
+  return probes
+}
+
 /**
  * 解析本地 fl-bash 资产路径。
  *
- * 优先读取 `PROMA_FLASH_SH_LOCAL_DIR` 环境变量；未设置时自动探测与 Proma 同级的 `../fl-bash`。
+ * 只回答「这个目录下有没有该资产」，目录本身是否值得尝试由 {@link planLocalSourceDirs} 决定。
  */
 export function resolveLocalAssetPath(
   asset: Pick<Asset, 'localPath'>,
-  localSourceDir: string | undefined = process.env.PROMA_FLASH_SH_LOCAL_DIR || DEFAULT_LOCAL_SOURCE_DIR,
+  localSourceDir: string,
 ): string | null {
-  if (!localSourceDir) return null
   const candidate = join(resolve(localSourceDir), asset.localPath)
   return existsSync(candidate) ? candidate : null
+}
+
+/** 按候选顺序返回第一个命中的本地资产及其来源。 */
+export function findLocalAssetPath(
+  asset: Pick<Asset, 'localPath'>,
+  probes: LocalSourceProbe[],
+): { path: string; probe: LocalSourceProbe } | null {
+  for (const probe of probes) {
+    const path = resolveLocalAssetPath(asset, probe.dir)
+    if (path) return { path, probe }
+  }
+  return null
+}
+
+/** 说明本地候选校验失败的具体原因，供回落到下载前打印，避免最终只剩一句 HTTP 404。 */
+export async function describeVerificationFailure(filePath: string, asset: Asset): Promise<string> {
+  try {
+    if (!existsSync(filePath)) return '文件不存在'
+    const actualSize = statSync(filePath).size
+    if (actualSize !== asset.sizeBytes) {
+      return `大小不匹配：预期 ${asset.sizeBytes} 字节，实际 ${actualSize} 字节`
+    }
+    const actual = await sha256File(filePath)
+    if (actual !== asset.sha256) {
+      return `SHA-256 不匹配：预期 ${asset.sha256}，实际 ${actual}`
+    }
+    return '内容与清单一致'
+  } catch (error) {
+    return `读取失败：${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+/** 候选来源的中文说明，用于日志。 */
+function formatProbeOrigin(origin: LocalSourceOrigin): string {
+  if (origin === 'env') return 'PROMA_FLASH_SH_LOCAL_DIR'
+  if (origin === 'git-common-dir') return 'git 主检出同级'
+  return '脚本相对路径'
 }
 
 /** 从本地文件复制到临时路径并做大小 + SHA-256 校验，通过后再原子覆盖目标路径。 */
@@ -228,20 +358,29 @@ async function cleanupStaleTemps(): Promise<void> {
   }
 }
 
-/** 准备并校验单个资产：已校验直接复用；否则优先从本地 fl-bash 目录校验复制，最后走 HTTPS 下载。 */
-async function ensureAsset(asset: Asset): Promise<'verified' | 'copied' | 'downloaded'> {
+/** 准备并校验单个资产：已校验直接复用；否则按候选顺序尝试本地 fl-bash，最后走 HTTPS 下载。 */
+async function ensureAsset(
+  asset: Asset,
+  probes: LocalSourceProbe[],
+): Promise<'verified' | 'copied' | 'downloaded'> {
   const outputPath = join(OUTPUT_DIR, asset.fileName)
   if (await verifyExisting(outputPath, asset)) return 'verified'
 
   const temporaryPath = temporaryPathFor(asset.fileName)
-  const localSourcePath = resolveLocalAssetPath(asset)
-  if (localSourcePath) {
-    if (await copyLocalAssetVerified(localSourcePath, asset, outputPath, temporaryPath)) {
+  const localHit = findLocalAssetPath(asset, probes)
+  if (localHit) {
+    if (await copyLocalAssetVerified(localHit.path, asset, outputPath, temporaryPath)) {
       return 'copied'
     }
-    if (process.env.PROMA_FLASH_SH_LOCAL_DIR) {
-      fail(`本地资产校验失败（${localSourcePath}）：文件大小或 SHA-256 与清单不匹配`)
+    const reason = await describeVerificationFailure(localHit.path, asset)
+    const originLabel = formatProbeOrigin(localHit.probe.origin)
+    if (localHit.probe.origin === 'env') {
+      fail(`本地资产校验失败（${localHit.path}，来自 ${originLabel}）：${reason}`)
     }
+    // 自动探测到的候选可能是过期构建或另一个版本的产物：先说明原因，再回落下载。
+    console.warn(
+      `[prepare:flash-sh] 本地资产校验失败（${localHit.path}，来自 ${originLabel}）：${reason}；回落到下载`,
+    )
   }
 
   try {
@@ -291,7 +430,18 @@ async function main(): Promise<void> {
   await mkdir(OUTPUT_DIR, { recursive: true })
   await cleanupStaleTemps()
 
-  const binaryState = await ensureAsset(BINARY)
+  const probes = planLocalSourceDirs({
+    envDir: process.env.PROMA_FLASH_SH_LOCAL_DIR,
+    relativeDir: DEFAULT_LOCAL_SOURCE_DIR,
+    mainCheckoutDir: detectMainCheckoutRoot(),
+  })
+  console.log(
+    `[prepare:flash-sh] 本地源探测顺序：${probes
+      .map((probe) => `${probe.dir}（${formatProbeOrigin(probe.origin)}）`)
+      .join(' → ')}`,
+  )
+
+  const binaryState = await ensureAsset(BINARY, probes)
   console.log(
     `[prepare:flash-sh] ${formatAssetState(binaryState)} `
     + `flash-sh ${FLASH_SH_VERSION}（${FLASH_SH_TAG}，Windows x64）`,
@@ -304,7 +454,7 @@ async function main(): Promise<void> {
   }
 
   for (const license of LICENSES) {
-    const state = await ensureAsset(license)
+    const state = await ensureAsset(license, probes)
     console.log(`[prepare:flash-sh] ${formatAssetState(state)} ${license.fileName}`)
   }
 }

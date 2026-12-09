@@ -3,14 +3,16 @@
  *
  * 管理多个 FeishuBridge 实例的生命周期、状态汇总和聚合查询。
  * 替代原来的单例 `feishuBridge`。
+ *
+ * 生命周期循环（startAll / stopAll / stopBot / restartBot / getStates /
+ * getBridge / getAllBridges）来自 BridgeManagerBase；本文件保留飞书专属部分：
+ * startBot 的丢弃重建策略、Session 镜像、绑定列表与按 chatId 路由、卡片推送、连接测试。
  */
 
 import { existsSync, readFileSync } from 'node:fs'
 import type {
   FeishuBridgeState,
   FeishuChatBinding,
-  FeishuMultiBridgeState,
-  FeishuBotBridgeState,
   FeishuTestResult,
   FeishuBotConfig,
   AgentSessionMeta,
@@ -23,45 +25,32 @@ import { writeJsonFileAtomic } from './safe-file'
 import { isBindingForDeletedWorkspace } from './bridge-binding-store'
 import { getSettings } from './settings-service'
 import { resolveSessionMirrorBot, normalizeSessionMirrorUserOpenId } from './feishu/session-mirror'
+import { BridgeManagerBase } from './bridge-manager-base'
 
-class FeishuBridgeManager {
-  /** botId → Bridge 实例 */
-  private bridges = new Map<string, FeishuBridge>()
+class FeishuBridgeManager extends BridgeManagerBase<FeishuBotConfig, FeishuBridge, FeishuBridgeState> {
+  constructor() {
+    super({
+      logPrefix: '[飞书 BridgeManager]',
+      logStartupSummary: true,
+      listBots: () => getFeishuMultiBotConfig().bots,
+      getBotId: (bot) => bot.id,
+      getBotName: (bot) => bot.name,
+      isStartable: (bot) => bot.enabled && Boolean(bot.appId) && Boolean(bot.appSecret),
+      isBotEnabled: (bot) => bot.enabled,
+      findBot: (botId) => getFeishuBotById(botId),
+      notFoundMessage: (botId) => `Bot ${botId} 不存在`,
+      disabledMessage: (bot) => `Bot "${bot.name}" 未启用`,
+      createBridge: (bot) => new FeishuBridge(bot),
+      startBridge: (bridge) => bridge.start(),
+      stopBridge: (bridge) => bridge.stop(),
+      disconnectedStatus: () => ({ status: 'disconnected', activeBindings: 0 }),
+      readBridgeStatus: (bridge) => bridge.getStatus(),
+    })
+  }
 
   // ===== 生命周期 =====
 
-  /** 启动所有已启用的 Bot */
-  async startAll(): Promise<void> {
-    const config = getFeishuMultiBotConfig()
-    const enabledBots = config.bots.filter((b) => b.enabled && b.appId && b.appSecret)
-
-    for (const bot of enabledBots) {
-      try {
-        await this.startBot(bot.id)
-      } catch (error) {
-        console.error(`[飞书 BridgeManager] Bot "${bot.name}" 启动失败:`, redactSensitiveLogValue(error))
-      }
-    }
-
-    if (enabledBots.length > 0) {
-      console.log(`[飞书 BridgeManager] 已启动 ${this.bridges.size}/${enabledBots.length} 个 Bot`)
-    }
-  }
-
-  /** 停止所有 Bot */
-  stopAll(): void {
-    for (const [botId, bridge] of this.bridges) {
-      try {
-        bridge.stop()
-      } catch (error) {
-        console.error(`[飞书 BridgeManager] Bot ${botId} 停止失败:`, redactSensitiveLogValue(error))
-      }
-    }
-    this.bridges.clear()
-    console.log('[飞书 BridgeManager] 所有 Bot 已停止')
-  }
-
-  /** 启动单个 Bot */
+  /** 启动单个 Bot（飞书不复用实例：旧实例先停并移除，再按最新配置重建） */
   async startBot(botId: string): Promise<void> {
     // 如果已有实例，先停止
     const existing = this.bridges.get(botId)
@@ -70,32 +59,8 @@ class FeishuBridgeManager {
       this.bridges.delete(botId)
     }
 
-    const botConfig = getFeishuBotById(botId)
-    if (!botConfig) {
-      throw new Error(`Bot ${botId} 不存在`)
-    }
-    if (!botConfig.enabled) {
-      throw new Error(`Bot "${botConfig.name}" 未启用`)
-    }
-
-    const bridge = new FeishuBridge(botConfig)
-    this.bridges.set(botId, bridge)
-    await bridge.start()
-  }
-
-  /** 停止单个 Bot */
-  stopBot(botId: string): void {
-    const bridge = this.bridges.get(botId)
-    if (bridge) {
-      bridge.stop()
-      this.bridges.delete(botId)
-    }
-  }
-
-  /** 重启单个 Bot（配置变更后调用） */
-  async restartBot(botId: string): Promise<void> {
-    this.stopBot(botId)
-    await this.startBot(botId)
+    const botConfig = this.requireEnabledBot(botId)
+    await this.createAndStartBot(botId, botConfig)
   }
 
   /** 为新建或重配的 Bot 记录扫码操作人的当前组织身份，供 Session 镜像立即建群。 */
@@ -116,38 +81,7 @@ class FeishuBridgeManager {
     }
   }
 
-  // ===== 状态查询 =====
-
-  /** 获取所有 Bot 的 Bridge 状态 */
-  getStates(): FeishuMultiBridgeState {
-    const bots: Record<string, FeishuBotBridgeState> = {}
-    const config = getFeishuMultiBotConfig()
-
-    for (const bot of config.bots) {
-      const bridge = this.bridges.get(bot.id)
-      const status: FeishuBridgeState = bridge
-        ? bridge.getStatus()
-        : { status: 'disconnected', activeBindings: 0 }
-
-      bots[bot.id] = {
-        ...status,
-        botId: bot.id,
-        botName: bot.name,
-      }
-    }
-
-    return { bots }
-  }
-
-  /** 获取单个 Bot 的 Bridge 实例 */
-  getBridge(botId: string): FeishuBridge | undefined {
-    return this.bridges.get(botId)
-  }
-
-  /** 获取所有活跃 Bridge 实例 */
-  getAllBridges(): Map<string, FeishuBridge> {
-    return this.bridges
-  }
+  // ===== Session 镜像 =====
 
   /** 为桌面端 Proma Session 创建或恢复飞书镜像群。 */
   async ensureSessionMirror(session: AgentSessionMeta): Promise<void> {
@@ -191,45 +125,41 @@ class FeishuBridgeManager {
    * 删除已移除工作区及其会话的聊天绑定，包含当前未启动 Bot 的持久化绑定文件。
    */
   removeBindingsForDeletedWorkspace(workspaceId: string, sessionIds: readonly string[]): number {
-    const removedSessionIds = new Set(sessionIds)
-    const shouldRemove = (binding: Pick<FeishuChatBinding, 'workspaceId' | 'sessionId'>) =>
-      isBindingForDeletedWorkspace(binding, workspaceId, removedSessionIds)
-    let removed = 0
+    const shouldRemove = (binding: Pick<FeishuChatBinding, 'workspaceId' | 'sessionId'>, deletedSessionIds: ReadonlySet<string>) =>
+      isBindingForDeletedWorkspace(binding, workspaceId, deletedSessionIds)
 
-    for (const bridge of this.bridges.values()) {
-      for (const binding of bridge.listBindings()) {
-        if (shouldRemove(binding) && bridge.removeBinding(binding.chatId)) removed += 1
-      }
-    }
-
-    const activeBotIds = new Set(this.bridges.keys())
-    for (const bot of getFeishuMultiBotConfig().bots) {
-      if (activeBotIds.has(bot.id)) continue
-
-      const bindingsPath = getFeishuBotBindingsPath(bot.id)
-      if (!existsSync(bindingsPath)) continue
-      try {
-        const bindings = JSON.parse(readFileSync(bindingsPath, 'utf-8')) as unknown
-        if (!Array.isArray(bindings)) continue
-        const retained = bindings.filter((binding) => {
-          if (!binding || typeof binding !== 'object') return true
-          const candidate = binding as Partial<FeishuChatBinding>
-          return !(
-            typeof candidate.workspaceId === 'string'
-            && typeof candidate.sessionId === 'string'
-            && shouldRemove(candidate as Pick<FeishuChatBinding, 'workspaceId' | 'sessionId'>)
-          )
-        })
-        if (retained.length !== bindings.length) {
-          writeJsonFileAtomic(bindingsPath, retained)
-          removed += bindings.length - retained.length
+    return this.removeBindingsForDeletedWorkspaceBase(workspaceId, sessionIds, {
+      active: (bridge, _workspaceId, deletedSessionIds) => {
+        let removed = 0
+        for (const binding of bridge.listBindings()) {
+          if (shouldRemove(binding, deletedSessionIds) && bridge.removeBinding(binding.chatId)) removed += 1
         }
-      } catch (error) {
-        console.error(`[飞书 BridgeManager] 清理 Bot ${bot.id} 的失效聊天绑定失败:`, redactSensitiveLogValue(error))
-      }
-    }
-
-    return removed
+        return removed
+      },
+      inactive: (bot, deletedSessionIds) => {
+        const bindingsPath = getFeishuBotBindingsPath(bot.id)
+        if (!existsSync(bindingsPath)) return 0
+        try {
+          const bindings = JSON.parse(readFileSync(bindingsPath, 'utf-8')) as unknown
+          if (!Array.isArray(bindings)) return 0
+          const retained = bindings.filter((binding) => {
+            if (!binding || typeof binding !== 'object') return true
+            const candidate = binding as Partial<FeishuChatBinding>
+            return !(
+              typeof candidate.workspaceId === 'string'
+              && typeof candidate.sessionId === 'string'
+              && shouldRemove(candidate as Pick<FeishuChatBinding, 'workspaceId' | 'sessionId'>, deletedSessionIds)
+            )
+          })
+          if (retained.length === bindings.length) return 0
+          writeJsonFileAtomic(bindingsPath, retained)
+          return bindings.length - retained.length
+        } catch (error) {
+          console.error(`[飞书 BridgeManager] 清理 Bot ${bot.id} 的失效聊天绑定失败:`, redactSensitiveLogValue(error))
+          return 0
+        }
+      },
+    })
   }
 
   /**

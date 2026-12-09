@@ -2,19 +2,20 @@
  * 钉钉配置管理（多 Bot 版本）
  *
  * 支持多个钉钉 Bot 的 CRUD 操作、Client Secret 加密/解密。
- * 使用 Electron safeStorage 进行加密。
+ * 通用的多 Bot 集合读写、加解密与迁移管线抽在 bot-config-store；
+ * 本文件只保留钉钉专有语义（稳定 Bot ID、绑定文件迁移、v1 迁移字段映射、向后兼容 API）。
  * 数据持久化到 ~/.proma/dingtalk.json（v2 格式：{ version: 2, bots: [...] }）。
  *
  * 向后兼容：自动检测并迁移旧格式（v1 单 Bot）。
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync, existsSync, renameSync, unlinkSync } from 'node:fs'
-import { safeStorage } from 'electron'
+import { existsSync, readFileSync, renameSync, unlinkSync } from 'node:fs'
 import { getDingTalkConfigPath, getDingTalkBotBindingsPath } from './config-paths'
 import { writeJsonFileAtomic } from './safe-file'
 import { createStableDingTalkBotId } from './dingtalk-bot-identity'
 import { redactSensitiveLogValue } from './bridge-log-redaction'
+import { createBotConfigStore, createSecretCipher } from './bot-config-store'
 import type {
   DingTalkConfig,
   DingTalkBotConfig,
@@ -22,35 +23,9 @@ import type {
   DingTalkBotConfigInput,
 } from '@proma/shared'
 
-// ===== 加密/解密 =====
+const cipher = createSecretCipher({ label: '钉钉配置', secretLabel: 'Client Secret', plaintextFallback: true })
 
-function encryptSecret(plainSecret: string): string {
-  if (!safeStorage.isEncryptionAvailable()) {
-    console.warn('[钉钉配置] safeStorage 加密不可用，将以明文存储')
-    return plainSecret
-  }
-  const encrypted = safeStorage.encryptString(plainSecret)
-  return encrypted.toString('base64')
-}
-
-function decryptSecret(encryptedSecret: string): string {
-  if (!encryptedSecret) return ''
-  if (!safeStorage.isEncryptionAvailable()) {
-    return encryptedSecret
-  }
-  try {
-    const buffer = Buffer.from(encryptedSecret, 'base64')
-    return safeStorage.decryptString(buffer)
-  } catch (error) {
-    console.error('[钉钉配置] 解密 Client Secret 失败:', redactSensitiveLogValue(error))
-    throw new Error('解密 Client Secret 失败')
-  }
-}
-
-// ===== 内部：读写多 Bot 配置 =====
-
-/** 默认空多 Bot 配置 */
-const EMPTY_MULTI_CONFIG: DingTalkMultiBotConfig = { version: 2, bots: [] }
+// ===== 钉钉专有：稳定 Bot ID 与绑定文件 =====
 
 function resolveBotId(clientId: string, fallbackId?: string): string {
   return createStableDingTalkBotId(clientId) ?? fallbackId ?? randomUUID()
@@ -96,7 +71,7 @@ function migrateDingTalkBindingFile(oldBotId: string, nextBotId: string): void {
     }
     console.log(`[钉钉配置] 已迁移 Bot 绑定文件: ${oldBotId} → ${nextBotId}`)
   } catch (error) {
-    console.warn('[钉钉配置] 迁移 Bot 绑定文件失败:', redactSensitiveLogValue(error))
+    console.warn(`[钉钉配置] 迁移 Bot 绑定文件失败:`, redactSensitiveLogValue(error))
   }
 }
 
@@ -122,148 +97,110 @@ function normalizeBotIds(config: DingTalkMultiBotConfig): boolean {
   return changed
 }
 
-/** 从旧单 Bot 格式迁移到多 Bot 格式 */
-function migrateV1ToV2(v1: DingTalkConfig): DingTalkMultiBotConfig {
-  if (!v1.clientId) {
-    return { ...EMPTY_MULTI_CONFIG }
-  }
-  const bot: DingTalkBotConfig = {
-    id: resolveBotId(v1.clientId),
-    name: '钉钉助手',
-    enabled: v1.enabled,
-    clientId: v1.clientId,
-    clientSecret: v1.clientSecret,
-    defaultWorkspaceId: v1.defaultWorkspaceId,
-  }
-  return { version: 2, bots: [bot] }
-}
+// ===== 配置存储 =====
 
-function readRawConfig(): DingTalkMultiBotConfig {
-  const configPath = getDingTalkConfigPath()
-  if (!existsSync(configPath)) {
-    return { ...EMPTY_MULTI_CONFIG }
-  }
+const store = createBotConfigStore<DingTalkBotConfig, DingTalkBotConfigInput, DingTalkMultiBotConfig>({
+  label: '钉钉配置',
+  configPath: getDingTalkConfigPath,
+  emptyConfig: () => ({ version: 2, bots: [] }),
 
-  try {
-    const raw = readFileSync(configPath, 'utf-8')
-    const data = JSON.parse(raw) as Record<string, unknown>
+  parseStored(data): DingTalkMultiBotConfig | null {
+    const candidate = data as DingTalkMultiBotConfig
+    if (candidate.version === 2 && Array.isArray(candidate.bots)) return candidate
+    return null
+  },
 
-    // v2 格式
-    if (data.version === 2 && Array.isArray(data.bots)) {
-      const config = data as unknown as DingTalkMultiBotConfig
-      if (normalizeBotIds(config)) {
-        writeJsonFileAtomic(configPath, config)
-        console.log('[钉钉配置] 已稳定 Bot ID 并迁移绑定文件')
-      }
-      return config
+  /** 读取时把旧随机 Bot ID 规范为稳定 ID，并迁移对应绑定文件 */
+  normalize(config) {
+    return normalizeBotIds(config) ? '已稳定 Bot ID 并迁移绑定文件' : false
+  },
+
+  /** 从旧单 Bot 格式迁移到多 Bot 格式 */
+  migrate(data): DingTalkMultiBotConfig {
+    const v1 = data as DingTalkConfig
+    if (!v1.clientId) return { version: 2, bots: [] }
+    const bot: DingTalkBotConfig = {
+      id: resolveBotId(v1.clientId),
+      name: '钉钉助手',
+      enabled: v1.enabled,
+      clientId: v1.clientId,
+      clientSecret: v1.clientSecret,
+      defaultWorkspaceId: v1.defaultWorkspaceId,
     }
+    return { version: 2, bots: [bot] }
+  },
 
-    // v1 格式 → 迁移
-    const v1 = data as unknown as DingTalkConfig
-    const v2 = migrateV1ToV2(v1)
-    writeJsonFileAtomic(configPath, v2)
-    console.log('[钉钉配置] 已从 v1 迁移到 v2 多 Bot 格式')
-    return v2
-  } catch (error) {
-    console.error('[钉钉配置] 读取配置文件失败:', redactSensitiveLogValue(error))
-    return { ...EMPTY_MULTI_CONFIG }
-  }
-}
+  buildUpdated(existing, input, config) {
+    const clientId = input.clientId.trim()
+    const idx = config.bots.findIndex((bot) => bot.id === existing.id)
+    const resolvedId = resolveBotId(clientId, existing.id)
+    // 新稳定 ID 与其他 Bot 冲突时保留原 ID
+    const nextId = config.bots.some((bot, i) => i !== idx && bot.id === resolvedId)
+      ? existing.id
+      : resolvedId
+    if (nextId !== existing.id) {
+      migrateDingTalkBindingFile(existing.id, nextId)
+    }
+    return {
+      id: nextId,
+      name: input.name,
+      enabled: input.enabled,
+      clientId,
+      clientSecret: input.clientSecret ? cipher.encrypt(input.clientSecret) : existing.clientSecret,
+      defaultWorkspaceId: input.defaultWorkspaceId,
+      defaultChannelId: input.defaultChannelId,
+      defaultModelId: input.defaultModelId,
+    }
+  },
 
-function writeMultiConfig(config: DingTalkMultiBotConfig): void {
-  const configPath = getDingTalkConfigPath()
-  writeJsonFileAtomic(configPath, config)
-}
+  buildNew(input) {
+    return {
+      id: resolveBotId(input.clientId),
+      name: input.name,
+      enabled: input.enabled,
+      clientId: input.clientId.trim(),
+      clientSecret: input.clientSecret ? cipher.encrypt(input.clientSecret) : '',
+      defaultWorkspaceId: input.defaultWorkspaceId,
+      defaultChannelId: input.defaultChannelId,
+      defaultModelId: input.defaultModelId,
+    }
+  },
+})
 
 // ===== 多 Bot API =====
 
 /** 读取多 Bot 配置 */
 export function getDingTalkMultiBotConfig(): DingTalkMultiBotConfig {
-  return readRawConfig()
+  return store.load()
 }
 
 /** 根据 ID 获取单个 Bot 配置 */
 export function getDingTalkBotById(botId: string): DingTalkBotConfig | undefined {
-  const config = readRawConfig()
-  return config.bots.find((b) => b.id === botId)
+  return store.getById(botId)
 }
 
 /** 保存单个 Bot 配置（新建或更新），返回保存后的 Bot 配置 */
 export function saveDingTalkBotConfig(input: DingTalkBotConfigInput): DingTalkBotConfig {
-  const config = readRawConfig()
-
-  if (input.id) {
-    // 更新现有 Bot
-    const idx = config.bots.findIndex((b) => b.id === input.id)
-    if (idx === -1) {
-      throw new Error(`Bot ${input.id} 不存在`)
-    }
-    const existing = config.bots[idx]!
-    const clientId = input.clientId.trim()
-    const resolvedId = resolveBotId(clientId, input.id)
-    const nextId = config.bots.some((b, i) => i !== idx && b.id === resolvedId)
-      ? input.id
-      : resolvedId
-    if (nextId !== input.id) {
-      migrateDingTalkBindingFile(input.id, nextId)
-    }
-    const updated: DingTalkBotConfig = {
-      id: nextId,
-      name: input.name,
-      enabled: input.enabled,
-      clientId,
-      clientSecret: input.clientSecret ? encryptSecret(input.clientSecret) : existing.clientSecret,
-      defaultWorkspaceId: input.defaultWorkspaceId,
-      defaultChannelId: input.defaultChannelId,
-      defaultModelId: input.defaultModelId,
-    }
-    config.bots[idx] = updated
-    writeMultiConfig(config)
-    console.log(`[钉钉配置] Bot "${updated.name}" 已更新`)
-    return updated
-  }
-
-  // 新建 Bot
-  const bot: DingTalkBotConfig = {
-    id: resolveBotId(input.clientId),
-    name: input.name,
-    enabled: input.enabled,
-    clientId: input.clientId.trim(),
-    clientSecret: input.clientSecret ? encryptSecret(input.clientSecret) : '',
-    defaultWorkspaceId: input.defaultWorkspaceId,
-    defaultChannelId: input.defaultChannelId,
-    defaultModelId: input.defaultModelId,
-  }
-  config.bots.push(bot)
-  writeMultiConfig(config)
-  console.log(`[钉钉配置] 新 Bot "${bot.name}" 已创建 (${bot.id})`)
-  return bot
+  return store.save(input)
 }
 
 /** 删除 Bot */
 export function removeDingTalkBot(botId: string): boolean {
-  const config = readRawConfig()
-  const idx = config.bots.findIndex((b) => b.id === botId)
-  if (idx === -1) return false
-  const removed = config.bots.splice(idx, 1)[0]
-  writeMultiConfig(config)
-  console.log(`[钉钉配置] Bot "${removed?.name}" 已删除`)
-  return true
+  return store.remove(botId)
 }
 
 /** 获取某个 Bot 解密后的 Client Secret */
 export function getDecryptedBotClientSecret(botId: string): string {
   const bot = getDingTalkBotById(botId)
   if (!bot) throw new Error(`Bot ${botId} 不存在`)
-  return decryptSecret(bot.clientSecret)
+  return cipher.decrypt(bot.clientSecret)
 }
 
 // ===== 向后兼容 API（委托到多 Bot API，操作 bots[0]） =====
 
 /** @deprecated 使用 getDingTalkMultiBotConfig() */
 export function getDingTalkConfig(): DingTalkConfig {
-  const multi = readRawConfig()
-  const first = multi.bots[0]
+  const first = store.load().bots[0]
   if (!first) {
     return { enabled: false, clientId: '', clientSecret: '' }
   }
@@ -277,8 +214,7 @@ export function getDingTalkConfig(): DingTalkConfig {
 
 /** @deprecated 使用 getDecryptedBotClientSecret(botId) */
 export function getDecryptedClientSecret(): string {
-  const multi = readRawConfig()
-  const first = multi.bots[0]
+  const first = store.load().bots[0]
   if (!first) return ''
-  return decryptSecret(first.clientSecret)
+  return cipher.decrypt(first.clientSecret)
 }

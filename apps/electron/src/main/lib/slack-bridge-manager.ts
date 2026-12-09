@@ -1,33 +1,46 @@
 import { WebClient } from '@slack/web-api'
-import type { SlackBotConfig, SlackBridgeState, SlackMultiBridgeState, SlackTestResult } from '@proma/shared'
+import type { SlackBotConfig, SlackBridgeState, SlackTestResult } from '@proma/shared'
 import { SlackBridge } from './slack-bridge'
 import { getSlackBotById, getSlackConfig } from './slack-config'
-import { redactSensitiveLogText, redactSensitiveLogValue } from './bridge-log-redaction'
+import { redactSensitiveLogText } from './bridge-log-redaction'
+import { BridgeManagerBase } from './bridge-manager-base'
 
-class SlackBridgeManager {
-  private readonly bridges = new Map<string, SlackBridge>()
-
-  async startAll(): Promise<void> {
-    const bots = getSlackConfig().bots.filter((bot) => bot.enabled && bot.botToken && bot.appToken)
-    for (const bot of bots) {
-      try {
-        await this.startBot(bot.id)
-      } catch (error) {
-        console.error(`[Slack BridgeManager] Bot "${bot.name}" 启动失败:`, redactSensitiveLogValue(error))
-      }
-    }
+/**
+ * Slack Bridge 管理器。
+ *
+ * 生命周期循环来自 BridgeManagerBase；Slack 的三处差异保留在本文件：
+ * - stopAll / stopBot / restartBot 是异步版（stop 返回 Promise，先删后停）；
+ * - startBot 额外校验 Bot Token / App Token；
+ * - startAll 不打「已启动 x/y」汇总（spec.logStartupSummary = false）。
+ */
+class SlackBridgeManager extends BridgeManagerBase<SlackBotConfig, SlackBridge, SlackBridgeState> {
+  constructor() {
+    super({
+      logPrefix: '[Slack BridgeManager]',
+      logStartupSummary: false,
+      listBots: () => getSlackConfig().bots,
+      getBotId: (bot) => bot.id,
+      getBotName: (bot) => bot.name,
+      isStartable: (bot) => bot.enabled && Boolean(bot.botToken) && Boolean(bot.appToken),
+      isBotEnabled: (bot) => bot.enabled,
+      findBot: (botId) => getSlackBotById(botId),
+      notFoundMessage: (botId) => `Slack Bot ${botId} 不存在`,
+      disabledMessage: (bot) => `Slack Bot "${bot.name}" 未启用`,
+      createBridge: (bot) => new SlackBridge(bot),
+      startBridge: (bridge) => bridge.start(),
+      stopBridge: (bridge) => bridge.stop(),
+      disconnectedStatus: () => ({ status: 'disconnected', activeBindings: 0, queuedRuns: 0 }),
+      readBridgeStatus: (bridge) => bridge.getStatus(),
+    })
   }
 
-  async stopAll(): Promise<void> {
-    const bridges = [...this.bridges.values()]
-    this.bridges.clear()
-    await Promise.all(bridges.map((bridge) => bridge.stop()))
+  /** 停止所有 Bot：清空 map 后并行停止（与飞书/钉钉的同步逐个停止不同）。 */
+  override stopAll(): Promise<void> {
+    return this.stopAllConcurrent()
   }
 
   async startBot(botId: string): Promise<void> {
-    const config = getSlackBotById(botId)
-    if (!config) throw new Error(`Slack Bot ${botId} 不存在`)
-    if (!config.enabled) throw new Error(`Slack Bot "${config.name}" 未启用`)
+    const config = this.requireEnabledBot(botId)
     if (!config.botToken || !config.appToken) throw new Error('请先保存 Slack Bot Token 和 App Token')
 
     const existing = this.bridges.get(botId)
@@ -37,34 +50,21 @@ class SlackBridgeManager {
       await existing.start()
       return
     }
-    const bridge = new SlackBridge(config)
-    this.bridges.set(botId, bridge)
-    await bridge.start()
+
+    await this.createAndStartBot(botId, config)
   }
 
-  async stopBot(botId: string): Promise<void> {
+  /** 停止单个 Bot：先移出 map 再异步停止，避免与并发 startBot 竞争。 */
+  override stopBot(botId: string): Promise<void> {
     const bridge = this.bridges.get(botId)
-    if (!bridge) return
+    if (!bridge) return Promise.resolve()
     this.bridges.delete(botId)
-    await bridge.stop()
+    return bridge.stop()
   }
 
-  async restartBot(botId: string): Promise<void> {
+  override async restartBot(botId: string): Promise<void> {
     await this.stopBot(botId)
     await this.startBot(botId)
-  }
-
-  getBridge(botId: string): SlackBridge | undefined {
-    return this.bridges.get(botId)
-  }
-
-  getStates(): SlackMultiBridgeState {
-    const bots: Record<string, SlackBridgeState & { botId: string; botName: string }> = {}
-    for (const bot of getSlackConfig().bots) {
-      const state = this.bridges.get(bot.id)?.getStatus() ?? { status: 'disconnected' as const, activeBindings: 0, queuedRuns: 0 }
-      bots[bot.id] = { ...state, botId: bot.id, botName: bot.name }
-    }
-    return { bots }
   }
 
   hasRecoverableError(): boolean {

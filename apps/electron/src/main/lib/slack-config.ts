@@ -2,34 +2,23 @@ import { randomUUID } from 'node:crypto'
 import { safeStorage } from 'electron'
 import type { SlackBotConfig, SlackBotConfigInput, SlackConfig, SlackBotSettingsConfig, SlackSettingsConfig } from '@proma/shared'
 import { getSlackConfigPath } from './config-paths'
-import { redactSensitiveLogValue } from './bridge-log-redaction'
-import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
+import { readJsonFileSafe } from './safe-file'
+import { createBotConfigStore, createSecretCipher } from './bot-config-store'
 
-const EMPTY_CONFIG: SlackConfig = { version: 1, bots: [] }
 const CHINESE_CHARACTER_PATTERN = /[\u3400-\u9FFF\uF900-\uFAFF]/u
 const SAFE_STORAGE_PREFIX = 'safeStorage:v1:'
+
+const cipher = createSecretCipher({
+  label: 'Slack 配置',
+  secretLabel: 'token',
+  tag: SAFE_STORAGE_PREFIX,
+  unavailableMessage: '系统安全存储不可用，无法保存或使用 Slack Token。请恢复系统 Keychain/Secret Service 后重试。',
+  decryptFailMessage: 'Slack token 解密失败，请重新粘贴并保存配置',
+})
 
 function assertSafeStorageAvailable(): void {
   if (!safeStorage.isEncryptionAvailable()) {
     throw new Error('系统安全存储不可用，无法保存或使用 Slack Token。请恢复系统 Keychain/Secret Service 后重试。')
-  }
-}
-
-function encryptSecret(secret: string): string {
-  assertSafeStorageAvailable()
-  return `${SAFE_STORAGE_PREFIX}${safeStorage.encryptString(secret).toString('base64')}`
-}
-
-function decryptSecret(secret: string): string {
-  if (!secret) return ''
-  assertSafeStorageAvailable()
-  // Accept legacy ciphertext from earlier V1 builds; newly saved values are tagged.
-  const encoded = secret.startsWith(SAFE_STORAGE_PREFIX) ? secret.slice(SAFE_STORAGE_PREFIX.length) : secret
-  try {
-    return safeStorage.decryptString(Buffer.from(encoded, 'base64'))
-  } catch (error) {
-    console.error('[Slack 配置] 解密 token 失败:', redactSensitiveLogValue(error))
-    throw new Error('Slack token 解密失败，请重新粘贴并保存配置')
   }
 }
 
@@ -58,26 +47,68 @@ function normalizeBotConfig(value: SlackBotConfig): SlackBotConfig {
   }
 }
 
-function readRawConfig(): SlackConfig {
-  const parsed = readJsonFileSafe<unknown>(getSlackConfigPath())
-  if (!parsed || typeof parsed !== 'object') return { ...EMPTY_CONFIG }
-  const candidate = parsed as Partial<SlackConfig>
-  if (candidate.version !== 1 || !Array.isArray(candidate.bots)) return { ...EMPTY_CONFIG }
-
-  const bots = candidate.bots.filter(isSlackBotConfig).map(normalizeBotConfig)
-  const normalized: SlackConfig = { version: 1, bots }
-  if (JSON.stringify(candidate.bots) !== JSON.stringify(bots)) {
-    writeJsonFileAtomic(getSlackConfigPath(), normalized)
+function resolveSlackBotName(rawName: string): string {
+  const name = rawName.trim() || 'Proma'
+  if (CHINESE_CHARACTER_PATTERN.test(name)) {
+    throw new Error('Slack App 名称不能包含中文，请使用英文名称')
   }
-  return normalized
+  return name
 }
 
-function saveRawConfig(config: SlackConfig): void {
-  writeJsonFileAtomic(getSlackConfigPath(), config)
-}
+const store = createBotConfigStore<SlackBotConfig, SlackBotConfigInput, SlackConfig>({
+  botNotFound: (id) => `Slack Bot ${id} 不存在`,
+  configPath: getSlackConfigPath,
+  emptyConfig: () => ({ version: 1, bots: [] }),
+  readFile: (path) => readJsonFileSafe<unknown>(path),
+
+  parseStored(data): SlackConfig | null {
+    const candidate = data as Partial<SlackConfig>
+    if (candidate.version !== 1 || !Array.isArray(candidate.bots)) return null
+    return { version: 1, bots: candidate.bots.filter(isSlackBotConfig) }
+  },
+
+  normalize(config, data) {
+    // 与磁盘原始内容（含被过滤的无效条目）比较，保证过滤无效条目也会触发写盘
+    const rawBots = (data as Partial<SlackConfig>).bots ?? []
+    const bots = config.bots.map(normalizeBotConfig)
+    if (JSON.stringify(rawBots) === JSON.stringify(bots)) return false
+    config.bots = bots
+    return true
+  },
+
+  buildUpdated(existing, input) {
+    // name 已由 saveSlackBotConfig 统一校验/解析（保持先校验后读盘的错误优先级）
+    if ((existing.botToken || existing.appToken || input.botToken.trim() || input.appToken.trim()) && !safeStorage.isEncryptionAvailable()) {
+      assertSafeStorageAvailable()
+    }
+    return normalizeBotConfig({
+      ...existing,
+      name: input.name,
+      enabled: input.enabled,
+      botToken: input.botToken.trim() ? cipher.encrypt(input.botToken.trim()) : existing.botToken,
+      appToken: input.appToken.trim() ? cipher.encrypt(input.appToken.trim()) : existing.appToken,
+      defaultChannelId: input.defaultChannelId,
+      defaultModelId: input.defaultModelId,
+      homeChannelId: input.homeChannelId,
+    })
+  },
+
+  buildNew(input) {
+    return normalizeBotConfig({
+      id: randomUUID(),
+      name: input.name,
+      enabled: input.enabled,
+      botToken: input.botToken.trim() ? cipher.encrypt(input.botToken.trim()) : '',
+      appToken: input.appToken.trim() ? cipher.encrypt(input.appToken.trim()) : '',
+      defaultChannelId: input.defaultChannelId,
+      defaultModelId: input.defaultModelId,
+      homeChannelId: input.homeChannelId,
+    })
+  },
+})
 
 export function getSlackConfig(): SlackConfig {
-  return readRawConfig()
+  return store.load()
 }
 
 export function toSlackBotSettingsConfig(bot: SlackBotConfig): SlackBotSettingsConfig {
@@ -94,75 +125,31 @@ export function toSlackBotSettingsConfig(bot: SlackBotConfig): SlackBotSettingsC
 }
 
 export function getSlackSettingsConfig(): SlackSettingsConfig {
-  const config = readRawConfig()
+  const config = store.load()
   return { version: config.version, bots: config.bots.map(toSlackBotSettingsConfig) }
 }
 
 export function getSlackBotById(botId: string): SlackBotConfig | undefined {
-  return readRawConfig().bots.find((bot) => bot.id === botId)
+  return store.getById(botId)
 }
 
 export function saveSlackBotConfig(input: SlackBotConfigInput): SlackBotConfig {
-  const config = readRawConfig()
-  const name = input.name.trim() || 'Proma'
-  if (CHINESE_CHARACTER_PATTERN.test(name)) {
-    throw new Error('Slack App 名称不能包含中文，请使用英文名称')
-  }
-
-  if (input.id) {
-    const index = config.bots.findIndex((bot) => bot.id === input.id)
-    if (index === -1) throw new Error(`Slack Bot ${input.id} 不存在`)
-    const existing = config.bots[index]!
-    if ((existing.botToken || existing.appToken || input.botToken.trim() || input.appToken.trim()) && !safeStorage.isEncryptionAvailable()) {
-      assertSafeStorageAvailable()
-    }
-    const next: SlackBotConfig = normalizeBotConfig({
-      ...existing,
-      name,
-      enabled: input.enabled,
-      botToken: input.botToken.trim() ? encryptSecret(input.botToken.trim()) : existing.botToken,
-      appToken: input.appToken.trim() ? encryptSecret(input.appToken.trim()) : existing.appToken,
-      defaultChannelId: input.defaultChannelId,
-      defaultModelId: input.defaultModelId,
-      homeChannelId: input.homeChannelId,
-    })
-    config.bots[index] = next
-    saveRawConfig(config)
-    return next
-  }
-
-  const bot = normalizeBotConfig({
-    id: randomUUID(),
-    name,
-    enabled: input.enabled,
-    botToken: input.botToken.trim() ? encryptSecret(input.botToken.trim()) : '',
-    appToken: input.appToken.trim() ? encryptSecret(input.appToken.trim()) : '',
-    defaultChannelId: input.defaultChannelId,
-    defaultModelId: input.defaultModelId,
-    homeChannelId: input.homeChannelId,
-  })
-  config.bots.push(bot)
-  saveRawConfig(config)
-  return bot
+  // 名称校验先于读盘与分支，与旧实现的错误优先级一致
+  return store.save({ ...input, name: resolveSlackBotName(input.name) })
 }
 
 export function removeSlackBot(botId: string): boolean {
-  const config = readRawConfig()
-  const index = config.bots.findIndex((bot) => bot.id === botId)
-  if (index === -1) return false
-  config.bots.splice(index, 1)
-  saveRawConfig(config)
-  return true
+  return store.remove(botId)
 }
 
 export function getDecryptedSlackBotToken(botId: string): string {
   const bot = getSlackBotById(botId)
   if (!bot) throw new Error(`Slack Bot ${botId} 不存在`)
-  return decryptSecret(bot.botToken)
+  return cipher.decrypt(bot.botToken)
 }
 
 export function getDecryptedSlackAppToken(botId: string): string {
   const bot = getSlackBotById(botId)
   if (!bot) throw new Error(`Slack Bot ${botId} 不存在`)
-  return decryptSecret(bot.appToken)
+  return cipher.decrypt(bot.appToken)
 }

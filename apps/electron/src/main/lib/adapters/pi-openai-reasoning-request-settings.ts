@@ -44,8 +44,12 @@ export function injectOpenAIReasoningLevel(
 
   const normalizedLevel = normalizeReasoningLevel(profile, settings.thinkingLevel)
   if (!normalizedLevel) return payload
-  const effort = encoding.effortMap[normalizedLevel] ?? normalizedLevel
-  if (effort === null) return payload
+  // 先读 effortMap 再决定回落：key 显式映射为 null 表示“该模型不接受 reasoning 字段”，
+  // 整条 reasoning 都不下发；key 缺失才用档位名兜底。不能用 `?? normalizedLevel`，
+  // 那会把显式 null 吞成档位字符串，抹掉“模型不支持 reasoning”的表达能力。
+  const hasMapping = Object.prototype.hasOwnProperty.call(encoding.effortMap, normalizedLevel)
+  const effort = hasMapping ? encoding.effortMap[normalizedLevel] : normalizedLevel
+  if (effort === null || effort === undefined) return payload
 
   const existingReasoning = isReasoningPayload(payload.reasoning) ? payload.reasoning : {}
   // ChatGPT Codex OAuth does not accept reasoning.mode. Responses channels likewise

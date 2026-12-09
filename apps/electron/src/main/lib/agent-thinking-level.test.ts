@@ -65,4 +65,23 @@ describe('Pi thinking level resolver', () => {
       'glm-5.3',
     )).toBe('max')
   })
+
+  test('Given a reasoning profile with no persisted or configured level When resolving Then the profile normalizes undefined to its default', () => {
+    expect(resolvePiThinkingLevel(
+      { agentThinking: { type: 'adaptive' }, agentEffort: undefined },
+      undefined,
+      'openai-responses',
+      'gpt-5.5',
+    )).toBe('high')
+  })
+
+  test('Given a capability with empty levels When resolving Then undefined propagates instead of a fake level', () => {
+    expect(resolvePiThinkingLevel(
+      { agentThinking: { type: 'adaptive' }, agentEffort: 'high' },
+      undefined,
+      undefined,
+      undefined,
+      { source: 'manual', levels: [], defaultLevel: 'high' },
+    )).toBeUndefined()
+  })
 })

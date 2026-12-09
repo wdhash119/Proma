@@ -563,6 +563,46 @@ function SidebarWindowDragStrip({ height }: { height: number }): React.ReactElem
   )
 }
 
+/** 滚轮 LINE 模式下的单行像素步进，与 Chrome 的默认换算量级一致。 */
+const SIDEBAR_WHEEL_LINE_HEIGHT_PX = 16
+
+interface SidebarPinnedZoneProps {
+  className: string
+  /** 下方项目列表的原生滚动容器。 */
+  projectListRef: React.RefObject<HTMLDivElement>
+  children: React.ReactNode
+}
+
+/**
+ * 顶端固定区：渲染在列表滚动容器之外，所以滚轮落不到项目列表上。
+ * 自身溢出时先让自己滚动（智能会话/置顶会话很多的情况），完全没有溢出时
+ * 把滚轮增量转交给项目列表，保持「在列表任意位置滚滚轮都能滚」的手感。
+ */
+function SidebarPinnedZone({ className, projectListRef, children }: SidebarPinnedZoneProps): React.ReactElement {
+  const zoneRef = React.useRef<HTMLDivElement>(null)
+
+  const handleWheel = React.useCallback((event: React.WheelEvent<HTMLDivElement>): void => {
+    const zone = zoneRef.current
+    if (!zone || zone.scrollHeight - zone.clientHeight > 1) return
+    const projectList = projectListRef.current
+    if (!projectList) return
+
+    // 按 deltaMode 换算成像素，与原生滚动保持一致的行/页步进。
+    const delta = event.deltaMode === 1
+      ? event.deltaY * SIDEBAR_WHEEL_LINE_HEIGHT_PX
+      : event.deltaMode === 2
+        ? event.deltaY * zone.clientHeight
+        : event.deltaY
+    projectList.scrollTop += delta
+  }, [projectListRef])
+
+  return (
+    <div ref={zoneRef} onWheel={handleWheel} className={className}>
+      {children}
+    </div>
+  )
+}
+
 /** 不可变地切换 Set 中某个成员的存在状态（存在则删除，不存在则添加），返回新 Set */
 function toggleSetEntry<T>(prev: Set<T>, value: T): Set<T> {
   const next = new Set(prev)
@@ -2401,8 +2441,21 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     return rows
   }, [activeDelegationSessionId, activeSessionId, agentIndicatorMap, archivedAgentSessionProjectGroups, collapsedDelegationParentIds, currentWorkspaceId, expandedArchivedProjectIds, expandedDelegationParentIds, handleAgentRename, handleRequestDelete, handleRequestMove, handleSelectAgentSession, handleToggleArchiveAgent, handleToggleArchivedProject, handleToggleDelegationParent, handleTogglePinAgent, handleToggleStarAgent, relativeTimeNow, sessionHoverPreviewEnabled, workspaceNameMap])
 
-  const agentActiveVirtualRows = React.useMemo<VirtualSidebarRow[]>(() => {
-    if (viewMode !== 'active') return []
+  /** 活跃视图普通项目列表的原生滚动容器，供顶端固定区转交滚轮。 */
+  const agentActiveProjectListRef = React.useRef<HTMLDivElement>(null)
+
+  /**
+   * 活跃视图的侧栏行分区。
+   *
+   * 顶端区（智能会话分组、置顶分组、「项目」标题行）渲染在滚动容器之外，不随滚动条上移；
+   * 只有普通项目分组行落在 `SidebarScrollBoundary` 的原生滚动容器里。
+   */
+  const agentActiveRowSections = React.useMemo<{
+    pinnedRows: VirtualSidebarRow[]
+    projectHeadingRows: VirtualSidebarRow[]
+    projectRows: VirtualSidebarRow[]
+  }>(() => {
+    if (viewMode !== 'active') return { pinnedRows: [], projectHeadingRows: [], projectRows: [] }
     const rows: VirtualSidebarRow[] = []
 
     const pushSessionTreeRows = (
@@ -2654,6 +2707,9 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
     const hasExpandedProject = displayProjectGroups.some((group) => !collapsedWorkspaceIds.has(group.workspace.id))
 
+    // 分界线一：到这里为止是智能会话分组与置顶分组，超高时由顶端区自身滚动。
+    const pinnedZoneRowCount = rows.length
+
     rows.push({
       id: 'agent-project-heading',
       estimateSize: 40,
@@ -2740,11 +2796,18 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       })
     }
 
+    // 分界线二：「项目」标题行（含新建项目输入行）到此结束，它永久可见，不随列表滚动。
+    const fixedZoneRowCount = rows.length
+
     for (const group of displayProjectGroups) {
       pushProjectGroupRows(group)
     }
 
-    return rows
+    return {
+      pinnedRows: rows.slice(0, pinnedZoneRowCount),
+      projectHeadingRows: rows.slice(pinnedZoneRowCount, fixedZoneRowCount),
+      projectRows: rows.slice(fixedZoneRowCount),
+    }
   }, [
     activeDelegationSessionId,
     activeSessionId,
@@ -2983,13 +3046,40 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
       {/* 原生与虚拟列表共享顶部反馈，切换视图时不沿用上一列表的滚动状态。 */}
       {viewMode === 'active' ? (
-        <SidebarScrollBoundary key="agent-active-boundary">
-          <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin titlebar-no-drag px-2 pb-3">
-            {agentActiveVirtualRows.map((row) => (
+        <>
+          {/* 顶端固定区（上）：智能会话分组与置顶分组，不随普通项目列表滚上。
+              会话过多时只有这一段自身滚动，且最多占面板 55%，保证「项目」标题行与至少几行项目不被顶掉。 */}
+          <SidebarPinnedZone
+            className="max-h-[55%] min-h-0 shrink overflow-y-auto scrollbar-thin titlebar-no-drag px-2"
+            projectListRef={agentActiveProjectListRef}
+          >
+            {agentActiveRowSections.pinnedRows.map((row) => (
               <React.Fragment key={row.id}>{row.content}</React.Fragment>
             ))}
-          </div>
-        </SidebarScrollBoundary>
+          </SidebarPinnedZone>
+
+          {/* 顶端固定区（下）：「项目」标题行及其操作按钮永久可见。 */}
+          <SidebarPinnedZone
+            className="shrink-0 titlebar-no-drag px-2"
+            projectListRef={agentActiveProjectListRef}
+          >
+            {agentActiveRowSections.projectHeadingRows.map((row) => (
+              <React.Fragment key={row.id}>{row.content}</React.Fragment>
+            ))}
+          </SidebarPinnedZone>
+
+          {/* 唯一随滚动条滚动的区域：普通项目分组及其会话。 */}
+          <SidebarScrollBoundary key="agent-active-boundary">
+            <div
+              ref={agentActiveProjectListRef}
+              className="min-h-0 flex-1 overflow-y-auto scrollbar-thin titlebar-no-drag px-2 pb-3"
+            >
+              {agentActiveRowSections.projectRows.map((row) => (
+                <React.Fragment key={row.id}>{row.content}</React.Fragment>
+              ))}
+            </div>
+          </SidebarScrollBoundary>
+        </>
       ) : (
         <>
           {/* 归档视图标题栏 */}

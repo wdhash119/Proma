@@ -58,3 +58,47 @@ describe('左侧固定图标列与项目面板', () => {
     expect(sidebar).toContain('width: panelWidth')
   })
 })
+
+describe('侧栏顶端固定区（智能会话与「项目」标题行）', () => {
+  const sidebar = readFileSync(join(appShellDirectory, 'LeftSidebar.tsx'), 'utf8')
+
+  test('Given 活跃视图 When 组织列表行 Then 顶端区与滚动区按分界线切成三段', () => {
+    expect(sidebar).toContain('const pinnedZoneRowCount = rows.length')
+    expect(sidebar).toContain('const fixedZoneRowCount = rows.length')
+    expect(sidebar).toContain('pinnedRows: rows.slice(0, pinnedZoneRowCount)')
+    expect(sidebar).toContain('projectHeadingRows: rows.slice(pinnedZoneRowCount, fixedZoneRowCount)')
+    expect(sidebar).toContain('projectRows: rows.slice(fixedZoneRowCount)')
+  })
+
+  test('Given 活跃视图 When 渲染 Then 原生滚动容器只装普通项目行', () => {
+    const scrollBlock = sidebar.match(
+      /<SidebarScrollBoundary key="agent-active-boundary">[\s\S]*?<\/SidebarScrollBoundary>/,
+    )?.[0] ?? ''
+
+    expect(scrollBlock).toContain('agentActiveRowSections.projectRows.map')
+    expect(scrollBlock).not.toContain('pinnedRows')
+    expect(scrollBlock).not.toContain('projectHeadingRows')
+  })
+
+  test('Given 顶端固定区 When 检查 Then 它渲染在滚动容器之前且不会被顶掉', () => {
+    const pinnedIndex = sidebar.indexOf('agentActiveRowSections.pinnedRows.map')
+    const headingIndex = sidebar.indexOf('agentActiveRowSections.projectHeadingRows.map')
+    const boundaryIndex = sidebar.indexOf('<SidebarScrollBoundary key="agent-active-boundary">')
+
+    expect(pinnedIndex).toBeGreaterThan(-1)
+    expect(headingIndex).toBeGreaterThan(pinnedIndex)
+    expect(headingIndex).toBeLessThan(boundaryIndex)
+    // 「项目」标题行不收缩；智能会话/置顶区过高时退化为自身内部滚动
+    expect(sidebar).toMatch(/<SidebarPinnedZone[\s\S]{0,200}className="shrink-0 titlebar-no-drag px-2"/)
+    expect(sidebar).toMatch(/<SidebarPinnedZone[\s\S]{0,240}className="max-h-\[55%\] min-h-0 shrink overflow-y-auto scrollbar-thin titlebar-no-drag px-2"/)
+  })
+
+  test('Given 顶端固定区不溢出 When 在它上面滚滚轮 Then 增量转交给项目列表', () => {
+    // 自身已溢出时不转交，避免两段同时动
+    expect(sidebar).toContain('if (!zone || zone.scrollHeight - zone.clientHeight > 1) return')
+    expect(sidebar).toContain('projectList.scrollTop += delta')
+    expect(sidebar).toContain('ref={agentActiveProjectListRef}')
+    // 两段固定区都必须走转交容器，不能回到普通 div
+    expect(sidebar.match(/<SidebarPinnedZone/g)?.length).toBe(2)
+  })
+})

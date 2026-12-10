@@ -11,7 +11,10 @@
     'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont,
     'SF Pro Text', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei',
     system-ui, sans-serif;
-  font-feature-settings: 'cv11', 'ss01', 'ss03', 'tnum';
+  /* 只请求字体子集实际携带的特性：@fontsource-variable/inter 未保留
+   * cv11/ss01/ss03。全局请求 ss03 会作用到兜底字体（Windows 的 Segoe UI
+   * Symbol 自带 ss03），把 ✔/✘ 等符号替换成 📢/📣。 */
+  font-feature-settings: 'calt', 'tnum';
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -38,7 +41,7 @@ body {
     'JetBrains Mono', 'IBM Plex Mono', 'Cascadia Code',
     ui-monospace, SFMono-Regular, Menlo, Monaco,
     Consolas, 'Courier New', monospace;
-  font-feature-settings: 'cv11', 'ss01', 'ss03', 'tnum', 'calt';
+  font-feature-settings: 'calt', 'tnum';
 }
 
 /* ===== 文字选区颜色 =====

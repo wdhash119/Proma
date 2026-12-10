@@ -17,10 +17,21 @@ import {
  * 检查脚本自身的自测：用合成夹具复现审查报告里的四类误报/漏报与崩溃场景。
  *
  * 夹具源码里不写连续的 `mock.module(` 字面量（用拼接生成），避免自测文件本身
- * 被真实仓库扫描时误算成 mock 点。
+ * 被真实仓库扫描时误算成 mock 点。import 语句同样拼接生成：新脚本会把测试文件里
+ * 的 import 也算进「谁能拿到真身」，写成字面量会让本文件凭空成为别的模块的受害方。
  */
 function mockCall(specifier: string): string {
   return ['mock', '.module(', `'${specifier}'`, ', () => ({ ping: () => 42 }))'].join('')
+}
+
+/** 生成 `await import('<specifier>')` 语句，避免自测文件本身被当成 importer。 */
+function dynamicImport(specifier: string): string {
+  return ['const mod = await ', 'import(', `'${specifier}'`, ')'].join('')
+}
+
+/** 生成 `import x from '<specifier>'` 语句。 */
+function namedImport(specifier: string, clause = 'x'): string {
+  return ['import ', clause, ' from ', `'${specifier}'`].join('')
 }
 
 let root: string
@@ -53,6 +64,18 @@ function silentMain(argv: string[], baselinePath: string): number {
     log: () => {},
     logError: () => {},
   })
+}
+
+/** 跑一次主流程，同时把 stderr（含警告通道）收回来。 */
+function captureMain(argv: string[] = []): { code: number; stderr: string[] } {
+  const stderr: string[] = []
+  const code = main(argv, {
+    root,
+    baselinePath: join(root, 'missing-baseline.json'),
+    log: () => {},
+    logError: (message) => stderr.push(message),
+  })
+  return { code, stderr }
 }
 
 describe('specifier 归一化', () => {
@@ -203,5 +226,57 @@ describe('文件系统容错', () => {
 
     // 崩溃不能被误读成「发现冲突」：这里应正常返回冲突退出码 1，而不是抛错。
     expect(silentMain([], join(root, 'missing-baseline.json'))).toBe(1)
+  })
+})
+
+describe('单文件 mock 的潜在泄漏链（警告级，不影响退出码）', () => {
+  test('Given 一个文件 mock 本地模块、另一个文件直接 import 它 When 检查 Then 出警告且退出码仍为 0', () => {
+    writeTestFile('a.test.ts', mockCall('./ticket-service'))
+    writeTestFile('b.test.ts', dynamicImport('./ticket-service'))
+
+    const { code, stderr } = captureMain()
+    const text = stderr.join('\n')
+
+    expect(text).toContain('潜在泄漏链')
+    expect(text).toContain('ticket-service')
+    expect(text).toContain('污染源: a.test.ts')
+    expect(text).toContain('b.test.ts')
+    expect(text).toContain('test-support/ 单点 helper')
+    // 警告不是硬门禁
+    expect(code).toBe(0)
+  })
+
+  test('Given 只有 mock 方自己使用该模块 When 检查 Then 不出泄漏警告', () => {
+    writeTestFile('a.test.ts', `${mockCall('./ticket-service')}\n${dynamicImport('./ticket-service')}`)
+
+    const { code, stderr } = captureMain()
+
+    expect(stderr.join('\n')).not.toContain('潜在泄漏链')
+    expect(code).toBe(0)
+  })
+
+  test('Given 另一个文件经生产模块间接依赖被 mock 的模块 When 检查 Then 警告给出中间模块与受害文件', () => {
+    writeTestFile('a.test.ts', mockCall('./ticket-service'))
+    writeTestFile('pipeline.ts', namedImport('./ticket-service'))
+    writeTestFile('c.test.ts', dynamicImport('./pipeline'))
+
+    const { code, stderr } = captureMain()
+    const text = stderr.join('\n')
+
+    expect(text).toContain('间接（经生产模块）: 1 个测试文件')
+    expect(text).toContain('c.test.ts → pipeline.ts')
+    expect(code).toBe(0)
+  })
+
+  test('Given 受害文件只有 import type 与注释里的 mock 提及 When 检查 Then 都不算运行期依赖', () => {
+    writeTestFile('a.test.ts', mockCall('./ticket-service'))
+    // import type 会被转译擦除；注释里的 mock.module 不是注册点（也顺带验证注释剥离）。
+    writeTestFile('b.test.ts', ['import type { Ping } from ', "'./ticket-service'"].join(''))
+    writeTestFile('c.test.ts', ['// 这里不自己 ', 'mock', ".module('./ticket-service')", '，改用公共 helper'].join(''))
+
+    const { code, stderr } = captureMain()
+
+    expect(stderr.join('\n')).not.toContain('潜在泄漏链')
+    expect(code).toBe(0)
   })
 })

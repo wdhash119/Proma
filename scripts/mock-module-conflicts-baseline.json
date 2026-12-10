@@ -1,30 +1,4 @@
 {
-  "_note": "mock.module 既有跨文件冲突 baseline：这些模块已被多个测试文件 mock，属待治理债务（优先改成参数注入或合并到同一文件）。新增文件 mock 这些模块仍会失败，禁止直接把新条目塞进来。",
-  "conflicts": {
-    "@earendil-works/pi-coding-agent": [
-      "apps/electron/src/main/lib/adapters/pi-live-compact-output-recovery-probe.test.ts",
-      "apps/electron/src/main/lib/agent-session-manager.test.ts"
-    ],
-    "apps/electron/src/main/lib/agent-runtime-client": [
-      "apps/electron/src/main/lib/adapters/live-compact-toggle.test.ts",
-      "apps/electron/src/main/lib/adapters/live-compact-wiring.test.ts",
-      "apps/electron/src/main/lib/adapters/pi-utility-adapter.test.ts"
-    ],
-    "apps/electron/src/main/lib/agent-service": [
-      "apps/electron/src/main/lib/automation-steward-target.test.ts",
-      "apps/electron/src/main/lib/bridge-dingtalk-outbound.test.ts",
-      "apps/electron/src/main/lib/bridge-manager-base.test.ts",
-      "apps/electron/src/main/lib/bridge-steward-remote-guard.test.ts",
-      "apps/electron/src/main/lib/bridge-switch-binding.test.ts",
-      "apps/electron/src/main/lib/bridge-wechat-outbound.test.ts",
-      "apps/electron/src/main/lib/feishu-bridge-steward-guard.test.ts",
-      "apps/electron/src/main/lib/feishu-outbound.test.ts",
-      "apps/electron/src/main/lib/slack-outbound.test.ts",
-      "apps/electron/src/main/lib/wechat-bridge-batch.test.ts"
-    ],
-    "apps/electron/src/main/lib/vision-relay-service": [
-      "apps/electron/src/main/lib/adapters/flash-sh-bash-operations.test.ts",
-      "apps/electron/src/main/lib/adapters/pi-live-compact-load-state.test.ts"
-    ]
-  }
+  "_note": "mock.module 跨文件冲突 baseline：2026-12-10 治理后已清零，本文件应保持为空冲突表（硬门禁）。环境类用 test-support/env-mocks，业务模块用 test-support/ 下对应单点 helper（行为句柄+每例复位）；新测试不得自行 mock.module 已被 helper 收口的模块，其它模块优先参数注入。禁止往这里塞新条目来绕过检查。",
+  "conflicts": {}
 }

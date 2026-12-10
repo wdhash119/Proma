@@ -15,8 +15,24 @@
  * - 1：发现 baseline 之外的新冲突；
  * - 2：扫描或解析失败（与「发现冲突」区分，工具自身崩溃不能被误读成冲突）。
  *
+ * ## 警告级检查：单文件 mock 的潜在泄漏链
+ *
+ * 「同一模块被 ≥2 个测试文件 mock」只是冲突的一种形态。更隐蔽的是**只被 1 个文件 mock**、
+ * 但其它测试文件仍期望真身：注册后同进程里后加载该模块的文件都会拿到假实现，表现为
+ * 「单跑绿、全量换序跑失败」（2026-12 一次 306 文件换序 68 例失败全部属于这一类）。
+ *
+ * 因此本脚本额外扫描：对每个「只被 1 个测试文件 mock」的模块，找出**不 mock 它、却会用到它**
+ * 的其它测试文件，分两层呈现：
+ * - 直接层：测试文件直接 `import` 该模块；
+ * - 间接层：测试文件 import 了某个生产模块 P，而 P import 该模块（原缺陷里最长的链就是这种）。
+ *
+ * 这类问题按设计**不改变退出码**（历史存量多、且是否真的受害取决于加载顺序），只往 stderr
+ * 打印清单。判定用源码文本启发式：剥离注释后识别 `import … from '…'`、`import '…'` 与
+ * `import('…')`，排除 `import type` 与全 `type` 具名说明符的语句。模板串插值、
+ * `type X = import('…').Y` 这类纯类型位置无法完全区分，可能有少量误报。
+ *
  * 用法：
- *   bun scripts/check-mock-module-conflicts.ts                    # 检查
+ *   bun scripts/check-mock-module-conflicts.ts                    # 检查（冲突失败 + 泄漏链警告）
  *   bun scripts/check-mock-module-conflicts.ts --print-baseline    # 打印当前冲突的 baseline JSON
  *   bun run test:mock-conflicts                                    # 仓库根脚本入口
  */
@@ -43,6 +59,15 @@ const MODULE_ALIASES: ReadonlyArray<{ prefix: string; target: string }> = [
 
 /** mock.module 的调用点；反引号里带 ${} 的模板串无法静态解析，交由 match 后过滤。 */
 const MOCK_CALL_PATTERN = /\bmock\s*\.\s*module\(\s*(['"`])([^'"`]*)\1/g
+
+/** `import X from '…'` / `import * as X from '…'` / `import X, { Y } from '…'`（`import type` 由负向断言排除）。 */
+const NAMED_IMPORT_PATTERN = /\bimport\s+(?!type\b)([^;'"]*?)\s+from\s+(['"])([^'"\n]+)\2/g
+/** 副作用导入 `import '…'`。 */
+const SIDE_EFFECT_IMPORT_PATTERN = /\bimport\s+(['"])([^'"\n]+)\1/g
+/** 动态导入 `import('…')`（含 `await import('…')`）。 */
+const DYNAMIC_IMPORT_PATTERN = /\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g
+/** 仓库内文件的模块键特征：`apps/…`、`packages/…` 这类相对仓库根的路径。 */
+const REPO_MODULE_KEY_PATTERN = /^(?:apps|packages|scripts|docs|assets|release-notes)\//
 
 export interface ScanWarning {
   path: string
@@ -80,6 +105,22 @@ export interface BaselineEvaluation {
   staleEntries: string[]
 }
 
+/** 模块类别：决定警告文案如何标注（本地模块 / 第三方包 / Node 内置）。 */
+export type ModuleKind = 'local' | 'third-party' | 'builtin'
+
+/** 一个「只被 1 个测试文件 mock」的模块，与仍会把真身当预期的其它测试文件。 */
+export interface PotentialLeak {
+  /** 归一化后的模块键 */
+  module: string
+  kind: ModuleKind
+  /** 唯一 mock 该模块的测试文件（污染源） */
+  mocker: string
+  /** 直接 import 该模块的其它测试文件（已排序） */
+  directImporters: string[]
+  /** 经生产模块间接触达的测试文件：file 导入了 via，而 via 导入了该模块（已排序去重） */
+  indirectImporters: Array<{ file: string; via: string }>
+}
+
 function toRepoPath(absolutePath: string, root: string): string {
   const rel = relative(root, absolutePath)
   return rel.split(sep).join('/')
@@ -90,6 +131,73 @@ function stripExtension(path: string): string {
     if (path.endsWith(ext)) return path.slice(0, -ext.length)
   }
   return path
+}
+
+/**
+ * 把源码里的注释替换成空白（保留换行，便于将来报行号），字符串内容原样保留。
+ *
+ * 为什么要剥：注释里写「这里不再 mock.module('electron')」会被 `MOCK_CALL_PATTERN` 当成
+ * 真的注册点，既会凭空制造冲突，也会让本文件新增的单文件泄漏检查指向不存在的污染源。
+ * 字符串原样保留，所以 `'mock.module'` 这类夹具拼接仍然能被识别。
+ */
+export function stripComments(source: string): string {
+  let output = ''
+  let index = 0
+  let quote: string | null = null
+
+  while (index < source.length) {
+    const char = source[index]
+    const next = source[index + 1]
+
+    if (quote) {
+      output += char
+      if (char === '\\') {
+        output += next ?? ''
+        index += 2
+        continue
+      }
+      if (char === quote) quote = null
+      index += 1
+      continue
+    }
+
+    if (char === '/' && next === '/') {
+      while (index < source.length && source[index] !== '\n') index += 1
+      continue
+    }
+    if (char === '/' && next === '*') {
+      index += 2
+      while (index < source.length && !(source[index] === '*' && source[index + 1] === '/')) {
+        if (source[index] === '\n') output += '\n'
+        index += 1
+      }
+      index += 2
+      continue
+    }
+
+    if (char === "'" || char === '"' || char === '`') quote = char
+    output += char
+    index += 1
+  }
+  return output
+}
+
+/** 模块类别：仓库内文件键算本地模块，`node:` 开头算内置，其余都当第三方包。 */
+export function moduleKind(moduleKey: string): ModuleKind {
+  if (moduleKey.startsWith('node:')) return 'builtin'
+  if (REPO_MODULE_KEY_PATTERN.test(moduleKey)) return 'local'
+  return 'third-party'
+}
+
+/**
+ * `{ type A, type B }` 这类全类型具名说明符：Bun/TS 会把整个 import 语句擦除，
+ * 不算运行期依赖；混合（`{ type A, B }`）仍按运行期依赖计算。
+ */
+function isTypeOnlyClause(clause: string): boolean {
+  const trimmed = clause.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false
+  const items = trimmed.slice(1, -1).split(',').map((item) => item.trim()).filter(Boolean)
+  return items.length > 0 && items.every((item) => item.startsWith('type '))
 }
 
 /**
@@ -118,12 +226,31 @@ export function canonicalModuleKey(specifier: string, fromFile: string, root = R
 }
 
 /**
- * 递归收集测试文件。
+ * 递归收集测试文件（`.test.ts` / `.test.tsx`）。
  *
  * 目录项按 dirent 判断类型，符号链接再 statSync 跟随；跟随失败的悬空链接只记 warning 跳过，
  * 不让 ENOENT 直接终止扫描（否则工具崩溃会被误当成「发现冲突」）。
  */
 export function findTestFiles(dir: string, root = REPO_ROOT, warnings: ScanWarning[] = []): string[] {
+  return findFiles(dir, root, (name) => TEST_FILE_PATTERN.test(name), warnings)
+}
+
+/** 递归收集非测试的 TS/TSX 源文件：用于建立「生产模块 → 依赖」的间接层。 */
+export function findSourceFiles(dir: string, root = REPO_ROOT, warnings: ScanWarning[] = []): string[] {
+  return findFiles(
+    dir,
+    root,
+    (name) => /\.tsx?$/.test(name) && !TEST_FILE_PATTERN.test(name),
+    warnings,
+  )
+}
+
+function findFiles(
+  dir: string,
+  root: string,
+  matches: (name: string) => boolean,
+  warnings: ScanWarning[],
+): string[] {
   const results: string[] = []
   let entries: DirEntry[]
   try {
@@ -151,21 +278,26 @@ export function findTestFiles(dir: string, root = REPO_ROOT, warnings: ScanWarni
       }
     }
 
-    if (isDirectory) results.push(...findTestFiles(full, root, warnings))
-    else if (isFile && TEST_FILE_PATTERN.test(entry.name)) results.push(full)
+    if (isDirectory) results.push(...findFiles(full, root, matches, warnings))
+    else if (isFile && matches(entry.name)) results.push(full)
   }
   return results
 }
 
-/** 提取单个测试文件里的 mock.module 模块键（同文件内去重）。 */
-export function collectMockedModules(file: string, root = REPO_ROOT, warnings: ScanWarning[] = []): string[] {
-  let content: string
+function readFileOrWarn(file: string, root: string, warnings: ScanWarning[]): string | null {
   try {
-    content = readFileSync(file, 'utf-8')
+    return readFileSync(file, 'utf-8')
   } catch (error) {
     warnings.push({ path: toRepoPath(file, root), reason: `无法读取文件: ${(error as Error).message}` })
-    return []
+    return null
   }
+}
+
+/** 提取单个测试文件里的 mock.module 模块键（同文件内去重，注释内容不算）。 */
+export function collectMockedModules(file: string, root = REPO_ROOT, warnings: ScanWarning[] = []): string[] {
+  const raw = readFileOrWarn(file, root, warnings)
+  if (raw === null) return []
+  const content = stripComments(raw)
 
   const keys = new Set<string>()
   MOCK_CALL_PATTERN.lastIndex = 0
@@ -176,6 +308,36 @@ export function collectMockedModules(file: string, root = REPO_ROOT, warnings: S
     if (!specifier || specifier.includes('${')) continue
     keys.add(canonicalModuleKey(specifier, file, root))
   }
+  return [...keys]
+}
+
+/**
+ * 提取单个文件里所有**运行期** import 的模块键（已归一化，同文件内去重）。
+ *
+ * 覆盖 `import … from '…'`、`import '…'`、`import('…')`；排除 `import type …` 与
+ * `{ type A, type B }` 这类全类型说明符（两者都会被转译后擦除）。
+ */
+export function collectImportedModules(file: string, root = REPO_ROOT, warnings: ScanWarning[] = []): string[] {
+  const raw = readFileOrWarn(file, root, warnings)
+  if (raw === null) return []
+  const content = stripComments(raw)
+  const keys = new Set<string>()
+
+  const collect = (pattern: RegExp, specifierGroup: number, clause?: (match: RegExpExecArray) => string): void => {
+    pattern.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(content)) !== null) {
+      const specifier = match[specifierGroup]
+      if (!specifier || specifier.includes('${')) continue
+      if (clause && isTypeOnlyClause(clause(match))) continue
+      keys.add(canonicalModuleKey(specifier, file, root))
+    }
+  }
+
+  collect(NAMED_IMPORT_PATTERN, 3, (match) => match[1] ?? '')
+  collect(SIDE_EFFECT_IMPORT_PATTERN, 2)
+  collect(DYNAMIC_IMPORT_PATTERN, 2)
+
   return [...keys]
 }
 
@@ -208,6 +370,147 @@ export function findMockConflicts(
     if (owners.size > 1) conflicts.push({ module, files: [...owners].sort() })
   }
   return conflicts.sort((a, b) => a.module.localeCompare(b.module))
+}
+
+/** 导入方条目：原文件路径 + 可被其它文件引用的模块键（去扩展名后的仓库相对路径）。 */
+interface ImporterRef {
+  file: string
+  fileKey: string
+}
+
+/**
+ * 建立「模块键 → 导入它的文件」索引（测试文件与生产模块各建一份）。
+ *
+ * 同时记录导入方自己的模块键（`stripExtension(file)`）：其它文件的 import 不带扩展名，
+ * 不归一化就会拿不到「谁能间接触达它」——这正是长链泄漏（A → 生产模块 → 被 mock 模块）
+ * 必须用到的那层。
+ */
+function collectImporterIndex(
+  files: string[],
+  root: string,
+  warnings: ScanWarning[],
+): Map<string, ImporterRef[]> {
+  const index = new Map<string, ImporterRef[]>()
+  for (const file of files) {
+    const rel = toRepoPath(file, root)
+    const ref: ImporterRef = { file: rel, fileKey: stripExtension(rel) }
+    for (const key of collectImportedModules(file, root, warnings)) {
+      const bucket = index.get(key)
+      if (bucket) bucket.push(ref)
+      else index.set(key, [ref])
+    }
+  }
+  return index
+}
+
+export interface PotentialLeakReport {
+  /** 只被 1 个测试文件 mock 的模块键（已排序） */
+  singleMocked: string[]
+  /** 其中仍存在「其它测试文件会把假实现当真身」的模块（已排序） */
+  leaks: PotentialLeak[]
+}
+
+export interface PotentialLeakOptions {
+  /** 生产模块源文件；省略时按 root 递归收集（自测夹具可传 [] 跳过） */
+  sourceFiles?: string[]
+}
+
+/**
+ * 找出单文件 mock 的潜在泄漏链（不参与退出码判定）。
+ *
+ * 两个层次对应真实事故里的两种形状：
+ * - 直接层：另一个测试文件 import 被 mock 的模块（拿到的直接是假实现）；
+ * - 间接层：另一个测试文件 import 生产模块 P，P import 被 mock 的模块（长链；如
+ *   `platform-bot-config.test.ts` ← `slack-bridge.ts` ← `slack-config.ts`）。
+ */
+export function findPotentialLeaks(
+  testFiles: string[],
+  root = REPO_ROOT,
+  warnings: ScanWarning[] = [],
+  options: PotentialLeakOptions = {},
+): PotentialLeakReport {
+  const owners = collectModuleOwners(testFiles, root, warnings)
+  const singleMocked = [...owners.entries()]
+    .filter(([, files]) => files.size === 1)
+    .map(([module]) => module)
+    .sort((a, b) => a.localeCompare(b))
+  if (singleMocked.length === 0) return { singleMocked, leaks: [] }
+
+  const testImporters = collectImporterIndex(testFiles, root, warnings)
+  const sourceFiles = options.sourceFiles ?? findSourceFiles(root, root, warnings)
+  const productionImporters = collectImporterIndex(sourceFiles, root, warnings)
+
+  const leaks: PotentialLeak[] = []
+  for (const module of singleMocked) {
+    const mocker = [...(owners.get(module) ?? [])][0]!
+    const directImporters = (testImporters.get(module) ?? [])
+      .map((ref) => ref.file)
+      .filter((file) => file !== mocker)
+      .sort()
+
+    const indirect = new Map<string, string>()
+    for (const via of productionImporters.get(module) ?? []) {
+      for (const importer of testImporters.get(via.fileKey) ?? []) {
+        if (importer.file === mocker || directImporters.includes(importer.file)) continue
+        if (!indirect.has(importer.file)) indirect.set(importer.file, via.file)
+      }
+    }
+    const indirectImporters = [...indirect.entries()]
+      .map(([file, via]) => ({ file, via }))
+      .sort((a, b) => a.file.localeCompare(b.file))
+
+    if (directImporters.length === 0 && indirectImporters.length === 0) continue
+    leaks.push({ module, kind: moduleKind(module), mocker, directImporters, indirectImporters })
+  }
+  return { singleMocked, leaks }
+}
+
+/** 直接 import 清单最多列几个（避免单次运行刷屏）。 */
+const MAX_DIRECT_LISTED = 6
+/** 间接链最多举几个例子。 */
+const MAX_INDIRECT_EXAMPLES = 3
+
+const KIND_LABEL: Record<ModuleKind, string> = {
+  local: '本地模块',
+  'third-party': '第三方包',
+  builtin: 'Node 内置模块',
+}
+
+/** 把泄漏链渲染成可直接输出到 stderr 的告警行；无泄漏时返回空数组。 */
+export function formatLeakWarningLines(report: PotentialLeakReport): string[] {
+  if (report.leaks.length === 0) return []
+  const lines: string[] = []
+  lines.push(
+    `! 单文件 mock 的潜在泄漏链：${report.singleMocked.length} 个模块只被 1 个测试文件 mock，`
+    + `其中 ${report.leaks.length} 个仍有测试文件会把它当真身（警告，不影响退出码）`,
+  )
+
+  for (const leak of report.leaks) {
+    lines.push(`  - ${leak.module}（${KIND_LABEL[leak.kind]}）`)
+    lines.push(`    污染源: ${leak.mocker}`)
+    if (leak.directImporters.length > 0) {
+      const listed = leak.directImporters.slice(0, MAX_DIRECT_LISTED).join('、')
+      const rest = leak.directImporters.length - MAX_DIRECT_LISTED
+      lines.push(`    直接 import 真身: ${leak.directImporters.length} 个测试文件 —— ${listed}${rest > 0 ? ` …（其余 ${rest} 个省略）` : ''}`)
+    }
+    if (leak.indirectImporters.length > 0) {
+      const examples = leak.indirectImporters
+        .slice(0, MAX_INDIRECT_EXAMPLES)
+        .map((item) => `${item.file} → ${item.via}`)
+        .join('、')
+      lines.push(`    间接（经生产模块）: ${leak.indirectImporters.length} 个测试文件，例：${examples}`)
+    }
+    lines.push(
+      '    建议: 优先让 mock 方改用真实模块 + 临时 HOME 隔离；确实需要替身时收口到 test-support/ 单点 helper'
+      + '（行为句柄 + 每例复位），不要直接 mock.module。',
+    )
+  }
+
+  const quiet = report.singleMocked.length - report.leaks.length
+  if (quiet > 0) {
+    lines.push(`  （另有 ${quiet} 个模块的 mock 方是该模块唯一的测试消费方，暂无可触达的受害文件）`)
+  }
+  return lines
 }
 
 /** 读取 baseline；文件不存在视作空 baseline，损坏则抛错（由调用方按内部错误退出）。 */
@@ -288,6 +591,8 @@ export interface MainOptions {
   /** 输出端口，测试可静音 */
   log?: (message: string) => void
   logError?: (message: string) => void
+  /** 生产模块源文件；省略时递归收集。自测夹具只需测试文件时传 []。 */
+  sourceFiles?: string[]
 }
 
 /** 主流程；返回值即退出码（0 无新增冲突 / 1 新增冲突；抛错由调用方映射为 2）。 */
@@ -308,6 +613,11 @@ export function main(argv: string[], options: MainOptions = {}): number {
     process.stdout.write(formatBaseline(conflicts, note))
     return 0
   }
+
+  // 警告级检查：单文件 mock 的潜在泄漏链。只写 stderr，不影响退出码（存量多少取决于加载顺序，
+  // 不适合当硬门禁）；--print-baseline 的 stdout 要保持纯 JSON，故放在它之后。
+  const leakReport = findPotentialLeaks(testFiles, root, warnings, { sourceFiles: options.sourceFiles })
+  for (const line of formatLeakWarningLines(leakReport)) logWarn(line)
 
   const baseline = loadBaseline(baselinePath)
   const { newConflicts, covered, staleEntries } = evaluateAgainstBaseline(conflicts, baseline)

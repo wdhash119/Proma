@@ -27,8 +27,17 @@ import { getSettings } from './settings-service'
 import { resolveSessionMirrorBot, normalizeSessionMirrorUserOpenId } from './feishu/session-mirror'
 import { BridgeManagerBase } from './bridge-manager-base'
 
-class FeishuBridgeManager extends BridgeManagerBase<FeishuBotConfig, FeishuBridge, FeishuBridgeState> {
-  constructor() {
+/**
+ * 管理器可注入项（仅供测试）：替换 Bridge 实例工厂；其余 spec 用生产默认值，
+ * 保证飞书专属差异（实例丢弃重建、先停后校验、状态 fallback activeBindings）不被测试改写。
+ * 生产调用方不传该参数。
+ */
+export interface FeishuBridgeManagerOverrides {
+  createBridge?: (bot: FeishuBotConfig) => FeishuBridge
+}
+
+export class FeishuBridgeManager extends BridgeManagerBase<FeishuBotConfig, FeishuBridge, FeishuBridgeState> {
+  constructor(overrides: FeishuBridgeManagerOverrides = {}) {
     super({
       logPrefix: '[飞书 BridgeManager]',
       logStartupSummary: true,
@@ -40,7 +49,7 @@ class FeishuBridgeManager extends BridgeManagerBase<FeishuBotConfig, FeishuBridg
       findBot: (botId) => getFeishuBotById(botId),
       notFoundMessage: (botId) => `Bot ${botId} 不存在`,
       disabledMessage: (bot) => `Bot "${bot.name}" 未启用`,
-      createBridge: (bot) => new FeishuBridge(bot),
+      createBridge: overrides.createBridge ?? ((bot) => new FeishuBridge(bot)),
       startBridge: (bridge) => bridge.start(),
       stopBridge: (bridge) => bridge.stop(),
       disconnectedStatus: () => ({ status: 'disconnected', activeBindings: 0 }),

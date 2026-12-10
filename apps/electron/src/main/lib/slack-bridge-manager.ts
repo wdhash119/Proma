@@ -6,6 +6,15 @@ import { redactSensitiveLogText } from './bridge-log-redaction'
 import { BridgeManagerBase } from './bridge-manager-base'
 
 /**
+ * 管理器可注入项（仅供测试）：替换 Bridge 实例工厂；其余 spec 用生产默认值，
+ * 保证 Slack 专属差异（双 token 校验、异步并发 stopAll、不打启动汇总、状态 fallback 字段集）
+ * 不被测试改写。生产调用方不传该参数。
+ */
+export interface SlackBridgeManagerOverrides {
+  createBridge?: (bot: SlackBotConfig) => SlackBridge
+}
+
+/**
  * Slack Bridge 管理器。
  *
  * 生命周期循环来自 BridgeManagerBase；Slack 的三处差异保留在本文件：
@@ -13,8 +22,8 @@ import { BridgeManagerBase } from './bridge-manager-base'
  * - startBot 额外校验 Bot Token / App Token；
  * - startAll 不打「已启动 x/y」汇总（spec.logStartupSummary = false）。
  */
-class SlackBridgeManager extends BridgeManagerBase<SlackBotConfig, SlackBridge, SlackBridgeState> {
-  constructor() {
+export class SlackBridgeManager extends BridgeManagerBase<SlackBotConfig, SlackBridge, SlackBridgeState> {
+  constructor(overrides: SlackBridgeManagerOverrides = {}) {
     super({
       logPrefix: '[Slack BridgeManager]',
       logStartupSummary: false,
@@ -26,7 +35,7 @@ class SlackBridgeManager extends BridgeManagerBase<SlackBotConfig, SlackBridge, 
       findBot: (botId) => getSlackBotById(botId),
       notFoundMessage: (botId) => `Slack Bot ${botId} 不存在`,
       disabledMessage: (bot) => `Slack Bot "${bot.name}" 未启用`,
-      createBridge: (bot) => new SlackBridge(bot),
+      createBridge: overrides.createBridge ?? ((bot) => new SlackBridge(bot)),
       startBridge: (bridge) => bridge.start(),
       stopBridge: (bridge) => bridge.stop(),
       disconnectedStatus: () => ({ status: 'disconnected', activeBindings: 0, queuedRuns: 0 }),

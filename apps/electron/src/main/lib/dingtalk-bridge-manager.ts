@@ -19,8 +19,19 @@ import { getDingTalkBotBindingsPath } from './config-paths'
 import { isBindingForDeletedWorkspace, loadBridgeChatBindings, saveBridgeChatBindings } from './bridge-binding-store'
 import { BridgeManagerBase } from './bridge-manager-base'
 
-class DingTalkBridgeManager extends BridgeManagerBase<DingTalkBotConfig, DingTalkBridge, DingTalkBridgeState> {
-  constructor() {
+/**
+ * 管理器可注入项（仅供测试）：替换 Bridge 实例工厂。
+ *
+ * 只开放 createBridge，其余 spec 一律用生产默认值：这样测试能塞假 Bridge 观察生命周期，
+ * 却无法顺手改写启动条件、错误文案、状态 fallback 等平台语义——这些必须由真实 spec 锁定
+ * （差异清单见 bridge-manager-base.ts 头部说明）。生产调用方不传该参数，单例构造与行为不变。
+ */
+export interface DingTalkBridgeManagerOverrides {
+  createBridge?: (bot: DingTalkBotConfig) => DingTalkBridge
+}
+
+export class DingTalkBridgeManager extends BridgeManagerBase<DingTalkBotConfig, DingTalkBridge, DingTalkBridgeState> {
+  constructor(overrides: DingTalkBridgeManagerOverrides = {}) {
     super({
       logPrefix: '[钉钉 BridgeManager]',
       logStartupSummary: true,
@@ -32,7 +43,7 @@ class DingTalkBridgeManager extends BridgeManagerBase<DingTalkBotConfig, DingTal
       findBot: (botId) => getDingTalkBotById(botId),
       notFoundMessage: (botId) => `Bot ${botId} 不存在`,
       disabledMessage: (bot) => `Bot "${bot.name}" 未启用`,
-      createBridge: (bot) => new DingTalkBridge(bot),
+      createBridge: overrides.createBridge ?? ((bot) => new DingTalkBridge(bot)),
       startBridge: (bridge) => bridge.start(),
       stopBridge: (bridge) => bridge.stop(),
       disconnectedStatus: () => ({ status: 'disconnected' }),

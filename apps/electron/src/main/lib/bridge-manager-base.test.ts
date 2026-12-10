@@ -1,30 +1,37 @@
 /**
  * Bridge Manager 生命周期行为基线。
  *
- * 在把三个 manager（飞书/钉钉/Slack）的共有循环抽成公共骨架
- * （bridge-manager-base.ts）之前，先把当前行为钉在这里：
- * - startAll 单个 Bot 启动失败时其余照启，失败 Bot 聚合为 error；
- * - stopAll 在未启动 / 重复调用下幂等；
- * - restartBot 的成功与失败两条路径（含各平台不同的实例复用策略）；
- * - getStates 每次返回新副本，未启动 Bot 的 fallback 状态字段逐字锁定；
+ * 在把三个 manager（飞书/钉钉/Slack）的共有循环抽成公共骨架（bridge-manager-base.ts）之前，
+ * 先把当前行为钉在这里：
+ * - startAll 单个 Bot 启动失败时其余照启，失败 Bot 聚合为 error，汇总分子按 map 计数（2/2）；
+ * - stopAll 在未启动 / 重复调用下幂等，单实例停止失败不中断（Slack 为异步并发版）；
+ * - restartBot 的成功与失败两条路径（钉钉复用实例、飞书丢弃重建、Slack 先删后停重建）；
+ * - getStates 每次返回新副本，未启动 Bot 的 fallback 字段集逐字锁定；
  * - removeBindingsForDeletedWorkspace 的活跃 Bridge + 持久化文件计数聚合；
  * - 日志前缀（`[钉钉 BridgeManager]` 等）与汇总文案不变。
  *
- * 假 Bridge 继承真实 Bridge 类（真实模块在统一 electron mock 抢槽之后、混合类 mock 注册之前
- * 用 TLA 捕获）。mock.module 注册的混合类会泄漏给同进程后续文件，所以假行为开关在这里
- * 收紧到「按例生效 + 构造时快照」：
- * - `fakeBridgeBehavior` 默认 false（委托真实实现），只在本文件的 beforeEach 打开、
- *   afterEach 关闭——不再依赖 afterAll 关闸，任何一例失败或提前终止都不会让后续文件
- *   拿到假行为；
- * - 每个实例在**构造时**快照开关（`this.fake`），实例生命周期内行为不再随全局开关翻转，
- *   本文件创建的实例即使留到后续用例也仍是它创建时的语义；
- * - afterAll 收尾停掉三个 manager 单例持有的实例，避免混合类实例残留在单例 Map 里。
+ * ## 为什么不再 mock 模块
+ *
+ * 旧版用 `mock.module('./dingtalk-bridge' | …)` 注册「继承真实类 + 假行为开关」的混合类。
+ * bun 的 mock.module 是进程级注册表：注册后对同进程**之后**加载的所有模块生效，且
+ * `mock.restore()` 不撤销（语义见 test-support/env-mocks.ts 头部）。于是这三个本地模块成了
+ * 单文件泄漏源——任何之后加载真身 Bridge 的测试文件都可能拿到假实现，表现为「单跑绿、
+ * 换序全量红」。
+ *
+ * 现在三个 manager 类已导出，构造函数接受可选的 Bridge 工厂，本文件因此改为：
+ * - `new` 真 manager + 注入假 Bridge 子类（只覆盖 `createBridge`），零 mock.module；
+ * - 假 Bridge 仍**继承真实类**，构造语义与真身一致，只覆盖 start / stop / getStatus /
+ *   updateConfig / 绑定相关方法，其余方法保持真身；
+ * - spec 的其他部分（启动条件、错误文案、状态 fallback、日志前缀、汇总开关）全部用生产
+ *   默认值，因此平台刻意差异——飞书丢弃重建且先停后校验、钉钉/Slack 复用实例 +
+ *   updateConfig 先校验、Slack 双 token 校验与异步并发 stopAll 且不打启动汇总、
+ *   getStates fallback 字段集——仍由真身 spec 锁定，测试无法抹平。
+ *
  * Bot 配置走真实 config 模块 + 临时 HOME，不 mock；electron / node:os 由
- * `./test-support/env-mocks`、./agent-service 由 `./test-support/agent-service-mocks`
- * 单点注册，本文件不再自己 mock 这些模块。
+ * ./test-support/env-mocks、agent-service 由 ./test-support/agent-service-mocks 单点注册。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
@@ -50,179 +57,165 @@ const originalPromaDev = process.env.PROMA_DEV
 let home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-manager-baseline-'))
 
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
-// homedir() 现在跟随 process.env，因此必须在下面动态 import 业务模块之前先把数据根
-// 指向临时目录，否则 import 期间的配置路径会落到真实用户目录。
+// homedir() 跟随 process.env，因此必须在下面动态 import 业务模块之前先把数据根指向临时目录，
+// 否则 import 期间的配置路径会落到真实用户目录。
 process.env.HOME = home
 process.env.USERPROFILE = home
 process.env.PROMA_DEV = '1'
 reclaimEnvMocks()
 
-// agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）：假 Bridge
-// 替代了真实 Bridge 的 Agent 链路。
+// agent-service 由单点 helper 注册（假 Bridge 不触达 Agent 链路，但真实 Bridge 模块会 import 它）。
 reclaimAgentServiceMocks()
 
-// 这里不再 mock node:os：config-paths 走 helper 的 node:os mock，homedir() 跟随 env，
-// 上方已在 import 前把 env 指向本文件的临时目录。
+// ===== 业务模块：必须在 mock 抢槽之后动态加载（静态 import 会被提升到上方语句之前） =====
 
-// ===== 真实 Bridge 模块捕获：必须在 electron/agent-service mock 之后、混合类注册之前 =====
+const dingtalkBridgeModule = await import('./dingtalk-bridge')
+const slackBridgeModule = await import('./slack-bridge')
+const feishuBridgeModule = await import('./feishu-bridge')
+const { DingTalkBridgeManager, dingtalkBridgeManager } = await import('./dingtalk-bridge-manager')
+const { SlackBridgeManager, slackBridgeManager } = await import('./slack-bridge-manager')
+const { FeishuBridgeManager, feishuBridgeManager } = await import('./feishu-bridge-manager')
+const configPaths = await import('./config-paths')
+const dingtalkConfig = await import('./dingtalk-config')
+const slackConfig = await import('./slack-config')
+const feishuConfig = await import('./feishu-config')
 
-const realDingTalkBridgeModule = await import('./dingtalk-bridge')
-const realSlackBridgeModule = await import('./slack-bridge')
-const realFeishuBridgeModule = await import('./feishu-bridge')
+// ===== 假 Bridge：继承真实类，只替换生命周期方法 =====
 
-/**
- * 假行为开关：默认 false（混合类一律委托真实实现），只在本文件的 beforeEach 打开、
- * afterEach 关闭。实例在构造时快照该开关（见各类的 `fake` 字段），因此后续文件即使
- * 拿到同一个泄漏类也不会执行假行为。
- */
-let fakeBridgeBehavior = false
+/** 启动失败开关的键是各平台的业务标识：钉钉 clientId / Slack Bot 名称 / 飞书 appId。 */
+interface FakeBridgeControls {
+  failStartFor: Set<string>
+}
 
-// ===== 混合 Bridge：假行为可控，开关关掉后逐方法委托真实类 =====
+/** start 失败时抛出的固定文案与状态，基线断言按 contains 匹配。 */
+const FAKE_START_ERROR = 'fake-start-failed'
 
-/** 这些键对应的 Bot 在 start() 时失败（钉钉/飞书按凭据，Slack 因 token 加密按名称）。 */
-const failStartFor = new Set<string>()
-
-const dingTalkInstances: MixedDingTalkBridge[] = []
-const slackInstances: MixedSlackBridge[] = []
-const feishuInstances: MixedFeishuBridge[] = []
-
-class MixedDingTalkBridge extends realDingTalkBridgeModule.DingTalkBridge {
-  /** 构造时快照假行为开关：实例行为不随后续全局开关翻转。 */
-  readonly fake = fakeBridgeBehavior
-  fakeConfig: DingTalkBotConfig
+class FakeDingTalkBridge extends dingtalkBridgeModule.DingTalkBridge {
+  /** 当前假状态：驱动 getStates 的取值，验证副本与 fallback 语义。 */
   fakeStatus: DingTalkBridgeState = { status: 'disconnected' }
   startCalls = 0
   stopCalls = 0
+  /** 用例在 startBot 之后打开，验证 stopAll 的逐实例容错。 */
   failStop = false
   /** removeBindingsForDeletedWorkspace 的返回值，用来验证计数聚合。 */
   removedBindings = 0
   updateConfigCalls: DingTalkBotConfig[] = []
+  private config: DingTalkBotConfig
+  private readonly controls: FakeBridgeControls
 
-  constructor(config: DingTalkBotConfig) {
+  constructor(config: DingTalkBotConfig, controls: FakeBridgeControls) {
     super(config)
-    this.fakeConfig = config
-    dingTalkInstances.push(this)
+    this.config = config
+    this.controls = controls
   }
 
   override async start(): Promise<void> {
-    if (!this.fake) return super.start()
     this.startCalls += 1
-    if (failStartFor.has(this.fakeConfig.clientId)) {
-      this.fakeStatus = { status: 'error', errorMessage: 'fake-start-failed' }
-      throw new Error('fake-start-failed')
+    if (this.controls.failStartFor.has(this.config.clientId)) {
+      this.fakeStatus = { status: 'error', errorMessage: FAKE_START_ERROR }
+      throw new Error(FAKE_START_ERROR)
     }
     this.fakeStatus = { status: 'connected', connectedAt: 1 }
   }
 
   override stop(): void {
-    if (!this.fake) return super.stop()
     this.stopCalls += 1
     if (this.failStop) throw new Error('fake-stop-failed')
     this.fakeStatus = { status: 'disconnected' }
   }
 
   override getStatus(): DingTalkBridgeState {
-    return this.fake ? this.fakeStatus : super.getStatus()
+    return this.fakeStatus
   }
 
   override updateConfig(config: DingTalkBotConfig): void {
-    if (!this.fake) return super.updateConfig(config)
     this.updateConfigCalls.push(config)
-    this.fakeConfig = config
+    this.config = config
   }
 
-  override removeBindingsForDeletedWorkspace(workspaceId: string, sessionIds: Iterable<string>): number {
-    if (!this.fake) return super.removeBindingsForDeletedWorkspace(workspaceId, sessionIds)
+  override removeBindingsForDeletedWorkspace(_workspaceId: string, _sessionIds: Iterable<string>): number {
     return this.removedBindings
   }
 }
 
-class MixedSlackBridge extends realSlackBridgeModule.SlackBridge {
-  /** 构造时快照假行为开关：实例行为不随后续全局开关翻转。 */
-  readonly fake = fakeBridgeBehavior
-  fakeConfig: SlackBotConfig
+class FakeSlackBridge extends slackBridgeModule.SlackBridge {
   fakeStatus: SlackBridgeState = { status: 'disconnected', activeBindings: 0, queuedRuns: 0 }
   startCalls = 0
   stopCalls = 0
   updateConfigCalls: SlackBotConfig[] = []
+  private config: SlackBotConfig
+  private readonly controls: FakeBridgeControls
 
-  constructor(config: SlackBotConfig) {
+  constructor(config: SlackBotConfig, controls: FakeBridgeControls) {
     super(config)
-    this.fakeConfig = config
-    slackInstances.push(this)
+    this.config = config
+    this.controls = controls
   }
 
   override async start(): Promise<void> {
-    if (!this.fake) return super.start()
     this.startCalls += 1
     // Slack 的 botToken 存储时已加密，失败开关按 Bot 名称匹配。
-    if (failStartFor.has(this.fakeConfig.name)) {
-      this.fakeStatus = { status: 'error', errorMessage: 'fake-start-failed', activeBindings: 0, queuedRuns: 0 }
-      throw new Error('fake-start-failed')
+    if (this.controls.failStartFor.has(this.config.name)) {
+      this.fakeStatus = { status: 'error', errorMessage: FAKE_START_ERROR, activeBindings: 0, queuedRuns: 0 }
+      throw new Error(FAKE_START_ERROR)
     }
     this.fakeStatus = { status: 'connected', connectedAt: 1, activeBindings: 0, queuedRuns: 0 }
   }
 
   override async stop(): Promise<void> {
-    if (!this.fake) return super.stop()
     this.stopCalls += 1
     this.fakeStatus = { status: 'disconnected', activeBindings: 0, queuedRuns: 0 }
   }
 
   override getStatus(): SlackBridgeState {
-    return this.fake ? this.fakeStatus : super.getStatus()
+    return this.fakeStatus
   }
 
   override updateConfig(config: SlackBotConfig): void {
-    if (!this.fake) return super.updateConfig(config)
     this.updateConfigCalls.push(config)
-    this.fakeConfig = config
+    this.config = config
   }
 }
 
-class MixedFeishuBridge extends realFeishuBridgeModule.FeishuBridge {
-  /** 构造时快照假行为开关：实例行为不随后续全局开关翻转。 */
-  readonly fake = fakeBridgeBehavior
-  fakeConfig: FeishuBotConfig
+class FakeFeishuBridge extends feishuBridgeModule.FeishuBridge {
   fakeStatus: FeishuBridgeState = { status: 'disconnected', activeBindings: 0 }
   fakeBindings: FeishuChatBinding[] = []
   startCalls = 0
   stopCalls = 0
   failStop = false
+  private config: FeishuBotConfig
+  private readonly controls: FakeBridgeControls
 
-  constructor(config: FeishuBotConfig) {
+  constructor(config: FeishuBotConfig, controls: FakeBridgeControls) {
     super(config)
-    this.fakeConfig = config
-    feishuInstances.push(this)
+    this.config = config
+    this.controls = controls
   }
 
   override async start(): Promise<void> {
-    if (!this.fake) return super.start()
     this.startCalls += 1
-    if (failStartFor.has(this.fakeConfig.appId)) {
-      this.fakeStatus = { status: 'error', activeBindings: 0, errorMessage: 'fake-start-failed' }
-      throw new Error('fake-start-failed')
+    if (this.controls.failStartFor.has(this.config.appId)) {
+      this.fakeStatus = { status: 'error', activeBindings: 0, errorMessage: FAKE_START_ERROR }
+      throw new Error(FAKE_START_ERROR)
     }
     this.fakeStatus = { status: 'connected', activeBindings: this.fakeBindings.length }
   }
 
   override stop(): void {
-    if (!this.fake) return super.stop()
     this.stopCalls += 1
     if (this.failStop) throw new Error('fake-stop-failed')
     this.fakeStatus = { status: 'disconnected', activeBindings: this.fakeBindings.length }
   }
 
   override getStatus(): FeishuBridgeState {
-    return this.fake ? this.fakeStatus : super.getStatus()
+    return this.fakeStatus
   }
 
   override listBindings(): FeishuChatBinding[] {
-    return this.fake ? [...this.fakeBindings] : super.listBindings()
+    return [...this.fakeBindings]
   }
 
   override removeBinding(chatId: string): boolean {
-    if (!this.fake) return super.removeBinding(chatId)
     const next = this.fakeBindings.filter((binding) => binding.chatId !== chatId)
     const removed = next.length !== this.fakeBindings.length
     this.fakeBindings = next
@@ -231,34 +224,62 @@ class MixedFeishuBridge extends realFeishuBridgeModule.FeishuBridge {
   }
 }
 
-mock.module('./dingtalk-bridge', () => ({ DingTalkBridge: MixedDingTalkBridge }))
-mock.module('./slack-bridge', () => ({ SlackBridge: MixedSlackBridge }))
-mock.module('./feishu-bridge', () => ({ FeishuBridge: MixedFeishuBridge }))
-
-// getBridge 的静态类型是真实类；实例实际是混合类，访问假行为字段前需断言。
-function asMixedDingTalk(bridge: DingTalkBridge | undefined): MixedDingTalkBridge {
+/** getBridge 的静态类型是真实类；实例来自注入工厂，是上面三个子类。 */
+function asFakeDingTalk(bridge: DingTalkBridge | undefined): FakeDingTalkBridge {
   if (!bridge) throw new Error('expected a live dingtalk bridge')
-  return bridge as MixedDingTalkBridge
+  return bridge as FakeDingTalkBridge
 }
-function asMixedSlack(bridge: SlackBridge | undefined): MixedSlackBridge {
+
+function asFakeSlack(bridge: SlackBridge | undefined): FakeSlackBridge {
   if (!bridge) throw new Error('expected a live slack bridge')
-  return bridge as MixedSlackBridge
+  return bridge as FakeSlackBridge
 }
-function asMixedFeishu(bridge: FeishuBridge | undefined): MixedFeishuBridge {
+
+function asFakeFeishu(bridge: FeishuBridge | undefined): FakeFeishuBridge {
   if (!bridge) throw new Error('expected a live feishu bridge')
-  return bridge as MixedFeishuBridge
+  return bridge as FakeFeishuBridge
 }
 
-// ===== 模块捕获与加载 =====
+// ===== Manager harness：每例新建实例，避免跨用例共享状态 =====
 
-let dingtalkBridgeManager: typeof import('./dingtalk-bridge-manager')['dingtalkBridgeManager']
-let slackBridgeManager: typeof import('./slack-bridge-manager')['slackBridgeManager']
-let feishuBridgeManager: typeof import('./feishu-bridge-manager')['feishuBridgeManager']
+function createDingTalkHarness() {
+  const controls: FakeBridgeControls = { failStartFor: new Set<string>() }
+  const instances: FakeDingTalkBridge[] = []
+  const manager = new DingTalkBridgeManager({
+    createBridge: (bot) => {
+      const bridge = new FakeDingTalkBridge(bot, controls)
+      instances.push(bridge)
+      return bridge
+    },
+  })
+  return { manager, controls, instances }
+}
 
-let configPaths: typeof import('./config-paths')
-let dingtalkConfig: typeof import('./dingtalk-config')
-let slackConfig: typeof import('./slack-config')
-let feishuConfig: typeof import('./feishu-config')
+function createSlackHarness() {
+  const controls: FakeBridgeControls = { failStartFor: new Set<string>() }
+  const instances: FakeSlackBridge[] = []
+  const manager = new SlackBridgeManager({
+    createBridge: (bot) => {
+      const bridge = new FakeSlackBridge(bot, controls)
+      instances.push(bridge)
+      return bridge
+    },
+  })
+  return { manager, controls, instances }
+}
+
+function createFeishuHarness() {
+  const controls: FakeBridgeControls = { failStartFor: new Set<string>() }
+  const instances: FakeFeishuBridge[] = []
+  const manager = new FeishuBridgeManager({
+    createBridge: (bot) => {
+      const bridge = new FakeFeishuBridge(bot, controls)
+      instances.push(bridge)
+      return bridge
+    },
+  })
+  return { manager, controls, instances }
+}
 
 // ===== 控制台捕获：日志前缀是用户排障入口，必须原样保留 =====
 
@@ -333,20 +354,9 @@ function feishuBinding(input: { chatId: string; botId: string; sessionId: string
   }
 }
 
-beforeAll(async () => {
-  // 混合 Bridge 已在顶层注册；manager 必须在其后导入，否则拿到的是真实类。
-  configPaths = await import('./config-paths')
-  dingtalkConfig = await import('./dingtalk-config')
-  slackConfig = await import('./slack-config')
-  feishuConfig = await import('./feishu-config')
-  dingtalkBridgeManager = (await import('./dingtalk-bridge-manager')).dingtalkBridgeManager
-  slackBridgeManager = (await import('./slack-bridge-manager')).slackBridgeManager
-  feishuBridgeManager = (await import('./feishu-bridge-manager')).feishuBridgeManager
-})
-
-beforeEach(async () => {
-  // 本文件的用例走假 Bridge 行为；afterEach 关闭，不依赖 afterAll 关闸。
-  fakeBridgeBehavior = true
+beforeEach(() => {
+  // 上一例的数据根（含空目录）先清掉，再换新的：config 模块每次都按 homedir 现算路径。
+  rmSync(home, { recursive: true, force: true })
   home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-manager-baseline-'))
   process.env.HOME = home
   process.env.USERPROFILE = home
@@ -357,16 +367,6 @@ beforeEach(async () => {
   configPaths.resetConfigDirCacheForTests()
 
   installConsoleCapture()
-  // 三个 manager 单例跨用例共享：先停干净再清空夹具与日志。
-  await Promise.all([
-    dingtalkBridgeManager.stopAll(),
-    slackBridgeManager.stopAll(),
-    feishuBridgeManager.stopAll(),
-  ])
-  dingTalkInstances.length = 0
-  slackInstances.length = 0
-  feishuInstances.length = 0
-  failStartFor.clear()
   logLines.length = 0
   errorLines.length = 0
   warnLines.length = 0
@@ -374,25 +374,12 @@ beforeEach(async () => {
 
 afterEach(() => {
   restoreConsole()
-  // 关掉假行为开关：即使本文件后续用例崩溃，混合类也不会对之后的文件生效。
-  fakeBridgeBehavior = false
-  rmSync(home, { recursive: true, force: true })
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
   resetAgentServiceMocks()
 })
 
-afterAll(async () => {
-  // 收尾：先清空三个 manager 单例持有的实例，避免混合类实例留到后续文件；
-  // 日志用捕获器吞掉，不污染测试输出。
-  installConsoleCapture()
-  await Promise.all([
-    dingtalkBridgeManager?.stopAll(),
-    slackBridgeManager?.stopAll(),
-    feishuBridgeManager?.stopAll(),
-  ])
-  restoreConsole()
-  fakeBridgeBehavior = false
+afterAll(() => {
   rmSync(home, { recursive: true, force: true })
   if (originalHome === undefined) delete process.env.HOME
   else process.env.HOME = originalHome
@@ -400,7 +387,21 @@ afterAll(async () => {
   else process.env.USERPROFILE = originalUserProfile
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
-  configPaths?.resetConfigDirCacheForTests()
+  configPaths.resetConfigDirCacheForTests()
+})
+
+// =====================================================================
+// 模块导出契约
+// =====================================================================
+
+describe('manager 模块导出', () => {
+  test('Given 三个 manager 模块 When 加载 Then 单例是导出类的实例且互不相同', async () => {
+    expect(dingtalkBridgeManager).toBeInstanceOf(DingTalkBridgeManager)
+    expect(slackBridgeManager).toBeInstanceOf(SlackBridgeManager)
+    expect(feishuBridgeManager).toBeInstanceOf(FeishuBridgeManager)
+    // 单例仍在模块加载期构造（生产调用点零改动），不是这里注入的测试实例。
+    expect(new Set([dingtalkBridgeManager, slackBridgeManager, feishuBridgeManager]).size).toBe(3)
+  })
 })
 
 // =====================================================================
@@ -409,13 +410,14 @@ afterAll(async () => {
 
 describe('钉钉 BridgeManager 生命周期基线', () => {
   test('Given 两个 Bot When startAll 且其一启动失败 Then 其余照启且失败 Bot 状态为 error', async () => {
+    const { manager, controls } = createDingTalkHarness()
     const ok = saveDingTalkBot({ name: '甲', clientId: 'ding-ok' })
     const bad = saveDingTalkBot({ name: '乙', clientId: 'ding-bad' })
-    failStartFor.add('ding-bad')
+    controls.failStartFor.add('ding-bad')
 
-    await dingtalkBridgeManager.startAll()
+    await manager.startAll()
 
-    const states = dingtalkBridgeManager.getStates()
+    const states = manager.getStates()
     expect(states.bots[ok.id]!.status).toBe('connected')
     expect(states.bots[bad.id]!.status).toBe('error')
     expect(states.bots[bad.id]!.errorMessage).toContain('fake-start-failed')
@@ -427,45 +429,48 @@ describe('钉钉 BridgeManager 生命周期基线', () => {
   })
 
   test('Given 未启用或缺 secret 的 Bot When startAll Then 只启动凭据齐全的 Bot', async () => {
+    const { manager, instances } = createDingTalkHarness()
     const ok = saveDingTalkBot({ name: '甲', clientId: 'ding-ok' })
     saveDingTalkBot({ name: '停用', clientId: 'ding-off', enabled: false })
     saveDingTalkBot({ name: '缺密', clientId: 'ding-nosecret', clientSecret: '' })
 
-    await dingtalkBridgeManager.startAll()
+    await manager.startAll()
 
-    expect(dingTalkInstances).toHaveLength(1)
-    expect(dingTalkInstances[0]!.fakeConfig.id).toBe(ok.id)
-    const states = dingtalkBridgeManager.getStates()
+    expect(instances).toHaveLength(1)
+    expect(manager.getBridge(ok.id)).toBe(instances[0]!)
+    const states = manager.getStates()
     expect(states.bots[ok.id]!.status).toBe('connected')
     expect(logLines.some((line) => line.includes('已启动 1/1 个 Bot'))).toBe(true)
   })
 
   test('Given 未启动或已停止 When stopAll 重复调用 Then 幂等且单个停止失败不中断', async () => {
-    dingtalkBridgeManager.stopAll()
-    dingtalkBridgeManager.stopAll()
+    const { manager } = createDingTalkHarness()
+    manager.stopAll()
+    manager.stopAll()
 
     const bot = saveDingTalkBot({ clientId: 'ding-stop' })
-    await dingtalkBridgeManager.startBot(bot.id)
-    asMixedDingTalk(dingtalkBridgeManager.getBridge(bot.id)).failStop = true
+    await manager.startBot(bot.id)
+    asFakeDingTalk(manager.getBridge(bot.id)).failStop = true
 
-    dingtalkBridgeManager.stopAll()
-    expect(dingtalkBridgeManager.getBridge(bot.id)).toBeUndefined()
+    manager.stopAll()
+    expect(manager.getBridge(bot.id)).toBeUndefined()
     expect(errorLines.some((line) => line.includes('[钉钉 BridgeManager]') && line.includes(`${bot.id} 停止失败`))).toBe(true)
 
     // 重复停止不抛错，且映射保持为空。
-    dingtalkBridgeManager.stopAll()
-    expect(dingtalkBridgeManager.getBridge(bot.id)).toBeUndefined()
+    manager.stopAll()
+    expect(manager.getBridge(bot.id)).toBeUndefined()
     expect(logLines.some((line) => line.includes('[钉钉 BridgeManager]') && line.includes('所有 Bot 已停止'))).toBe(true)
   })
 
   test('Given 已启动的 Bot When restartBot Then 复用同一实例并更新配置', async () => {
+    const { manager } = createDingTalkHarness()
     const bot = saveDingTalkBot({ clientId: 'ding-reuse' })
-    await dingtalkBridgeManager.startBot(bot.id)
-    const first = asMixedDingTalk(dingtalkBridgeManager.getBridge(bot.id))
+    await manager.startBot(bot.id)
+    const first = asFakeDingTalk(manager.getBridge(bot.id))
 
-    await dingtalkBridgeManager.restartBot(bot.id)
+    await manager.restartBot(bot.id)
 
-    const second = asMixedDingTalk(dingtalkBridgeManager.getBridge(bot.id))
+    const second = asFakeDingTalk(manager.getBridge(bot.id))
     expect(second).toBe(first)
     expect(first.startCalls).toBe(2)
     expect(first.stopCalls).toBe(1)
@@ -473,29 +478,32 @@ describe('钉钉 BridgeManager 生命周期基线', () => {
   })
 
   test('Given 不存在或未启用的 Bot When restartBot Then 按当前文案 reject', async () => {
-    await expect(dingtalkBridgeManager.restartBot('ding-missing')).rejects.toThrow('Bot ding-missing 不存在')
+    const { manager } = createDingTalkHarness()
+    await expect(manager.restartBot('ding-missing')).rejects.toThrow('Bot ding-missing 不存在')
     const off = saveDingTalkBot({ name: '停用', clientId: 'ding-off', enabled: false })
-    await expect(dingtalkBridgeManager.restartBot(off.id)).rejects.toThrow(`Bot "停用" 未启用`)
+    await expect(manager.restartBot(off.id)).rejects.toThrow(`Bot "停用" 未启用`)
   })
 
-  test('Given 多次 getStates When 修改返回值 Then 互不影响且未启动 Bot 为纯 disconnected', async () => {
+  test('Given 多次 getStates When 修改返回值 Then 互不影响且未启动 Bot 为纯 disconnected', () => {
+    const { manager } = createDingTalkHarness()
     const off = saveDingTalkBot({ name: '停用', clientId: 'ding-off', enabled: false })
 
-    const first = dingtalkBridgeManager.getStates()
-    const second = dingtalkBridgeManager.getStates()
+    const first = manager.getStates()
+    const second = manager.getStates()
     expect(first).not.toBe(second)
     // 现状锁定：钉钉未启动 fallback 只有 status 字段（没有 activeBindings）。
     expect(first.bots[off.id]).toStrictEqual({ status: 'disconnected', botId: off.id, botName: '停用' })
 
     first.bots[off.id]!.botName = '被改动'
-    expect(dingtalkBridgeManager.getStates().bots[off.id]!.botName).toBe('停用')
+    expect(manager.getStates().bots[off.id]!.botName).toBe('停用')
   })
 
   test('Given 活跃与未启动 Bot When removeBindingsForDeletedWorkspace Then 计数聚合并重写文件', async () => {
+    const { manager } = createDingTalkHarness()
     const active = saveDingTalkBot({ clientId: 'ding-active' })
     const inactive = saveDingTalkBot({ clientId: 'ding-inactive' })
-    await dingtalkBridgeManager.startBot(active.id)
-    asMixedDingTalk(dingtalkBridgeManager.getBridge(active.id)).removedBindings = 2
+    await manager.startBot(active.id)
+    asFakeDingTalk(manager.getBridge(active.id)).removedBindings = 2
 
     const bindingsPath = configPaths.getDingTalkBotBindingsPath(inactive.id)
     writeFileSync(bindingsPath, JSON.stringify([
@@ -503,7 +511,7 @@ describe('钉钉 BridgeManager 生命周期基线', () => {
       { chatId: 'c-keep', sessionId: 's-keep', workspaceId: 'ws-keep', channelId: 'dingtalk' },
     ]), 'utf-8')
 
-    const removed = dingtalkBridgeManager.removeBindingsForDeletedWorkspace('ws-x', ['s-gone'])
+    const removed = manager.removeBindingsForDeletedWorkspace('ws-x', ['s-gone'])
 
     expect(removed).toBe(3)
     expect(JSON.parse(readFileSync(bindingsPath, 'utf-8'))).toEqual([
@@ -518,70 +526,75 @@ describe('钉钉 BridgeManager 生命周期基线', () => {
 
 describe('Slack BridgeManager 生命周期基线', () => {
   test('Given 两个 Bot When startAll 且其一启动失败 Then 其余照启且失败 Bot 状态为 error', async () => {
+    const { manager, controls } = createSlackHarness()
     const ok = saveSlackBot({ name: 'OkBot' })
     const bad = saveSlackBot({ name: 'BadBot', botToken: 'xoxb-bad' })
-    failStartFor.add('BadBot')
+    controls.failStartFor.add('BadBot')
 
-    await slackBridgeManager.startAll()
+    await manager.startAll()
 
-    const states = slackBridgeManager.getStates()
+    const states = manager.getStates()
     expect(states.bots[ok.id]!.status).toBe('connected')
     expect(states.bots[bad.id]!.status).toBe('error')
     expect(states.bots[bad.id]!.errorMessage).toContain('fake-start-failed')
     expect(errorLines.some((line) => line.includes('[Slack BridgeManager]') && line.includes('启动失败') && line.includes('BadBot'))).toBe(true)
     // 现状锁定：Slack 的 startAll 历史上不打「已启动 x/y」汇总。
     expect(logLines.some((line) => line.includes('已启动'))).toBe(false)
-    expect(slackBridgeManager.hasRecoverableError()).toBe(true)
+    expect(manager.hasRecoverableError()).toBe(true)
   })
 
   test('Given 已启动 Bot When stopAll 重复调用 Then 全部停止且幂等', async () => {
+    const { manager, instances } = createSlackHarness()
     const botA = saveSlackBot({ name: 'BotA' })
     const botB = saveSlackBot({ name: 'BotB', botToken: 'xoxb-b' })
-    await slackBridgeManager.startAll()
+    await manager.startAll()
 
-    await slackBridgeManager.stopAll()
-    expect(slackBridgeManager.getBridge(botA.id)).toBeUndefined()
-    expect(slackBridgeManager.getBridge(botB.id)).toBeUndefined()
-    expect(slackInstances.every((bridge) => bridge.stopCalls === 1)).toBe(true)
+    await manager.stopAll()
+    expect(manager.getBridge(botA.id)).toBeUndefined()
+    expect(manager.getBridge(botB.id)).toBeUndefined()
+    expect(instances.every((bridge) => bridge.stopCalls === 1)).toBe(true)
 
-    await slackBridgeManager.stopAll()
-    await slackBridgeManager.stopAll()
-    expect(slackInstances.every((bridge) => bridge.stopCalls === 1)).toBe(true)
-    expect(slackBridgeManager.hasRecoverableError()).toBe(false)
+    await manager.stopAll()
+    await manager.stopAll()
+    expect(instances.every((bridge) => bridge.stopCalls === 1)).toBe(true)
+    expect(manager.hasRecoverableError()).toBe(false)
   })
 
   test('Given 已启动的 Bot When restartBot Then 创建新实例（先停旧再建新的现状语义）', async () => {
+    const { manager } = createSlackHarness()
     const bot = saveSlackBot({ name: 'RestartBot' })
-    await slackBridgeManager.startBot(bot.id)
-    const first = asMixedSlack(slackBridgeManager.getBridge(bot.id))
+    await manager.startBot(bot.id)
+    const first = asFakeSlack(manager.getBridge(bot.id))
 
-    await slackBridgeManager.restartBot(bot.id)
+    await manager.restartBot(bot.id)
 
-    const second = asMixedSlack(slackBridgeManager.getBridge(bot.id))
+    const second = asFakeSlack(manager.getBridge(bot.id))
     expect(second).not.toBe(first)
     expect(first.stopCalls).toBe(1)
     expect(second.startCalls).toBe(1)
     expect(second.updateConfigCalls).toHaveLength(0)
-    expect(slackBridgeManager.getStates().bots[bot.id]!.status).toBe('connected')
+    expect(manager.getStates().bots[bot.id]!.status).toBe('connected')
   })
 
   test('Given 不存在、未启用或缺 Token 的 Bot When startBot/restartBot Then 按当前文案 reject', async () => {
-    await expect(slackBridgeManager.startBot('slack-missing')).rejects.toThrow('Slack Bot slack-missing 不存在')
+    const { manager } = createSlackHarness()
+    await expect(manager.startBot('slack-missing')).rejects.toThrow('Slack Bot slack-missing 不存在')
 
     const off = saveSlackBot({ name: 'OffBot', enabled: false })
-    await expect(slackBridgeManager.restartBot(off.id)).rejects.toThrow('Slack Bot "OffBot" 未启用')
+    await expect(manager.restartBot(off.id)).rejects.toThrow('Slack Bot "OffBot" 未启用')
 
     const noToken = saveSlackBot({ name: 'NoTokenBot', botToken: '', appToken: '' })
-    await expect(slackBridgeManager.restartBot(noToken.id)).rejects.toThrow('请先保存 Slack Bot Token 和 App Token')
+    await expect(manager.restartBot(noToken.id)).rejects.toThrow('请先保存 Slack Bot Token 和 App Token')
     // 现状锁定：restartBot 先 stopBot（已移出 map），startBot 失败后实例不再保留。
-    expect(slackBridgeManager.getBridge(noToken.id)).toBeUndefined()
+    expect(manager.getBridge(noToken.id)).toBeUndefined()
   })
 
-  test('Given 多次 getStates When 修改返回值 Then 互不影响且未启动 Bot fallback 字段锁定', async () => {
+  test('Given 多次 getStates When 修改返回值 Then 互不影响且未启动 Bot fallback 字段锁定', () => {
+    const { manager } = createSlackHarness()
     const off = saveSlackBot({ name: 'OffBot', enabled: false })
 
-    const first = slackBridgeManager.getStates()
-    expect(first).not.toBe(slackBridgeManager.getStates())
+    const first = manager.getStates()
+    expect(first).not.toBe(manager.getStates())
     expect(first.bots[off.id]).toStrictEqual({
       status: 'disconnected',
       activeBindings: 0,
@@ -591,19 +604,20 @@ describe('Slack BridgeManager 生命周期基线', () => {
     })
 
     first.bots[off.id]!.botName = '被改动'
-    expect(slackBridgeManager.getStates().bots[off.id]!.botName).toBe('OffBot')
+    expect(manager.getStates().bots[off.id]!.botName).toBe('OffBot')
   })
 
   test('Given 已启动 Bot When updateConfig Then 只更新对应实例', async () => {
+    const { manager } = createSlackHarness()
     const bot = saveSlackBot({ name: 'UpdBot' })
-    await slackBridgeManager.startBot(bot.id)
-    const bridge = asMixedSlack(slackBridgeManager.getBridge(bot.id))
+    await manager.startBot(bot.id)
+    const bridge = asFakeSlack(manager.getBridge(bot.id))
 
-    slackBridgeManager.updateConfig({ ...bot, name: 'UpdBot2' })
+    manager.updateConfig({ ...bot, name: 'UpdBot2' })
 
     expect(bridge.updateConfigCalls).toHaveLength(1)
     expect(bridge.updateConfigCalls[0]!.name).toBe('UpdBot2')
-    expect(slackBridgeManager.getStates().bots[bot.id]!.botName).toBe('UpdBot')
+    expect(manager.getStates().bots[bot.id]!.botName).toBe('UpdBot')
   })
 })
 
@@ -613,13 +627,14 @@ describe('Slack BridgeManager 生命周期基线', () => {
 
 describe('飞书 BridgeManager 生命周期基线', () => {
   test('Given 两个 Bot When startAll 且其一启动失败 Then 其余照启且失败 Bot 状态为 error', async () => {
+    const { manager, controls } = createFeishuHarness()
     const ok = saveFeishuBot({ name: '甲', appId: 'cli-ok' })
     const bad = saveFeishuBot({ name: '乙', appId: 'cli-bad' })
-    failStartFor.add('cli-bad')
+    controls.failStartFor.add('cli-bad')
 
-    await feishuBridgeManager.startAll()
+    await manager.startAll()
 
-    const states = feishuBridgeManager.getStates()
+    const states = manager.getStates()
     expect(states.bots[ok.id]!.status).toBe('connected')
     expect(states.bots[bad.id]!.status).toBe('error')
     expect(states.bots[bad.id]!.errorMessage).toContain('fake-start-failed')
@@ -630,65 +645,70 @@ describe('飞书 BridgeManager 生命周期基线', () => {
   })
 
   test('Given 未启用或缺 appSecret 的 Bot When startAll Then 只启动凭据齐全的 Bot', async () => {
+    const { manager, instances } = createFeishuHarness()
     const ok = saveFeishuBot({ name: '甲', appId: 'cli-ok' })
     saveFeishuBot({ name: '停用', appId: 'cli-off', enabled: false })
     saveFeishuBot({ name: '缺密', appId: 'cli-nosecret', appSecret: '' })
 
-    await feishuBridgeManager.startAll()
+    await manager.startAll()
 
-    expect(feishuInstances).toHaveLength(1)
-    expect(feishuInstances[0]!.fakeConfig.id).toBe(ok.id)
+    expect(instances).toHaveLength(1)
+    expect(manager.getBridge(ok.id)).toBe(instances[0]!)
   })
 
   test('Given 未启动或已停止 When stopAll 重复调用 Then 幂等且单个停止失败不中断', async () => {
-    feishuBridgeManager.stopAll()
-    feishuBridgeManager.stopAll()
+    const { manager } = createFeishuHarness()
+    manager.stopAll()
+    manager.stopAll()
 
     const bot = saveFeishuBot({ appId: 'cli-stop' })
-    await feishuBridgeManager.startBot(bot.id)
-    asMixedFeishu(feishuBridgeManager.getBridge(bot.id)).failStop = true
+    await manager.startBot(bot.id)
+    asFakeFeishu(manager.getBridge(bot.id)).failStop = true
 
-    feishuBridgeManager.stopAll()
-    expect(feishuBridgeManager.getBridge(bot.id)).toBeUndefined()
+    manager.stopAll()
+    expect(manager.getBridge(bot.id)).toBeUndefined()
     expect(errorLines.some((line) => line.includes('[飞书 BridgeManager]') && line.includes(`${bot.id} 停止失败`))).toBe(true)
 
-    feishuBridgeManager.stopAll()
-    expect(feishuBridgeManager.getBridge(bot.id)).toBeUndefined()
+    manager.stopAll()
+    expect(manager.getBridge(bot.id)).toBeUndefined()
     expect(logLines.some((line) => line.includes('[飞书 BridgeManager]') && line.includes('所有 Bot 已停止'))).toBe(true)
   })
 
   test('Given 已启动的 Bot When restartBot Then 丢弃旧实例并创建新实例', async () => {
+    const { manager } = createFeishuHarness()
     const bot = saveFeishuBot({ appId: 'cli-restart' })
-    await feishuBridgeManager.startBot(bot.id)
-    const first = asMixedFeishu(feishuBridgeManager.getBridge(bot.id))
+    await manager.startBot(bot.id)
+    const first = asFakeFeishu(manager.getBridge(bot.id))
 
-    await feishuBridgeManager.restartBot(bot.id)
+    await manager.restartBot(bot.id)
 
-    const second = asMixedFeishu(feishuBridgeManager.getBridge(bot.id))
+    const second = asFakeFeishu(manager.getBridge(bot.id))
     expect(second).not.toBe(first)
     expect(first.stopCalls).toBe(1)
     expect(second.startCalls).toBe(1)
-    expect(feishuBridgeManager.getStates().bots[bot.id]!.status).toBe('connected')
+    expect(manager.getStates().bots[bot.id]!.status).toBe('connected')
   })
 
   test('Given 已启动后配置变更 When restartBot 失败 Then 旧实例已被移除', async () => {
+    const { manager } = createFeishuHarness()
     const bot = saveFeishuBot({ name: '甲', appId: 'cli-flap' })
-    await feishuBridgeManager.startBot(bot.id)
-    expect(feishuBridgeManager.getBridge(bot.id)).toBeDefined()
+    await manager.startBot(bot.id)
+    expect(manager.getBridge(bot.id)).toBeDefined()
 
     // 停用后再重启：stopBot 先执行，startBot 因未启用抛错。
     saveFeishuBot({ id: bot.id, name: '甲', enabled: false, appId: 'cli-flap', appSecret: 'app-secret' })
-    await expect(feishuBridgeManager.restartBot(bot.id)).rejects.toThrow('Bot "甲" 未启用')
-    expect(feishuBridgeManager.getBridge(bot.id)).toBeUndefined()
+    await expect(manager.restartBot(bot.id)).rejects.toThrow('Bot "甲" 未启用')
+    expect(manager.getBridge(bot.id)).toBeUndefined()
 
-    await expect(feishuBridgeManager.restartBot('feishu-missing')).rejects.toThrow('Bot feishu-missing 不存在')
+    await expect(manager.restartBot('feishu-missing')).rejects.toThrow('Bot feishu-missing 不存在')
   })
 
-  test('Given 多次 getStates When 修改返回值 Then 互不影响且未启动 Bot fallback 字段锁定', async () => {
+  test('Given 多次 getStates When 修改返回值 Then 互不影响且未启动 Bot fallback 字段锁定', () => {
+    const { manager } = createFeishuHarness()
     const off = saveFeishuBot({ name: '停用', appId: 'cli-off', enabled: false })
 
-    const first = feishuBridgeManager.getStates()
-    expect(first).not.toBe(feishuBridgeManager.getStates())
+    const first = manager.getStates()
+    expect(first).not.toBe(manager.getStates())
     expect(first.bots[off.id]).toStrictEqual({
       status: 'disconnected',
       activeBindings: 0,
@@ -697,14 +717,15 @@ describe('飞书 BridgeManager 生命周期基线', () => {
     })
 
     first.bots[off.id]!.botName = '被改动'
-    expect(feishuBridgeManager.getStates().bots[off.id]!.botName).toBe('停用')
+    expect(manager.getStates().bots[off.id]!.botName).toBe('停用')
   })
 
   test('Given 活跃与未启动 Bot When removeBindingsForDeletedWorkspace Then 计数聚合并重写文件', async () => {
+    const { manager } = createFeishuHarness()
     const active = saveFeishuBot({ appId: 'cli-active' })
     const inactive = saveFeishuBot({ appId: 'cli-inactive' })
-    await feishuBridgeManager.startBot(active.id)
-    const bridge = asMixedFeishu(feishuBridgeManager.getBridge(active.id))
+    await manager.startBot(active.id)
+    const bridge = asFakeFeishu(manager.getBridge(active.id))
     bridge.fakeBindings = [
       feishuBinding({ chatId: 'oc-gone', botId: active.id, sessionId: 's-gone', workspaceId: 'ws-other' }),
       feishuBinding({ chatId: 'oc-keep', botId: active.id, sessionId: 's-keep', workspaceId: 'ws-keep' }),
@@ -716,7 +737,7 @@ describe('飞书 BridgeManager 生命周期基线', () => {
       feishuBinding({ chatId: 'oc-file-keep', botId: inactive.id, sessionId: 's-keep', workspaceId: 'ws-keep' }),
     ]), 'utf-8')
 
-    const removed = feishuBridgeManager.removeBindingsForDeletedWorkspace('ws-x', ['s-gone'])
+    const removed = manager.removeBindingsForDeletedWorkspace('ws-x', ['s-gone'])
 
     // 活跃 Bridge 移除 1 条（oc-gone 命中 workspace 或 session），未启动 Bot 文件移除 1 条。
     expect(removed).toBe(2)

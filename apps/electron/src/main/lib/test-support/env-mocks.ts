@@ -1,0 +1,558 @@
+/**
+ * 环境类模块 mock 单点注册（electron / node:os）
+ *
+ * ## 为什么需要这个模块
+ *
+ * Bun 的 `mock.module` 是**进程级全局注册表**，实测语义（bun 1.4.x）：
+ *
+ * 1. 同一模块名可以重复注册，后注册的覆盖先注册的；
+ * 2. 覆盖只对**之后**加载的模块生效，已加载的模块保持当时的绑定（模块缓存不会失效）；
+ * 3. 注册跨测试文件永久存在。`mock.restore()` 实测也不会撤销已注册的模块 mock（实测于
+ *    bun 1.4.5：restore 之后新加载的模块拿到的仍是注册的 mock）。
+ *
+ * 于是各测试文件各自 `mock.module('electron', ...)` 时，谁先跑谁决定后续文件拿到的形状：
+ * 先跑的文件注册一份缺 `BrowserWindow` 的 electron，后面加载的主进程模块就会整文件
+ * `ExportNotFound`。这就是「单跑绿、全量跑失败」的顺序依赖，清单见
+ * `scripts/mock-module-conflicts-baseline.json`。
+ *
+ * ## 本模块的做法
+ *
+ * - `electron` 与 `node:os` 只在这里注册，形状取仓内最完整的一份（app / BrowserWindow /
+ *   dialog / ipcMain / clipboard / screen / shell / Menu / safeStorage / webContents /
+ *   nativeImage / nativeTheme / powerMonitor / powerSaveBlocker / session / net 等），
+ *   避免「某个文件少导出、把后加载的文件打挂」。
+ * - 注册出去的是**稳定对象**，行为由可变的 `electronMockState` 驱动：测试在 `beforeEach`
+ *   改状态、`afterEach` 调 `resetEnvMocks()` 复位。不要在测试文件里再 `mock.module`
+ *   这两个模块，也不要断言注册时的默认值，而是自己显式设置。
+ * - `node:os` 的 `homedir()` 跟随 `process.env.HOME` / `process.env.USERPROFILE`，
+ *   与 `agent-workspace-memory-guidance.test.ts` 的做法一致：测试只要改 env 就能把
+ *   `config-paths` 指向临时目录，不用每个文件把 `homedir` 钉死到某个 `tempHome`。
+ * - 注册在模块被 `import` 时自动完成（模块级标志防重复），因此两种入口都成立：
+ *   仓库根 `bun test` 与包目录/单文件直跑（bun 只读**当前工作目录**的 bunfig.toml，
+ *   不继承 preload）——不需要依赖 preload 也能生效（是否接进 preload 见下一节）。
+ *
+ * ## 为什么本阶段不把 helper 接进 `scripts/test-preload.ts`
+ *
+ * 接进 preload 能让全量跑从进程启动就有统一形状，看似更稳，但实测有副作用：
+ * `apps/electron/src/main/lib/config-paths.ts` 的 `getConfigDirName()` 是进程级缓存，
+ * 全进程最早的一次调用会被冻结。preload 先把本模块的 `app.isPackaged = true` 注册进去，
+ * 于是首次调用可能从 `.proma-dev` 变成 `.proma`，改变后续文件的夹具解析；同为进程级的
+ * `homedir` 绑定也会从「首个文件钉死的临时目录」变成「跟随 env」。
+ *
+ * 实测：接入 preload 后多跑中复现过一次 `bridge-switch-binding.test.ts` 的顺序失败；
+ * 不接入时连续多跑 0 fail。因此本阶段只在迁移文件里注册 + `reclaimEnvMocks()` 抢槽，
+ * 不动 preload；等业务模块也收口后再统一评估。
+ *
+ * ## 三种调用方式
+ *
+ * ```ts
+ * import { electronMockState, reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
+ *
+ * // ① 文件起始处抢占注册槽：更早的文件可能注册过自己的 electron/os mock，
+ * //    下一次 import 会拿到那份形状。这里显式把注册换回统一形状，保证本文件看到的
+ * //    electron 是完整形状。必须写在 import 业务模块之前（静态 import 会被提升，
+ * //    业务模块一律用 await import 动态加载）。
+ * reclaimEnvMocks()
+ *
+ * // ② 业务模块一律动态加载：静态 import 会先于上方语句执行，拿到的可能是旧 mock。
+ * const { createPersona } = await import('./persona-manager')
+ *
+ * // ③ 每例设行为、结束后复位：
+ * beforeEach(() => {
+ *   electronMockState.dialog.open = { canceled: false, filePaths: ['/tmp/persona.md'] }
+ * })
+ * afterEach(() => {
+ *   resetEnvMocks()
+ * })
+ * ```
+ *
+ * ## 过渡期与未迁移文件共存
+ *
+ * 未迁移的测试文件仍各自 `mock.module('electron' / 'node:os')`。两种顺序都不会破坏
+ * **已迁移**文件：
+ *
+ * - 旧文件先跑：它注册的形状覆盖本模块，但已迁移文件在文件起始处 `reclaimEnvMocks()`
+ *   把注册换回来，再动态加载业务模块，拿到的仍是统一形状。
+ * - 已迁移文件先跑：旧文件随后覆盖注册，只影响它自己之后加载的模块；已迁移文件此刻
+ *   已经完成加载，且每例都在 `beforeEach` 重新设置自己需要的行为，不依赖注册时默认值。
+ *
+ * 遗留风险写在文件末尾「已知边界」里。
+ */
+
+import { mock } from 'bun:test'
+import * as actualOs from 'node:os'
+import { join } from 'node:path'
+
+// ===== 密文工具：让「密文可解密回原文」可以被绝对断言 =====
+
+/** 默认密文前缀：`decryptString` 只接受带该前缀的缓冲区，模拟真实 safeStorage 解不开未知密文。 */
+const DEFAULT_CIPHER_PREFIX = 'enc:'
+
+/** 按 mock safeStorage 的约定把明文编码成密文（base64(`enc:` + 明文)）。 */
+export function encodeMockCipherText(plain: string, prefix: string = DEFAULT_CIPHER_PREFIX): string {
+  return Buffer.from(`${prefix}${plain}`, 'utf-8').toString('base64')
+}
+
+/** 按 mock safeStorage 的约定把密文还原成明文；缺前缀时抛错，与真实 safeStorage 一致。 */
+export function decodeMockCipherText(cipherText: string, prefix: string = DEFAULT_CIPHER_PREFIX): string {
+  const text = Buffer.from(cipherText, 'base64').toString('utf-8')
+  if (!text.startsWith(prefix)) {
+    throw new Error(`mock safeStorage 解密失败：密文缺少 ${prefix} 前缀`)
+  }
+  return text.slice(prefix.length)
+}
+
+// ===== 可切换的 electron 行为 =====
+
+export interface MockDisplay {
+  id: number
+  bounds: { x: number; y: number; width: number; height: number }
+  workArea: { x: number; y: number; width: number; height: number }
+  workAreaSize: { width: number; height: number }
+  scaleFactor: number
+}
+
+export interface ElectronMockState {
+  app: {
+    isPackaged: boolean
+    name: string
+    version: string
+    /** `getPath('userData' | 'appData')` 的返回值；null 表示回落到系统临时目录。 */
+    appDataDir: string | null
+  }
+  safeStorage: {
+    /** `isEncryptionAvailable()` 的返回值。默认 true（可用且加密可逆）。 */
+    available: boolean
+    /** 密文前缀，与 `encodeMockCipherText` / `decodeMockCipherText` 保持一致。 */
+    prefix: string
+    /** true 时三个 API 都抛错，用于覆盖「系统钥匙串损坏」这类分支。 */
+    throws: boolean
+  }
+  dialog: {
+    open: { canceled: boolean; filePaths: string[] }
+    save: { canceled: boolean; filePath?: string }
+    messageBox: { response: number; checkboxChecked: boolean }
+  }
+  clipboard: { text: string }
+  screen: { primary: MockDisplay }
+  shell: { openedExternal: string[]; openedPath: string[] }
+  /** `BrowserWindow.getAllWindows()` 返回值，需要窗口语义的用例往里塞假窗口。 */
+  windows: unknown[]
+}
+
+function createDefaultState(): ElectronMockState {
+  return {
+    app: { isPackaged: true, name: 'Proma', version: '0.0.0-test', appDataDir: null },
+    safeStorage: { available: true, prefix: DEFAULT_CIPHER_PREFIX, throws: false },
+    dialog: {
+      open: { canceled: true, filePaths: [] },
+      save: { canceled: true },
+      messageBox: { response: 0, checkboxChecked: false },
+    },
+    clipboard: { text: '' },
+    screen: {
+      primary: {
+        id: 1,
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        workArea: { x: 0, y: 0, width: 1440, height: 860 },
+        workAreaSize: { width: 1440, height: 860 },
+        scaleFactor: 2,
+      },
+    },
+    shell: { openedExternal: [], openedPath: [] },
+    windows: [],
+  }
+}
+
+/**
+ * electron mock 的当前行为。
+ *
+ * 形态故意保持「一层可变字段」：`resetEnvMocks()` 会用一整套默认值整体替换各字段，
+ * 因此不要在测试里长期持有 `electronMockState.dialog` 这类子对象引用，每次现取最稳妥。
+ */
+export const electronMockState: ElectronMockState = createDefaultState()
+
+function appDataDir(): string {
+  return electronMockState.app.appDataDir ?? join(actualOs.tmpdir(), 'proma-electron-mock')
+}
+
+function assertSafeStorageUsable(): void {
+  if (electronMockState.safeStorage.throws) {
+    throw new Error('mock safeStorage 调用失败（模拟系统钥匙串不可用）')
+  }
+}
+
+/** 极简 BrowserWindow 假实现：静态工厂覆盖仓内 common 用法，实例方法一律无副作用。 */
+class MockBrowserWindow {
+  static getAllWindows(): unknown[] {
+    return electronMockState.windows
+  }
+
+  static getFocusedWindow(): unknown {
+    return null
+  }
+
+  static fromWebContents(): unknown {
+    return null
+  }
+
+  static fromId(): unknown {
+    return null
+  }
+
+  webContents: Record<string, unknown>
+
+  constructor() {
+    this.webContents = {
+      id: 0,
+      isDestroyed: () => true,
+      isCrashed: () => false,
+      send: () => undefined,
+      sendInputEvent: () => undefined,
+      getURL: () => '',
+      getTitle: () => '',
+      openDevTools: () => undefined,
+      closeDevTools: () => undefined,
+      setWindowOpenHandler: () => undefined,
+      on: () => undefined,
+      once: () => undefined,
+      removeListener: () => undefined,
+      session: { setPermissionRequestHandler: () => undefined },
+    }
+  }
+
+  isDestroyed(): boolean {
+    return true
+  }
+
+  isVisible(): boolean {
+    return false
+  }
+
+  isMinimized(): boolean {
+    return false
+  }
+
+  show(): void {}
+  hide(): void {}
+  focus(): void {}
+  restore(): void {}
+  minimize(): void {}
+  maximize(): void {}
+  close(): void {}
+  destroy(): void {}
+  loadURL(): Promise<void> {
+    return Promise.resolve()
+  }
+  loadFile(): Promise<void> {
+    return Promise.resolve()
+  }
+  on(): this {
+    return this
+  }
+  once(): this {
+    return this
+  }
+  removeListener(): this {
+    return this
+  }
+  setMenu(): void {}
+  getBounds(): ElectronMockState['screen']['primary']['bounds'] {
+    return electronMockState.screen.primary.bounds
+  }
+}
+
+class MockNotification {
+  static isSupported(): boolean {
+    return true
+  }
+
+  constructor(_options?: unknown) {}
+
+  show(): void {}
+  close(): void {}
+  on(): this {
+    return this
+  }
+}
+
+class MockTray {
+  constructor(_image?: unknown) {}
+
+  setToolTip(): void {}
+  setContextMenu(): void {}
+  popUpContextMenu(): void {}
+  on(): this {
+    return this
+  }
+  destroy(): void {}
+}
+
+class MockWebContentsView {
+  webContents: Record<string, unknown> = { on: () => undefined, send: () => undefined }
+  constructor(_options?: unknown) {}
+}
+
+function buildElectronModuleMock(): Record<string, unknown> {
+  return {
+    app: {
+      isPackaged: () => electronMockState.app.isPackaged,
+      getName: () => electronMockState.app.name,
+      setName: () => undefined,
+      getVersion: () => electronMockState.app.version,
+      getAppPath: () => process.cwd(),
+      getLocale: () => 'zh-CN',
+      getPath: (name: string) => {
+        if (name === 'temp') return actualOs.tmpdir()
+        if (name === 'home') return actualOs.homedir()
+        if (name === 'exe') return process.execPath
+        return appDataDir()
+      },
+      getAppMetrics: () => [],
+      isReady: () => true,
+      whenReady: () => Promise.resolve(),
+      quit: () => undefined,
+      exit: () => undefined,
+      relaunch: () => undefined,
+      setAppUserModelId: () => undefined,
+      requestSingleInstanceLock: () => true,
+      releaseSingleInstanceLock: () => undefined,
+      commandLine: { appendSwitch: () => undefined, hasSwitch: () => false, getSwitchValue: () => '' },
+      on: () => undefined,
+      once: () => undefined,
+      off: () => undefined,
+      removeListener: () => undefined,
+      removeAllListeners: () => undefined,
+    },
+    BrowserWindow: MockBrowserWindow,
+    WebContentsView: MockWebContentsView,
+    webContents: {
+      getAllWebContents: () => [],
+      fromId: () => null,
+      fromDevToolsTargetId: () => null,
+    },
+    ipcMain: {
+      handle: () => undefined,
+      handleOnce: () => undefined,
+      removeHandler: () => undefined,
+      on: () => undefined,
+      once: () => undefined,
+      off: () => undefined,
+      removeListener: () => undefined,
+      removeAllListeners: () => undefined,
+      emit: () => false,
+    },
+    dialog: {
+      showOpenDialog: async () => electronMockState.dialog.open,
+      showOpenDialogSync: () =>
+        electronMockState.dialog.open.canceled ? undefined : electronMockState.dialog.open.filePaths,
+      showSaveDialog: async () => electronMockState.dialog.save,
+      showSaveDialogSync: () =>
+        electronMockState.dialog.save.canceled ? undefined : electronMockState.dialog.save.filePath,
+      showMessageBox: async () => electronMockState.dialog.messageBox,
+      showMessageBoxSync: () => electronMockState.dialog.messageBox.response,
+      showErrorBox: () => undefined,
+    },
+    clipboard: {
+      readText: () => electronMockState.clipboard.text,
+      writeText: (text: string) => {
+        electronMockState.clipboard.text = text
+      },
+      clear: () => {
+        electronMockState.clipboard.text = ''
+      },
+      readHTML: () => '',
+      writeHTML: () => undefined,
+      readImage: () => ({ isEmpty: () => true }),
+      writeImage: () => undefined,
+    },
+    screen: {
+      getPrimaryDisplay: () => electronMockState.screen.primary,
+      getAllDisplays: () => [electronMockState.screen.primary],
+      getDisplayNearestPoint: () => electronMockState.screen.primary,
+      getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+      on: () => undefined,
+      removeListener: () => undefined,
+    },
+    shell: {
+      openExternal: async (url: string) => {
+        electronMockState.shell.openedExternal.push(url)
+      },
+      openPath: async (path: string) => {
+        electronMockState.shell.openedPath.push(path)
+        return ''
+      },
+      showItemInFolder: () => undefined,
+      trashItem: async () => undefined,
+      beep: () => undefined,
+    },
+    Menu: {
+      buildFromTemplate: () => ({}),
+      setApplicationMenu: () => undefined,
+      getApplicationMenu: () => null,
+      popup: () => undefined,
+    },
+    safeStorage: {
+      isEncryptionAvailable: () => {
+        assertSafeStorageUsable()
+        return electronMockState.safeStorage.available
+      },
+      encryptString: (plain: string) => {
+        assertSafeStorageUsable()
+        return Buffer.from(`${electronMockState.safeStorage.prefix}${plain}`, 'utf-8')
+      },
+      decryptString: (buffer: Buffer) => {
+        assertSafeStorageUsable()
+        const text = buffer.toString('utf-8')
+        const prefix = electronMockState.safeStorage.prefix
+        if (!text.startsWith(prefix)) {
+          throw new Error(`mock safeStorage 解密失败：密文缺少 ${prefix} 前缀`)
+        }
+        return text.slice(prefix.length)
+      },
+      getSelectedStorageBackend: () => 'mock',
+    },
+    nativeImage: {
+      createFromPath: () => ({ isEmpty: () => true }),
+      createFromBuffer: () => ({ isEmpty: () => true }),
+      createEmpty: () => ({ isEmpty: () => true }),
+    },
+    nativeTheme: {
+      themeSource: 'system',
+      shouldUseDarkColors: false,
+      shouldUseHighContrastColors: false,
+      on: () => undefined,
+      removeListener: () => undefined,
+    },
+    powerMonitor: {
+      getSystemIdleTime: () => 0,
+      getSystemIdleState: () => 'active',
+      isOnBatteryPower: () => false,
+      on: () => undefined,
+      removeListener: () => undefined,
+    },
+    powerSaveBlocker: {
+      start: () => 1,
+      stop: () => true,
+      isStarted: () => false,
+    },
+    globalShortcut: {
+      register: () => true,
+      unregister: () => undefined,
+      unregisterAll: () => undefined,
+      isRegistered: () => false,
+    },
+    Notification: MockNotification,
+    Tray: MockTray,
+    session: {
+      defaultSession: {
+        setPermissionRequestHandler: () => undefined,
+        setPermissionCheckHandler: () => undefined,
+        clearCache: () => Promise.resolve(),
+        clearStorageData: () => Promise.resolve(),
+        webRequest: { onBeforeSendHeaders: () => undefined, onHeadersReceived: () => undefined },
+      },
+      fromPartition: () => ({
+        setPermissionRequestHandler: () => undefined,
+        clearCache: () => Promise.resolve(),
+        webRequest: { onBeforeSendHeaders: () => undefined, onHeadersReceived: () => undefined },
+      }),
+    },
+    systemPreferences: {
+      getMediaAccessStatus: () => 'granted',
+      isTrustedAccessibilityClient: () => true,
+      askForMediaAccess: () => Promise.resolve(true),
+      getEffectiveAppearance: () => 'light',
+    },
+    // net 只在真实 App 里可用；测试需要网络语义时请自行 mock.module('electron') 覆盖，
+    // 这里的 stub 只保证「模块能加载」，调用即报错以免悄悄返回假数据。
+    net: {
+      fetch: () => Promise.reject(new Error('mock net.fetch 未实现：请在测试里显式覆盖 electron.net')),
+      request: () => {
+        throw new Error('mock net.request 未实现：请在测试里显式覆盖 electron.net')
+      },
+    },
+    protocol: {
+      handle: () => undefined,
+      unhandle: () => undefined,
+      registerSchemesAsPrivileged: () => undefined,
+    },
+    utilityProcess: {
+      fork: () => {
+        throw new Error('mock utilityProcess.fork 未实现：请在测试里显式覆盖')
+      },
+    },
+  }
+}
+
+const electronModuleMock = buildElectronModuleMock()
+
+/**
+ * `node:os` 的 mock：`homedir()` 跟随 `process.env.HOME/USERPROFILE`。
+ *
+ * 这样各测试文件只要在 `beforeEach` 改写 env，`config-paths` 就会跟着换数据根，
+ * 不必把 `homedir` 钉死到某个 `tempHome`（钉死会让后续文件的夹具互相污染）。
+ *
+ * 注意：`actualOs` 是本模块被 import 那一刻的 `node:os`。若此前已有文件注册过
+ * `node:os` mock，它可能是那份 mock；仅在 `HOME` 与 `USERPROFILE` 都未设置时才会用到
+ * 这层兜底，测试夹具请始终显式设置 env。
+ */
+const osModuleMock = {
+  ...actualOs,
+  homedir: (): string => process.env.HOME || process.env.USERPROFILE || actualOs.homedir(),
+}
+
+// ===== 注册与复位 =====
+
+let installed = false
+
+function registerElectronMock(): void {
+  mock.module('electron', () => electronModuleMock)
+}
+
+function registerOsMock(): void {
+  mock.module('node:os', () => osModuleMock)
+}
+
+/** 幂等注册：模块首次 import 时调用一次即可，重复调用不重复注册。 */
+export function installEnvMocks(): void {
+  if (installed) return
+  installed = true
+  registerElectronMock()
+  registerOsMock()
+}
+
+/**
+ * 无条件重新注册，抢回注册槽。
+ *
+ * 用途：更早的测试文件注册过自己的 `electron` / `node:os` mock 时，注册表里是那份形状；
+ * 已迁移文件在文件起始处调用本函数，让接下来动态加载的业务模块拿到统一形状。
+ */
+export function reclaimEnvMocks(): void {
+  installed = true
+  registerElectronMock()
+  registerOsMock()
+}
+
+/** 恢复 `electron` 的默认行为，并重新注册（防止同进程更早的 `mock.restore()` 留下空槽）。 */
+export function resetEnvMocks(): void {
+  Object.assign(electronMockState, createDefaultState())
+  reclaimEnvMocks()
+}
+
+/**
+ * 已知边界（后续阶段再处理）：
+ *
+ * 1. 本模块只治理 `electron` / `node:os`。业务模块（如 `./agent-service`）仍由各测试文件
+ *    自行 mock，那类冲突不在本阶段范围内。
+ * 2. 已迁移文件之间共享同一份 `electronMockState`，因此必须成对使用「beforeEach 设置 →
+ *    afterEach `resetEnvMocks()`」；漏掉复位会让下一个用例看到上一个用例的 dialog /
+ *    safeStorage 行为。
+ * 3. 注册形状里的 `net` / `utilityProcess` 只是「能加载」的 stub，调用即抛错。需要真实
+ *    网络或子进程语义的测试请显式覆盖。
+ * 4. `node:os` mock 的兜底 `actualOs.homedir()` 可能是更早文件注册的 mock；夹具请显式
+ *    设置 `process.env.HOME` / `USERPROFILE`。
+ */
+
+// 模块被 import 时立即注册：单文件直跑（不继承 preload）也能拿到完整形状。
+installEnvMocks()

@@ -5,17 +5,24 @@
  * 这里按平台各补最小一例到数例：v1 旧文件迁移后的字段完整性、飞书 domain 归一化、
  * 保存更新时密文留空保留旧值、Slack 名称校验与无效条目过滤、以及主文件缺失时从 .bak 恢复。
  *
- * 注意：mock.module 会跨文件泄漏（见 scripts/check-mock-module-conflicts.ts），
- * 全量跑时本文件的 electron mock 可能被其它测试文件覆盖。因此本文件一律不对
- * safeStorage 的具体密文/明文做绝对断言，只用「首次落盘值 → 再次回读/更新后仍相等」的
- * 相对断言验证「留空保留旧值」语义；临时 HOME 保证夹具隔离。
+ * electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+ * 本文件不再自己 mock.module：注册形状单点可控，因此可以恢复「密文可解密回原文」的
+ * 绝对断言（encodeMockCipherText / decodeMockCipherText），比相对断言更能验证语义。
+ * 临时 HOME 仍由每个用例自己的 env 指向，保证夹具隔离。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { createStableDingTalkBotId } from './dingtalk-bot-identity'
+import {
+  decodeMockCipherText,
+  electronMockState,
+  encodeMockCipherText,
+  reclaimEnvMocks,
+  resetEnvMocks,
+} from './test-support/env-mocks'
 
 type FeishuConfigModule = typeof import('./feishu-config')
 type DingTalkConfigModule = typeof import('./dingtalk-config')
@@ -27,36 +34,15 @@ let dingtalkConfig: DingTalkConfigModule
 let slackConfig: SlackConfigModule
 let configPaths: ConfigPathsModule
 let tempHome = ''
-const ENCRYPT_PREFIX = 'enc:'
+/** Slack 密文在基础 base64 前带 tag（见 slack-config 的 SAFE_STORAGE_PREFIX）。 */
+const SLACK_CIPHER_TAG = 'safeStorage:v1:'
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-// 假 safeStorage：密文 = base64('enc:' + 明文)，可逆，便于断言「密文留空保留旧值」。
-// 形状对齐仓内其他测试的 electron mock，缺导出会让后加载的文件整文件报错。
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(tempHome, 'app-data'),
-    getName: () => 'Proma',
-  },
-  ipcMain: { handle: () => {} },
-  safeStorage: {
-    isEncryptionAvailable: () => true,
-    encryptString: (value: string) => Buffer.from(`${ENCRYPT_PREFIX}${value}`, 'utf-8'),
-    decryptString: (buffer: Buffer) => {
-      const text = buffer.toString('utf-8')
-      if (!text.startsWith(ENCRYPT_PREFIX)) throw new Error('mock safeStorage 解密失败')
-      return text.slice(ENCRYPT_PREFIX.length)
-    },
-  },
-}))
-
-// Windows 的 os.homedir() 优先读 USERPROFILE：只设 HOME 会让夹具落到真实用户目录。
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => tempHome,
-}))
+// 先抢占注册槽：更早的文件可能注册过自己的 electron/os mock，这里换回统一形状，
+// 下面动态加载的平台配置模块才会拿到完整且可预期的 safeStorage。
+reclaimEnvMocks()
 
 function readJsonFile(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>
@@ -79,6 +65,15 @@ beforeAll(async () => {
 beforeEach(() => {
   rmSync(join(tempHome, '.proma'), { recursive: true, force: true })
   mkdirSync(join(tempHome, '.proma'), { recursive: true })
+  // 每例显式固定 safeStorage 行为与 app 数据目录：不依赖 helper 注册时的默认值，
+  // afterEach 的 resetEnvMocks() 会把它们恢复成默认（appDataDir = null）。
+  electronMockState.safeStorage.available = true
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = join(tempHome, 'app-data')
+})
+
+afterEach(() => {
+  resetEnvMocks()
 })
 
 afterAll(async () => {
@@ -155,10 +150,10 @@ describe('飞书配置装配', () => {
       defaultChannelId: 'ch-1',
       defaultModelId: 'model-1',
     })
-    // 全量跑时其它测试文件的 electron mock 会覆盖 safeStorage 形状，密文/明文都不可假设；
-    // 只记首次实际落盘的值，后续做相对断言（语义：留空不修改）。
+    // 密文形状由单点 mock 固定：base64('enc:' + 明文)，因此可以做绝对断言
     const firstStoredSecret = created.appSecret
-    expect(firstStoredSecret.length).toBeGreaterThan(0)
+    expect(firstStoredSecret).toBe(encodeMockCipherText('feishu-secret'))
+    expect(decodeMockCipherText(firstStoredSecret)).toBe('feishu-secret')
 
     const updated = feishuConfig.saveFeishuBotConfig({
       id: created.id,
@@ -217,9 +212,10 @@ describe('钉钉配置装配', () => {
       defaultChannelId: 'ch-1',
       defaultModelId: 'model-1',
     })
-    // 同理不做密文/明文的绝对断言：只记录首次落盘值后做相对比较
+    // 同理：钉钉也走同一个 cipher，密文可解密回原文
     const firstStoredSecret = created.clientSecret
-    expect(firstStoredSecret.length).toBeGreaterThan(0)
+    expect(firstStoredSecret).toBe(encodeMockCipherText('ding-secret'))
+    expect(decodeMockCipherText(firstStoredSecret)).toBe('ding-secret')
 
     const updated = dingtalkConfig.saveDingTalkBotConfig({
       id: created.id,
@@ -293,11 +289,13 @@ describe('Slack 配置装配', () => {
       defaultChannelId: 'C-1',
       defaultModelId: 'model-1',
     })
-    // 密文形状同样不可假设（全量跑时 safeStorage mock 会被改），改为记录首次落盘值
+    // Slack 的密文额外带 'safeStorage:v1:' tag，同样可解密回原文
     const firstStoredBotToken = created.botToken
     const firstStoredAppToken = created.appToken
-    expect(firstStoredBotToken.length).toBeGreaterThan(0)
-    expect(firstStoredAppToken.length).toBeGreaterThan(0)
+    expect(firstStoredBotToken).toBe(`${SLACK_CIPHER_TAG}${encodeMockCipherText('xoxb-1')}`)
+    expect(firstStoredAppToken).toBe(`${SLACK_CIPHER_TAG}${encodeMockCipherText('xapp-1')}`)
+    expect(decodeMockCipherText(firstStoredBotToken.slice(SLACK_CIPHER_TAG.length))).toBe('xoxb-1')
+    expect(decodeMockCipherText(firstStoredAppToken.slice(SLACK_CIPHER_TAG.length))).toBe('xapp-1')
 
     const updated = slackConfig.saveSlackBotConfig({
       id: created.id,

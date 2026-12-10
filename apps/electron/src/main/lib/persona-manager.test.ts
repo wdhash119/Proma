@@ -4,35 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BUILTIN_DEFAULT_PERSONA_ID, BUILTIN_PERSONAS } from '@proma/shared'
 import * as configPathsActual from './config-paths'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 // 人设服务只依赖 electron dialog 与配置路径；重定向到临时目录，避免触碰真实 ~/.proma。
-let openDialogResult: { canceled: boolean; filePaths: string[] } = { canceled: true, filePaths: [] }
-let saveDialogResult: { canceled: boolean; filePath?: string } = { canceled: true }
-
-// 形状对齐仓内其它测试的 electron mock：mock.module 跨文件生效，后加载的文件会校验
-// 这些导出；缺 safeStorage/shell 等会让它们整文件报 ExportNotFound。
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => join(tmpdir(), 'proma-persona-electron'), getName: () => 'Proma' },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {
-    showOpenDialog: async () => openDialogResult,
-    showSaveDialog: async () => saveDialogResult,
-  },
-  ipcMain: { handle: () => undefined, on: () => undefined },
-  nativeImage: {},
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: { openExternal: async () => undefined },
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册，dialog 行为通过
+// electronMockState.dialog 切换（见 helper 头部说明）。
+reclaimEnvMocks()
 
 let root: string
 let personasPath: string
@@ -57,12 +34,13 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'proma-persona-test-'))
   personasPath = join(root, 'personas.json')
   legacyPath = join(root, 'system-prompts.json')
-  openDialogResult = { canceled: true, filePaths: [] }
-  saveDialogResult = { canceled: true }
+  electronMockState.dialog.open = { canceled: true, filePaths: [] }
+  electronMockState.dialog.save = { canceled: true }
 })
 
 afterEach(() => {
   rmSync(root, { recursive: true, force: true })
+  resetEnvMocks()
 })
 
 describe('人设配置与 CRUD', () => {
@@ -168,7 +146,7 @@ describe('Markdown 导入导出', () => {
   test('Given 合法 Markdown When 导入 Then 新建人设；同 id 再导入则更新', () => {
     const mdPath = join(root, 'persona.md')
     writeFileSync(mdPath, '---\nid: imported\nname: 导入人设\n---\n\n正文内容\n', 'utf-8')
-    openDialogResult = { canceled: false, filePaths: [mdPath] }
+    electronMockState.dialog.open = { canceled: false, filePaths: [mdPath] }
 
     const first = manager.importPersonaMarkdown()
     return first.then((result) => {
@@ -188,7 +166,7 @@ describe('Markdown 导入导出', () => {
   test('Given 内置 id 的 Markdown When 导入 Then 拒绝覆盖', async () => {
     const mdPath = join(root, 'builtin.md')
     writeFileSync(mdPath, `---\nid: ${BUILTIN_DEFAULT_PERSONA_ID}\nname: 覆盖\n---\n\n正文\n`, 'utf-8')
-    openDialogResult = { canceled: false, filePaths: [mdPath] }
+    electronMockState.dialog.open = { canceled: false, filePaths: [mdPath] }
 
     const result = await manager.importPersonaMarkdown()
     expect(result.success).toBe(false)
@@ -203,7 +181,7 @@ describe('Markdown 导入导出', () => {
 
   test('Given 人设 When 导出 Then 写出可往返解析的 Markdown', async () => {
     const outPath = join(root, 'out.md')
-    saveDialogResult = { canceled: false, filePath: outPath }
+    electronMockState.dialog.save = { canceled: false, filePath: outPath }
 
     const result = await manager.exportPersonaMarkdown('builtin-engineer')
     expect(result.success).toBe(true)

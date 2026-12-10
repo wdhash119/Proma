@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { serializeCodexCredentials } from '@proma/shared'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 type ChannelManagerModule = typeof import('./channel-manager')
 
@@ -13,25 +14,11 @@ const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(process.env.HOME ?? tempHome, 'Library', 'Application Support'),
-  },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-  shell: {
-    openExternal: async () => undefined,
-  },
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => tempHome,
-}))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册。此前本文件只 mock 了
+// app/safeStorage/shell，缺 BrowserWindow 等导出，单文件直跑时 channel-manager 的依赖链
+// 会在链接期报 ExportNotFound；统一形状后单跑与全量跑一致。
+// 先抢占注册槽，再动态加载业务模块。
+reclaimEnvMocks()
 
 function writeChannels(channels: unknown[]): void {
   const configDir = join(tempHome, '.proma')
@@ -48,6 +35,9 @@ beforeAll(async () => {
   process.env.HOME = tempHome
   process.env.USERPROFILE = tempHome
   process.env.PROMA_DEV = '0'
+  // 本文件要验证「safeStorage 不可用时按明文处理」的分支，显式关闭加密能力（默认是可用）。
+  electronMockState.safeStorage.available = false
+  electronMockState.app.appDataDir = join(tempHome, 'app-data')
   // 全量混跑时 config-paths 可能已被更早的文件加载并缓存真实数据根，必须先重置。
   const { resetConfigDirCacheForTests } = await import('./config-paths')
   resetConfigDirCacheForTests()
@@ -56,6 +46,13 @@ beforeAll(async () => {
 
 beforeEach(() => {
   rmSync(join(tempHome, '.proma'), { recursive: true, force: true })
+  // resetEnvMocks()（afterEach）会把 safeStorage 恢复成「可用」，每例重新声明本文件需要的行为。
+  electronMockState.safeStorage.available = false
+  electronMockState.app.appDataDir = join(tempHome, 'app-data')
+})
+
+afterEach(() => {
+  resetEnvMocks()
 })
 
 afterAll(async () => {
@@ -78,6 +75,7 @@ afterAll(async () => {
   const { resetConfigDirCacheForTests } = await import('./config-paths')
   resetConfigDirCacheForTests()
   rmSync(tempHome, { recursive: true, force: true })
+  resetEnvMocks()
 })
 
 describe('渠道运行时认证解析', () => {

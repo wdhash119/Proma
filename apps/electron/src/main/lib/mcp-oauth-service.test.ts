@@ -1,4 +1,5 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 /**
  * MCP OAuth token 端点响应解析的行为契约。
@@ -6,30 +7,13 @@ import { describe, expect, mock, test } from 'bun:test'
  * 重点覆盖 GitHub 的「HTTP 200 + error JSON」约定：凭据或授权码错误时响应不含
  * access_token，解析必须把提供方原始错误透出，而不是笼统报「缺少 access_token」。
  * 纯函数测试，不访问真实授权服务。
+ *
+ * electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+ * 本文件不再自己注册 electron 的 mock：避免注册形状缺导出、跨文件互相覆盖。
  */
 
-// 形状对齐仓内其它测试的 electron mock：mock.module 与模块实例在测试进程内跨文件共享，
-// 先注册的 mock 会成为其它文件 import 时校验的导出来源，缺导出（dialog/app 等）会让
-// 后加载的文件整文件报 ExportNotFound。这里给出最常见的完整表面，具体行为只保留本文件用到的。
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => '/tmp', getName: () => 'Proma' },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  ipcMain: { handle: () => undefined, on: () => undefined },
-  nativeImage: {},
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: { openExternal: async () => undefined },
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
+// 先抢占注册槽，保证下面动态加载的业务模块拿到统一的完整形状。
+reclaimEnvMocks()
 // 不 mock './config-paths'：本文件只测纯函数 parseOAuthTokenResponse，凭据路径只在
 // save/load 流程里才被读取。partial mock 会缺 getProxySettingsPath 等导出，
 // 其它测试文件（如 oauth-proxy-scope）经 proxy-settings-service 真实加载该模块时
@@ -38,6 +22,11 @@ mock.module('./oauth-proxy-scope', () => ({ runWithOAuthProxyScope: <T>(fn: () =
 
 // 静态 import 会被提升到 mock.module 之前，导致加载真实 electron；必须在 mock 后动态加载。
 const { parseOAuthTokenResponse } = await import('./mcp-oauth-service')
+
+afterEach(() => {
+  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
+})
 
 describe('parseOAuthTokenResponse', () => {
   test('正常令牌响应解析 access/refresh 与过期时间', () => {

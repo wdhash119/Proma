@@ -20,7 +20,19 @@
  * 覆盖范围：本文件只对仓库根 `bun test` 生效；bun 只读取**当前工作目录**的 bunfig.toml，
  * 从子包目录直接跑 bun test 不会加载它。之所以只放进 [test].preload 而不放顶层 preload，
  * 是为了不影响 `bun run dev` 与打包构建。
+ *
+ * 第二件事是统一环境类 mock 的形状：import `env-mocks` 即注册 electron / node:os / qrcode
+ * 的完整 mock（见该文件头部）。放在 preload 而不是各文件自建，是为了让全量跑从第一条文件
+ * 起就拿同一份形状，杜绝「谁先跑谁注册」的顺序依赖；文件内的 `reclaimEnvMocks()` 仍然有效。
  */
+
+// ===== 统一环境类 mock 形状（electron / node:os / qrcode）=====
+//
+// `apps/electron/src/main/lib/test-support/env-mocks.ts` 在 import 时即注册三个模块的完整
+// mock 形状。在 preload 里 import 它，能让整个测试进程从第一条测试文件起就拿同一份形状，
+// 而不是「谁先跑谁注册」。它仍是幂等的：测试文件里的 `reclaimEnvMocks()` 抢槽照旧有效，
+// preload 只是把最初的注册提前，不让任何文件落到「没有 electron mock」的原生 require 分支。
+import '../apps/electron/src/main/lib/test-support/env-mocks'
 
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('SPINE_')) delete process.env[key]

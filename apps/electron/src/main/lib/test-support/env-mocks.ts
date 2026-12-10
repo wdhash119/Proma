@@ -31,20 +31,52 @@
  *   属跨文件重复 mock（冲突清单里的 qrcode 类）。两处用法完全一致，合并成一份带行为
  *   句柄 `qrcodeMockState` 的 mock，扫码登录相关测试都从这里取假二维码。
  * - 注册在模块被 `import` 时自动完成（模块级标志防重复），因此两种入口都成立：
- *   仓库根 `bun test` 与包目录/单文件直跑（bun 只读**当前工作目录**的 bunfig.toml，
- *   不继承 preload）——不需要依赖 preload 也能生效（是否接进 preload 见下一节）。
+ *   `scripts/test-preload.ts` 在进程启动时 import 本模块（仓库根 `bun test` 走这条），
+ *   包目录/单文件直跑不继承 preload（bun 只读**当前工作目录**的 bunfig.toml），
+ *   模块自身在首次 import 时补注册一片，两种入口拿到的形状一致。
  *
- * ## 为什么本阶段不把 helper 接进 `scripts/test-preload.ts`
+ * ## preload 接入（2026-12-10 已接入，阶段1 的回退已解除）
  *
- * 接进 preload 能让全量跑从进程启动就有统一形状，看似更稳，但实测有副作用：
- * `apps/electron/src/main/lib/config-paths.ts` 的 `getConfigDirName()` 是进程级缓存，
- * 全进程最早的一次调用会被冻结。preload 先把本模块的 `app.isPackaged = true` 注册进去，
- * 于是首次调用可能从 `.proma-dev` 变成 `.proma`，改变后续文件的夹具解析；同为进程级的
- * `homedir` 绑定也会从「首个文件钉死的临时目录」变成「跟随 env」。
+ * `scripts/test-preload.ts` 现在 import 本模块，全量跑从进程启动就有统一形状，不再由
+ * 「哪条测试文件先跑」决定。阶段1 曾接入后回退，当时的两条怀疑都有了下游修复：
  *
- * 实测：接入 preload 后多跑中复现过一次 `bridge-switch-binding.test.ts` 的顺序失败；
- * 不接入时连续多跑 0 fail。因此本阶段只在迁移文件里注册 + `reclaimEnvMocks()` 抢槽，
- * 不动 preload；等业务模块也收口后再统一评估。
+ * 1. **形状缺陷**：mock 曾把 `app.isPackaged` 写成取值函数 `() => state`，于是
+ *    `app.isPackaged` 恒为真值、`typeof` 是 function，与真实 Electron 的布尔属性不一致；
+ *    所有 `if (!app.isPackaged)`（开发模式分支：`.proma-dev`、源码资源目录）在 mock 下
+ *    永远进不去，`electronMockState.app.isPackaged = false` 也驱动不了。已改成读取
+ *    `electronMockState.app.isPackaged` 的布尔取值器；默认值仍是 true，与迁移前「恒真值」
+ *    的既有断言语义等价，因此没有现存用例需要改期望值。
+ * 2. **config-paths 的进程级缓存**：`getConfigDirName()` 只派生一次就会被冻结，preload
+ *    注册的打包状态会决定首次派生的 `.proma` / `.proma-dev`。现在有
+ *    `setConfigPackagedForTests()` 与一次清掉「目录名 + 打包覆盖 + 数据根解析」两层缓存的
+ *    `resetConfigDirCacheForTests()`，`config-paths-dir-name.test.ts` 覆盖了缓存与打包状态
+ *    语义（含「mock 状态切到未打包 → 派生 .proma-dev」的整链路）；迁移文件普遍在
+ *    `beforeEach` 设置 env 并复位缓存，漂移不再跨文件传播。
+ *
+ * 实测（bun 1.4.5，307 文件 / 3469 用例，本文件已接入 preload）：
+ *
+ * | 顺序 | 全量次数 | 结果 |
+ * | --- | --- | --- |
+ * | 正常序 `bun test` | 3 | 每次 3465 pass / 4 skip / 0 fail |
+ * | 完整反序（`find` 全量 `sort -r`） | 2 | 每次 3465 pass / 4 skip / 0 fail |
+ * | 对抗序（见下） | 5 | 每次 3465 pass / 4 skip / 0 fail |
+ *
+ * 对抗序＝把历史高风险文件排最前，其余按 `find` 正序：
+ * `bridge-switch-binding` / `agent-session-manager` / `bridge-manager-base` /
+ * `platform-bot-config`。阶段1 报的「3 次全量中 2 次 bridge-switch-binding 顺序失败」
+ * 在本次前置下 10 次全量均未复现，判断是形状缺陷叠加缓存未复位的结果。
+ *
+ * preload 与文件内 `reclaimEnvMocks()` 的关系：注册表语义仍是「后注册覆盖先注册」，
+ * preload 只是把第一次注册提前；文件起始处抢槽照旧有效（等价覆盖成同一份形状），
+ * `installEnvMocks()` 的幂等标志保证 preload 之后文件再 import 不会重复注册。
+ *
+ * 接入后多出的边界：preload 让**所有**测试文件都能拿到 electron mock，于是 bun 里
+ * `process.resourcesPath` 为 undefined 时，直接读打包资源路径的调用
+ * （`config-paths` 的 `getBundledCliPath` / `seedDefaultSkills`、
+ * `officecli-manager` 的 `getBundledOfficeCliPath`）会抛 TypeError——与「无 mock 时
+ * `require('electron')` 抛错」等价，不改变可观测行为；
+ * `getFlashShBinaryCandidatePaths()` 的 try/catch 会吞掉并回退空数组。需要这些路径的
+ * 测试请显式注入（现有 `flash-sh-detector` / `agent-runtime-env` 用例都走注入）。
  *
  * ## 三种调用方式
  *
@@ -326,7 +358,12 @@ class MockWebContentsView {
 function buildElectronModuleMock(): Record<string, unknown> {
   return {
     app: {
-      isPackaged: () => electronMockState.app.isPackaged,
+      // 真实 Electron 的 app.isPackaged 是布尔只读属性，不是方法。这里用取值器保持同一形状：
+      // 写成 `() => ...` 会让 `app.isPackaged` 恒为真值，`if (!app.isPackaged)` 类分支永远进不去，
+      // 测试就无法用 `electronMockState.app.isPackaged = false` 驱动开发模式（.proma-dev、源码资源目录）。
+      get isPackaged(): boolean {
+        return electronMockState.app.isPackaged
+      },
       getName: () => electronMockState.app.name,
       setName: () => undefined,
       getVersion: () => electronMockState.app.version,
@@ -648,6 +685,9 @@ export function resetEnvMocks(): void {
  * 6. `MockBrowserWindow` 只保证「能构造、方法能调」，不保存构造参数、不派发窗口事件。
  *    需要这些语义时用 `electronMockState.createBrowserWindow` 提供假窗口；`resetEnvMocks()`
  *    会把它复位，所以要在每例的 `beforeEach` 里重新设置。
+ * 7. 本模块已接进 `scripts/test-preload.ts`，因此全量跑里没有「原生 electron」可用；
+ *    需要真实 Electron 行为的验证请像 `proma-self-controller.electron.test.ts` 那样
+ *    另起真实 Electron 进程，而不是在 bun 进程内期望真身。
  */
 
 // 模块被 import 时立即注册：单文件直跑（不继承 preload）也能拿到完整形状。

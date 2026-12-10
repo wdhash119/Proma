@@ -7,19 +7,23 @@
  * 为什么单独成文件：`config-paths-data-root.test.ts` 只测纯函数且承诺不依赖 electron；
  * 这里的用例要动 `PROMA_DEV`、home 与打包状态，属于进程级状态，隔离在同一文件里更安全。
  *
- * 为什么要 `setConfigPackagedForTests`：真实 Electron 的 `app.isPackaged` 是布尔属性，
- * 但 `test-support/env-mocks` 的 electron 形状把它定义成取值函数（`app.isPackaged` 恒为
- * 真值），直接设置 `electronMockState.app.isPackaged` 无法驱动 `.proma-dev` 分支。
+ * 两种声明打包状态的方式各有用处：`electronMockState.app.isPackaged` 走统一 mock 的
+ * 布尔取值器（与真实 Electron 同形状），适合验证「mock 状态 → 目录名」的整链路；
+ * `setConfigPackagedForTests` 在派生早于 mock 状态就位、或测试不想依赖 electron 形状时用。
+ * 本文件两种都覆盖，且每例复位，避免进程级缓存把 `.proma-dev` 钉给后续文件。
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 // 先抢注册槽，保证下面动态加载的 config-paths 绑定「跟随 HOME 的 homedir」而不是旧的 mock。
 reclaimEnvMocks()
+
+// electron 也在抢槽之后加载，拿到的才是统一形状；`app.isPackaged` 是取值器，读取即当前状态。
+const { app: electronApp } = await import('electron')
 
 const {
   DATA_ROOT_POINTER_FILENAME,
@@ -119,6 +123,24 @@ describe('目录名进程级缓存', () => {
     delete process.env.PROMA_DEV
     resetConfigDirCacheForTests()
 
+    expect(getConfigDirName()).toBe('.proma')
+  })
+})
+
+describe('electron mock 的打包状态形状', () => {
+  test('Given 统一 mock 的默认状态 When 读取 app.isPackaged Then 是布尔真值而不是取值函数', () => {
+    expect(typeof electronApp.isPackaged).toBe('boolean')
+    expect(electronApp.isPackaged).toBe(true)
+  })
+
+  test('Given 把 mock 状态切到未打包 When 派生目录名 Then 走 .proma-dev，复位后回到 .proma', () => {
+    electronMockState.app.isPackaged = false
+    // 取值器读取的是可变状态，所以无需 setConfigPackagedForTests 也能驱动开发分支。
+    expect(electronApp.isPackaged).toBe(false)
+    expect(getConfigDirName()).toBe('.proma-dev')
+
+    resetEnvMocks()
+    resetConfigDirCacheForTests()
     expect(getConfigDirName()).toBe('.proma')
   })
 })

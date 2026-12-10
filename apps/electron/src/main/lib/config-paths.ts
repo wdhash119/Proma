@@ -27,9 +27,10 @@ let _configDirName: string | undefined
 /**
  * 仅供测试：覆盖 `app.isPackaged` 的取值。
  *
- * 真实 Electron 里 `app.isPackaged` 是布尔属性，但测试 helper（test-support/env-mocks）
- * 把 mock 的 `app.isPackaged` 定义成取值函数，`app.isPackaged` 恒为真值，无法驱动
- * 「开发模式 → .proma-dev」分支。测试用本覆盖显式声明打包状态；生产代码从不设置。
+ * 真实 Electron 里 `app.isPackaged` 是布尔属性。测试 helper（test-support/env-mocks）现在
+ * 也按同一形状暴露布尔取值器，因此 `electronMockState.app.isPackaged = false` 已能直接驱动
+ * 「开发模式 → .proma-dev」分支。本覆盖仍保留给两类场景：派生发生在 mock 状态就位之前，
+ * 或测试不想依赖 electron mock 的形状。生产代码从不设置。
  */
 let _packagedOverrideForTests: boolean | undefined
 

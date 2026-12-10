@@ -1,30 +1,31 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BUILTIN_DEFAULT_PERSONA_ID, BUILTIN_PERSONAS } from '@proma/shared'
-import * as configPathsActual from './config-paths'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
-// 人设服务只依赖 electron dialog 与配置路径；重定向到临时目录，避免触碰真实 ~/.proma。
+// 人设服务只依赖 electron dialog 与配置路径；把 HOME/USERPROFILE 指向临时目录即可让它读写的
+// ~/.proma-dev 落在夹具里，不再需要 mock './config-paths'（原先的 partial mock 会把模块
+// 路径钉在已删除的临时目录上，泄漏给同进程后续期望真身的文件）。
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册，dialog 行为通过
 // electronMockState.dialog 切换（见 helper 头部说明）。
 reclaimEnvMocks()
+
+// 必须在 reclaimEnvMocks() 之后动态加载：静态 import 会被提升，config-paths 会绑定旧的
+// node:os（homedir 不跟随 HOME），人设路径就不会落到临时目录。
+const configPaths = await import('./config-paths')
+
+type PersonaManagerModule = typeof import('./persona-manager')
+let manager: PersonaManagerModule
 
 let root: string
 let personasPath: string
 let legacyPath: string
 
-// 除被重定向的两个路径外转出真实实现：其它测试链路（proxy-settings-service 等）会调用
-// getProxySettingsPath 等其余导出，partial mock 会让模块链接期直接抛 SyntaxError。
-mock.module('./config-paths', () => ({
-  ...configPathsActual,
-  getPersonasPath: () => personasPath,
-  getSystemPromptsPath: () => legacyPath,
-}))
-
-type PersonaManagerModule = typeof import('./persona-manager')
-let manager: PersonaManagerModule
+const originalHome = process.env.HOME
+const originalUserProfile = process.env.USERPROFILE
+const originalPromaDev = process.env.PROMA_DEV
 
 beforeAll(async () => {
   manager = await import('./persona-manager')
@@ -32,14 +33,28 @@ beforeAll(async () => {
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'proma-persona-test-'))
-  personasPath = join(root, 'personas.json')
-  legacyPath = join(root, 'system-prompts.json')
+  // 两件都设置：posix 看 HOME，Windows 的 homedir() 看 USERPROFILE。
+  process.env.HOME = root
+  process.env.USERPROFILE = root
+  // 固定开发目录名，避免同进程更早文件的打包判定影响路径；复位两层缓存（目录名 + 数据根）。
+  process.env.PROMA_DEV = '1'
+  configPaths.resetConfigDirCacheForTests()
+  // 从真实实现取路径，不硬编码 .proma-dev：路径由 home 派生是这里被验证的前提。
+  personasPath = configPaths.getPersonasPath()
+  legacyPath = configPaths.getSystemPromptsPath()
   electronMockState.dialog.open = { canceled: true, filePaths: [] }
   electronMockState.dialog.save = { canceled: true }
 })
 
 afterEach(() => {
   rmSync(root, { recursive: true, force: true })
+  if (originalHome === undefined) delete process.env.HOME
+  else process.env.HOME = originalHome
+  if (originalUserProfile === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = originalUserProfile
+  if (originalPromaDev === undefined) delete process.env.PROMA_DEV
+  else process.env.PROMA_DEV = originalPromaDev
+  configPaths.resetConfigDirCacheForTests()
   resetEnvMocks()
 })
 

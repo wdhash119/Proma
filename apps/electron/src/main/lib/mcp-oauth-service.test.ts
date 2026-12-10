@@ -17,7 +17,7 @@ reclaimEnvMocks()
 // 不 mock './config-paths'：本文件只测纯函数 parseOAuthTokenResponse，凭据路径只在
 // save/load 流程里才被读取。partial mock 会缺 getProxySettingsPath 等导出，
 // 其它测试文件（如 oauth-proxy-scope）经 proxy-settings-service 真实加载该模块时
-// 会在链接期直接抛 SyntaxError；同时同目录 persona-manager.test.ts 已 mock 它。
+// 会在链接期直接抛 SyntaxError。persona-manager.test.ts 现已改用真实 config-paths + 临时 HOME，不再 mock 它。
 mock.module('./oauth-proxy-scope', () => ({ runWithOAuthProxyScope: <T>(fn: () => Promise<T>) => fn() }))
 
 // 静态 import 会被提升到 mock.module 之前，导致加载真实 electron；必须在 mock 后动态加载。

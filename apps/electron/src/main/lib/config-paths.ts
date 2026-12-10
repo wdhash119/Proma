@@ -17,10 +17,21 @@ import { rmSyncWithRetry } from './fs-retry'
  *
  * 检测优先级：
  * 1. PROMA_DEV=1 环境变量（显式覆盖）
- * 2. Electron app.isPackaged（未打包 = 开发模式）
+ * 2. Electron app.isPackaged（未打包 = 开发模式；测试可用 setConfigPackagedForTests 覆盖）
  * 3. 兜底 '.proma'
+ *
+ * 结果进程级缓存：首次调用后固定，直到 resetConfigDirCacheForTests()。
  */
 let _configDirName: string | undefined
+
+/**
+ * 仅供测试：覆盖 `app.isPackaged` 的取值。
+ *
+ * 真实 Electron 里 `app.isPackaged` 是布尔属性，但测试 helper（test-support/env-mocks）
+ * 把 mock 的 `app.isPackaged` 定义成取值函数，`app.isPackaged` 恒为真值，无法驱动
+ * 「开发模式 → .proma-dev」分支。测试用本覆盖显式声明打包状态；生产代码从不设置。
+ */
+let _packagedOverrideForTests: boolean | undefined
 
 export function getConfigDirName(): string {
   if (_configDirName === undefined) {
@@ -29,7 +40,8 @@ export function getConfigDirName(): string {
     } else {
       try {
         const { app } = require('electron')
-        _configDirName = app.isPackaged ? '.proma' : '.proma-dev'
+        const packaged = _packagedOverrideForTests ?? app.isPackaged
+        _configDirName = packaged ? '.proma' : '.proma-dev'
       } catch {
         _configDirName = '.proma'
       }
@@ -165,14 +177,27 @@ export function getConfigDir(): string {
 }
 
 /**
+ * 仅供测试：显式声明打包状态，并清空目录名缓存以便下一次调用重新派生。
+ *
+ * 传 `undefined` 恢复「跟随 require('electron').app.isPackaged」的真实行为。
+ * 用例结束后必须复位（`resetConfigDirCacheForTests()` 也会顺手清掉），
+ * 否则进程级缓存会把 `.proma-dev` 钉给同进程后续文件。
+ */
+export function setConfigPackagedForTests(packaged: boolean | undefined): void {
+  _packagedOverrideForTests = packaged
+  _configDirName = undefined
+}
+
+/**
  * 仅供测试：完整重置数据根相关缓存。
  *
- * 同时清空目录名缓存与数据根解析缓存：测试会把 homedir 切到临时目录，
- * 只清其中一层会让另一层残留（目录名按 PROMA_DEV 缓存、解析结果按默认根键控），
+ * 同时清空目录名缓存、打包状态覆盖与数据根解析缓存：测试会把 homedir 切到临时目录，
+ * 只清其中一层会让另一层残留（目录名按 PROMA_DEV / isPackaged 缓存、解析结果按默认根键控），
  * 导致 fixture 落到真实数据根。导出名保持不变，兼容既有调用方。
  */
 export function resetConfigDirCacheForTests(): void {
   _configDirName = undefined
+  _packagedOverrideForTests = undefined
   _resolvedConfigDirCache = undefined
 }
 

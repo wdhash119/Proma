@@ -1,0 +1,159 @@
+/**
+ * 配置目录名与缓存语义测试
+ *
+ * 覆盖 `getConfigDirName()` 的三层检测（PROMA_DEV → app.isPackaged → 兜底）以及两层
+ * 进程级缓存的边界：目录名只派生一次直到显式复位，数据根解析按默认根键控、换 home 会重算。
+ *
+ * 为什么单独成文件：`config-paths-data-root.test.ts` 只测纯函数且承诺不依赖 electron；
+ * 这里的用例要动 `PROMA_DEV`、home 与打包状态，属于进程级状态，隔离在同一文件里更安全。
+ *
+ * 为什么要 `setConfigPackagedForTests`：真实 Electron 的 `app.isPackaged` 是布尔属性，
+ * 但 `test-support/env-mocks` 的 electron 形状把它定义成取值函数（`app.isPackaged` 恒为
+ * 真值），直接设置 `electronMockState.app.isPackaged` 无法驱动 `.proma-dev` 分支。
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+
+// 先抢注册槽，保证下面动态加载的 config-paths 绑定「跟随 HOME 的 homedir」而不是旧的 mock。
+reclaimEnvMocks()
+
+const {
+  DATA_ROOT_POINTER_FILENAME,
+  getConfigDirName,
+  getDefaultConfigDir,
+  getPersonasPath,
+  getSystemPromptsPath,
+  resetConfigDirCacheForTests,
+  resolveConfigDir,
+  setConfigPackagedForTests,
+} = await import('./config-paths')
+
+const originalHome = process.env.HOME
+const originalUserProfile = process.env.USERPROFILE
+const originalPromaDev = process.env.PROMA_DEV
+
+let homes: string[] = []
+
+function makeTempHome(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'proma-dirname-'))
+  homes.push(dir)
+  process.env.HOME = dir
+  process.env.USERPROFILE = dir
+  return dir
+}
+
+beforeEach(() => {
+  delete process.env.PROMA_DEV
+  // 每例从「未派生、未覆盖」开始，避免沿用上一例或更早文件的结果。
+  resetConfigDirCacheForTests()
+})
+
+afterEach(() => {
+  for (const dir of homes) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  homes = []
+  if (originalHome === undefined) delete process.env.HOME
+  else process.env.HOME = originalHome
+  if (originalUserProfile === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = originalUserProfile
+  if (originalPromaDev === undefined) delete process.env.PROMA_DEV
+  else process.env.PROMA_DEV = originalPromaDev
+  // 复位目录名、打包覆盖与解析缓存，避免把测试状态泄漏给同进程后续文件。
+  resetConfigDirCacheForTests()
+  resetEnvMocks()
+})
+
+describe('配置目录名派生', () => {
+  test('Given PROMA_DEV=1 When 派生 Then 开发目录优先于打包判定', () => {
+    process.env.PROMA_DEV = '1'
+    setConfigPackagedForTests(true)
+
+    expect(getConfigDirName()).toBe('.proma-dev')
+  })
+
+  test('Given 打包模式 When 派生 Then 使用 .proma', () => {
+    setConfigPackagedForTests(true)
+
+    expect(getConfigDirName()).toBe('.proma')
+  })
+
+  test('Given 开发模式（未打包） When 派生 Then 使用 .proma-dev', () => {
+    setConfigPackagedForTests(false)
+
+    expect(getConfigDirName()).toBe('.proma-dev')
+  })
+})
+
+describe('目录名进程级缓存', () => {
+  test('Given 首次已派生 When 环境变化 Then 结果保持不变，直到显式复位', () => {
+    process.env.PROMA_DEV = '1'
+    expect(getConfigDirName()).toBe('.proma-dev')
+
+    // 去掉 PROMA_DEV 后若重新派生会得到 .proma；缓存命中则仍是 .proma-dev。
+    delete process.env.PROMA_DEV
+    expect(getConfigDirName()).toBe('.proma-dev')
+
+    resetConfigDirCacheForTests()
+    // 无 PROMA_DEV、无覆盖时走 require('electron') 分支，真值即打包模式。
+    expect(getConfigDirName()).toBe('.proma')
+  })
+
+  test('Given 覆盖打包状态 When 复位 Then 覆盖一并清除', () => {
+    setConfigPackagedForTests(false)
+    expect(getConfigDirName()).toBe('.proma-dev')
+
+    resetConfigDirCacheForTests()
+
+    expect(getConfigDirName()).toBe('.proma')
+  })
+
+  test('Given 切换 PROMA_DEV When 复位 Then 按当前环境重新派生', () => {
+    process.env.PROMA_DEV = '1'
+    expect(getConfigDirName()).toBe('.proma-dev')
+
+    delete process.env.PROMA_DEV
+    resetConfigDirCacheForTests()
+
+    expect(getConfigDirName()).toBe('.proma')
+  })
+})
+
+describe('默认数据根由 home 派生', () => {
+  test('Given 临时 home 与开发模式 When 拼接路径 Then 人设与系统提示词都在该根下', () => {
+    const home = makeTempHome()
+    process.env.PROMA_DEV = '1'
+    resetConfigDirCacheForTests()
+
+    const root = getDefaultConfigDir()
+    expect(root).toBe(join(home, '.proma-dev'))
+    expect(root).toBe(join(homedir(), '.proma-dev'))
+    expect(getPersonasPath()).toBe(join(root, 'personas.json'))
+    expect(getSystemPromptsPath()).toBe(join(root, 'system-prompts.json'))
+  })
+
+  test('Given 切换 home 但目录名已缓存 When 解析数据根 Then 解析缓存按默认根重算、目录名保持', () => {
+    const firstHome = makeTempHome()
+    process.env.PROMA_DEV = '1'
+    resetConfigDirCacheForTests()
+    expect(resolveConfigDir()).toBe(join(firstHome, '.proma-dev'))
+
+    // 同一默认根下写入指针：解析结果已缓存，本次进程内不再跟随指针（重启才生效）。
+    mkdirSync(join(firstHome, '.proma-dev'), { recursive: true })
+    writeFileSync(
+      join(firstHome, '.proma-dev', DATA_ROOT_POINTER_FILENAME),
+      JSON.stringify({ version: 1, target: join(firstHome, 'moved'), migratedAt: '2026-12-10T00:00:00.000Z' }),
+      'utf-8',
+    )
+    expect(resolveConfigDir()).toBe(join(firstHome, '.proma-dev'))
+
+    const secondHome = makeTempHome()
+    expect(resolveConfigDir()).toBe(join(secondHome, '.proma-dev'))
+    // 目录名只派生一次，换 home 不重新判定打包状态 / PROMA_DEV。
+    expect(getConfigDirName()).toBe('.proma-dev')
+  })
+})

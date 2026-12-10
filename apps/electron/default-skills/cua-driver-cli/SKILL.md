@@ -1,6 +1,6 @@
 ---
 name: cua-driver-cli
-version: 1.0.17
+version: 1.0.18
 group: proma
 description: 操作与验证 macOS、Windows 或 Linux（实验性支持）的真实桌面应用。适用于微信、表单、文档、窗口等日常操作，以及开发后的本机 App 验收、界面与交互回归、问题复现、在本机应用中打开文件检查结果。开发任务需要在 Electron、Tauri 或原生 App 内验证，或涉及内嵌浏览器无法覆盖的系统交互时，也应使用；不必等用户显式提到 Cua。本地开发中可由网页覆盖的 UI 验证优先使用 Proma 内嵌浏览器，用户指定操作方式时尊重其选择。
 source: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust/Skills/cua-driver
@@ -64,7 +64,8 @@ source: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust/Skills/cua-
 
   示例适用于支持 `call` 从 stdin 读 JSON 的版本；仅参数不兼容时查看一次 `call --help`。读取结构化返回中的 `isError` / `error`，退出码 0 不保证动作成功。环境变量和编码仅作用于本次进程，不要求永久修改 PowerShell 配置。
 - **UIA 与窗口：**有可用 `element_token` 时优先语义动作；计算器等打包应用可用 `launch_app` 的 AUMID 路径启动，随后使用返回/重新发现的 PID 与 HWND。窗口重建、出现新对话框或返回 `window_id_not_found` / 所属进程不符时，重新 `list_windows`，不要继续使用旧 HWND 或凭标题取第一个窗口。
-- **后台输入：**`background_unavailable` 不是安装失败。根据已有授权仅对被拒绝的动作使用 `delivery_mode:"foreground"`；不要重放整段流程，也不要另写 SendInput / SetForegroundWindow 脚本强行抢焦点。UIPI、UAC 安全桌面、Session 0 或断开的远程桌面应按明确原因处理，不通过关闭系统保护解决。检查动作后的文字、UIA 或截图变化，尤其不能把 `synthetic_events` 路由当作点击生效证明。
+- **element_token 与快照：**token 格式为 `<snapshot_id>:<行号>`（如 `s0000002a:105`）；写成 `e105` 简写或另传 `snapshot_id` 参数会被 `invalid_arguments` 拒回。token 只在同一窗口最新快照内有效，任何一次 `get_window_state` 都作废旧 token——每次点击前重新观察取新 token，不要把过期 token 的失败误判为页面未响应。`get_window_state` 的截图参数名是 `include_screenshot` / `screenshot_out_file`（不认 `screenshot`、`include_minimized`）。
+- **后台输入：**`background_unavailable` 不是安装失败。根据已有授权仅对被拒绝的动作使用 `delivery_mode:"foreground"`；不要重放整段流程，也不要另写 SendInput / SetForegroundWindow 脚本强行抢焦点。UIPI、UAC 安全桌面、Session 0 或断开的远程桌面应按明确原因处理，不通过关闭系统保护解决。检查动作后的文字、UIA 或截图变化，尤其不能把 `synthetic_events` 路由或 `effect:"unverifiable"` 当作点击生效证明——后者只表示事件已送达，必须复读界面确认变化。
 - **浏览器与缩放：**网页内容优先已有浏览器工具或准确绑定目标页的 Cua 浏览器能力；地址栏、菜单和系统弹窗走原生操作。WebView2 不一定能直接调 DOM。跨显示器移动、调整窗口或改变 DPI 后重新截图，使用最新截图的像素坐标与 `capture_id`，不再手工乘系统的 125% / 150% 缩放比例。
 - **微信与预览：**微信列表用滚动，聊天消息向上翻阅优先 `PageUp`，按键需指向聊天消息区域。Windows 当前没有 Proma 的 Apple Vision OCR 工具，直接使用截图观察，不尝试安装 Apple 框架。小窗提示窗口失效时重新选择目标；暂时截图失败可点“重试预览”，不要循环重装 Driver。
 

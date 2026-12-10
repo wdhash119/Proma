@@ -7,43 +7,40 @@
  * 运行中 disable / re-enable 也不能靠请求开关把 90% 线接回去。
  */
 
-import { describe, expect, mock, test } from 'bun:test'
+import { afterEach, describe, expect, mock, test } from 'bun:test'
 import * as bundledAlgorithm from '@proma/live-compact'
 import {
   calculatePiAutoCompactionReserveTokens,
   calculatePiAutoCompactionReserveTokensWithLiveCompact,
 } from '@proma/shared'
+import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
 import { computeLiveCompactThresholds } from './live-compact-thresholds'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 
-// 适配器模块会间接触达 electron 单例，bun 测试环境里必须先给出最小替身。
-// 同时截断唯一通往 electron 的静态边（pi-agent-adapter / pi-builtin-tools → vision-relay-service），
-// 让本文件在整目录跑测时也不会因为别的测试先加载了真实 electron 而连坐。
+// 适配器模块会间接触达 electron 单例。electron / node:os 的 mock 统一由
+// ../test-support/env-mocks 注册（完整形状 + 行为句柄），本文件不依赖 app/dialog 的具体
+// 行为；先把注册槽抢回来，再截断唯一通往 electron 的静态边
+// （pi-agent-adapter / pi-builtin-tools → vision-relay-service）。
+reclaimEnvMocks()
 mock.module('../vision-relay-service', () => ({
   inspectImageWithVisionRelay: async () => ({ ok: false, error: 'vision relay disabled in test' }),
   getVisionRelayRouteLabel: () => 'test',
-}))
-mock.module('electron', () => ({
-  shell: { openExternal: async () => undefined, openPath: async () => '' },
-  app: { getPath: () => '/tmp', getVersion: () => '0.0.0', isPackaged: false },
-  ipcMain: { handle: () => undefined, on: () => undefined, removeHandler: () => undefined },
-  BrowserWindow: class {},
-  dialog: {},
-  Notification: class {},
-  nativeTheme: {},
-  safeStorage: {},
-  powerMonitor: {},
-  net: {},
 }))
 
 const adapter = await import('./pi-agent-adapter').catch((error: unknown) => {
   // 整目录跑测时，先序测试文件可能已按真名加载 electron，让 pi-agent-adapter 进入错误态，
   // 后续 importer 只能拿到同一条缓存错误；单独跑本文件或用 `bun test --isolate` 不会发生。
+  // reclaimEnvMocks() 已把注册槽换回统一形状，这里的降级只作为兼容旧环境的兜底：
   // 只对这种前置性环境污染降级为跳过，其它导入错误照旧抛出，避免掩盖真实回归。
   if (error instanceof Error && /Export named 'shell'|Cannot find module 'electron'/.test(error.message)) {
     return undefined
   }
   throw error
+})
+
+afterEach(() => {
+  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 if (!adapter) {

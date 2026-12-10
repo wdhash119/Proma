@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { createStableDingTalkBotId } from './dingtalk-bot-identity'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 type DingTalkConfigModule = typeof import('./dingtalk-config')
 type ConfigPathsModule = typeof import('./config-paths')
@@ -15,22 +16,13 @@ const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(process.env.HOME ?? tempHome, 'Library', 'Application Support'),
-  },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => tempHome,
-}))
+// 钉钉配置读写走 safeStorage 明文回退分支，并依赖 config-paths 的数据根。
+//
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+// 本文件不再自己 mock.module：safeStorage 行为在 beforeEach 显式声明为「不可用」，
+// 不依赖 helper 注册时的默认值（默认可用，与这里要验证的明文回退分支相反）。
+// 文件起始处抢回注册槽，beforeAll 里的动态 import 才会拿到统一形状。
+reclaimEnvMocks()
 
 beforeAll(async () => {
   tempHome = mkdtempSync(join(os.tmpdir(), 'proma-dingtalk-config-'))
@@ -47,9 +39,15 @@ beforeAll(async () => {
 beforeEach(() => {
   rmSync(join(tempHome, '.proma'), { recursive: true, force: true })
   mkdirSync(join(tempHome, '.proma'), { recursive: true })
+  // 显式声明本文件需要的行为：safeStorage 不可用 → 明文回退；app 数据目录钉到临时目录。
+  electronMockState.safeStorage.available = false
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = join(tempHome, 'Library', 'Application Support')
 })
 
 afterAll(async () => {
+  // 先复位 electron 行为，避免本文件的 safeStorage 设置泄漏给后续用例。
+  resetEnvMocks()
   if (originalHome === undefined) {
     delete process.env.HOME
   } else {

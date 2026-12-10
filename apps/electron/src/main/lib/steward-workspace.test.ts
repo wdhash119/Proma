@@ -2,14 +2,16 @@
  * 管家工作区集成测试。
  *
  * 每例把 homedir 指向临时目录并清空配置缓存，不触碰真实 ~/.proma。
- * electron 与 node:os 必须在导入业务模块前 mock，避免加载真实的 Electron API。
+ * electron 与 node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）：
+ * 本文件不再自己 mock.module，只声明自己需要的行为，并在文件起始处抢回注册槽。
  */
 
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { dirname, join } from 'node:path'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import type { SDKMessage } from '@proma/shared'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -17,31 +19,9 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-steward-'))
 
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(home, 'Library', 'Application Support'),
-  },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => home,
-}))
+// 抢回注册槽：更早的文件可能注册过自己的 electron / node:os mock，
+// beforeAll 里的动态 import 才会拿到统一形状。
+reclaimEnvMocks()
 
 type WorkspaceManager = typeof import('./agent-workspace-manager')
 type ConfigPaths = typeof import('./config-paths')
@@ -66,6 +46,11 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
+  // 每例显式声明：safeStorage 不可用（本文件不覆盖凭据加密分支）；
+  // app 数据目录钉到临时目录。
+  electronMockState.safeStorage.available = false
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = join(home, 'Library', 'Application Support')
 })
 
 afterEach(() => {
@@ -77,6 +62,7 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   configPaths.resetConfigDirCacheForTests()
+  resetEnvMocks()
 })
 
 describe('智能会话工作区', () => {

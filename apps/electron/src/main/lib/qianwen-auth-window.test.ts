@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 /**
  * 千问授权窗口的行为契约。
@@ -84,7 +85,16 @@ class FakeBrowserWindow {
   }
 }
 
-mock.module('electron', () => ({ BrowserWindow: FakeBrowserWindow }))
+/**
+ * 窗口工厂：本文件不再替换 electron 的注册。
+ *
+ * 契约建立在窗口语义上（webPreferences.partition、页面加载完成后的自动授权脚本、closed
+ * 回调、窗口复用），而 helper 的 MockBrowserWindow 只保证「能构造」——不保存构造参数、
+ * 不派发 did-finish-load。因此用 helper 的工厂钩子 `electronMockState.createBrowserWindow`
+ * 交出下面的假窗口：`new BrowserWindow(opts)` 直接返回本文件的实例，其余 electron 导出仍是
+ * 单点注册的完整形状，不再需要自己 mock.module('electron') 也不影响同进程后续文件。
+ */
+reclaimEnvMocks()
 
 const {
   QIANWEN_AUTH_PARTITION,
@@ -101,6 +111,15 @@ beforeEach(() => {
   closeQianwenAuthWindow()
   FakeBrowserWindow.instances = []
   pageHasConsentButton = true
+  // 窗口工厂钩子：交由本文件的假窗口接管 new BrowserWindow(opts)，每例显式设置一次
+  // （afterEach 的 resetEnvMocks 会清空）。
+  electronMockState.createBrowserWindow = (options) =>
+    new FakeBrowserWindow(options as Record<string, unknown>)
+})
+
+afterEach(() => {
+  // 复位共享行为：工厂钩子与 electron 默认行为都不留给下一个用例/文件。
+  resetEnvMocks()
 })
 
 describe('千问授权窗口：域名校验', () => {

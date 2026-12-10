@@ -1,28 +1,20 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
-// 提示词构建器会读取 Electron 主进程配置；这里只提供无副作用的假实现。
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => join(tmpdir(), 'proma-delegation-prompt-electron'), getName: () => 'Proma' },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  ipcMain: { handle: () => undefined, on: () => undefined },
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
+/**
+ * 提示词构建器会读取 Electron 主进程配置。
+ *
+ * electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+ * 本文件不再自己 mock.module：注册形状单点可控，避免「少一个导出就把后加载的模块打挂」。
+ *
+ * 文件起始处抢回注册槽：更早的测试文件可能注册过自己的 electron mock，下一次 import
+ * 会拿到那份形状；抢回之后下面的动态 import 才落在统一形状上。业务模块一律动态加载，
+ * 因为静态 import 会被提升到本语句之前。
+ */
+reclaimEnvMocks()
 
 type PromptBuilderModule = typeof import('./agent-prompt-builder')
 type MemoryServiceModule = typeof import('./memory-service')
@@ -37,6 +29,9 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
+  // 不依赖 helper 注册时的默认值：把 app 数据目录显式固定到临时目录，
+  // 避免构建器解析配置时落到真实用户目录。
+  electronMockState.app.appDataDir = join(tmpdir(), 'proma-delegation-prompt-electron')
   memoryRoot = mkdtempSync(join(tmpdir(), 'proma-delegation-prompt-memory-'))
   setMemoryRootsForTesting({
     globalMemoryDir: join(memoryRoot, 'global'),
@@ -47,6 +42,8 @@ beforeEach(() => {
 afterEach(() => {
   setMemoryRootsForTesting(undefined)
   rmSync(memoryRoot, { recursive: true, force: true })
+  // 复位 electron 行为，避免本文件的设置泄漏给下一个用例。
+  resetEnvMocks()
 })
 
 const baseContext = {

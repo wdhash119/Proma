@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
 import type { AgentMessage, SDKMessage } from '@proma/shared'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -17,7 +18,13 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-steward-relay-'))
 
-// ---- 可控的测试替身状态（必须在 mock.module 之前声明） ----
+// ---- electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册 ----
+// 本文件不再自己 mock.module 这两个模块：只声明自己需要的行为（safeStorage 不可用、
+// app 数据目录钉到临时 HOME），并在文件起始处抢回注册槽，
+// beforeAll 里的动态 import 才会拿到统一形状。
+reclaimEnvMocks()
+
+// ---- 可控的测试替身状态（业务模块 mock 属下一阶段治理，仍需在 mock.module 之前声明） ----
 
 interface OutboundCall {
   platform: string
@@ -33,26 +40,6 @@ let outboundCalls: OutboundCall[] = []
 let outboundMode: 'ok' | 'unregistered' | 'throw' | 'throw-secret' = 'ok'
 let busySessionIds = new Set<string>()
 let activeSessionIds: string[] = []
-
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => join(home, 'Library', 'Application Support') },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({ ...os, homedir: () => home }))
 
 // 出站发送可切换为“未注册 / 抛错 / 成功”，用于验证投递 outbox 状态。
 mock.module('./bridge-outbound-registry', () => ({
@@ -145,6 +132,11 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
+  // 每例显式声明：safeStorage 不可用（本文件不覆盖凭据加密分支）；
+  // app 数据目录钉到临时 HOME。
+  electronMockState.safeStorage.available = false
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = join(home, 'Library', 'Application Support')
   runnerCalls = []
   stopCalls = []
   outboundCalls = []
@@ -171,6 +163,7 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   configPaths.resetConfigDirCacheForTests()
+  resetEnvMocks()
 })
 
 async function setupProject(): Promise<{ workspaceId: string }> {

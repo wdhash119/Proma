@@ -11,42 +11,24 @@
  * 每个用例都把 homedir 指向临时目录，不触碰真实 ~/.proma。
  */
 
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { dirname, join } from 'node:path'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
+// electron / node:os 的 mock 统一由 ../test-support/env-mocks 注册：
+// - homedir() 跟随 process.env.HOME/USERPROFILE，所以每个用例改 env 就能换数据根；
+// - app.getPath('userData' | 'appData') 取 electronMockState.app.appDataDir，
+//   这里指向当前用例的 Application Support 目录。
+// 先把注册槽抢回来，再在 beforeAll 里动态加载业务模块。
+reclaimEnvMocks()
+
 let home = mkdtempSync(join(os.tmpdir(), 'proma-steward-tools-'))
-
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(home, 'Library', 'Application Support'),
-  },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => home,
-}))
 
 const busySessionIds = new Set<string>()
 /** 工具层中继 runner：保留回调以便模拟完成，避免 relay 永远停在 running。 */
@@ -88,6 +70,11 @@ interface FakeTool {
 }
 
 beforeAll(async () => {
+  // 导入期就把数据根指向夹具目录：config-paths 虽为惰性解析，但 agent-session-manager
+  // 等模块在加载阶段就会确定部分默认路径，先设 env 才能避开真实 ~/.proma。
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  electronMockState.app.appDataDir = join(home, 'Library', 'Application Support')
   configPaths = await import('../config-paths')
   tools = await import('./pi-steward-tools')
   manager = await import('../agent-workspace-manager')
@@ -103,6 +90,8 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // resetEnvMocks()（afterEach）会把 appDataDir 恢复成默认值，每例重新声明本文件需要的数据根。
+  electronMockState.app.appDataDir = join(home, 'Library', 'Application Support')
   configPaths.resetConfigDirCacheForTests()
   busySessionIds.clear()
   toolRunnerCallbacks = []
@@ -122,6 +111,7 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   configPaths.resetConfigDirCacheForTests()
+  resetEnvMocks()
 })
 
 /** 构造工具表；fake SDK 只保留定义对象，便于直接调用 execute。 */

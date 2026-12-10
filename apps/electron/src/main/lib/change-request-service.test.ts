@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 type ChangeRequestService = typeof import('./change-request-service')
 type ChangeRequestStore = typeof import('./change-request-store')
@@ -24,33 +25,11 @@ const originalPromaDev = process.env.PROMA_DEV
 let prListGate: Promise<void> | undefined
 let releasePrList: (() => void) | undefined
 
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(process.env.HOME ?? tempHome, 'Library', 'Application Support'),
-  },
-  BrowserWindow: {
-    getAllWindows: () => [],
-  },
-  clipboard: {},
-  dialog: {},
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => tempHome,
-}))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册：
+// - homedir() 跟随 process.env.HOME/USERPROFILE（beforeAll 里设好）；
+// - app.getPath('userData' | 'appData') 取 electronMockState.app.appDataDir。
+// 先抢回注册槽，再在 beforeAll 里动态加载业务模块。
+reclaimEnvMocks()
 
 function writeIndex(sessions: Array<Record<string, unknown>>): void {
   const dir = join(tempHome, '.proma')
@@ -112,6 +91,7 @@ beforeAll(async () => {
   process.env.HOME = tempHome
   process.env.USERPROFILE = tempHome
   process.env.PROMA_DEV = '0'
+  electronMockState.app.appDataDir = join(tempHome, 'Library', 'Application Support')
   // 全量混跑时 config-paths 可能已被更早的文件加载并缓存真实数据根，必须先重置。
   const { resetConfigDirCacheForTests } = await import('./config-paths')
   resetConfigDirCacheForTests()
@@ -135,6 +115,8 @@ afterAll(async () => {
   const { resetConfigDirCacheForTests } = await import('./config-paths')
   resetConfigDirCacheForTests()
   rmSync(tempHome, { recursive: true, force: true })
+  // 复位共享行为句柄，避免 appDataDir 指向已删除的临时目录泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 describe('异步发现期间的仓库切换', () => {

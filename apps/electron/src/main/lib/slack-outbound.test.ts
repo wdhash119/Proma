@@ -5,17 +5,24 @@
  * postMessage 失败会抛给 outbox；stop 后精确 sender 被注销。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import type { SlackBotConfig } from '@proma/shared'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-slack-outbound-'))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+// homedir() 跟随 env，动态 import 之前先把数据根指向临时目录。
+process.env.HOME = home
+process.env.USERPROFILE = home
+process.env.PROMA_DEV = '1'
+reclaimEnvMocks()
 
 interface PostCall {
   channel: string
@@ -26,35 +33,6 @@ interface PostCall {
 let postCalls: PostCall[] = []
 let postFailure: Error | null = null
 let postOkFalse = false
-
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: { isPackaged: true, getPath: () => join(home, 'app-data'), getName: () => 'Proma' },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
-
-mock.module('node:os', () => ({ ...os, homedir: () => home }))
 
 mock.module('./agent-service', () => ({
   agentEventBus: { on: () => () => {} },
@@ -121,10 +99,17 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密（slack-config 已被整体 mock）。
+  electronMockState.safeStorage.available = false
   outbound.resetBridgeOutboundForTests()
   postCalls = []
   postFailure = null
   postOkFalse = false
+})
+
+afterEach(() => {
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

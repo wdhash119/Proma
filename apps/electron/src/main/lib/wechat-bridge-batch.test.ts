@@ -9,16 +9,19 @@
  *
  * 直接调用生产代码 runWeChatMessageBatch，只注入处理函数、落盘与时钟等依赖。
  * 导入 wechat-bridge 会拉起 Electron 相关模块，因此按 bridge-wechat-outbound.test.ts
- * 的方式在导入前 mock electron / qrcode / agent-service，并隔离 HOME。
+ * 的方式在导入前隔离 HOME，并由 ./test-support/env-mocks 单点注册 electron / node:os /
+ * qrcode 的 mock（qrcode 原本被本文件与 bridge-wechat-outbound.test.ts 各自 mock，
+ * 已收口到 helper，假二维码由 qrcodeMockState 提供）。agent-service 仍在本文件内 mock。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test, mock } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, mock } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import type { WeChatIncomingMessage } from '@proma/shared'
 import { WECHAT_ITEM_TYPE, WECHAT_MESSAGE_STATE, WECHAT_MESSAGE_TYPE } from '@proma/shared'
 import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
+import { electronMockState, qrcodeMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 import type {
   WeChatBatchLogger,
   WeChatBatchOptions,
@@ -32,40 +35,8 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-wechat-batch-'))
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(home, 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
-
-mock.module('qrcode', () => ({
-  default: { toDataURL: async () => 'data:image/png;base64,fake-qr' },
-}))
+// 先抢占注册槽：electron / node:os / qrcode 的 mock 统一由 ./test-support/env-mocks 注册。
+reclaimEnvMocks()
 
 mock.module('./agent-service', () => ({
   // 本文件只验证批处理时序；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
@@ -114,7 +85,15 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密与真实二维码渲染。
+  electronMockState.safeStorage.available = false
+  qrcodeMockState.dataUrl = 'data:image/png;base64,fake-qr'
   logs = []
+})
+
+afterEach(() => {
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

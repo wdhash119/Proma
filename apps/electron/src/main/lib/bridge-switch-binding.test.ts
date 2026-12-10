@@ -11,41 +11,21 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import type { AgentSendInput } from '@proma/shared'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-switch-'))
+// node:os 的 homedir 由 helper 跟随 env：在下方的动态 import 之前先把数据根指向临时目录，
+// 否则 import 期间的配置路径会落到真实用户目录。
+process.env.HOME = home
+process.env.USERPROFILE = home
+process.env.PROMA_DEV = '1'
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: { isPackaged: true, getPath: () => join(home, 'app-data'), getName: () => 'Proma' },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
-
-mock.module('node:os', () => ({ ...os, homedir: () => home }))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+reclaimEnvMocks()
 
 const runCalls: AgentSendInput[] = []
 
@@ -86,6 +66,8 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密。
+  electronMockState.safeStorage.available = false
   configPaths.resetConfigDirCacheForTests()
   runCalls.length = 0
 })
@@ -99,7 +81,21 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   configPaths.resetConfigDirCacheForTests()
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
+
+/**
+ * 取一段「含短横线」的会话 ID 前缀用于 /switch。
+ *
+ * handleSwitchCommand 对纯数字参数一律按展示序号解析（避免越界序号误中 UUID 前缀），
+ * 所以不能直接用 `id.slice(0, 8)`：UUID 前 8 位恰好全为数字时（约 2.3%），
+ * /switch 会被当成序号并静默失败，后续消息会新建一个走全局渠道的会话，出现随机失败。
+ * slice(0, 13) 形如 `xxxxxxxx-xxxx`，既保留「ID 前缀匹配」这条路径，又不可能被当成序号。
+ */
+function switchArgFor(sessionId: string): string {
+  return sessionId.slice(0, 13)
+}
 
 /** 创建真实渠道；/switch 的模型解析会读取该渠道的启用模型。 */
 function createTestChannel(name: string, models: Array<{ id: string; enabled: boolean }>) {
@@ -127,7 +123,7 @@ describe('/switch 渠道与模型绑定', () => {
       getDefaultWorkspaceId: () => workspace.id,
     })
 
-    await handler.handleIncomingMessage('chat-1', `/switch ${target.id.slice(0, 8)}`)
+    await handler.handleIncomingMessage('chat-1', `/switch ${switchArgFor(target.id)}`)
     await handler.handleIncomingMessage('chat-1', '执行任务')
 
     expect(runCalls).toHaveLength(1)
@@ -153,7 +149,7 @@ describe('/switch 渠道与模型绑定', () => {
       getDefaultWorkspaceId: () => workspace.id,
     })
 
-    await handler.handleIncomingMessage('chat-2', `/switch ${target.id.slice(0, 8)}`)
+    await handler.handleIncomingMessage('chat-2', `/switch ${switchArgFor(target.id)}`)
     await handler.handleIncomingMessage('chat-2', '执行任务')
 
     expect(runCalls[0]?.channelId).toBe(channel.id)
@@ -176,7 +172,7 @@ describe('/switch 渠道与模型绑定', () => {
       getDefaultWorkspaceId: () => workspace.id,
     })
 
-    await handler.handleIncomingMessage('chat-3', `/switch ${target.id.slice(0, 8)}`)
+    await handler.handleIncomingMessage('chat-3', `/switch ${switchArgFor(target.id)}`)
     await handler.handleIncomingMessage('chat-3', '执行任务')
 
     expect(runCalls[0]?.channelId).toBe(channel.id)

@@ -2,31 +2,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, tes
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-
-// 适配器链路会加载 Electron 主进程模块，这里只提供无副作用的假实现，
-// 保证测试不建真实窗口、不碰用户配置目录。
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => join(tmpdir(), 'proma-electron-test'), getName: () => 'Proma' },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  ipcMain: { handle: () => undefined, on: () => undefined },
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
+import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
 import { setMemoryRootsForTesting } from '../memory-service'
 import { hasMemoryAssociation, resetMemoryWriteLocksForTesting } from '../project-memory-scaffold'
 import type { ProjectInstructionContext } from '../project-instruction-state'
+
+// 适配器链路会加载 Electron 主进程模块。electron / node:os 的 mock 统一由
+// ../test-support/env-mocks 注册（完整形状 + 行为句柄），本文件不依赖 app/dialog 的具体
+// 行为，只要保证不建真实窗口、不碰用户配置目录。
+// 先抢占注册槽，再在 beforeAll 里动态加载被测适配器。
+reclaimEnvMocks()
 
 /** 适配器依赖 Electron 主进程模块，只能在 mock 生效后动态加载。 */
 type InstructionToolsModule = typeof import('./pi-instruction-migration-tools')
@@ -67,6 +52,8 @@ afterEach(() => {
   setMemoryRootsForTesting(undefined)
   resetMemoryWriteLocksForTesting()
   rmSync(root, { recursive: true, force: true })
+  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 function makeCtx(overrides: Partial<ProjectInstructionContext> = {}): ProjectInstructionContext {

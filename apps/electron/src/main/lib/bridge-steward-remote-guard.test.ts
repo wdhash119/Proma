@@ -8,10 +8,11 @@
  * 每例把 homedir 指向临时目录并清空配置缓存，不触碰真实 ~/.proma。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -19,36 +20,8 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-guard-'))
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(home, 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+reclaimEnvMocks()
 
 mock.module('./agent-service', () => ({
   // 本文件只验证命令分发与守卫；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
@@ -142,8 +115,15 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // 保持迁移前语义：本文件不依赖加密，配置走明文回退分支。
+  electronMockState.safeStorage.available = false
   resetConfigState()
   settingsService.updateSettings({ agentChannelId: 'test-channel', agentWorkspaceId: undefined })
+})
+
+afterEach(() => {
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

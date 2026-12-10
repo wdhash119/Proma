@@ -3,43 +3,24 @@
  *
  * 验证守卫的 fail-closed 语义：管家未启用、白名单为空、发送者无法识别时一律拒绝。
  *
- * 为什么需要 mock node:os：Bun 的 mock.module 在同一测试进程内跨文件持续生效。
- * agent-session-manager.test.ts 等文件会 mock node:os 的 homedir() 到固定临时目录，
- * 该 mock 会污染后续所有依赖 homedir() 的模块（config-paths → getConfigDir）。
- * 这里重新 mock node:os，让 homedir() 跟随当前 process.env.HOME/USERPROFILE，
- * 使本文件的夹具不受其他文件残留 mock 的影响。
+ * electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册：此前本文件自行 mock
+ * 这两个模块，让 homedir() 跟随 env，用来对抗其他文件残留的固定 homedir mock。现在
+ * `reclaimEnvMocks()` 把注册槽抢回统一形状，效果相同但不再往注册表里加第二种形状。
  *
- * 为什么用动态 import：静态 import 会被提升到 mock.module 之前，导致 config-paths
- * 在 mock 生效前就已加载（绑定到旧的 homedir）。必须在 mock 注册后动态加载。
+ * 为什么仍用动态 import：`reclaimEnvMocks()` 必须在业务模块加载前执行，静态 import 会被
+ * 提升到它之前，导致 config-paths 绑定到旧的 homedir。
  */
 
-import { describe, expect, test, beforeEach, afterEach, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import * as osFallback from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
-// mock electron，避免导入 steward-service 时触发真实 electron 依赖
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => '/tmp', getName: () => 'Proma' },
-  BrowserWindow: { getAllWindows: () => [], fromWebContents: () => null },
-  ipcMain: { handle: () => {} },
-  dialog: {}, clipboard: {}, screen: {}, shell: {},
-  nativeTheme: {}, powerMonitor: {}, powerSaveBlocker: {},
-  nativeImage: { createFromPath: () => ({}) },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (v: string) => Buffer.from(v),
-    decryptString: (v: Buffer) => v.toString('utf-8'),
-  },
-}))
+// 抢回统一形状：不依赖其他文件先前注册的 electron / node:os mock。
+reclaimEnvMocks()
 
-// 重新 mock node:os，让 homedir() 跟随当前 env，避免其他文件残留的固定 homedir mock。
-mock.module('node:os', () => ({
-  ...osFallback,
-  homedir: () => process.env.HOME || process.env.USERPROFILE || osFallback.homedir(),
-}))
-
-// 动态 import config-paths：必须在 node:os mock 注册后加载，确保绑定到新的 homedir。
+// 动态 import config-paths：必须在统一 mock 注册后加载，确保绑定到新的 homedir。
 const { resetConfigDirCacheForTests } = await import('./config-paths')
 
 // 每个用例使用独立临时目录，不触碰真实 ~/.proma
@@ -53,6 +34,8 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // 保持迁移前语义：本文件不依赖加密。
+  electronMockState.safeStorage.available = false
   resetConfigDirCacheForTests()
 })
 
@@ -64,6 +47,8 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   resetConfigDirCacheForTests()
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 describe('bridge-steward-remote-guard > Given 管家未启用 When 检查来源 Then 拒绝', () => {

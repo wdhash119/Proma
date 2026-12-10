@@ -9,10 +9,11 @@
  * agent-service 被整体替换：本文件只验证守卫与路由，不拉起 Pi 适配器。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 import type {
   AgentSendInput,
   AgentStreamPayload,
@@ -27,36 +28,8 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-feishu-guard-'))
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(home, 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+reclaimEnvMocks()
 
 /** 被调用的 Agent 输入；守卫放行与拒绝的判定依据。 */
 const agentRuns: AgentSendInput[] = []
@@ -216,9 +189,16 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密，飞书配置走明文回退分支。
+  electronMockState.safeStorage.available = false
   resetConfigState()
   agentRuns.length = 0
   settingsService.updateSettings({ agentChannelId: 'test-channel', agentWorkspaceId: undefined })
+})
+
+afterEach(() => {
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

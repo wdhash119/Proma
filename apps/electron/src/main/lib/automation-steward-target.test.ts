@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from '
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -16,25 +17,12 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-automation-steward-'))
 
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => join(home, 'Library', 'Application Support') },
-  BrowserWindow: { getAllWindows: () => [] },
-  clipboard: {},
-  dialog: {},
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({ ...os, homedir: () => home }))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+// homedir() 跟随 env，beforeAll 里的动态 import 之前先把数据根指向临时目录。
+process.env.HOME = home
+process.env.USERPROFILE = home
+process.env.PROMA_DEV = '1'
+reclaimEnvMocks()
 
 mock.module('./agent-service', () => ({
   agentEventBus: { on: () => () => {} },
@@ -69,6 +57,8 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密。
+  electronMockState.safeStorage.available = false
   configPaths.resetConfigDirCacheForTests()
   // 索引缓存与 HOME 无关；换临时目录后必须显式丢弃，避免跨用例读到旧项目数据。
   automations.resetAutomationCacheForTests()
@@ -84,6 +74,8 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   configPaths.resetConfigDirCacheForTests()
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 function createInput(workspaceId: string) {

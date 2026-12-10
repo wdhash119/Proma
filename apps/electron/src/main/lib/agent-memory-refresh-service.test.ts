@@ -1,26 +1,13 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => join(tmpdir(), 'proma-memory-refresh-electron'), getName: () => 'Proma' },
-  BrowserWindow: class {},
-  clipboard: {},
-  dialog: {},
-  ipcMain: { handle: () => undefined, on: () => undefined },
-  nativeImage: { createFromPath: () => ({}) },
-  nativeTheme: {},
-  powerMonitor: {},
-  powerSaveBlocker: {},
-  screen: {},
-  shell: {},
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册：
+// homedir() 跟随 process.env.HOME/USERPROFILE，本文件每个用例改 env 指向自己的临时数据根；
+// 不依赖 app.getPath 的具体行为。先抢回注册槽，再在 beforeAll 里动态加载业务模块。
+reclaimEnvMocks()
 
 let createAgentSession: typeof import('./agent-session-manager').createAgentSession
 let claimWorkspaceMemoryRefreshOpportunity: typeof import('./agent-memory-refresh-service').claimWorkspaceMemoryRefreshOpportunity
@@ -58,6 +45,8 @@ afterEach(() => {
   if (originalPromaDev === undefined) delete process.env.PROMA_DEV
   else process.env.PROMA_DEV = originalPromaDev
   resetConfigDirCacheForTests()
+  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 describe('工作区记忆回顾提醒服务', () => {

@@ -4,24 +4,24 @@
  * 覆盖：CRUD 正常路径、safeStorage 不可用时的明文回退与回读、
  * 旧版本迁移、坏 JSON 回落默认、空 Bot 列表、规范化写盘钩子。
  *
- * 注意：本仓 mock.module 会跨测试文件泄漏（见 scripts/check-mock-module-conflicts.ts），
- * electron mock 通过可变标志 encryptionAvailable 控制行为，并在 afterEach 还原。
+ * electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+ * 本文件不再自己 mock.module：safeStorage 行为由 electronMockState.safeStorage 显式声明，
+ * 不依赖 helper 注册时的默认值，afterEach 的 resetEnvMocks() 负责复位。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { readJsonFileSafe } from './safe-file'
 import type { BotConfigStore, BotConfigStoreOptions, BotInputLike, BotLike } from './bot-config-store'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 type BotConfigStoreModule = typeof import('./bot-config-store')
 
 let mod: BotConfigStoreModule
 let tempDir: string | null = null
 let configPath = ''
-let encryptionAvailable = true
-const ENCRYPT_PREFIX = 'enc:'
 
 interface TestBot extends BotLike {
   secret: string
@@ -36,44 +36,12 @@ interface TestStored {
   bots: TestBot[]
 }
 
-// 伪 safeStorage：密文 = base64('enc:' + 明文)，可逆，便于断言加密与解密路径。
-// 形状对齐仓内其他测试的 electron mock：mock.module 会泄漏给后续文件的静态导入，
-// 缺导出（如 shell）会让后加载的文件整文件报 ModuleNotFound/ExportNotFound。
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(tempDir ?? os.tmpdir(), 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => encryptionAvailable,
-      encryptString: (value: string) => Buffer.from(`${ENCRYPT_PREFIX}${value}`, 'utf-8'),
-      decryptString: (buffer: Buffer) => {
-        const text = buffer.toString('utf-8')
-        // 模拟真 safeStorage：解不开的非本 mock 密文直接抛错
-        if (!text.startsWith(ENCRYPT_PREFIX)) throw new Error('mock safeStorage 解密失败')
-        return text.slice(ENCRYPT_PREFIX.length)
-      },
-    },
-  }
-})
+// 伪 safeStorage 的密文形态由 helper 提供：base64('enc:' + 明文)，可逆且解不开未知密文，
+// 因此可以断言加密路径与「密文损坏抛错」分支。
+//
+// 文件起始处抢回注册槽：更早的文件可能注册过自己的 electron mock，
+// beforeAll 里的动态 import 才会拿到统一形状（静态 import 会被提升，业务模块一律动态加载）。
+reclaimEnvMocks()
 
 let fileSeq = 0
 let botIdSeq = 0
@@ -129,11 +97,15 @@ beforeAll(async () => {
 beforeEach(() => {
   configPath = join(tempDir!, `bots-${++fileSeq}-${Date.now()}.json`)
   rmSync(configPath, { force: true })
+  // 每例显式声明 safeStorage 与 app 数据目录，不依赖 helper 注册时的默认值。
+  electronMockState.safeStorage.available = true
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = join(tempDir!, 'app-data')
 })
 
 afterEach(() => {
-  // 还原 electron mock 的可变行为（mock.module 本身跨文件持续，见文件头注释）
-  encryptionAvailable = true
+  // 成对复位：safeStorage / app 等行为不留给下一个用例。
+  resetEnvMocks()
 })
 
 afterAll(() => {
@@ -142,7 +114,7 @@ afterAll(() => {
 
 describe('createSecretCipher', () => {
   test('Given safeStorage 可用 When 加密再解密 Then 密文不是明文且能还原', () => {
-    encryptionAvailable = true
+    electronMockState.safeStorage.available = true
     const cipher = makeCipher()
 
     const stored = cipher.encrypt('hunter2')
@@ -152,7 +124,7 @@ describe('createSecretCipher', () => {
   })
 
   test('Given safeStorage 不可用 When 加密 Then 明文回退且回读一致', () => {
-    encryptionAvailable = false
+    electronMockState.safeStorage.available = false
     const cipher = makeCipher()
 
     const stored = cipher.encrypt('hunter2')
@@ -167,7 +139,7 @@ describe('createSecretCipher', () => {
   })
 
   test('Given 设置 tag When 解密无 tag 的旧密文 Then 仍兼容解开', () => {
-    encryptionAvailable = true
+    electronMockState.safeStorage.available = true
     const tag = 'safeStorage:v1:'
     const cipher = mod.createSecretCipher({ label: '测试配置', secretLabel: 'token', tag })
 
@@ -179,7 +151,7 @@ describe('createSecretCipher', () => {
   })
 
   test('Given 严格模式且 safeStorage 不可用 When 加密或解密 Then 抛出指定文案', () => {
-    encryptionAvailable = false
+    electronMockState.safeStorage.available = false
     const cipher = mod.createSecretCipher({
       label: '测试配置',
       secretLabel: 'token',
@@ -191,7 +163,7 @@ describe('createSecretCipher', () => {
   })
 
   test('Given 密文损坏 When 解密 Then 抛出带字段名的默认文案', () => {
-    encryptionAvailable = true
+    electronMockState.safeStorage.available = true
     const cipher = makeCipher()
 
     expect(() => cipher.decrypt('!!!not-base64-safeStorage!!!')).toThrow('解密 Secret 失败')

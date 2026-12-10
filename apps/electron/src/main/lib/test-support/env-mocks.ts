@@ -1,5 +1,5 @@
 /**
- * 环境类模块 mock 单点注册（electron / node:os）
+ * 环境类模块 mock 单点注册（electron / node:os / qrcode）
  *
  * ## 为什么需要这个模块
  *
@@ -27,6 +27,9 @@
  * - `node:os` 的 `homedir()` 跟随 `process.env.HOME` / `process.env.USERPROFILE`，
  *   与 `agent-workspace-memory-guidance.test.ts` 的做法一致：测试只要改 env 就能把
  *   `config-paths` 指向临时目录，不用每个文件把 `homedir` 钉死到某个 `tempHome`。
+ * - `qrcode` 也收口在这里：它此前被两个微信 Bridge 测试文件各自注册同样的假形状，
+ *   属跨文件重复 mock（冲突清单里的 qrcode 类）。两处用法完全一致，合并成一份带行为
+ *   句柄 `qrcodeMockState` 的 mock，扫码登录相关测试都从这里取假二维码。
  * - 注册在模块被 `import` 时自动完成（模块级标志防重复），因此两种入口都成立：
  *   仓库根 `bun test` 与包目录/单文件直跑（bun 只读**当前工作目录**的 bunfig.toml，
  *   不继承 preload）——不需要依赖 preload 也能生效（是否接进 preload 见下一节）。
@@ -66,10 +69,11 @@
  * })
  * ```
  *
- * ## 过渡期与未迁移文件共存
+ * ## 与外部贡献 / 回滚代码共存
  *
- * 未迁移的测试文件仍各自 `mock.module('electron' / 'node:os')`。两种顺序都不会破坏
- * **已迁移**文件：
+ * 阶段2 完成后，仓库内已没有测试文件自行注册 `electron` / `node:os` / `qrcode` 的 mock
+ * （`bun scripts/check-mock-module-conflicts.ts` 已无这三类冲突）。外部贡献或回滚进来的旧
+ * 风格测试文件仍可能自己注册，两种顺序都不会破坏 **已迁移**文件：
  *
  * - 旧文件先跑：它注册的形状覆盖本模块，但已迁移文件在文件起始处 `reclaimEnvMocks()`
  *   把注册换回来，再动态加载业务模块，拿到的仍是统一形状。
@@ -138,6 +142,15 @@ export interface ElectronMockState {
   shell: { openedExternal: string[]; openedPath: string[] }
   /** `BrowserWindow.getAllWindows()` 返回值，需要窗口语义的用例往里塞假窗口。 */
   windows: unknown[]
+  /**
+   * BrowserWindow 工厂钩子：设置后 `new BrowserWindow(options)` 直接返回该函数的结果。
+   *
+   * 用于必须断言构造参数（如 `webPreferences.partition`）、自行派发窗口事件
+   * （`did-finish-load` / `closed`）或替换 `webContents` 的测试。返回的对象会整体替代
+   * 默认 MockBrowserWindow 实例（包括本模块给的 webContents stub）。
+   * `resetEnvMocks()` 会把它复位成 undefined，每例需要自己重新设置。
+   */
+  createBrowserWindow?: (options: unknown) => unknown
 }
 
 function createDefaultState(): ElectronMockState {
@@ -161,6 +174,7 @@ function createDefaultState(): ElectronMockState {
     },
     shell: { openedExternal: [], openedPath: [] },
     windows: [],
+    createBrowserWindow: undefined,
   }
 }
 
@@ -182,7 +196,12 @@ function assertSafeStorageUsable(): void {
   }
 }
 
-/** 极简 BrowserWindow 假实现：静态工厂覆盖仓内 common 用法，实例方法一律无副作用。 */
+/**
+ * 极简 BrowserWindow 假实现：静态工厂覆盖仓内 common 用法，实例方法一律无副作用。
+ *
+ * 需要断言构造参数或真实窗口事件时，用 `electronMockState.createBrowserWindow` 提供
+ * 自己的假窗口（见该字段注释），不要再去 `mock.module('electron')`。
+ */
 class MockBrowserWindow {
   static getAllWindows(): unknown[] {
     return electronMockState.windows
@@ -202,7 +221,9 @@ class MockBrowserWindow {
 
   webContents: Record<string, unknown>
 
-  constructor() {
+  constructor(options?: unknown) {
+    // 先把默认 webContents 装上，再交给工厂钩子：构造函数中途 return 对象合法，
+    // 但 TS 要求属性在每条路径上都有赋值，顺序不能反。
     this.webContents = {
       id: 0,
       isDestroyed: () => true,
@@ -211,6 +232,9 @@ class MockBrowserWindow {
       sendInputEvent: () => undefined,
       getURL: () => '',
       getTitle: () => '',
+      // 默认不可执行（返回 false），避免脚本注入类代码静默拿到 true；需要成功语义请用
+      // electronMockState.createBrowserWindow 提供自己的 webContents。
+      executeJavaScript: async () => false,
       openDevTools: () => undefined,
       closeDevTools: () => undefined,
       setWindowOpenHandler: () => undefined,
@@ -218,6 +242,12 @@ class MockBrowserWindow {
       once: () => undefined,
       removeListener: () => undefined,
       session: { setPermissionRequestHandler: () => undefined },
+    }
+
+    const factory = electronMockState.createBrowserWindow
+    if (factory) {
+      // 工厂钩子：构造器返回对象会整体替代 this，调用方拿到的就是假窗口。
+      return factory(options) as MockBrowserWindow
     }
   }
 
@@ -502,6 +532,60 @@ const osModuleMock = {
   homedir: (): string => process.env.HOME || process.env.USERPROFILE || actualOs.homedir(),
 }
 
+// ===== 可切换的 qrcode 行为 =====
+
+/**
+ * `qrcode` 的 mock 行为。
+ *
+ * 微信 Bridge 只在扫码登录时调用 `QRCode.toDataURL(scanUrl)` 生成二维码 data URL。
+ * 迁移前 `bridge-wechat-outbound.test.ts` 与 `wechat-bridge-batch.test.ts` 各自注册了
+ * 完全相同的 `{ default: { toDataURL } }`，既造成跨文件重复 mock，也让后跑的文件
+ * 无法确定拿到哪一份。这里合并成一份带行为句柄的稳定形状。
+ */
+export interface QrcodeMockState {
+  /** `toDataURL` 返回的 data URL。默认值与迁移前两个测试文件的假二维码一致。 */
+  dataUrl: string
+  /** `toBuffer` 返回的 PNG 数据。 */
+  buffer: Buffer
+  /** `toString` 返回的文本二维码。 */
+  text: string
+}
+
+function createDefaultQrcodeState(): QrcodeMockState {
+  return {
+    dataUrl: 'data:image/png;base64,fake-qr',
+    buffer: Buffer.from('fake-qr', 'utf-8'),
+    text: 'fake-qr',
+  }
+}
+
+/**
+ * qrcode mock 的当前行为。
+ *
+ * 与 `electronMockState` 一样是一层可变字段，`resetEnvMocks()` 会整体替换，
+ * 不要在测试里长期持有引用。
+ */
+export const qrcodeMockState: QrcodeMockState = createDefaultQrcodeState()
+
+/**
+ * 真实 qrcode（1.5.x）同时以具名导出与 default 对象暴露同一组方法，
+ * 两种 import 写法（`import QRCode from 'qrcode'` / `import { toDataURL } from 'qrcode'`）都要成立。
+ */
+function buildQrcodeModuleMock(): Record<string, unknown> {
+  const api = {
+    create: () => ({ modules: { size: 0, data: new Uint8Array() }, segments: [] }),
+    toCanvas: async () => ({ toDataURL: () => qrcodeMockState.dataUrl }),
+    toDataURL: async () => qrcodeMockState.dataUrl,
+    toString: async () => qrcodeMockState.text,
+    toFile: async () => undefined,
+    toFileStream: () => undefined,
+    toBuffer: async () => qrcodeMockState.buffer,
+  }
+  return { ...api, default: api }
+}
+
+const qrcodeModuleMock = buildQrcodeModuleMock()
+
 // ===== 注册与复位 =====
 
 let installed = false
@@ -514,37 +598,44 @@ function registerOsMock(): void {
   mock.module('node:os', () => osModuleMock)
 }
 
+function registerQrcodeMock(): void {
+  mock.module('qrcode', () => qrcodeModuleMock)
+}
+
 /** 幂等注册：模块首次 import 时调用一次即可，重复调用不重复注册。 */
 export function installEnvMocks(): void {
   if (installed) return
   installed = true
   registerElectronMock()
   registerOsMock()
+  registerQrcodeMock()
 }
 
 /**
  * 无条件重新注册，抢回注册槽。
  *
- * 用途：更早的测试文件注册过自己的 `electron` / `node:os` mock 时，注册表里是那份形状；
- * 已迁移文件在文件起始处调用本函数，让接下来动态加载的业务模块拿到统一形状。
+ * 用途：更早的测试文件注册过自己的 `electron` / `node:os` / `qrcode` mock 时，注册表里是
+ * 那份形状；已迁移文件在文件起始处调用本函数，让接下来动态加载的业务模块拿到统一形状。
  */
 export function reclaimEnvMocks(): void {
   installed = true
   registerElectronMock()
   registerOsMock()
+  registerQrcodeMock()
 }
 
-/** 恢复 `electron` 的默认行为，并重新注册（防止同进程更早的 `mock.restore()` 留下空槽）。 */
+/** 恢复 `electron` / `qrcode` 的默认行为，并重新注册（防止同进程更早的 `mock.restore()` 留下空槽）。 */
 export function resetEnvMocks(): void {
   Object.assign(electronMockState, createDefaultState())
+  Object.assign(qrcodeMockState, createDefaultQrcodeState())
   reclaimEnvMocks()
 }
 
 /**
  * 已知边界（后续阶段再处理）：
  *
- * 1. 本模块只治理 `electron` / `node:os`。业务模块（如 `./agent-service`）仍由各测试文件
- *    自行 mock，那类冲突不在本阶段范围内。
+ * 1. 本模块只治理 `electron` / `node:os` / `qrcode`。业务模块（如 `./agent-service`）仍由
+ *    各测试文件自行 mock，那类冲突不在本阶段范围内。
  * 2. 已迁移文件之间共享同一份 `electronMockState`，因此必须成对使用「beforeEach 设置 →
  *    afterEach `resetEnvMocks()`」；漏掉复位会让下一个用例看到上一个用例的 dialog /
  *    safeStorage 行为。
@@ -552,6 +643,11 @@ export function resetEnvMocks(): void {
  *    网络或子进程语义的测试请显式覆盖。
  * 4. `node:os` mock 的兜底 `actualOs.homedir()` 可能是更早文件注册的 mock；夹具请显式
  *    设置 `process.env.HOME` / `USERPROFILE`。
+ * 5. `qrcode` 的 mock 只保证「能生成一张假二维码」，不校验输入文本与渲染参数；需要断言
+ *    传入的扫码 URL 或图片尺寸时，请自行在用例里覆盖 `qrcodeMockState` 或改写该 mock。
+ * 6. `MockBrowserWindow` 只保证「能构造、方法能调」，不保存构造参数、不派发窗口事件。
+ *    需要这些语义时用 `electronMockState.createBrowserWindow` 提供假窗口；`resetEnvMocks()`
+ *    会把它复位，所以要在每例的 `beforeEach` 里重新设置。
  */
 
 // 模块被 import 时立即注册：单文件直跑（不继承 preload）也能拿到完整形状。

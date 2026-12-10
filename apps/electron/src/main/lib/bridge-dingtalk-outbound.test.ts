@@ -7,10 +7,11 @@
  * 用假 Stream SDK 与假 fetch 验证注册与失败可见性，不连接真实钉钉。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -18,36 +19,9 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-dingtalk-outbound-'))
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(home, 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+// 先抢占注册槽，保证下面动态加载的业务模块拿到完整统一形状。
+reclaimEnvMocks()
 
 mock.module('./agent-service', () => ({
   // 本文件只验证出站通道；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
@@ -113,6 +87,8 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
+  // 保持迁移前语义：本文件用不到加密，钉钉配置走明文回退分支。
+  electronMockState.safeStorage.available = false
   fetchCalls = []
   webhookStatus = 200
   webhookBody = { errcode: 0, errmsg: 'ok' }
@@ -130,6 +106,11 @@ beforeEach(() => {
       text: async () => '',
     } as unknown as Response
   }) as typeof fetch
+})
+
+afterEach(() => {
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

@@ -7,10 +7,11 @@
  * 用假 fetch 走完「扫码 → confirmed → 长轮询」全流程，不触碰真实微信服务。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, qrcodeMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -18,40 +19,10 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-wechat-outbound-'))
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(home, 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
-
-mock.module('qrcode', () => ({
-  default: { toDataURL: async () => 'data:image/png;base64,fake-qr' },
-}))
+// electron / node:os / qrcode 的 mock 统一由 ./test-support/env-mocks 注册：qrcode 原本被
+// 本文件与 wechat-bridge-batch.test.ts 各自 mock（跨文件重复注册），现已合并到 helper，
+// 假二维码通过 qrcodeMockState 提供。
+reclaimEnvMocks()
 
 mock.module('./agent-service', () => ({
   // 本文件只验证出站通道；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
@@ -126,6 +97,10 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密，微信凭证走明文回退。
+  electronMockState.safeStorage.available = false
+  // 扫码登录会用 QRCode.toDataURL 生成二维码；返回固定假图，不依赖真实渲染。
+  qrcodeMockState.dataUrl = 'data:image/png;base64,fake-qr'
   fetchCalls = []
   sendMessageResponse = { ret: 0, errcode: 0 }
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -146,6 +121,11 @@ beforeEach(() => {
     }
     throw new Error(`未预期的 fetch 请求: ${url}`)
   }) as typeof fetch
+})
+
+afterEach(() => {
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

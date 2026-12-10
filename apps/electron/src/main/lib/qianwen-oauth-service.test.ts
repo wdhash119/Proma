@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createHash } from 'node:crypto'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 /**
  * 千问 device-code 登录的行为契约。
@@ -17,20 +18,11 @@ const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-mock.module('electron', () => ({
-  app: { isPackaged: true, getPath: () => tempHome },
-  shell: { openExternal: async () => undefined },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => tempHome,
-}))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+// 本文件不再自己 mock.module：只有 Proxy 设置服务（业务模块，下一阶段治理）仍局部 mock。
+// 设备标识文件写在临时 HOME 下，因此 node:os 的 homedir() 必须跟随 env（helper 已内置）。
+// 文件起始处抢回注册槽，beforeAll 里的动态 import 才会拿到统一形状。
+reclaimEnvMocks()
 
 const getEffectiveProxyUrl = mock<() => Promise<string | undefined>>(async () => undefined)
 mock.module('./proxy-settings-service', () => ({ getEffectiveProxyUrl }))
@@ -146,6 +138,11 @@ beforeAll(async () => {
 beforeEach(() => {
   rmSync(join(tempHome, '.proma'), { recursive: true, force: true })
   mkdirSync(join(tempHome, '.proma'), { recursive: true })
+  // 每例显式声明：safeStorage 不可用（与真实环境无关，本文件不依赖凭据加密）；
+  // app 数据目录钉到临时目录，避免落到真实用户目录。
+  electronMockState.safeStorage.available = false
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = tempHome
   getEffectiveProxyUrl.mockReset()
   getEffectiveProxyUrl.mockResolvedValue(undefined)
   now = NOW
@@ -156,6 +153,7 @@ beforeEach(() => {
 })
 
 afterAll(async () => {
+  resetEnvMocks()
   if (originalHome === undefined) delete process.env.HOME
   else process.env.HOME = originalHome
   if (originalUserProfile === undefined) delete process.env.USERPROFILE

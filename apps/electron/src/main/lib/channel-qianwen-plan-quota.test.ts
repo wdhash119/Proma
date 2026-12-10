@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 type ChannelManagerModule = typeof import('./channel-manager')
 
@@ -12,28 +13,14 @@ const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-mock.module('electron', () => ({
-  app: {
-    isPackaged: true,
-    getPath: () => join(process.env.HOME ?? tempHome, 'Library', 'Application Support'),
-  },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString('utf-8'),
-  },
-  shell: {
-    openExternal: async () => undefined,
-  },
-  // 授权窗口服务经 channel-manager → auto-renew 进入模块图；测试不触发真实窗口。
-  BrowserWindow: class {},
-}))
-
-mock.module('node:os', () => ({
-  ...os,
-  homedir: () => tempHome,
-}))
-
+// 渠道配置的 apiKey 会经 safeStorage 加密写盘：本文件断言的是明文写盘（明文回退）行为，
+// 因此必须显式声明 safeStorage 不可用，与真实环境无关。
+//
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
+// 本文件不再自己 mock.module：channel-manager → auto-renew 会进入模块图，
+// helper 注册的 electron 形状覆盖了 BrowserWindow / shell 等依赖。
+// 文件起始处抢回注册槽，beforeAll 里的动态 import 才会拿到统一形状。
+reclaimEnvMocks()
 
 interface ChannelsFile {
   version: number
@@ -84,6 +71,14 @@ beforeAll(async () => {
 
 beforeEach(() => {
   rmSync(join(tempHome, '.proma'), { recursive: true, force: true })
+  // 每例显式声明：safeStorage 不可用 → apiKey 明文写盘；app 数据目录钉到临时目录。
+  electronMockState.safeStorage.available = false
+  electronMockState.safeStorage.throws = false
+  electronMockState.app.appDataDir = join(tempHome, 'Library', 'Application Support')
+})
+
+afterEach(() => {
+  resetEnvMocks()
 })
 
 afterAll(async () => {

@@ -10,16 +10,18 @@
  * - removeBindingsForDeletedWorkspace 的活跃 Bridge + 持久化文件计数聚合；
  * - 日志前缀（`[钉钉 BridgeManager]` 等）与汇总文案不变。
  *
- * 假 Bridge 继承真实 Bridge 类（真实模块在 electron mock 之后、mock 注册之前用 TLA 捕获），
- * 由 `fakeBridgeBehavior` 开关切换行为：本文件用例期间走假行为，afterAll 关掉开关后，
- * 拿到同一泄漏类的后续文件（feishu-outbound / slack-outbound 等）走真实行为。
- * Bot 配置走真实 config 模块 + 临时 HOME，不 mock。
+ * 假 Bridge 继承真实 Bridge 类（真实模块在统一 electron mock 抢槽之后、混合类 mock 注册之前
+ * 用 TLA 捕获），由 `fakeBridgeBehavior` 开关切换行为：本文件用例期间走假行为，afterAll
+ * 关掉开关后，拿到同一泄漏类的后续文件（feishu-outbound / slack-outbound 等）走真实行为。
+ * Bot 配置走真实 config 模块 + 临时 HOME，不 mock；electron / node:os 由
+ * `./test-support/env-mocks` 单点注册，本文件不再自己 mock 这两个模块。
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 import type {
   DingTalkBotConfig,
   DingTalkBridgeState,
@@ -39,37 +41,13 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-manager-baseline-'))
 
-mock.module('electron', () => {
-  class FakeBrowserWindow {
-    static getAllWindows(): unknown[] { return [] }
-    static fromWebContents(): unknown { return null }
-    webContents = { isDestroyed: () => true, send: () => {} }
-    isDestroyed(): boolean { return true }
-  }
-  return {
-    app: {
-      isPackaged: true,
-      getPath: () => join(home, 'app-data'),
-      getName: () => 'Proma',
-    },
-    BrowserWindow: FakeBrowserWindow,
-    ipcMain: { handle: () => {} },
-    dialog: {},
-    clipboard: {},
-    screen: {},
-    shell: {},
-    nativeTheme: {},
-    powerMonitor: {},
-    powerSaveBlocker: {},
-    nativeImage: { createFromPath: () => ({}) },
-    safeStorage: {
-      // Slack 的 SecretCipher 没有明文回退，必须报告加密可用。
-      isEncryptionAvailable: () => true,
-      encryptString: (value: string) => Buffer.from(value),
-      decryptString: (value: Buffer) => value.toString('utf-8'),
-    },
-  }
-})
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
+// homedir() 现在跟随 process.env，因此必须在下面动态 import 业务模块之前先把数据根
+// 指向临时目录，否则 import 期间的配置路径会落到真实用户目录。
+process.env.HOME = home
+process.env.USERPROFILE = home
+process.env.PROMA_DEV = '1'
+reclaimEnvMocks()
 
 mock.module('./agent-service', () => ({
   // 本文件只验证 manager 生命周期；假 Bridge 替代了真实 Bridge 的 Agent 链路。
@@ -79,9 +57,8 @@ mock.module('./agent-service', () => ({
   isAgentSessionActive: () => false,
 }))
 
-// config-paths 在顶层捕获 node:os 的 homedir：全量跑时前面的文件可能已用它们自己的
-// os mock 加载过 config-paths，这里必须重新指向本文件的 home，否则配置会落到被删的旧目录。
-mock.module('node:os', () => ({ ...os, homedir: () => home }))
+// 这里不再 mock node:os：config-paths 走 helper 的 node:os mock，homedir() 跟随 env，
+// 上方已在 import 前把 env 指向本文件的临时目录。
 
 // ===== 真实 Bridge 模块捕获：必须在 electron/agent-service mock 之后、混合类注册之前 =====
 
@@ -361,6 +338,9 @@ beforeEach(async () => {
   process.env.HOME = home
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
+  // Slack 的 SecretCipher 没有明文回退，必须报告加密可用（helper 默认即为 true，
+  // 这里显式声明本文件依赖该行为）。
+  electronMockState.safeStorage.available = true
   configPaths.resetConfigDirCacheForTests()
 
   installConsoleCapture()
@@ -382,6 +362,8 @@ beforeEach(async () => {
 afterEach(() => {
   restoreConsole()
   rmSync(home, { recursive: true, force: true })
+  // 复位共享行为，防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
 })
 
 afterAll(() => {

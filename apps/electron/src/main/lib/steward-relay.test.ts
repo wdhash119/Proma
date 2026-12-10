@@ -5,7 +5,7 @@
  * 不启动真实 Agent，也不真正发送 IM 消息。
  */
 
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
@@ -24,7 +24,7 @@ let home = mkdtempSync(join(os.tmpdir(), 'proma-steward-relay-'))
 // beforeAll 里的动态 import 才会拿到统一形状。
 reclaimEnvMocks()
 
-// ---- 可控的测试替身状态（业务模块 mock 属下一阶段治理，仍需在 mock.module 之前声明） ----
+// ---- 可控的测试替身状态 ----
 
 interface OutboundCall {
   platform: string
@@ -37,36 +37,75 @@ interface OutboundCall {
 }
 
 let outboundCalls: OutboundCall[] = []
-let outboundMode: 'ok' | 'unregistered' | 'throw' | 'throw-secret' = 'ok'
+let outboundMode: OutboundMode = 'ok'
 let busySessionIds = new Set<string>()
 let activeSessionIds: string[] = []
 
-// 出站发送可切换为“未注册 / 抛错 / 成功”，用于验证投递 outbox 状态。
-mock.module('./bridge-outbound-registry', () => ({
-  registerBridgeOutbound: () => {},
-  unregisterBridgeOutbound: () => {},
-  resetBridgeOutboundForTests: () => {},
-  sendBridgeText: async (
-    platform: string,
-    chatId: string,
-    text: string,
-    meta?: { contextToken?: string; sessionWebhook?: string; connectionId?: string; threadTs?: string },
-  ): Promise<boolean> => {
-    if (outboundMode === 'unregistered') return false
+// ---- 出站注册表：走真实模块 + 注册假 sender，不再 mock.module ----
+//
+// mock.module 是进程级注册表（语义见 test-support/env-mocks.ts 头部）：本文件曾整模块替换
+// ./bridge-outbound-registry，于是同进程里**后加载**它的文件（slack-outbound、
+// feishu-outbound、bridge-dingtalk-outbound、bridge-wechat-outbound、
+// bridge-outbound-registry 自己的测试）拿到的都是这份「永远返回 true 且不真正投递」的假实现，
+// 全量换序跑必挂。
+//
+// 改成真实注册表：投递成败由「有没有注册 sender」决定，sender 行为由 outboundMode 决定。
+// 真实注册表就是各 Bridge 在生产里用的同一个 API，所以这里的隔离强度不降反升
+// （注册/注销与精确匹配都走真实实现）。
+type OutboundMode = 'ok' | 'unregistered' | 'throw' | 'throw-secret'
+type OutboundRegistry = typeof import('./bridge-outbound-registry')
+type OutboundSender = Parameters<OutboundRegistry['registerBridgeOutbound']>[1]
+
+/** 本文件 relay origin 出现过的平台。平台级 fallback 覆盖不带 connectionId 的旧调用。 */
+const OUTBOUND_PLATFORMS: Parameters<OutboundRegistry['registerBridgeOutbound']>[0][] = [
+  'feishu',
+  'dingtalk',
+  'slack',
+  'wechat',
+]
+/** 本文件 relay origin 出现过的精确 bot 身份。 */
+const OUTBOUND_CONNECTION_IDS = ['bot-a', 'bot-b', 'ding-bot-1', 'slack-bot-1', 'secret-connection']
+
+/** 记录投递并把失败模式映射成抛错（与迁移前 mock 的行为逐字对齐）。 */
+function createFakeSender(platform: string): OutboundSender {
+  return async (chatId, text, meta) => {
     if (outboundMode === 'throw-secret') throw new Error('send failed token=secret-token-123 https://secret.example/hook')
     if (outboundMode === 'throw') throw new Error('IM 通道发送失败')
+    const detail = (meta ?? {}) as {
+      contextToken?: string
+      sessionWebhook?: string
+      connectionId?: string
+      threadTs?: string
+    }
     outboundCalls.push({
       platform,
       chatId,
       text,
-      contextToken: meta?.contextToken,
-      sessionWebhook: meta?.sessionWebhook,
-      connectionId: meta?.connectionId,
-      threadTs: meta?.threadTs,
+      contextToken: detail.contextToken,
+      sessionWebhook: detail.sessionWebhook,
+      connectionId: detail.connectionId,
+      threadTs: detail.threadTs,
     })
-    return true
-  },
-}))
+  }
+}
+
+/** 按当前 outboundMode 重建注册表：unregistered 必须真的清空，sendBridgeText 才会返回 false。 */
+function applyOutboundRegistration(): void {
+  outboundRegistry.resetBridgeOutboundForTests()
+  if (outboundMode === 'unregistered') return
+  for (const platform of OUTBOUND_PLATFORMS) {
+    outboundRegistry.registerBridgeOutbound(platform, createFakeSender(platform))
+    for (const connectionId of OUTBOUND_CONNECTION_IDS) {
+      outboundRegistry.registerBridgeOutbound(platform, createFakeSender(platform), { connectionId })
+    }
+  }
+}
+
+/** 出站发送可切换为“未注册 / 抛错 / 成功”，用于验证投递 outbox 状态。 */
+function setOutboundMode(mode: OutboundMode): void {
+  outboundMode = mode
+  applyOutboundRegistration()
+}
 
 type WorkspaceManager = typeof import('./agent-workspace-manager')
 type ConfigPaths = typeof import('./config-paths')
@@ -76,6 +115,7 @@ type RunnerRegistry = typeof import('./agent-headless-runner-registry')
 type SessionManager = typeof import('./agent-session-manager')
 type OriginRegistry = typeof import('./bridge-origin-registry')
 type ActiveRegistry = typeof import('./agent-active-session-registry')
+let outboundRegistry: OutboundRegistry
 
 let manager: WorkspaceManager
 let configPaths: ConfigPaths
@@ -114,6 +154,7 @@ beforeAll(async () => {
   sessions = await import('./agent-session-manager')
   origins = await import('./bridge-origin-registry')
   active = await import('./agent-active-session-registry')
+  outboundRegistry = await import('./bridge-outbound-registry')
 
   registry.setHeadlessAgentRunner(async (input, callbacks) => {
     runnerCalls.push({
@@ -141,6 +182,7 @@ beforeEach(() => {
   stopCalls = []
   outboundCalls = []
   outboundMode = 'ok'
+  applyOutboundRegistration()
   busySessionIds = new Set()
   activeSessionIds = []
   // 运行中 / 排队占用通过注册表注入，走真实的忙碌判定路径。
@@ -155,6 +197,8 @@ afterEach(() => {
   relays.setStewardRelayTimeoutForTests()
   relays.setStewardRelayDeliveryRetryForTests()
   relays.resetStewardRelayRuntimeForTests()
+  // 清掉本文件的假 sender，避免泄漏给同进程后续文件（它们用的是真实注册表）。
+  outboundRegistry.resetBridgeOutboundForTests()
   rmSync(home, { recursive: true, force: true })
   if (originalHome === undefined) delete process.env.HOME
   else process.env.HOME = originalHome
@@ -528,7 +572,7 @@ describe('管家中继', () => {
     })
 
     test('回传失败错误中的 token / URL 在 delivery 中脱敏', async () => {
-      outboundMode = 'throw-secret'
+      setOutboundMode('throw-secret')
       const { workspaceId } = await setupProject()
       const relay = withOrigin(
         { platform: 'feishu', chatId: 'chat-secret-delivery' },
@@ -825,7 +869,7 @@ describe('管家中继', () => {
     })
 
     test('发送通道未注册时投递进入 failed outbox', async () => {
-      outboundMode = 'unregistered'
+      setOutboundMode('unregistered')
       const { workspaceId } = await setupProject()
       const relay = withOrigin(
         { platform: 'wechat', chatId: 'chat-a' },
@@ -864,7 +908,7 @@ describe('管家中继', () => {
 
     test('回传失败后由退避定时器自动重试成功', async () => {
       relays.setStewardRelayDeliveryRetryForTests(50)
-      outboundMode = 'throw'
+      setOutboundMode('throw')
       const { workspaceId } = await setupProject()
       const relay = withOrigin(
         { platform: 'feishu', chatId: 'chat-auto-retry' },
@@ -874,7 +918,7 @@ describe('管家中继', () => {
       completeRun(runnerCalls[0], '自动重试结果')
       // 等待首次失败落 outbox；此时 nextAttemptAt 在 50ms 后。
       await new Promise((resolve) => setTimeout(resolve, 10))
-      outboundMode = 'ok'
+      setOutboundMode('ok')
       // 不手动调用 process，只等待定时器触发。
       await new Promise((resolve) => setTimeout(resolve, 120))
 
@@ -885,7 +929,7 @@ describe('管家中继', () => {
     })
 
     test('回传达到最大重试次数后 note 不再声称会自动重试', async () => {
-      outboundMode = 'unregistered'
+      setOutboundMode('unregistered')
       const { workspaceId } = await setupProject()
       const relay = withOrigin(
         { platform: 'wechat', chatId: 'chat-max-attempts' },
@@ -913,7 +957,7 @@ describe('管家中继', () => {
     test('回传失败后重试成功会更新 outbox 状态', async () => {
       // 放大退避，避免 settle/读取触发的自动推进干扰本次手动重试。
       relays.setStewardRelayDeliveryRetryForTests(60_000)
-      outboundMode = 'throw'
+      setOutboundMode('throw')
       const { workspaceId } = await setupProject()
       const relay = withOrigin(
         { platform: 'feishu', chatId: 'chat-retry' },
@@ -931,7 +975,7 @@ describe('管家中继', () => {
       ;(record!.delivery as Record<string, unknown>).nextAttemptAt = 0
       writeFileSync(relayPath, JSON.stringify(raw), 'utf-8')
 
-      outboundMode = 'ok'
+      setOutboundMode('ok')
       await relays.processRelayDeliveryOutbox()
 
       const updated = relays.getStewardRelay(relay.id)
@@ -1083,7 +1127,7 @@ describe('管家中继', () => {
     })
 
     test('旧 completed/failed/deliveryError 记录升级后可读且不突发补发', async () => {
-      outboundMode = 'unregistered'
+      setOutboundMode('unregistered')
       const { workspaceId } = await setupProject()
       const now = Date.now()
       const base = {

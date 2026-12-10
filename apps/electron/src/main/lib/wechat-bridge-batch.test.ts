@@ -11,10 +11,11 @@
  * 导入 wechat-bridge 会拉起 Electron 相关模块，因此按 bridge-wechat-outbound.test.ts
  * 的方式在导入前隔离 HOME，并由 ./test-support/env-mocks 单点注册 electron / node:os /
  * qrcode 的 mock（qrcode 原本被本文件与 bridge-wechat-outbound.test.ts 各自 mock，
- * 已收口到 helper，假二维码由 qrcodeMockState 提供）。agent-service 仍在本文件内 mock。
+ * 已收口到 helper，假二维码由 qrcodeMockState 提供）；agent-service 的空实现由
+ * ./test-support/agent-service-mocks 统一注册。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, mock } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
@@ -22,6 +23,7 @@ import type { WeChatIncomingMessage } from '@proma/shared'
 import { WECHAT_ITEM_TYPE, WECHAT_MESSAGE_STATE, WECHAT_MESSAGE_TYPE } from '@proma/shared'
 import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 import { electronMockState, qrcodeMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 import type {
   WeChatBatchLogger,
   WeChatBatchOptions,
@@ -35,16 +37,10 @@ const originalPromaDev = process.env.PROMA_DEV
 
 let home = mkdtempSync(join(os.tmpdir(), 'proma-wechat-batch-'))
 
-// 先抢占注册槽：electron / node:os / qrcode 的 mock 统一由 ./test-support/env-mocks 注册。
+// 先抢占注册槽：electron / node:os / qrcode 的 mock 统一由 ./test-support/env-mocks 注册，
+// agent-service 的空实现由 ./test-support/agent-service-mocks 统一注册。
 reclaimEnvMocks()
-
-mock.module('./agent-service', () => ({
-  // 本文件只验证批处理时序；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+reclaimAgentServiceMocks()
 
 type WeChatBridgeModule = typeof import('./wechat-bridge')
 type ConfigPaths = typeof import('./config-paths')
@@ -94,6 +90,7 @@ beforeEach(() => {
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {

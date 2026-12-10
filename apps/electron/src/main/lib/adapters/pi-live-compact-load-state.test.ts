@@ -7,25 +7,24 @@
  * 运行中 disable / re-enable 也不能靠请求开关把 90% 线接回去。
  */
 
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import * as bundledAlgorithm from '@proma/live-compact'
 import {
   calculatePiAutoCompactionReserveTokens,
   calculatePiAutoCompactionReserveTokensWithLiveCompact,
 } from '@proma/shared'
 import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
+import { reclaimVisionRelayMock, resetVisionRelayMock } from '../test-support/vision-relay-mock'
 import { computeLiveCompactThresholds } from './live-compact-thresholds'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 
 // 适配器模块会间接触达 electron 单例。electron / node:os 的 mock 统一由
 // ../test-support/env-mocks 注册（完整形状 + 行为句柄），本文件不依赖 app/dialog 的具体
 // 行为；先把注册槽抢回来，再截断唯一通往 electron 的静态边
-// （pi-agent-adapter / pi-builtin-tools → vision-relay-service）。
+// （pi-agent-adapter / pi-builtin-tools → vision-relay-service，假实现同样收口到
+// ../test-support/vision-relay-mock）。
 reclaimEnvMocks()
-mock.module('../vision-relay-service', () => ({
-  inspectImageWithVisionRelay: async () => ({ ok: false, error: 'vision relay disabled in test' }),
-  getVisionRelayRouteLabel: () => 'test',
-}))
+reclaimVisionRelayMock()
 
 const adapter = await import('./pi-agent-adapter').catch((error: unknown) => {
   // 整目录跑测时，先序测试文件可能已按真名加载 electron，让 pi-agent-adapter 进入错误态，
@@ -39,8 +38,9 @@ const adapter = await import('./pi-agent-adapter').catch((error: unknown) => {
 })
 
 afterEach(() => {
-  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  // 本文件不依赖 electron / 视觉中继的具体行为，复位只是防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetVisionRelayMock()
 })
 
 if (!adapter) {

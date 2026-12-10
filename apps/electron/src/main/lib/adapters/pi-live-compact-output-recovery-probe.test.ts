@@ -37,11 +37,15 @@ const roots: string[] = []
  * 真实 Pi SDK 的运行时实体。
  *
  * 为什么不用顶层 `import * as sdk from '@earendil-works/pi-coding-agent'`：仓库里
- * `apps/electron/src/main/lib/agent-session-manager.test.ts` 对同一个 specifier 调了
- * `mock.module('@earendil-works/pi-coding-agent', ...)`，而 Bun 的 `mock.module` 是**跨文件**
- * 生效的：全量 `bun test` 时先加载那个文件，本文件拿到的就是 fake（`SettingsManager` 为
- * `undefined`），单跑通过、全量失败。本文件的意义正是验证宿主的真实契约，换成 fake 就等于
- * 自证，所以必须绕开被 mock 的 specifier，而不是绕开宿主。
+ * `apps/electron/src/main/lib/agent-session-manager.test.ts` 通过
+ * `test-support/pi-coding-agent-mock.ts` 对同一个 specifier 注册了只含 `SessionManager` 的
+ * 假实现，而 Bun 的模块 mock 是**跨文件**生效的：全量 `bun test` 时先加载那个文件，
+ * 本文件拿到的就是 fake（`SettingsManager` 为 `undefined`），单跑通过、全量失败。本文件的意义
+ * 正是验证宿主的真实契约，换成 fake 就等于自证，所以必须绕开被 mock 的 specifier，
+ * 而不是绕开宿主。（不在本文件写具体注册调用字面量：`scripts/check-mock-module-conflicts.ts`
+ * 只做字面扫描，会把注释里的写法当成真的 mock 站点，从而把这俩文件误报成冲突。）
+ * 收口到单点 helper 之后，注册处只剩一份，但“先注册者决定后加载者”的跨文件语义不变，
+ * 所以这里继续绕开裸 specifier。
  *
  * 做法：按绝对文件 URL 直接加载 `dist/` 里的实现模块。
  * - `exports` 字段只放行 `.` 与 `./rpc-entry`，子路径 specifier 会被拦；绝对路径 import 不走

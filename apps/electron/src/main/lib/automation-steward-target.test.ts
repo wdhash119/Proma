@@ -10,6 +10,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -23,13 +24,9 @@ process.env.HOME = home
 process.env.USERPROFILE = home
 process.env.PROMA_DEV = '1'
 reclaimEnvMocks()
-
-mock.module('./agent-service', () => ({
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+// ./agent-service 的 mock 统一由 ./test-support/agent-service-mocks 注册（见该文件头部说明）：
+// 真实 agent-service 会拉起 Pi 适配器与 Electron 运行时，本文件只需要空实现。
+reclaimAgentServiceMocks()
 
 mock.module('./automation-notification-service', () => ({
   notifyAutomationRunFinished: async () => {},
@@ -76,6 +73,7 @@ afterEach(() => {
   configPaths.resetConfigDirCacheForTests()
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 function createInput(workspaceId: string) {

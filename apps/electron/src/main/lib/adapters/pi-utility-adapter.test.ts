@@ -1,14 +1,16 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   AGENT_RUNTIME_METHODS,
-  AGENT_RUNTIME_PROTOCOL_VERSION,
   PROMA_DEFAULT_PERMISSION_MODE,
-  type AgentRuntimeEvent,
-  type AgentRuntimeRequest,
   type ProjectInstructionSessionState,
 } from '@proma/shared'
+import {
+  agentRuntimeClientMockState,
+  reclaimAgentRuntimeClientMock,
+  resetAgentRuntimeClientMock,
+} from '../test-support/agent-runtime-client-mock'
 import type { PiAgentQueryOptions } from './pi-agent-adapter'
 
 const PROJECT_INSTRUCTION_STATE: ProjectInstructionSessionState = {
@@ -18,61 +20,23 @@ const PROJECT_INSTRUCTION_STATE: ProjectInstructionSessionState = {
   pendingLegacyReminders: [],
 }
 
-type RuntimeEventListener = (event: AgentRuntimeEvent) => void
-type RuntimeRequestHandler = (request: AgentRuntimeRequest) => Promise<unknown>
+// 主进程 ↔ utility 运行时客户端走 ../test-support/agent-runtime-client-mock 的单点假实现。
+// 本文件验证的是「utility 侧把项目指令状态经 callback 回传主进程」这条活链，所以剧本是
+// QUERY_START 之后先推 project_instruction_state callback，再推 query.end 收尾。
+reclaimAgentRuntimeClientMock()
 
-/** 用真实 structuredClone 模拟 Electron MessagePort 的序列化边界。 */
-class FakeAgentRuntimeClient {
-  static queryInput: Record<string, unknown> | undefined
-
-  private listener: RuntimeEventListener | undefined
-
-  constructor(_options: { sessionId: string }) {}
-
-  setRequestHandler(_handler: RuntimeRequestHandler): void {}
-
-  onEvent(listener: RuntimeEventListener): () => void {
-    this.listener = listener
-    return () => {
-      if (this.listener === listener) this.listener = undefined
-    }
-  }
-
-  async call(method: string, payload?: unknown): Promise<unknown> {
-    if (method === AGENT_RUNTIME_METHODS.QUERY_START) {
-      const start = structuredClone(payload) as { queryId: string; input: Record<string, unknown> }
-      FakeAgentRuntimeClient.queryInput = start.input
-      queueMicrotask(() => {
-        this.emit(start.queryId, AGENT_RUNTIME_METHODS.EVENT_QUERY_CALLBACK, {
-          callback: 'project_instruction_state',
-          payload: { state: PROJECT_INSTRUCTION_STATE },
-        })
-        this.emit(start.queryId, AGENT_RUNTIME_METHODS.EVENT_QUERY_END, {})
+beforeEach(() => {
+  resetAgentRuntimeClientMock()
+  agentRuntimeClientMockState.onQueryStart = ({ emit }) => {
+    queueMicrotask(() => {
+      emit(AGENT_RUNTIME_METHODS.EVENT_QUERY_CALLBACK, {
+        callback: 'project_instruction_state',
+        payload: { state: PROJECT_INSTRUCTION_STATE },
       })
-      return { accepted: true, queryId: start.queryId }
-    }
-    if (method === AGENT_RUNTIME_METHODS.QUERY_ABORT) {
-      return { accepted: true, completed: true }
-    }
-    return { accepted: true }
-  }
-
-  async stop(): Promise<void> {}
-
-  private emit(queryId: string, method: string, payload: unknown): void {
-    this.listener?.({
-      protocolVersion: AGENT_RUNTIME_PROTOCOL_VERSION,
-      bootId: 'test-boot',
-      kind: 'event',
-      method,
-      sessionId: 'session-1',
-      queryId,
-      payload,
+      emit(AGENT_RUNTIME_METHODS.EVENT_QUERY_END, {})
     })
   }
-}
-
-mock.module('../agent-runtime-client', () => ({ AgentRuntimeClient: FakeAgentRuntimeClient }))
+})
 
 const { PiUtilityAdapter } = await import('./pi-utility-adapter')
 
@@ -97,7 +61,6 @@ function createQueryInput(
 
 describe('Pi utility 项目指令状态回调', () => {
   test('Given 查询携带状态回调 When 跨越 MessagePort Then 输入可克隆且状态回到主进程回调', async () => {
-    FakeAgentRuntimeClient.queryInput = undefined
     const receivedStates: ProjectInstructionSessionState[] = []
     const adapter = new PiUtilityAdapter()
 
@@ -105,7 +68,7 @@ describe('Pi utility 项目指令状态回调', () => {
       void message
     }
 
-    const queryInput = FakeAgentRuntimeClient.queryInput as Record<string, unknown> | undefined
+    const queryInput = agentRuntimeClientMockState.queryInput as Record<string, unknown> | undefined
     expect(queryInput).toBeDefined()
     expect(queryInput?.onProjectInstructionState).toBeUndefined()
     expect(() => structuredClone(queryInput)).not.toThrow()

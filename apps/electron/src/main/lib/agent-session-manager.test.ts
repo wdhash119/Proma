@@ -1,8 +1,13 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import {
+  piCodingAgentMockState,
+  reclaimPiCodingAgentMock,
+  resetPiCodingAgentMock,
+} from './test-support/pi-coding-agent-mock'
 
 type AgentSessionManager = typeof import('./agent-session-manager')
 type AgentSessionContextPrompt = typeof import('./agent-session-context-prompt')
@@ -15,37 +20,16 @@ const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-// agent-session-manager loads Pi lazily for fork/rewind, so this focused fake isolates
-// entry-tree semantics without requiring a real Pi session JSONL fixture.
-mock.module('@earendil-works/pi-coding-agent', () => ({
-  SessionManager: {
-    open: (sessionFile: string) => ({
-      createBranchedSession: (entryId: string) => {
-        const branchFile = join(tempHome, `.pi-branch-${entryId}.jsonl`)
-        writeFileSync(branchFile, '', 'utf-8')
-        return branchFile
-      },
-      getSessionFile: () => sessionFile,
-      getSessionId: () => 'pi-test-session',
-      getEntry: (entryId: string) => entryId === 'entry-keep' ? { id: entryId } : undefined,
-    }),
-    forkFrom: (_branchFile: string) => {
-      const forkFile = join(tempHome, '.pi-fork.jsonl')
-      writeFileSync(forkFile, '', 'utf-8')
-      return {
-        getSessionFile: () => forkFile,
-        getSessionId: () => 'pi-fork-session',
-        getEntry: (entryId: string) => entryId === 'entry-keep' ? { id: entryId } : undefined,
-      }
-    },
-  },
-}))
-
+// agent-session-manager 只在 fork / rewind 时懒加载 Pi：仓库里唯一一处
+// `@earendil-works/pi-coding-agent` 的假 SessionManager 收口在
+// ./test-support/pi-coding-agent-mock，本文件不再自己注册模块 mock；分叉产物要落到本文件的
+// tempHome，所以在 beforeAll 里设 piCodingAgentMockState.artifactDir。
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册：
 // - homedir() 跟随 process.env.HOME/USERPROFILE，每个用例/文件改 env 就能换数据根；
 // - app.getPath('userData' | 'appData') 取 electronMockState.app.appDataDir。
-// 先把注册槽抢回来，再在 beforeAll 里动态加载业务模块。
+// 先把两个注册槽都抢回来，再在 beforeAll 里动态加载业务模块。
 reclaimEnvMocks()
+reclaimPiCodingAgentMock()
 
 function jsonl(rows: string[]): string {
   return rows.join('\n') + '\n'
@@ -114,6 +98,8 @@ function createIndexedSessions(count: number) {
 
 beforeAll(async () => {
   tempHome = mkdtempSync(join(os.tmpdir(), 'proma-agent-session-manager-'))
+  // 假 SessionManager 的分叉 / 回退产物落到本文件夹具目录，不要写进 os.tmpdir()。
+  piCodingAgentMockState.artifactDir = tempHome
   process.env.HOME = tempHome
   process.env.USERPROFILE = tempHome
   process.env.PROMA_DEV = '0'
@@ -147,8 +133,9 @@ afterAll(async () => {
   const { resetConfigDirCacheForTests } = await import('./config-paths')
   resetConfigDirCacheForTests()
   rmSync(tempHome, { recursive: true, force: true })
-  // 复位共享行为句柄，避免 appDataDir 指向已删除的临时目录泄漏给同进程后续文件。
+  // 复位共享行为句柄，避免 appDataDir / 分叉产物目录指向已删除的临时目录泄漏给同进程后续文件。
   resetEnvMocks()
+  resetPiCodingAgentMock()
 })
 
 describe('Agent 会话 JSONL 读取', () => {

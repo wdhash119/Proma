@@ -68,6 +68,10 @@ function installFakeWindow(options: { throwOnSend?: boolean } = {}): void {
 
 /** 等动态 import + promise 链跑完（广播是异步 fire-and-forget）。 */
 async function flushBroadcast(): Promise<void> {
+  // `notifyChannelChanged` 是 `void import('./channel-events').then(...)`：模块**首次**加载要
+  // 读盘，单个 setTimeout(0) 不够，会把广播推到断言（甚至下一例）之后。先预热模块，
+  // 再等一轮宏任务，结果就与「channel-events 是否已被其它文件加载」无关。
+  await import('./channel-events')
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 

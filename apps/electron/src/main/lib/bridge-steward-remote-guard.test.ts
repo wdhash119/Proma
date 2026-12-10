@@ -8,11 +8,12 @@
  * 每例把 homedir 指向临时目录并清空配置缓存，不触碰真实 ~/.proma。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -23,13 +24,8 @@ let home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-guard-'))
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
 reclaimEnvMocks()
 
-mock.module('./agent-service', () => ({
-  // 本文件只验证命令分发与守卫；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+// 本文件只验证命令分发与守卫，agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）。
+reclaimAgentServiceMocks()
 
 type HandlerModule = typeof import('./bridge-command-handler')
 type WorkspaceManager = typeof import('./agent-workspace-manager')
@@ -124,6 +120,7 @@ beforeEach(() => {
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {

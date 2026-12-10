@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -23,13 +24,8 @@ let home = mkdtempSync(join(os.tmpdir(), 'proma-dingtalk-outbound-'))
 // 先抢占注册槽，保证下面动态加载的业务模块拿到完整统一形状。
 reclaimEnvMocks()
 
-mock.module('./agent-service', () => ({
-  // 本文件只验证出站通道；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+// 本文件只验证出站通道，agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）。
+reclaimAgentServiceMocks()
 
 // Stream 长连接用假 SDK 替代：只验证 start() 完成后的出站注册。
 mock.module('dingtalk-stream-sdk-nodejs', () => {
@@ -111,6 +107,7 @@ beforeEach(() => {
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {

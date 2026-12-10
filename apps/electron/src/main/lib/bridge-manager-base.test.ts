@@ -11,10 +11,17 @@
  * - 日志前缀（`[钉钉 BridgeManager]` 等）与汇总文案不变。
  *
  * 假 Bridge 继承真实 Bridge 类（真实模块在统一 electron mock 抢槽之后、混合类 mock 注册之前
- * 用 TLA 捕获），由 `fakeBridgeBehavior` 开关切换行为：本文件用例期间走假行为，afterAll
- * 关掉开关后，拿到同一泄漏类的后续文件（feishu-outbound / slack-outbound 等）走真实行为。
+ * 用 TLA 捕获）。mock.module 注册的混合类会泄漏给同进程后续文件，所以假行为开关在这里
+ * 收紧到「按例生效 + 构造时快照」：
+ * - `fakeBridgeBehavior` 默认 false（委托真实实现），只在本文件的 beforeEach 打开、
+ *   afterEach 关闭——不再依赖 afterAll 关闸，任何一例失败或提前终止都不会让后续文件
+ *   拿到假行为；
+ * - 每个实例在**构造时**快照开关（`this.fake`），实例生命周期内行为不再随全局开关翻转，
+ *   本文件创建的实例即使留到后续用例也仍是它创建时的语义；
+ * - afterAll 收尾停掉三个 manager 单例持有的实例，避免混合类实例残留在单例 Map 里。
  * Bot 配置走真实 config 模块 + 临时 HOME，不 mock；electron / node:os 由
- * `./test-support/env-mocks` 单点注册，本文件不再自己 mock 这两个模块。
+ * `./test-support/env-mocks`、./agent-service 由 `./test-support/agent-service-mocks`
+ * 单点注册，本文件不再自己 mock 这些模块。
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
@@ -22,6 +29,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 import type {
   DingTalkBotConfig,
   DingTalkBridgeState,
@@ -49,13 +57,9 @@ process.env.USERPROFILE = home
 process.env.PROMA_DEV = '1'
 reclaimEnvMocks()
 
-mock.module('./agent-service', () => ({
-  // 本文件只验证 manager 生命周期；假 Bridge 替代了真实 Bridge 的 Agent 链路。
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+// agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）：假 Bridge
+// 替代了真实 Bridge 的 Agent 链路。
+reclaimAgentServiceMocks()
 
 // 这里不再 mock node:os：config-paths 走 helper 的 node:os mock，homedir() 跟随 env，
 // 上方已在 import 前把 env 指向本文件的临时目录。
@@ -67,10 +71,11 @@ const realSlackBridgeModule = await import('./slack-bridge')
 const realFeishuBridgeModule = await import('./feishu-bridge')
 
 /**
- * true 时混合 Bridge 走假行为（本文件的 manager 用例）；afterAll 置 false，
- * 后续文件拿到的同一个类自动委托真实实现。
+ * 假行为开关：默认 false（混合类一律委托真实实现），只在本文件的 beforeEach 打开、
+ * afterEach 关闭。实例在构造时快照该开关（见各类的 `fake` 字段），因此后续文件即使
+ * 拿到同一个泄漏类也不会执行假行为。
  */
-let fakeBridgeBehavior = true
+let fakeBridgeBehavior = false
 
 // ===== 混合 Bridge：假行为可控，开关关掉后逐方法委托真实类 =====
 
@@ -82,6 +87,8 @@ const slackInstances: MixedSlackBridge[] = []
 const feishuInstances: MixedFeishuBridge[] = []
 
 class MixedDingTalkBridge extends realDingTalkBridgeModule.DingTalkBridge {
+  /** 构造时快照假行为开关：实例行为不随后续全局开关翻转。 */
+  readonly fake = fakeBridgeBehavior
   fakeConfig: DingTalkBotConfig
   fakeStatus: DingTalkBridgeState = { status: 'disconnected' }
   startCalls = 0
@@ -98,7 +105,7 @@ class MixedDingTalkBridge extends realDingTalkBridgeModule.DingTalkBridge {
   }
 
   override async start(): Promise<void> {
-    if (!fakeBridgeBehavior) return super.start()
+    if (!this.fake) return super.start()
     this.startCalls += 1
     if (failStartFor.has(this.fakeConfig.clientId)) {
       this.fakeStatus = { status: 'error', errorMessage: 'fake-start-failed' }
@@ -108,29 +115,31 @@ class MixedDingTalkBridge extends realDingTalkBridgeModule.DingTalkBridge {
   }
 
   override stop(): void {
-    if (!fakeBridgeBehavior) return super.stop()
+    if (!this.fake) return super.stop()
     this.stopCalls += 1
     if (this.failStop) throw new Error('fake-stop-failed')
     this.fakeStatus = { status: 'disconnected' }
   }
 
   override getStatus(): DingTalkBridgeState {
-    return fakeBridgeBehavior ? this.fakeStatus : super.getStatus()
+    return this.fake ? this.fakeStatus : super.getStatus()
   }
 
   override updateConfig(config: DingTalkBotConfig): void {
-    if (!fakeBridgeBehavior) return super.updateConfig(config)
+    if (!this.fake) return super.updateConfig(config)
     this.updateConfigCalls.push(config)
     this.fakeConfig = config
   }
 
   override removeBindingsForDeletedWorkspace(workspaceId: string, sessionIds: Iterable<string>): number {
-    if (!fakeBridgeBehavior) return super.removeBindingsForDeletedWorkspace(workspaceId, sessionIds)
+    if (!this.fake) return super.removeBindingsForDeletedWorkspace(workspaceId, sessionIds)
     return this.removedBindings
   }
 }
 
 class MixedSlackBridge extends realSlackBridgeModule.SlackBridge {
+  /** 构造时快照假行为开关：实例行为不随后续全局开关翻转。 */
+  readonly fake = fakeBridgeBehavior
   fakeConfig: SlackBotConfig
   fakeStatus: SlackBridgeState = { status: 'disconnected', activeBindings: 0, queuedRuns: 0 }
   startCalls = 0
@@ -144,7 +153,7 @@ class MixedSlackBridge extends realSlackBridgeModule.SlackBridge {
   }
 
   override async start(): Promise<void> {
-    if (!fakeBridgeBehavior) return super.start()
+    if (!this.fake) return super.start()
     this.startCalls += 1
     // Slack 的 botToken 存储时已加密，失败开关按 Bot 名称匹配。
     if (failStartFor.has(this.fakeConfig.name)) {
@@ -155,23 +164,25 @@ class MixedSlackBridge extends realSlackBridgeModule.SlackBridge {
   }
 
   override async stop(): Promise<void> {
-    if (!fakeBridgeBehavior) return super.stop()
+    if (!this.fake) return super.stop()
     this.stopCalls += 1
     this.fakeStatus = { status: 'disconnected', activeBindings: 0, queuedRuns: 0 }
   }
 
   override getStatus(): SlackBridgeState {
-    return fakeBridgeBehavior ? this.fakeStatus : super.getStatus()
+    return this.fake ? this.fakeStatus : super.getStatus()
   }
 
   override updateConfig(config: SlackBotConfig): void {
-    if (!fakeBridgeBehavior) return super.updateConfig(config)
+    if (!this.fake) return super.updateConfig(config)
     this.updateConfigCalls.push(config)
     this.fakeConfig = config
   }
 }
 
 class MixedFeishuBridge extends realFeishuBridgeModule.FeishuBridge {
+  /** 构造时快照假行为开关：实例行为不随后续全局开关翻转。 */
+  readonly fake = fakeBridgeBehavior
   fakeConfig: FeishuBotConfig
   fakeStatus: FeishuBridgeState = { status: 'disconnected', activeBindings: 0 }
   fakeBindings: FeishuChatBinding[] = []
@@ -186,7 +197,7 @@ class MixedFeishuBridge extends realFeishuBridgeModule.FeishuBridge {
   }
 
   override async start(): Promise<void> {
-    if (!fakeBridgeBehavior) return super.start()
+    if (!this.fake) return super.start()
     this.startCalls += 1
     if (failStartFor.has(this.fakeConfig.appId)) {
       this.fakeStatus = { status: 'error', activeBindings: 0, errorMessage: 'fake-start-failed' }
@@ -196,22 +207,22 @@ class MixedFeishuBridge extends realFeishuBridgeModule.FeishuBridge {
   }
 
   override stop(): void {
-    if (!fakeBridgeBehavior) return super.stop()
+    if (!this.fake) return super.stop()
     this.stopCalls += 1
     if (this.failStop) throw new Error('fake-stop-failed')
     this.fakeStatus = { status: 'disconnected', activeBindings: this.fakeBindings.length }
   }
 
   override getStatus(): FeishuBridgeState {
-    return fakeBridgeBehavior ? this.fakeStatus : super.getStatus()
+    return this.fake ? this.fakeStatus : super.getStatus()
   }
 
   override listBindings(): FeishuChatBinding[] {
-    return fakeBridgeBehavior ? [...this.fakeBindings] : super.listBindings()
+    return this.fake ? [...this.fakeBindings] : super.listBindings()
   }
 
   override removeBinding(chatId: string): boolean {
-    if (!fakeBridgeBehavior) return super.removeBinding(chatId)
+    if (!this.fake) return super.removeBinding(chatId)
     const next = this.fakeBindings.filter((binding) => binding.chatId !== chatId)
     const removed = next.length !== this.fakeBindings.length
     this.fakeBindings = next
@@ -334,6 +345,8 @@ beforeAll(async () => {
 })
 
 beforeEach(async () => {
+  // 本文件的用例走假 Bridge 行为；afterEach 关闭，不依赖 afterAll 关闸。
+  fakeBridgeBehavior = true
   home = mkdtempSync(join(os.tmpdir(), 'proma-bridge-manager-baseline-'))
   process.env.HOME = home
   process.env.USERPROFILE = home
@@ -361,15 +374,24 @@ beforeEach(async () => {
 
 afterEach(() => {
   restoreConsole()
+  // 关掉假行为开关：即使本文件后续用例崩溃，混合类也不会对之后的文件生效。
+  fakeBridgeBehavior = false
   rmSync(home, { recursive: true, force: true })
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
-afterAll(() => {
+afterAll(async () => {
+  // 收尾：先清空三个 manager 单例持有的实例，避免混合类实例留到后续文件；
+  // 日志用捕获器吞掉，不污染测试输出。
+  installConsoleCapture()
+  await Promise.all([
+    dingtalkBridgeManager?.stopAll(),
+    slackBridgeManager?.stopAll(),
+    feishuBridgeManager?.stopAll(),
+  ])
   restoreConsole()
-  // 关掉假行为开关：后续文件（feishu-outbound / slack-outbound 等）拿到的
-  // 同一个混合类会逐方法委托真实实现。
   fakeBridgeBehavior = false
   rmSync(home, { recursive: true, force: true })
   if (originalHome === undefined) delete process.env.HOME

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import * as os from 'node:os'
@@ -19,13 +19,12 @@ const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明），
-// 本文件不再自己 mock.module：只有 Proxy 设置服务（业务模块，下一阶段治理）仍局部 mock。
+// 本文件不再自己 mock.module：代理设置同样走真实的 ./proxy-settings-service + 临时 HOME。
+// （给 ./proxy-settings-service 打 mock.module 会让同进程里后加载它的
+//  proxy-settings-service.test.ts 拿到只剩 getEffectiveProxyUrl 的残缺模块，整文件失败。）
 // 设备标识文件写在临时 HOME 下，因此 node:os 的 homedir() 必须跟随 env（helper 已内置）。
 // 文件起始处抢回注册槽，beforeAll 里的动态 import 才会拿到统一形状。
 reclaimEnvMocks()
-
-const getEffectiveProxyUrl = mock<() => Promise<string | undefined>>(async () => undefined)
-mock.module('./proxy-settings-service', () => ({ getEffectiveProxyUrl }))
 
 // 固定「当前时间」，避免测试依赖真实时钟。
 const NOW = Date.UTC(2026, 10, 22, 4, 0, 0)
@@ -143,8 +142,6 @@ beforeEach(() => {
   electronMockState.safeStorage.available = false
   electronMockState.safeStorage.throws = false
   electronMockState.app.appDataDir = tempHome
-  getEffectiveProxyUrl.mockReset()
-  getEffectiveProxyUrl.mockResolvedValue(undefined)
   now = NOW
   slept = []
   sleepImpl = async () => undefined
@@ -171,6 +168,15 @@ function runLogin(transport: FakeTransport['transport']) {
     { onDeviceCode: (deviceCode) => deviceCodes.push(deviceCode) },
     baseDependencies(transport),
   )
+}
+
+/**
+ * 写入一份真实的代理配置（手写 JSON 格式与 `saveProxySettings` 一致），
+ * 使 `getEffectiveProxyUrl()` 真的返回该地址；不要再用 mock.module 替换整个模块。
+ */
+async function writeManualProxy(manualUrl: string): Promise<void> {
+  const { getProxySettingsPath } = await import('./config-paths')
+  writeFileSync(getProxySettingsPath(), JSON.stringify({ enabled: true, mode: 'manual', manualUrl }), 'utf-8')
 }
 
 describe('千问 device-code 登录：成功路径', () => {
@@ -448,7 +454,10 @@ describe('千问 device-code 登录：异常与取消', () => {
   })
 
   test('Given 网络异常 When 登录 Then 错误不包含 URL、verifier 或代理地址', async () => {
-    getEffectiveProxyUrl.mockResolvedValue('http://127.0.0.1:7890')
+    await writeManualProxy('http://127.0.0.1:7890')
+    // 自证夹具：真实代理服务确实读到了该地址，否则「不泄露代理地址」这条断言会变成空跑。
+    const { getEffectiveProxyUrl } = await import('./proxy-settings-service')
+    expect(await getEffectiveProxyUrl()).toBe('http://127.0.0.1:7890')
     const fake = createTransport(() => {
       throw new TypeError('fetch failed: https://t.qianwenai.com/cli/device/code?code_verifier=secret-verifier')
     })

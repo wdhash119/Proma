@@ -634,8 +634,8 @@ export function resetEnvMocks(): void {
 /**
  * 已知边界（后续阶段再处理）：
  *
- * 1. 本模块只治理 `electron` / `node:os` / `qrcode`。业务模块（如 `./agent-service`）仍由
- *    各测试文件自行 mock，那类冲突不在本阶段范围内。
+ * 1. 本模块只治理 `electron` / `node:os` / `qrcode`。业务模块（如 `./agent-service`，已收口到
+ *    `test-support/agent-service-mocks.ts`）不走本模块，仍在各自的 helper / 测试文件里治理。
  * 2. 已迁移文件之间共享同一份 `electronMockState`，因此必须成对使用「beforeEach 设置 →
  *    afterEach `resetEnvMocks()`」；漏掉复位会让下一个用例看到上一个用例的 dialog /
  *    safeStorage 行为。

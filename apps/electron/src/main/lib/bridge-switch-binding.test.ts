@@ -6,12 +6,13 @@
  * runAgentHeadless 收到的是目标会话的渠道与模型，而不是全局默认值。
  */
 
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import type { AgentSendInput } from '@proma/shared'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { agentServiceMockState, reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -26,17 +27,11 @@ process.env.PROMA_DEV = '1'
 
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
 reclaimEnvMocks()
+// agent-service 的假实现统一由 ./test-support/agent-service-mocks 注册；本文件只关心
+// runAgentHeadless 拿到的入参，所以在每例 beforeEach 里换成记录器。
+reclaimAgentServiceMocks()
 
 const runCalls: AgentSendInput[] = []
-
-mock.module('./agent-service', () => ({
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async (input: AgentSendInput) => {
-    runCalls.push(input)
-  },
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
 
 type HandlerModule = typeof import('./bridge-command-handler')
 type WorkspaceManager = typeof import('./agent-workspace-manager')
@@ -70,6 +65,9 @@ beforeEach(() => {
   electronMockState.safeStorage.available = false
   configPaths.resetConfigDirCacheForTests()
   runCalls.length = 0
+  agentServiceMockState.runAgentHeadless = (input) => {
+    runCalls.push(input)
+  }
 })
 
 afterEach(() => {
@@ -83,6 +81,7 @@ afterEach(() => {
   configPaths.resetConfigDirCacheForTests()
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 /**

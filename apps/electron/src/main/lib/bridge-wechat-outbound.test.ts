@@ -7,11 +7,12 @@
  * 用假 fetch 走完「扫码 → confirmed → 长轮询」全流程，不触碰真实微信服务。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, qrcodeMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -24,13 +25,8 @@ let home = mkdtempSync(join(os.tmpdir(), 'proma-wechat-outbound-'))
 // 假二维码通过 qrcodeMockState 提供。
 reclaimEnvMocks()
 
-mock.module('./agent-service', () => ({
-  // 本文件只验证出站通道；真实 agent-service 会拉起 Pi 适配器与 Electron 运行时。
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+// 本文件只验证出站通道，agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）。
+reclaimAgentServiceMocks()
 
 type OutboundRegistry = typeof import('./bridge-outbound-registry')
 type WeChatModule = typeof import('./wechat-bridge')
@@ -126,6 +122,7 @@ beforeEach(() => {
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {

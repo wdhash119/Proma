@@ -1,74 +1,30 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   AGENT_RUNTIME_METHODS,
-  AGENT_RUNTIME_PROTOCOL_VERSION,
   PROMA_DEFAULT_PERMISSION_MODE,
-  type AgentRuntimeEvent,
-  type AgentRuntimeRequest,
 } from '@proma/shared'
+import {
+  agentRuntimeClientMockState,
+  reclaimAgentRuntimeClientMock,
+  resetAgentRuntimeClientMock,
+} from '../test-support/agent-runtime-client-mock'
 import type { PiAgentQueryOptions } from './pi-agent-adapter'
 import { computeLiveCompactThresholds } from './live-compact-thresholds'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 
-type RuntimeEventListener = (event: AgentRuntimeEvent) => void
-type RuntimeRequestHandler = (request: AgentRuntimeRequest) => Promise<unknown>
-type ClientOptions = { sessionId: string; env?: NodeJS.ProcessEnv }
+// 主进程 ↔ utility 运行时客户端走 ../test-support/agent-runtime-client-mock 的单点假实现。
+// 本文件的用例只需要「跑完一轮 query 拿 fork 参数与 input」，所以剧本是
+// QUERY_START 之后用 queueMicrotask 推一条 query.end 收尾（迁移前文件内假实现的行为）。
+reclaimAgentRuntimeClientMock()
 
-/** 用真实 structuredClone 模拟 MessagePort 序列化边界，并记录 fork 参数里的 env。 */
-class FakeAgentRuntimeClient {
-  static lastOptions: ClientOptions | undefined
-  static queryInput: Record<string, unknown> | undefined
-
-  /** 重置捕获状态；不在测试里直接给静态字段赋 undefined，避免 TS 控制流把类型收窄成 never。 */
-  static reset(): void {
-    FakeAgentRuntimeClient.lastOptions = undefined
-    FakeAgentRuntimeClient.queryInput = undefined
+beforeEach(() => {
+  resetAgentRuntimeClientMock()
+  agentRuntimeClientMockState.onQueryStart = ({ emit }) => {
+    queueMicrotask(() => emit(AGENT_RUNTIME_METHODS.EVENT_QUERY_END, {}))
   }
-
-  private listener: RuntimeEventListener | undefined
-
-  constructor(options: ClientOptions) {
-    FakeAgentRuntimeClient.lastOptions = options
-  }
-
-  setRequestHandler(_handler: RuntimeRequestHandler): void {}
-
-  onEvent(listener: RuntimeEventListener): () => void {
-    this.listener = listener
-    return () => {
-      if (this.listener === listener) this.listener = undefined
-    }
-  }
-
-  async call(method: string, payload?: unknown): Promise<unknown> {
-    if (method === AGENT_RUNTIME_METHODS.QUERY_START) {
-      const start = structuredClone(payload) as { queryId: string; input: Record<string, unknown> }
-      FakeAgentRuntimeClient.queryInput = start.input
-      queueMicrotask(() => {
-        this.listener?.({
-          protocolVersion: AGENT_RUNTIME_PROTOCOL_VERSION,
-          bootId: 'test-boot',
-          kind: 'event',
-          method: AGENT_RUNTIME_METHODS.EVENT_QUERY_END,
-          sessionId: 'session-1',
-          queryId: start.queryId,
-          payload: {},
-        })
-      })
-      return { accepted: true, queryId: start.queryId }
-    }
-    if (method === AGENT_RUNTIME_METHODS.QUERY_ABORT) {
-      return { accepted: true, completed: true }
-    }
-    return { accepted: true }
-  }
-
-  async stop(): Promise<void> {}
-}
-
-mock.module('../agent-runtime-client', () => ({ AgentRuntimeClient: FakeAgentRuntimeClient }))
+})
 
 const { PiUtilityAdapter } = await import('./pi-utility-adapter')
 
@@ -98,14 +54,13 @@ const liveCompactInput: LiveCompactQueryInput = {
 
 describe('Live Compact fork env 注入', () => {
   test('Given 会话已启用 When 启动 utility 进程 Then 注入同源 SPINE_* env', async () => {
-    FakeAgentRuntimeClient.reset()
     const adapter = new PiUtilityAdapter()
 
     for await (const message of adapter.query(createQueryInput(liveCompactInput))) {
       void message
     }
 
-    const env = FakeAgentRuntimeClient.lastOptions?.env
+    const env = agentRuntimeClientMockState.lastOptions?.env
     expect(env).toBeDefined()
     // 200K 窗口的触发线 / 保留轮预算按阈值单源换算后的值，不允许在这里重新计算。
     expect(env?.SPINE_MIN_TOKENS).toBe('100000')
@@ -119,29 +74,27 @@ describe('Live Compact fork env 注入', () => {
   })
 
   test('Given 会话已启用 When 跨 MessagePort 下发查询 Then 阈值随输入原样到达 utility 侧', async () => {
-    FakeAgentRuntimeClient.reset()
     const adapter = new PiUtilityAdapter()
 
     for await (const message of adapter.query(createQueryInput(liveCompactInput))) {
       void message
     }
 
-    const queryInput = FakeAgentRuntimeClient.queryInput
+    const queryInput = agentRuntimeClientMockState.queryInput
     expect(queryInput).toBeDefined()
     expect(queryInput?.liveCompact).toEqual(liveCompactInput)
     expect(() => structuredClone(queryInput)).not.toThrow()
   })
 
   test('Given 默认关闭 When 启动 utility 进程 Then 不注入 env 且查询输入无该字段', async () => {
-    FakeAgentRuntimeClient.reset()
     const adapter = new PiUtilityAdapter()
 
     for await (const message of adapter.query(createQueryInput())) {
       void message
     }
 
-    expect(FakeAgentRuntimeClient.lastOptions?.env).toBeUndefined()
-    expect(FakeAgentRuntimeClient.queryInput?.liveCompact).toBeUndefined()
+    expect(agentRuntimeClientMockState.lastOptions?.env).toBeUndefined()
+    expect(agentRuntimeClientMockState.queryInput?.liveCompact).toBeUndefined()
   })
 })
 
@@ -240,7 +193,6 @@ describe('Live Compact 接线契约（源码级）', () => {
   })
 
   test('Given query 输入含 onLiveCompactState 函数回调 When 跨进程序列化 Then serializeQueryInput 剥离函数且不抛 DataCloneError', async () => {
-    FakeAgentRuntimeClient.reset()
     const adapter = new PiUtilityAdapter()
     const inputWithCallback: PiAgentQueryOptions = {
       ...createQueryInput(liveCompactInput),
@@ -249,7 +201,7 @@ describe('Live Compact 接线契约（源码级）', () => {
     for await (const message of adapter.query(inputWithCallback)) {
       void message
     }
-    expect(FakeAgentRuntimeClient.queryInput).toBeDefined()
-    expect('onLiveCompactState' in (FakeAgentRuntimeClient.queryInput ?? {})).toBe(false)
+    expect(agentRuntimeClientMockState.queryInput).toBeDefined()
+    expect('onLiveCompactState' in (agentRuntimeClientMockState.queryInput ?? {})).toBe(false)
   })
 })

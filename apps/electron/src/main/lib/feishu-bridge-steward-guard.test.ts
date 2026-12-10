@@ -9,11 +9,12 @@
  * agent-service 被整体替换：本文件只验证守卫与路由，不拉起 Pi 适配器。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { agentServiceMockState, reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 import type {
   AgentSendInput,
   AgentStreamPayload,
@@ -30,30 +31,20 @@ let home = mkdtempSync(join(os.tmpdir(), 'proma-feishu-guard-'))
 
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册（见该文件头部说明）。
 reclaimEnvMocks()
+// agent-service 的假实现统一由 ./test-support/agent-service-mocks 注册；本文件只关心
+// runAgentHeadless 拿到的入参，所以在每例 beforeEach 里换成记录器。
+reclaimAgentServiceMocks()
 
 /** 被调用的 Agent 输入；守卫放行与拒绝的判定依据。 */
 const agentRuns: AgentSendInput[] = []
 
-mock.module('./agent-service', () => ({
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async (input: AgentSendInput) => {
-    agentRuns.push(input)
-  },
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
-
 /**
- * 渠道/模型解析只依赖 channel-manager；本文件不涉及模型切换，
- * 用最小桩隔离渠道配置读取（另一处并行改动的文件），让守卫测试只关注路由。
+ * 渠道/模型解析只用真实 `./bridge-model-utils`：
+ * `mock.module` 是进程级注册表，这里注册的空白桩会被同进程里后加载的
+ * `bridge-switch-binding.test.ts` 拿到，导致 /switch 解析不到渠道模型
+ * （“单跑绿、全量换序跑失败”）。本文件不测模型切换，且临时 HOME 下没有渠道配置，
+ * 真实模块本来就只能返回空列表，无需 mock。
  */
-mock.module('./bridge-model-utils', () => ({
-  listSwitchableChannels: () => [],
-  getEnabledModels: () => [],
-  resolveChannelByIndex: () => undefined,
-  resolveModelByIndex: () => undefined,
-  describeBindingModel: () => ({ channelName: '未设置', modelName: '未设置', valid: false }),
-}))
 
 type BridgeModule = typeof import('./feishu-bridge')
 type WorkspaceManager = typeof import('./agent-workspace-manager')
@@ -193,12 +184,16 @@ beforeEach(() => {
   electronMockState.safeStorage.available = false
   resetConfigState()
   agentRuns.length = 0
+  agentServiceMockState.runAgentHeadless = (input) => {
+    agentRuns.push(input)
+  }
   settingsService.updateSettings({ agentChannelId: 'test-channel', agentWorkspaceId: undefined })
 })
 
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {

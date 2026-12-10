@@ -7,11 +7,12 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { FeishuBotConfig } from '@proma/shared'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -25,21 +26,42 @@ process.env.USERPROFILE = home
 process.env.PROMA_DEV = '1'
 reclaimEnvMocks()
 
+// agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）。
+reclaimAgentServiceMocks()
+
 const createCalls: Array<{ receive_id: string; content: string }> = []
 const replyCalls: Array<{ message_id: string; content: string }> = []
 let sendFailure: Error | null = null
 let sendCode = 0
 
-mock.module('./agent-service', () => ({
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+/** 本文件的 Bot id；`FeishuBridge.start()` 按 id 从 feishu-config 取 App Secret。 */
+const BOT_ID = 'feishu-bot-test'
 
-mock.module('./feishu-config', () => ({
-  getDecryptedBotAppSecret: () => 'test-secret',
-}))
+/**
+ * 落一份真实的飞书 Bot 配置，**不** `mock.module('./feishu-config')`。
+ *
+ * mock.module 是进程级注册表（语义见 `test-support/env-mocks.ts` 头部）：这里 mock 的残缺
+ * 形状只有 `getDecryptedBotAppSecret`，同进程里后加载 `feishu-config` 的文件
+ * （`platform-bot-config.test.ts`、`bridge-manager-base.test.ts`）会拿到没有
+ * `saveFeishuBotConfig` / `getFeishuBotById` 的模块，整文件失败——即
+ * 「单跑绿、全量换序跑失败」。飞书的密文器允许明文回退（`plaintextFallback: true`），
+ * 所以直接用明文 appSecret 落盘即可，同时顺便覆盖「按 Bot id 读回 App Secret」真实路径。
+ */
+function writeFeishuBotConfig(): void {
+  const configPath = configPaths.getFeishuConfigPath()
+  mkdirSync(dirname(configPath), { recursive: true })
+  writeFileSync(configPath, JSON.stringify({
+    version: 2,
+    bots: [{
+      id: BOT_ID,
+      name: '测试飞书机器人',
+      enabled: true,
+      appId: 'cli_test',
+      appSecret: 'test-secret',
+      domain: 'feishu',
+    }],
+  }, null, 2), 'utf-8')
+}
 
 const fakeRawClient = {
   request: async () => ({}),
@@ -96,8 +118,9 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
-  // 保持迁移前语义：本文件不依赖 safeStorage 加密。
+  // 保持迁移前语义：本文件不依赖 safeStorage 加密（飞书密文器允许明文回退）。
   electronMockState.safeStorage.available = false
+  writeFeishuBotConfig()
   outbound.resetBridgeOutboundForTests()
   createCalls.length = 0
   replyCalls.length = 0
@@ -108,6 +131,7 @@ beforeEach(() => {
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {
@@ -123,7 +147,7 @@ afterAll(() => {
 
 function botConfig(): FeishuBotConfig {
   return {
-    id: 'feishu-bot-test',
+    id: BOT_ID,
     name: '测试飞书机器人',
     enabled: true,
     appId: 'cli_test',

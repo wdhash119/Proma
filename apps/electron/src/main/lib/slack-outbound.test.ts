@@ -6,11 +6,12 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { SlackBotConfig } from '@proma/shared'
-import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { electronMockState, encodeMockCipherText, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks, resetAgentServiceMocks } from './test-support/agent-service-mocks'
 
 const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
@@ -23,6 +24,8 @@ process.env.HOME = home
 process.env.USERPROFILE = home
 process.env.PROMA_DEV = '1'
 reclaimEnvMocks()
+// agent-service 只需要空实现（统一由 test-support/agent-service-mocks 注册）。
+reclaimAgentServiceMocks()
 
 interface PostCall {
   channel: string
@@ -34,17 +37,36 @@ let postCalls: PostCall[] = []
 let postFailure: Error | null = null
 let postOkFalse = false
 
-mock.module('./agent-service', () => ({
-  agentEventBus: { on: () => () => {} },
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-  isAgentSessionActive: () => false,
-}))
+/** 本文件的 Bot id；`SlackBridge` 按 id 从 slack-config 读 token。 */
+const BOT_ID = 'slack-bot-test'
+/** Slack 密文前缀，与 `slack-config.ts` 的 `SAFE_STORAGE_PREFIX` 一致。 */
+const SLACK_CIPHER_TAG = 'safeStorage:v1:'
 
-mock.module('./slack-config', () => ({
-  getDecryptedSlackBotToken: () => 'xoxb-test',
-  getDecryptedSlackAppToken: () => 'xapp-test',
-}))
+/**
+ * 落一份真实的 Slack Bot 配置，**不** `mock.module('./slack-config')`。
+ *
+ * mock.module 是进程级注册表（语义见 `test-support/env-mocks.ts` 头部）：这里 mock 的残缺
+ * 形状只有两个 token 读取函数，同进程里后加载 `slack-config` 的文件（如
+ * `platform-bot-config.test.ts`、`bridge-manager-base.test.ts`）会拿到没有
+ * `saveSlackBotConfig` / `getSlackBotById` 的模块，整文件失败——即
+ * 「单跑绿、全量换序跑失败」。用真实 config 文件隔离同样彻底，且能一并覆盖
+ * 「按 Bot id 解密 token」这条真实路径。
+ */
+function writeSlackBotConfig(): void {
+  const configPath = configPaths.getSlackConfigPath()
+  mkdirSync(dirname(configPath), { recursive: true })
+  writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    bots: [{
+      id: BOT_ID,
+      name: '测试机器人',
+      enabled: true,
+      // safeStorage 在 mock 里可逆（enc: 前缀 + base64），因此可以走真实的密文格式。
+      botToken: `${SLACK_CIPHER_TAG}${encodeMockCipherText('xoxb-test')}`,
+      appToken: `${SLACK_CIPHER_TAG}${encodeMockCipherText('xapp-test')}`,
+    }],
+  }, null, 2), 'utf-8')
+}
 
 const fakeClient = {
   auth: {
@@ -99,8 +121,10 @@ beforeEach(() => {
   process.env.USERPROFILE = home
   process.env.PROMA_DEV = '1'
   configPaths.resetConfigDirCacheForTests()
-  // 保持迁移前语义：本文件不依赖 safeStorage 加密（slack-config 已被整体 mock）。
-  electronMockState.safeStorage.available = false
+  // 本文件走真实的 slack-config：token 用 mock safeStorage 的密文格式落盘，
+  // 所以加密必须可用（不可用时 slack-config 会拒绝使用 token）。
+  electronMockState.safeStorage.available = true
+  writeSlackBotConfig()
   outbound.resetBridgeOutboundForTests()
   postCalls = []
   postFailure = null
@@ -110,6 +134,7 @@ beforeEach(() => {
 afterEach(() => {
   // 复位共享行为，防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetAgentServiceMocks()
 })
 
 afterAll(() => {
@@ -125,7 +150,7 @@ afterAll(() => {
 
 function botConfig(): SlackBotConfig {
   return {
-    id: 'slack-bot-test',
+    id: BOT_ID,
     name: '测试机器人',
     enabled: true,
     botToken: 'xoxb-test',

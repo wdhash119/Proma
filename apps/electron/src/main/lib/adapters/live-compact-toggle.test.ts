@@ -8,77 +8,34 @@
  *    （fake client 记录 method 与 payload，模拟 MessagePort 边界）。
  */
 
-import { describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   AGENT_RUNTIME_METHODS,
-  AGENT_RUNTIME_PROTOCOL_VERSION,
   PROMA_DEFAULT_PERMISSION_MODE,
-  type AgentRuntimeEvent,
-  type AgentRuntimeRequest,
 } from '@proma/shared'
+import {
+  agentRuntimeClientMockState,
+  reclaimAgentRuntimeClientMock,
+  resetAgentRuntimeClientMock,
+} from '../test-support/agent-runtime-client-mock'
+import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
 import type { PiAgentQueryOptions } from './pi-agent-adapter'
 
-type RuntimeEventListener = (event: AgentRuntimeEvent) => void
-type RuntimeRequestHandler = (request: AgentRuntimeRequest) => Promise<unknown>
+// 本文件经 pi-agent-adapter 间接触达 electron 单例（真实的 electron 测试包不导出 shell），
+// 所以和其余已迁移文件一样先抢 electron / node:os 的注册槽。主进程 ↔ utility 运行时客户端
+// 走 ../test-support/agent-runtime-client-mock 的单点假实现；本文件需要「查询保持运行中」
+// 的语义（默认行为），因此不声明 onQueryStart 剧本。两者都必须写在动态加载业务模块之前。
+reclaimEnvMocks()
+reclaimAgentRuntimeClientMock()
 
-interface RecordedCall {
-  method: string
-  payload?: unknown
-}
+beforeEach(() => {
+  resetAgentRuntimeClientMock()
+})
 
-/** 用真实 structuredClone 模拟 MessagePort 序列化边界，并记录全部 RPC 调用。 */
-class FakeAgentRuntimeClient {
-  static calls: RecordedCall[] = []
-
-  private listener: RuntimeEventListener | undefined
-  private queryId: string | undefined
-
-  static reset(): void {
-    FakeAgentRuntimeClient.calls = []
-  }
-
-  constructor(_options: { sessionId: string }) {}
-
-  setRequestHandler(_handler: RuntimeRequestHandler): void {}
-
-  onEvent(listener: RuntimeEventListener): () => void {
-    this.listener = listener
-    return () => {
-      if (this.listener === listener) this.listener = undefined
-    }
-  }
-
-  private emitEnd(): void {
-    if (!this.queryId) return
-    this.listener?.({
-      protocolVersion: AGENT_RUNTIME_PROTOCOL_VERSION,
-      bootId: 'test-boot',
-      kind: 'event',
-      method: AGENT_RUNTIME_METHODS.EVENT_QUERY_END,
-      queryId: this.queryId,
-      payload: {},
-    })
-  }
-
-  async call(method: string, payload?: unknown): Promise<unknown> {
-    FakeAgentRuntimeClient.calls.push({ method, payload: payload ? structuredClone(payload) : undefined })
-    if (method === AGENT_RUNTIME_METHODS.QUERY_START) {
-      const start = payload as { queryId: string }
-      this.queryId = start.queryId
-      return { accepted: true, queryId: start.queryId }
-    }
-    if (method === AGENT_RUNTIME_METHODS.QUERY_ABORT) {
-      // 真实运行时在 abort 后会推一条 query.end，这里照同样时序收尾。
-      this.emitEnd()
-      return { accepted: true, completed: true }
-    }
-    return { accepted: true }
-  }
-
-  async stop(): Promise<void> {}
-}
-
-mock.module('../agent-runtime-client', () => ({ AgentRuntimeClient: FakeAgentRuntimeClient }))
+afterEach(() => {
+  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  resetEnvMocks()
+})
 
 const { PiUtilityAdapter } = await import('./pi-utility-adapter')
 const { PiAgentAdapter, applyLiveCompactEnabled } = await import('./pi-agent-adapter')
@@ -161,16 +118,16 @@ describe('PiAgentAdapter 运行中刷新开关', () => {
 
 describe('PiUtilityAdapter 中途推送 RPC', () => {
   test('Given 运行中的查询 When 刷新开关 Then 经 setLiveCompactEnabled RPC 下发布尔值与 sessionId', async () => {
-    FakeAgentRuntimeClient.reset()
+    resetAgentRuntimeClientMock()
     const adapter = new PiUtilityAdapter()
     const iterator = adapter.query(createQueryInput())[Symbol.asyncIterator]()
     const firstNext = iterator.next()
     await flushMicrotasks()
 
-    FakeAgentRuntimeClient.calls = []
+    agentRuntimeClientMockState.calls = []
     await adapter.setLiveCompactEnabled('session-1', false)
 
-    expect(FakeAgentRuntimeClient.calls).toEqual([
+    expect(agentRuntimeClientMockState.calls).toEqual([
       {
         method: AGENT_RUNTIME_METHODS.QUERY_SET_LIVE_COMPACT,
         payload: { sessionId: 'session-1', enabled: false },
@@ -183,11 +140,11 @@ describe('PiUtilityAdapter 中途推送 RPC', () => {
   })
 
   test('Given 会话没有运行中的查询 When 刷新开关 Then 不发 RPC', async () => {
-    FakeAgentRuntimeClient.reset()
+    resetAgentRuntimeClientMock()
     const adapter = new PiUtilityAdapter()
 
     await adapter.setLiveCompactEnabled('session-missing', true)
 
-    expect(FakeAgentRuntimeClient.calls).toEqual([])
+    expect(agentRuntimeClientMockState.calls).toEqual([])
   })
 })

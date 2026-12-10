@@ -8,12 +8,13 @@
  * 4. 适配器接线：flash-sh 必须走 flash-sh operations，且 runtime_capabilities 文案正确。
  */
 
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import type { ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { delimiter as pathDelimiter, dirname, join, resolve } from 'node:path'
 import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
+import { reclaimVisionRelayMock, resetVisionRelayMock } from '../test-support/vision-relay-mock'
 import type { AgentRuntimeEnv } from '../agent-runtime-env'
 import {
   FLASH_SH_INLINE_SCRIPT_MAX_BYTES,
@@ -24,20 +25,19 @@ import {
 
 // 适配器模块会间接触达 electron 单例。electron / node:os 的 mock 统一由
 // ../test-support/env-mocks 注册（完整形状 + 行为句柄）；本文件不依赖 app/dialog 的具体
-// 行为，先把注册槽抢回来，再截断通往 electron 的视觉中继静态边。
+// 行为，先把注册槽抢回来，再截断通往 electron 的视觉中继静态边（假实现同样收口到
+// ../test-support/vision-relay-mock，不再在本文件里 mock.module）。
 reclaimEnvMocks()
-mock.module('../vision-relay-service', () => ({
-  inspectImageWithVisionRelay: async () => ({ ok: false, error: 'vision relay disabled in test' }),
-  getVisionRelayRouteLabel: () => 'test',
-}))
+reclaimVisionRelayMock()
 
 const adapter = await import('./pi-agent-adapter')
 // 预加载 Pi SDK：首次 transpile 会吃满单测 5s 预算，放在用例外避免冷启动误报超时。
 const sdk = await import('@earendil-works/pi-coding-agent')
 
 afterEach(() => {
-  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
+  // 本文件不依赖 electron / 视觉中继的具体行为，复位只是防止状态泄漏给同进程后续文件。
   resetEnvMocks()
+  resetVisionRelayMock()
 })
 
 const isWindows = process.platform === 'win32'

@@ -1,10 +1,17 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { beforeEach, describe, expect, test } from 'bun:test'
 import type { QianwenPlanQuotaCredentials } from '@proma/shared'
 import { serializeQianwenPlanQuotaCredentials } from '@proma/shared'
+import { reclaimEnvMocks } from './test-support/env-mocks'
 
 /**
  * 自动续期的行为契约：门控真值表、去重、失败冷却、最小间隔、成功保存与广播。
  * 全部依赖注入，不触发真实登录、窗口或渠道写入。
+ *
+ * 本文件**不** mock `./qianwen-oauth-service` / `./qianwen-auth-window` /
+ * `./qianwen-plan-quota`：`mock.module` 是进程级注册表，注册后同进程里后加载这三个模块的
+ * 测试文件（qianwen-oauth-service / qianwen-auth-window / qianwen-plan-quota 自己的测试）
+ * 会拿到假实现，「单跑绿、全量换序跑失败」。本文件所有外部依赖都从 `deps` 注入，
+ * 真实的三个模块只会被加载、不会被调用，因此无需 mock 也无需担心真实登录。
  */
 
 /** 登录服务定义的取消文案（取消不是失败，不写冷却）。 */
@@ -13,18 +20,9 @@ const CANCEL_MESSAGE = '千问登录已取消'
 const FAILURE_MESSAGE = '千问请求超时，请检查网络或代理后重试'
 const TRUSTED_URL = 'https://account.qianwenai.com/cli/device/verify?code=abc'
 
-mock.module('./qianwen-oauth-service', () => ({
-  loginQianwenOAuth: async () => { throw new Error('不应使用真实登录') },
-  isQianwenOAuthLoginInProgress: () => false,
-  cancelQianwenOAuthLogin: () => undefined,
-  isQianwenLoginCancelledError: (error: unknown) => error instanceof Error && error.message === CANCEL_MESSAGE,
-}))
-mock.module('./qianwen-auth-window', () => ({
-  openQianwenAuthWindow: async () => ({ close: () => undefined }),
-}))
-mock.module('./qianwen-plan-quota', () => ({
-  invalidateQianwenDerivedToken: () => undefined,
-}))
+// electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册：下面动态加载的真实
+// qianwen-auth-window 会用 electron 的 BrowserWindow，先抢回注册槽再加载。
+reclaimEnvMocks()
 
 const {
   QIANWEN_AUTO_RENEW_COOLDOWN_MS,

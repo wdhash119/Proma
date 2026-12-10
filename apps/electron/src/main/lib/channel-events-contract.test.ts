@@ -20,6 +20,9 @@ const preloadPath = join(mainLib, '../../preload/index.ts')
 const broadcastPath = join(mainLib, 'channel-events.ts')
 const autoRenewPath = join(mainLib, 'qianwen-quota-auto-renew.ts')
 const badgePath = join(mainLib, '../../renderer/components/models/ChannelPlanQuotaBadge.tsx')
+const channelManagerPath = join(mainLib, 'channel-manager.ts')
+const rendererMainPath = join(mainLib, '../../renderer/main.tsx')
+const rendererSyncPath = join(mainLib, '../../renderer/lib/channel-events-sync.ts')
 
 function read(path: string): string {
   return readFileSync(path, 'utf8')
@@ -58,5 +61,44 @@ describe('渠道变更推送四层契约', () => {
     expect(source).toContain('invalidateChannelPlanQuota')
     expect(source).toContain('listChannels()')
     expect(source).toContain('setChannels')
+  })
+
+  test('Given 渲染层全局刷新 When 检查挂点 Then 应用级订阅重拉渠道列表而不是只靠徽标', () => {
+    const mainSource = read(rendererMainPath)
+    expect(mainSource).toContain('ChannelEventsInitializer')
+    expect(mainSource).toContain('subscribeChannelEventsRefresh')
+    // 只在主窗口挂载一次：多窗口渲染树里重复挂订阅会叠加 IPC 监听。
+    expect(mainSource.match(/<ChannelEventsInitializer \/>/g)).toHaveLength(1)
+
+    const syncSource = read(rendererSyncPath)
+    expect(syncSource).toContain('channel:changed')
+    expect(syncSource).toContain('listChannels')
+    expect(syncSource).toContain('applyChannels')
+    // 退订与在途请求合并是全局订阅的安全前提。
+    expect(syncSource).toContain('disposed')
+    expect(syncSource).toContain('pending')
+  })
+
+  test('Given 三个后台凭据回写点 When 检查时序 Then 都在写盘成功后广播', () => {
+    const source = read(channelManagerPath)
+    // 统一走一个动态导入 + 吞错的小 helper，避免三处重复 try/catch 与静态依赖 electron。
+    expect(source).toContain("import('./channel-events')")
+    expect(source).toContain('function notifyChannelChanged(channelId: string): void')
+    // 广播失败只降级为界面延迟刷新，不能被当成凭据保存失败。
+    expect(source).toContain('渠道变更广播失败')
+
+    for (const writer of [
+      'persistCodexOAuthCredentials',
+      'persistGithubCopilotOAuthCredentials',
+      'persistXaiOAuthCredentials',
+    ]) {
+      const functionBody = source.slice(source.indexOf(`export function ${writer}`))
+      const bodyEnd = functionBody.indexOf('\n}\n')
+      const body = bodyEnd === -1 ? functionBody : functionBody.slice(0, bodyEnd)
+      const updateAt = body.indexOf('updateChannel(')
+      const notifyAt = body.indexOf('notifyChannelChanged(channelId)')
+      expect(updateAt).toBeGreaterThan(-1)
+      expect(notifyAt).toBeGreaterThan(updateAt)
+    }
   })
 })

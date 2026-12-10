@@ -76,6 +76,7 @@ import { ArrowUpRight } from 'lucide-react'
 import { diffCapabilities } from '@proma/shared'
 import type { WorkspaceCapabilities } from '@proma/shared'
 import { showCapabilityChangeToasts } from './lib/capabilities-toast'
+import { subscribeChannelEventsRefresh } from './lib/channel-events-sync'
 import { GlobalShortcuts } from './components/shortcuts/GlobalShortcuts'
 import { VoiceDictationApp } from './components/voice-dictation/VoiceDictationApp'
 import { TabSwitcher } from './components/tabs/TabSwitcher'
@@ -317,6 +318,29 @@ function AgentSettingsInitializer(): null {
       unsubFiles()
     }
   }, [bumpCapabilities, bumpFiles, bumpGitDiffRefresh, currentWorkspaceId, setAgentWorkspaces, workspaces])
+
+  return null
+}
+
+/**
+ * 渠道变更初始化组件
+ *
+ * 后台写渠道路径（Codex / GitHub Copilot / xAI 凭据刷新、千问额度续期）没有 invoke
+ * 能回传结果，只能靠主进程的 channel:changed 推送。应用级订阅在这里统一重拉渠道列表，
+ * 让设置页、模型选择器、搜索等所有读 channelsAtom 的入口一起离开陈旧状态；
+ * 额度徽标自己的订阅保留（它还要清额度缓存）。
+ */
+function ChannelEventsInitializer(): null {
+  const setChannels = useSetAtom(channelsAtom)
+
+  useEffect(() => {
+    return subscribeChannelEventsRefresh({
+      subscribe: (listener) => window.electronAPI.onChannelChanged(listener),
+      listChannels: () => window.electronAPI.listChannels(),
+      applyChannels: setChannels,
+      onError: (error) => console.error('[渠道变更] 刷新渠道列表失败:', error),
+    })
+  }, [setChannels])
 
   return null
 }
@@ -983,6 +1007,7 @@ if (isQuickTaskWindow) {
     <React.StrictMode>
       <ThemeInitializer />
       <AgentSettingsInitializer />
+      <ChannelEventsInitializer />
       <NotificationsInitializer />
       <DockBadgeInitializer />
       <UiPreferencesInitializer />

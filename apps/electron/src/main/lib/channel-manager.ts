@@ -753,6 +753,24 @@ export function decryptApiKey(channelId: string): string {
  */
 const inflightCodexRefresh = new Map<string, Promise<CodexOAuthCredentials>>()
 
+/**
+ * 后台凭据回写后广播渠道变更。
+ *
+ * OAuth 刷新与凭据续期都是主进程自行写盘，调用方没有任何 invoke 能把结果回传
+ * 渲染层；不广播时设置页与模型选择器会一直显示旧凭据（例如仍提示「登录已过期」）。
+ *
+ * 用动态导入而非静态 import：广播模块依赖 electron.BrowserWindow，而本模块的
+ * 纯逻辑单测经常只 mock safeStorage 等少量导出，静态引入会在链接期把测试拖挂。
+ * 广播失败只意味着界面刷新推迟到下次读盘，绝不能让它把已成功的凭据保存记成失败。
+ */
+function notifyChannelChanged(channelId: string): void {
+  void import('./channel-events')
+    .then(({ broadcastChannelChanged }) => broadcastChannelChanged(channelId))
+    .catch((error: unknown) => {
+      console.warn('[渠道管理] 渠道变更广播失败，界面刷新将延后:', channelId, error)
+    })
+}
+
 /** 保存 Pi 或 Proma 刷新后的完整 Codex OAuth 凭据。 */
 export function persistCodexOAuthCredentials(channelId: string, credentials: CodexOAuthCredentials): void {
   const channel = getChannelById(channelId)
@@ -766,6 +784,8 @@ export function persistCodexOAuthCredentials(channelId: string, credentials: Cod
     accountId: credentials.accountId ?? existing?.accountId,
   }
   updateChannel(channelId, { apiKey: serializeCodexCredentials(merged) })
+  // 必须在写盘成功之后广播：渲染层收到事件就会立刻回读渠道列表。
+  notifyChannelChanged(channelId)
 }
 
 /**
@@ -838,6 +858,7 @@ export function persistGithubCopilotOAuthCredentials(
     return false
   }
   updateChannel(channelId, { apiKey: serializeGithubCopilotCredentials(credentials) })
+  notifyChannelChanged(channelId)
   return true
 }
 
@@ -874,6 +895,7 @@ export function persistXaiOAuthCredentials(channelId: string, credentials: XaiOA
   }
   updateChannel(channelId, { apiKey: serializeXaiCredentials(credentials) })
   rememberXaiOAuthCredentials(channelId, credentials, true)
+  notifyChannelChanged(channelId)
 }
 
 /** 解析 xAI（Grok/X 订阅）凭据，按 expiry 刷新并回写加密渠道存储。 */

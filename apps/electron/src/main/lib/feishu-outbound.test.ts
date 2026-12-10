@@ -1,9 +1,13 @@
 /**
- * 飞书 Bridge 出站注册与 strict 投递 BDD 测试。
+ * 飞书 Bridge 出站注册、strict 投递与凭证连接测试 BDD 测试。
  *
  * 用假 LarkChannel 验证：连接成功后按 bot ID 注册；群聊 contextToken 走 reply，
  * 私聊走 create；SDK 失败抛给 outbox；stop 后注销。另用源码契约锁住 headless
  * run 的 run-scoped origin 包装。
+ *
+ * 出站用例之外还有一组 `testConnection` 用例：它走的是 `new lark.Client(...)` +
+ * `client.auth.tenantAccessToken.internal(...)`，与本文件的假 Channel 互不相干
+ * （不注册中继、不读 Bot 配置），因此放在同一文件里共用一份完整的 SDK 形状。
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
@@ -88,10 +92,56 @@ const fakeChannel = {
   disconnect: async () => {},
 }
 
+// ===== 假 Lark SDK：形状按「运行期真正被消费的成员」补全 =====
+//
+// `@larksuiteoapi/node-sdk` 真身会建 HTTP / WebSocket 连接并读全局配置，不能拉进测试进程；
+// 所以继续用 mock.module，但形状必须覆盖仓内全部运行期消费点，否则「单文件 mock 泄漏给
+// 后续文件」时会以 `ExportNotFound` / `x is not a constructor` 整文件挂掉
+// （bun mock.module 语义见 `test-support/env-mocks.ts` 头部）。消费点枚举：
+//   - `start()`：`createLarkChannel` + `Domain` + `LoggerLevel`；
+//   - `testConnection()`：`new Client(...)` + `AppType.SelfBuild` + `client.auth.tenantAccessToken.internal`；
+//   - `ipc.ts` 扫码注册：`registerApp`（本仓测试不加载 ipc，这里给显式抛错而不是留空键，
+//     以后真有测试触达时能一眼看出是测试替身没实现，而不是 "is not a function"）。
+// 枚举取值与真实 SDK 对齐（AppType.SelfBuild=0、Domain.Feishu=0 / Lark=1、LoggerLevel.warn=2），
+// 这样断言比较的是语义而不是随手编的字符串。
+const LARK_APP_TYPE = { SelfBuild: 0, ISV: 1 } as const
+const LARK_DOMAIN = { Feishu: 0, Lark: 1 } as const
+
+/** `testConnection` 的 tenant_access_token 响应行为；每例在 beforeEach 复位。 */
+let tenantTokenCode = 0
+let tenantTokenMsg: string | undefined
+let tenantTokenFailure: Error | null = null
+/** 每次 `new Client(...)` 的入参，用于断言 domain / appType 映射。 */
+const larkClientOptions: Array<Record<string, unknown>> = []
+/** tenant_access_token 请求体，用于断言 appId / appSecret 透传。 */
+const tenantTokenRequests: Array<{ app_id: string; app_secret: string }> = []
+
+/** 只实现被测代码用到的 auth 子路径；其余 API 一旦被触达就应显式失败。 */
+class FakeLarkClient {
+  readonly auth = {
+    tenantAccessToken: {
+      internal: async (args: { data: { app_id: string; app_secret: string } }) => {
+        if (tenantTokenFailure) throw tenantTokenFailure
+        tenantTokenRequests.push({ ...args.data })
+        return { code: tenantTokenCode, msg: tenantTokenMsg }
+      },
+    },
+  }
+
+  constructor(options: Record<string, unknown>) {
+    larkClientOptions.push(options)
+  }
+}
+
 mock.module('@larksuiteoapi/node-sdk', () => ({
   createLarkChannel: () => fakeChannel,
-  Domain: { Lark: 'lark', Feishu: 'feishu' },
-  LoggerLevel: { warn: 'warn' },
+  Client: FakeLarkClient,
+  AppType: LARK_APP_TYPE,
+  Domain: LARK_DOMAIN,
+  LoggerLevel: { fatal: 0, error: 1, warn: 2, info: 3, debug: 4, trace: 5 },
+  registerApp: async () => {
+    throw new Error('测试替身未实现 registerApp：扫码注册需要真实飞书网络')
+  },
 }))
 
 type OutboundRegistry = typeof import('./bridge-outbound-registry')
@@ -126,6 +176,11 @@ beforeEach(() => {
   replyCalls.length = 0
   sendFailure = null
   sendCode = 0
+  tenantTokenCode = 0
+  tenantTokenMsg = undefined
+  tenantTokenFailure = null
+  larkClientOptions.length = 0
+  tenantTokenRequests.length = 0
 })
 
 afterEach(() => {
@@ -236,5 +291,57 @@ describe('飞书管家中继出站', () => {
     expect(source).toContain("registerBridgeOutbound('feishu'")
     expect(source).toContain("unregisterBridgeOutbound('feishu', this.botConfig.id)")
     expect(source).toContain('sendOutboundTextStrict')
+  })
+})
+
+/**
+ * `FeishuBridge.testConnection` 走独立路径：临时 `new Client(...)` + 换 tenant_access_token，
+ * 不注册中继、不读落盘 Bot 配置、不改连接状态，所以与上面的出站用例互不影响。
+ */
+describe('飞书凭证连接测试', () => {
+  function bridge(): InstanceType<FeishuModule['FeishuBridge']> {
+    return new feishuModule.FeishuBridge(botConfig())
+  }
+
+  test('Given 凭证有效 When 测试连接 Then 成功并返回截断的 App 标识', async () => {
+    const result = await bridge().testConnection('cli_a1b2c3d4e5', 'secret-ok', 'feishu')
+
+    expect(result).toEqual({ success: true, message: '连接成功', botName: 'App cli_a1b2...' })
+    // 凭证透传给 tenant_access_token 换取接口；domain / appType 按飞书自建应用映射。
+    expect(tenantTokenRequests).toEqual([{ app_id: 'cli_a1b2c3d4e5', app_secret: 'secret-ok' }])
+    expect(larkClientOptions).toHaveLength(1)
+    expect(larkClientOptions[0]).toMatchObject({
+      appId: 'cli_a1b2c3d4e5',
+      appSecret: 'secret-ok',
+      domain: LARK_DOMAIN.Feishu,
+      appType: LARK_APP_TYPE.SelfBuild,
+    })
+  })
+
+  test('Given domain=lark When 测试连接 Then 客户端用 Lark 域名', async () => {
+    await bridge().testConnection('cli_lark', 'secret-ok', 'lark')
+
+    expect(larkClientOptions[0]?.domain).toBe(LARK_DOMAIN.Lark)
+    expect(larkClientOptions[0]?.appType).toBe(LARK_APP_TYPE.SelfBuild)
+  })
+
+  test('Given 飞书返回非 0 code When 测试连接 Then 失败并带业务错误码', async () => {
+    tenantTokenCode = 99991663
+    tenantTokenMsg = 'app secret invalid'
+
+    const result = await bridge().testConnection('cli_bad', 'secret-bad', 'feishu')
+
+    expect(result.success).toBe(false)
+    expect(result.message).toBe('飞书 API 错误: app secret invalid (code: 99991663)')
+  })
+
+  test('Given SDK 请求抛错 When 测试连接 Then 失败且错误文本已脱敏', async () => {
+    tenantTokenFailure = new Error('request failed: app_secret=super-secret-value')
+
+    const result = await bridge().testConnection('cli_bad', 'super-secret-value', 'feishu')
+
+    expect(result.success).toBe(false)
+    expect(result.message).toBe('连接失败: request failed: app_secret=[REDACTED]')
+    expect(result.message).not.toContain('super-secret-value')
   })
 })

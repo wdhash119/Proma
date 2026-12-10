@@ -3,9 +3,18 @@
  *
  * 覆盖三层：creation/update 拒绝、历史脏数据不可启用、scheduler 运行前防御性拒绝。
  * 不启动真实 Agent，也不触发真实通知。
+ *
+ * 通知服务（./automation-notification-service）**不 mock**：它没有模块级副作用——只静态
+ * import agent-session-manager（本文件已通过 scheduler 加载真身）与 feishu-bridge-manager
+ * （单例构造只存一份 spec，不建连接、不读配置）。它真正的副作用（发飞书卡片）只在
+ * `notifyAutomationRunFinished` 被调用时发生，而本文件四条用例都在执行入口前被拒绝
+ * （`runAutomationNow` 在 `runAutomation` 之前抛错），走不到通知分支。
+ * 反过来，mock 掉它是行为级泄漏：bun 的 mock.module 跨文件永久生效，同进程里后加载的
+ * 文件会拿到「完成通知静默成功」的假服务，出错也不报。若以后新增真正跑完一轮的用例，
+ * 请显式隔离通知（保持临时 HOME + 空 Bot 配置，并断言 feishuBridgeManager.getBridge 为空）。
  */
 
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
@@ -27,10 +36,6 @@ reclaimEnvMocks()
 // ./agent-service 的 mock 统一由 ./test-support/agent-service-mocks 注册（见该文件头部说明）：
 // 真实 agent-service 会拉起 Pi 适配器与 Electron 运行时，本文件只需要空实现。
 reclaimAgentServiceMocks()
-
-mock.module('./automation-notification-service', () => ({
-  notifyAutomationRunFinished: async () => {},
-}))
 
 type WorkspaceManager = typeof import('./agent-workspace-manager')
 type AutomationManager = typeof import('./automation-manager')

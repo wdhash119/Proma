@@ -18,6 +18,28 @@ export interface MessageMarkdownBlock {
   source: string
   /** 顶层 mdast 节点类型，用于调试与测试断言 */
   type: string
+  /**
+   * 块的几何族（list / blockquote / heading-1..6），其余类型为 undefined。
+   * 流式尾块被降级成纯文本时，用它给预览盒对齐目标元素的缩进、字号、行高与外边距，
+   * 让定型升级时只换元素类型、几何尽量不动。
+   */
+  previewType?: string
+}
+
+/** 从 mdast 节点提取几何族；标题携带层级，列表与引用各成一族。 */
+function previewFamilyOf(node: { type: string; depth?: number }): string | undefined {
+  switch (node.type) {
+    case 'list':
+      return 'list'
+    case 'blockquote':
+      return 'blockquote'
+    case 'heading': {
+      const depth = node.depth
+      return typeof depth === 'number' && depth >= 1 && depth <= 6 ? `heading-${depth}` : undefined
+    }
+    default:
+      return undefined
+  }
 }
 
 const markdownProcessor = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
@@ -73,7 +95,7 @@ export function parseMessageMarkdownBlocks(source: string): MessageMarkdownBlock
     if (typeof start !== 'number' || typeof end !== 'number') continue
     const slice = trimBlankLines(source.slice(start, end))
     if (slice.length === 0) continue
-    blocks.push({ id: '', source: slice, type: node.type })
+    blocks.push({ id: '', source: slice, type: node.type, previewType: previewFamilyOf(node) })
   }
   return blocks
 }

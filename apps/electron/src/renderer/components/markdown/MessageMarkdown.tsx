@@ -16,7 +16,8 @@ import {
   reconcileMessageMarkdownBlocks,
   type MessageMarkdownBlock,
 } from '@/lib/message-markdown-blocks'
-import { stabilizeMessageMarkdownStreamTail } from '@/lib/message-markdown-stream-tail'
+import { stabilizeMessageMarkdownStreamTail, demotedPreviewClassName } from '@/lib/message-markdown-stream-tail'
+import { cn } from '@/lib/utils'
 
 interface MessageMarkdownProps {
   /** Markdown 源码 */
@@ -55,7 +56,11 @@ const MessageMarkdownBlockView = React.memo(function MessageMarkdownBlockView({
   components,
 }: MessageMarkdownBlockViewProps): React.ReactElement {
   if (block.type === 'text') {
-    return <p className="whitespace-pre-wrap break-words">{block.source}</p>
+    return (
+      <p className={cn('whitespace-pre-wrap break-words', demotedPreviewClassName(block.previewType))}>
+        {block.source}
+      </p>
+    )
   }
   return (
     <Markdown

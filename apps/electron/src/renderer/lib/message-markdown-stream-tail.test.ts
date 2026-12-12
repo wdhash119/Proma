@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { parseMessageMarkdownBlocks } from './message-markdown-blocks'
-import { isMessageMarkdownTailSettled, stabilizeMessageMarkdownStreamTail } from './message-markdown-stream-tail'
+import { demotedPreviewClassName, isMessageMarkdownTailSettled, stabilizeMessageMarkdownStreamTail } from './message-markdown-stream-tail'
 
 /** 解析后再做流式尾块稳定化，返回 [类型序列, 尾块类型]。 */
 function streamTypes(source: string): { types: string[]; tailType: string } {
@@ -83,6 +83,41 @@ describe('流式尾块降级', () => {
   test('Given 分隔线尾块 When 稳定化 Then 保持原类型（已是终态）', () => {
     expect(isMessageMarkdownTailSettled('---', 'thematicBreak')).toBe(true)
     expect(streamTypes('段落\n\n---').types).toEqual(['paragraph', 'thematicBreak'])
+  })
+})
+
+describe('尾块降级预览的几何对齐', () => {
+  test('Given 列表尾块 When 稳定化 Then 携带 list 几何族与列表缩进预览', () => {
+    const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('- 第一条：70px 近底窗口'))
+    expect(blocks[0]?.type).toBe('text')
+    expect(blocks[0]?.previewType).toBe('list')
+    expect(demotedPreviewClassName(blocks[0]?.previewType)).toContain('pl-[1.625em]')
+  })
+
+  test('Given 标题尾块 When 稳定化 Then 几何族携带层级', () => {
+    const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('## 章节标题'))
+    expect(blocks[0]?.previewType).toBe('heading-2')
+    expect(demotedPreviewClassName('heading-2')).toContain('text-[1.5em]')
+  })
+
+  test('Given 引用尾块 When 稳定化 Then 几何族为 blockquote', () => {
+    const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('> 需要应用层显式管状态'))
+    expect(blocks[0]?.previewType).toBe('blockquote')
+    expect(demotedPreviewClassName('blockquote')).toContain('pl-[1em]')
+  })
+
+  test('Given 表格尾块 When 稳定化 Then 无几何族也不生成预览类名', () => {
+    const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('| a | b |\n| --- | --- |'))
+    expect(blocks[0]?.type).toBe('text')
+    expect(blocks[0]?.previewType).toBeUndefined()
+    expect(demotedPreviewClassName(blocks[0]?.previewType)).toBeUndefined()
+  })
+
+  test('Given 未降级块 When 取预览类名 Then 不影响真实元素渲染', () => {
+    const blocks = parseMessageMarkdownBlocks('- 第一条\n- 第二条')
+    expect(blocks[0]?.previewType).toBe('list')
+    // 未降级时 type 仍是 list，渲染层只看 type === 'text' 才用预览类名。
+    expect(blocks[0]?.type).toBe('list')
   })
 })
 

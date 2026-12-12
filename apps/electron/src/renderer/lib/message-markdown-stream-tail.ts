@@ -109,6 +109,8 @@ export function isMessageMarkdownTailSettled(source: string, type: string): bool
  * 把尚未定型的流式尾块降级成纯文本块。
  *
  * 只改最后一个块：前面的块已经由 reconcile 冻结，形态不会变。
+ * 降级块保留 parse 阶段写入的 `previewType`（几何族），渲染层据此给纯文本盒
+ * 对齐目标元素的缩进、字号、行高与外边距，把定型升级时的跳变压到最小。
  *
  * @param blocks 当前帧解析出的块序列
  */
@@ -123,4 +125,26 @@ export function stabilizeMessageMarkdownStreamTail(
   const next = blocks.slice(0, -1)
   next.push({ ...tail, type: 'text' })
   return next
+}
+
+/**
+ * 降级预览盒的几何类名：与 @tailwindcss/typography 基础 prose 的目标元素对齐
+ * （ul/ol padding 1.625em、blockquote padding 1em、标题字号/行高/字重与上下边距）。
+ * 这些是 utilities 层类名，优先级高于 prose 的 `:where()` 组件规则，能覆盖降级 p 的默认几何。
+ */
+const DEMOTED_PREVIEW_CLASS_BY_FAMILY: Record<string, string> = {
+  list: 'my-[1.25em] pl-[1.625em]',
+  blockquote: 'my-[1.6em] border-l-2 border-border/50 pl-[1em]',
+  'heading-1': 'mb-[0.889em] text-[2.25em] font-semibold leading-[1.111]',
+  'heading-2': 'mt-[2em] mb-[1em] text-[1.5em] font-semibold leading-[1.333]',
+  'heading-3': 'mt-[1.6em] mb-[0.6em] text-[1.25em] font-semibold leading-[1.6]',
+  'heading-4': 'mt-[1.5em] mb-[0.5em] font-semibold leading-[1.5]',
+  'heading-5': 'text-[0.83em] font-semibold leading-[1.2]',
+  'heading-6': 'text-[0.67em] font-semibold leading-[1.2]',
+}
+
+/** 按几何族取降级预览类名；无几何族（表格、数学、代码等）返回 undefined。 */
+export function demotedPreviewClassName(previewType: string | undefined): string | undefined {
+  if (!previewType) return undefined
+  return DEMOTED_PREVIEW_CLASS_BY_FAMILY[previewType]
 }

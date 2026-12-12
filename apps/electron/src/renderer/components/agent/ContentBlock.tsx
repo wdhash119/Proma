@@ -593,9 +593,25 @@ interface ThinkingBlockProps {
 /** 思考块折叠行数阈值 */
 const THINKING_COLLAPSE_LINE_THRESHOLD = 4
 
+/** 折叠时可见行数；其余行由 mask-fade-bottom 渐隐覆盖 */
+const THINKING_COLLAPSE_VISIBLE_LINES = 3.5
+
+/**
+ * 读取正文真实行高：优先取 MessageResponse 内第一个文本块（p / li / 标题 / 表格等），
+ * 缺失时回退容器自身 computed line-height。
+ * 容器不再自带 prose 排版（统一由 MessageResponse 配置），直接读容器只会拿到继承值，
+ * 会把折叠行数判错。
+ */
+function measureThinkingLineHeight(el: HTMLElement): number {
+  const target = el.querySelector('p, li, h1, h2, h3, h4, h5, h6, td, pre, blockquote') ?? el
+  const lineHeight = parseFloat(getComputedStyle(target).lineHeight)
+  return Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 0
+}
+
 const ThinkingBlock = React.memo(function ThinkingBlock({ block, dimmed = false, isStreaming = false }: ThinkingBlockProps): React.ReactElement {
   const [isExpanded, setIsExpanded] = React.useState(false)
   const [shouldCollapse, setShouldCollapse] = React.useState(false)
+  const [collapseLineHeight, setCollapseLineHeight] = React.useState(0)
   const contentRef = React.useRef<HTMLDivElement>(null)
   const { displayedContent } = useSmoothStream({
     content: block.thinking,
@@ -604,13 +620,25 @@ const ThinkingBlock = React.memo(function ThinkingBlock({ block, dimmed = false,
 
   // 流式期间避免对每批思考文本同步读取 scrollHeight；这会强制布局且与 Markdown 重渲染叠加。
   // 输出完成后再测量，保留历史态的默认折叠行为。
+  // 同时用 ResizeObserver 跟随内容尺寸与宽度变化（面板拖拽、窗口缩放）：重新换行也会改变是否需要折叠。
   React.useLayoutEffect(() => {
-    if (isStreaming || !contentRef.current) return
     const el = contentRef.current
-    const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 22
-    const maxHeight = lineHeight * THINKING_COLLAPSE_LINE_THRESHOLD
-    setShouldCollapse(el.scrollHeight > maxHeight + 10)
-  }, [displayedContent, isStreaming])
+    if (!el) return
+    const measure = (): void => {
+      const lineHeight = measureThinkingLineHeight(el)
+      if (lineHeight > 0) {
+        setCollapseLineHeight((prev) => (Math.abs(prev - lineHeight) > 0.5 ? lineHeight : prev))
+      }
+      if (isStreaming) return
+      if (lineHeight > 0) {
+        setShouldCollapse(el.scrollHeight > lineHeight * THINKING_COLLAPSE_LINE_THRESHOLD + 10)
+      }
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el.firstElementChild ?? el)
+    return () => observer.disconnect()
+  }, [isStreaming])
 
   const toggleExpand = React.useCallback(() => {
     setIsExpanded((prev) => !prev)
@@ -634,12 +662,25 @@ const ThinkingBlock = React.memo(function ThinkingBlock({ block, dimmed = false,
           ref={contentRef}
           data-agent-history-selection-excluded={shouldCollapse && !isExpanded ? 'true' : undefined}
           className={cn(
-            'prose prose-sm dark:prose-invert max-w-none prose-p:my-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 text-[14px] leading-relaxed overflow-hidden transition-[max-height] duration-200',
-            dimmed ? 'text-muted-foreground' : 'text-foreground/90',
-            shouldCollapse && !isExpanded && 'max-h-[5.6em] mask-fade-bottom',
+            // 排版单轨：字号 / 行高 / prose 配置全部交给内层 MessageResponse；
+            // 这里只把 --md-preview-font-size 局部压到 14px，保持思考块的小字号设计。
+            'overflow-hidden transition-[max-height] duration-200 [--md-preview-font-size:14px]',
+            shouldCollapse && !isExpanded && 'mask-fade-bottom',
           )}
+          style={
+            shouldCollapse && !isExpanded && collapseLineHeight > 0
+              ? { maxHeight: collapseLineHeight * THINKING_COLLAPSE_VISIBLE_LINES }
+              : undefined
+          }
         >
-          <MessageResponse className="font-normal prose-strong:font-normal [&_strong]:font-normal [&_b]:font-normal" isStreaming={isStreaming}>
+          <MessageResponse
+            className={cn(
+              'font-normal prose-strong:font-normal [&_strong]:font-normal [&_b]:font-normal',
+              // 颜色放在 MessageResponse 根上：utilities 层才能盖过 .prose 的 --tw-prose-body。
+              dimmed ? 'text-muted-foreground' : 'text-foreground/90',
+            )}
+            isStreaming={isStreaming}
+          >
             {displayedContent}
           </MessageResponse>
         </div>

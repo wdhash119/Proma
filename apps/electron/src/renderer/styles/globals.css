@@ -1170,6 +1170,40 @@ body {
   background: transparent;
 }
 
+/* hover 才显现的纤细滚动条：4px 宽，thumb 默认透明，容器 hover 时淡入。
+ * 宽度常驻占位（非 overlay），hover 显隐不引起内容重排。 */
+.scrollbar-hover-thin,
+.scrollbar-hover-thin > * {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.scrollbar-hover-thin:hover,
+.scrollbar-hover-thin > *:hover {
+  scrollbar-color: hsl(var(--muted-foreground) / 0.3) transparent;
+}
+.scrollbar-hover-thin::-webkit-scrollbar,
+.scrollbar-hover-thin > *::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+.scrollbar-hover-thin::-webkit-scrollbar-track,
+.scrollbar-hover-thin > *::-webkit-scrollbar-track {
+  background: transparent;
+}
+.scrollbar-hover-thin::-webkit-scrollbar-thumb,
+.scrollbar-hover-thin > *::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 2px;
+}
+.scrollbar-hover-thin:hover::-webkit-scrollbar-thumb,
+.scrollbar-hover-thin > *:hover::-webkit-scrollbar-thumb {
+  background-color: hsl(var(--muted-foreground) / 0.3);
+}
+.scrollbar-hover-thin:hover::-webkit-scrollbar-thumb:hover,
+.scrollbar-hover-thin > *:hover::-webkit-scrollbar-thumb:hover {
+  background-color: hsl(var(--muted-foreground) / 0.5);
+}
+
 /* 滚动区域上下渐隐遮罩 */
 .mask-fade-y {
   mask-image: linear-gradient(

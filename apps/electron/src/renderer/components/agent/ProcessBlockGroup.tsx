@@ -583,7 +583,7 @@ export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChil
           data-agent-history-selection-excluded={isContentExpanded ? undefined : 'true'}
           className={cn(
             'overflow-hidden focus:outline-none',
-            keepProgressViewport && 'overflow-y-auto overscroll-contain scrollbar-none',
+            keepProgressViewport && 'overflow-y-auto overscroll-contain scrollbar-hover-thin',
           )}
           tabIndex={keepProgressViewport ? 0 : undefined}
           onScroll={keepProgressViewport ? handleProgressScroll : undefined}

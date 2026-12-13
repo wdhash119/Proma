@@ -11,7 +11,7 @@
 import * as React from 'react'
 import { useAtom, useSetAtom, useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Plug, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck, ListChecks } from 'lucide-react'
+import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, Server, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Plug, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck, ListChecks } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 import { SearchDialog } from './SearchDialog'
@@ -97,6 +97,7 @@ import { ObsidianIcon } from '@/components/obsidian/obsidian-brand'
 import { VirtualSidebarList, type VirtualSidebarRow } from '@/components/ui/virtual-sidebar-list'
 import { SidebarScrollBoundary } from '@/components/ui/sidebar-scroll-boundary'
 import { LocalProjectBadge } from '@/components/agent/LocalProjectBadge'
+import { CreateSshProjectDialog } from '@/components/agent/CreateSshProjectDialog'
 import { MoveSessionDialog } from '@/components/agent/MoveSessionDialog'
 import {
   SessionMiniMapPopover,
@@ -1531,6 +1532,31 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
   }, [handleCreateProject])
 
+  const [sshProjectDialogOpen, setSshProjectDialogOpen] = React.useState(false)
+
+  const handleCreateProjectFromSsh = React.useCallback(
+    async (name: string, sshTarget: import('@proma/shared').SshProjectTarget): Promise<boolean> => {
+      try {
+        const { workspace, session } = await window.electronAPI.createAgentProject(
+          { name, sshTarget },
+          agentChannelId || undefined,
+          agentModelId || undefined,
+        )
+        setWorkspaces((prev) => [workspace, ...prev])
+        setAgentSessions((prev) => [session, ...prev])
+        setCurrentWorkspaceId(workspace.id)
+        openSession('agent', session.id, session.title)
+        window.electronAPI.updateSettings({ agentWorkspaceId: workspace.id }).catch(console.error)
+        return true
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : '通过 SSH 创建项目失败'
+        toast.error(msg)
+        return false
+      }
+    },
+    [agentChannelId, agentModelId, openSession, setAgentSessions, setCurrentWorkspaceId, setWorkspaces],
+  )
+
   const handleCreateProjectFromFolder = React.useCallback(async (): Promise<void> => {
     try {
       const folder = await window.electronAPI.openFolderDialog()
@@ -2271,6 +2297,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   )
 
   const restoreProjectRootDialog = (
+    <>
     <AlertDialog
       open={pendingRestoreProjectRootId !== null}
       onOpenChange={(open) => {
@@ -2299,6 +2326,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+      <CreateSshProjectDialog open={sshProjectDialogOpen} onOpenChange={setSshProjectDialogOpen} onSubmit={handleCreateProjectFromSsh} />
+    </>
   )
 
   // 迁移会话对话框（collapsed/expanded 共享）
@@ -2344,6 +2373,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
                     <LocalProjectBadge
                       projectRootPath={group.workspace?.projectRootPath}
                       projectRootStatus={group.workspace?.projectRootStatus}
+                      sshTarget={group.workspace?.sshTarget}
+                      sshStatus={group.workspace?.sshStatus}
                     />
                     {isCurrentProject && (
                       <span className="workspace-selected-triangle flex-shrink-0" aria-hidden="true" />
@@ -2738,6 +2769,19 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               <TooltipContent side="top">折叠所有项目</TooltipContent>
             </Tooltip>
             <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setSshProjectDialogOpen(true)}
+                  className="size-7 flex items-center justify-center rounded-md text-[hsl(var(--sidebar-primary-foreground)/0.65)] hover:bg-foreground/[0.06] hover:text-[hsl(var(--sidebar-primary-foreground))] transition-colors titlebar-no-drag"
+                  aria-label="通过 SSH 创建项目"
+                >
+                  <Server size={15} />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">通过 SSH 创建项目</TooltipContent>
+            </Tooltip>
+                        <Tooltip>
               <TooltipTrigger asChild>
                 <button
                   type="button"
@@ -4128,6 +4172,8 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
               <LocalProjectBadge
                 projectRootPath={group.workspace.projectRootPath}
                 projectRootStatus={group.workspace.projectRootStatus}
+                sshTarget={group.workspace.sshTarget}
+                sshStatus={group.workspace.sshStatus}
               />
               {isCurrent && (
                 <span className="workspace-selected-triangle flex-shrink-0" aria-hidden="true" />

@@ -1,5 +1,6 @@
 import { isGpt6AstraFamily, isGpt6LunaFamily, isGpt6SolFamily } from '../utils/model-family'
 import type { ProviderType } from './channel'
+import type { SshConnectionStatus, SshProjectTarget } from './ssh'
 
 /**
  * Agent 相关类型定义
@@ -38,6 +39,13 @@ export interface AgentWorkspace {
   projectRootPath?: string
   /** 本地项目根目录的运行时状态；Proma 托管项目不设置此字段。 */
   projectRootStatus?: LocalProjectRootStatus
+  /**
+   * 用户配置的 SSH 远端项目目标。与 projectRootPath 互斥；设置后项目根目录
+   * 指向远端主机路径，工作区 Skills/MCP/Memory/会话仍由本地独立管理。
+   */
+  sshTarget?: SshProjectTarget
+  /** SSH 远端项目的运行时连接状态；仅在运行时计算，不写入索引。 */
+  sshStatus?: SshConnectionStatus
   /** 创建时间戳 */
   createdAt: number
   /** 更新时间戳 */
@@ -48,8 +56,10 @@ export interface AgentWorkspace {
 export interface CreateAgentWorkspaceInput {
   /** 项目显示名称 */
   name: string
-  /** 可选的用户本地项目根目录 */
+  /** 可选的用户本地项目根目录（与 sshTarget 互斥） */
   projectRootPath?: string
+  /** 可选的 SSH 远端项目配置（与 projectRootPath 互斥） */
+  sshTarget?: SshProjectTarget
 }
 
 /** 创建项目后自动生成的首个 Agent 会话。 */
@@ -2018,6 +2028,8 @@ export const AGENT_IPC_CHANNELS = {
   RELINK_WORKSPACE_PROJECT_ROOT: 'agent:relink-workspace-project-root',
   /** 在丢失的本地项目原路径重新创建空目录 */
   RESTORE_WORKSPACE_PROJECT_ROOT: 'agent:restore-workspace-project-root',
+  /** 更新 SSH 项目的远端连接或目录配置 */
+  UPDATE_WORKSPACE_SSH_TARGET: 'agent:update-workspace-ssh-target',
   /** 删除工作区 */
   DELETE_WORKSPACE: 'agent:delete-workspace',
   /** 重排工作区顺序 */

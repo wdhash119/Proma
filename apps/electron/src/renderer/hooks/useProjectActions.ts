@@ -17,7 +17,7 @@ import {
 } from '@/atoms/agent-atoms'
 import { activeViewAtom } from '@/atoms/active-view'
 import { useOpenSession } from './useOpenSession'
-import type { AgentWorkspace, CreateAgentWorkspaceInput } from '@proma/shared'
+import type { AgentWorkspace, CreateAgentWorkspaceInput, SshProjectTarget } from '@proma/shared'
 
 interface UseProjectActionsResult {
   workspaces: AgentWorkspace[]
@@ -25,9 +25,11 @@ interface UseProjectActionsResult {
   /** 切换到指定项目；已是当前项目时无副作用。默认切回对话视图，resetView:false 可保持当前视图（如停留在 Agent 技能） */
   selectProject: (workspaceId: string, opts?: { resetView?: boolean }) => void
   /** 创建并切到新项目；成功返回新项目，失败已 toast 并返回 null */
-  createProject: (name: string, options?: Pick<CreateAgentWorkspaceInput, 'projectRootPath'>) => Promise<AgentWorkspace | null>
+  createProject: (name: string, options?: Pick<CreateAgentWorkspaceInput, 'projectRootPath' | 'sshTarget'>) => Promise<AgentWorkspace | null>
   /** 选择本地文件夹，并以它作为项目文件根创建项目。 */
   createProjectFromFolder: () => Promise<AgentWorkspace | null>
+  /** 使用 SSH 远端目标创建项目。 */
+  createProjectFromSsh: (name: string, sshTarget: SshProjectTarget) => Promise<AgentWorkspace | null>
 }
 
 export function useProjectActions(): UseProjectActionsResult {
@@ -51,7 +53,7 @@ export function useProjectActions(): UseProjectActionsResult {
   )
 
   const createProject = React.useCallback(
-    async (name: string, options?: Pick<CreateAgentWorkspaceInput, 'projectRootPath'>): Promise<AgentWorkspace | null> => {
+    async (name: string, options?: Pick<CreateAgentWorkspaceInput, 'projectRootPath' | 'sshTarget'>): Promise<AgentWorkspace | null> => {
       const trimmed = name.trim()
       if (!trimmed) return null
       if (createInFlightRef.current) return null
@@ -93,5 +95,12 @@ export function useProjectActions(): UseProjectActionsResult {
     }
   }, [createProject])
 
-  return { workspaces, currentWorkspaceId, selectProject, createProject, createProjectFromFolder }
+  const createProjectFromSsh = React.useCallback(
+    async (name: string, sshTarget: SshProjectTarget): Promise<AgentWorkspace | null> => {
+      return await createProject(name, { sshTarget })
+    },
+    [createProject],
+  )
+
+  return { workspaces, currentWorkspaceId, selectProject, createProject, createProjectFromFolder, createProjectFromSsh }
 }

@@ -6,7 +6,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS } from '../types'
 import type {
   RuntimeStatus,
@@ -37,6 +37,17 @@ import type {
   AgentStreamCompletePayload,
   AgentStreamErrorPayload,
   AgentWorkspace,
+  SshConfigHostEntry,
+  SshCreateDirInput,
+  SshExecInput,
+  SshExecResult,
+  SshListDirInput,
+  SshListDirResult,
+  SshProjectTarget,
+  SshReadFileInput,
+  SshTestConnectionInput,
+  SshTestConnectionResult,
+  SshWriteFileInput,
   CreateAgentWorkspaceInput,
   CreateAgentProjectResult,
   StewardConfig,
@@ -625,6 +636,18 @@ export interface ElectronAPI {
 
   /** 在丢失的本地项目原路径新建空目录。 */
   restoreAgentWorkspaceProjectRoot: (id: string) => Promise<AgentWorkspace>
+
+  /** 更新 SSH 项目的远端连接或目录配置。 */
+  updateAgentWorkspaceSshTarget: (id: string, sshTarget: SshProjectTarget) => Promise<AgentWorkspace>
+
+  // ===== SSH 远端项目 =====
+  listSshConfigHosts: () => Promise<SshConfigHostEntry[]>
+  testSshConnection: (input: SshTestConnectionInput) => Promise<SshTestConnectionResult>
+  listSshRemoteDir: (input: SshListDirInput) => Promise<SshListDirResult>
+  createSshRemoteDir: (input: SshCreateDirInput) => Promise<string>
+  readSshRemoteFile: (input: SshReadFileInput) => Promise<string>
+  writeSshRemoteFile: (input: SshWriteFileInput) => Promise<void>
+  execSshRemote: (input: SshExecInput) => Promise<SshExecResult>
 
   /** 删除 Agent 工作区 */
   deleteAgentWorkspace: (id: string) => Promise<void>
@@ -1871,6 +1894,18 @@ const electronAPI: ElectronAPI = {
   restoreAgentWorkspaceProjectRoot: (id: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.RESTORE_WORKSPACE_PROJECT_ROOT, id)
   },
+
+  updateAgentWorkspaceSshTarget: (id: string, sshTarget: SshProjectTarget) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.UPDATE_WORKSPACE_SSH_TARGET, id, sshTarget)
+  },
+
+  listSshConfigHosts: () => ipcRenderer.invoke(SSH_IPC_CHANNELS.LIST_CONFIG_HOSTS),
+  testSshConnection: (input: SshTestConnectionInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.TEST_CONNECTION, input),
+  listSshRemoteDir: (input: SshListDirInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.LIST_REMOTE_DIR, input),
+  createSshRemoteDir: (input: SshCreateDirInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.CREATE_REMOTE_DIR, input),
+  readSshRemoteFile: (input: SshReadFileInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.READ_REMOTE_FILE, input),
+  writeSshRemoteFile: (input: SshWriteFileInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.WRITE_REMOTE_FILE, input),
+  execSshRemote: (input: SshExecInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.EXEC_REMOTE, input),
 
   deleteAgentWorkspace: (id: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.DELETE_WORKSPACE, id)

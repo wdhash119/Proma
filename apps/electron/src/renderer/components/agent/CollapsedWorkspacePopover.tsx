@@ -11,11 +11,12 @@
  */
 
 import * as React from 'react'
-import { FolderOpen, FolderInput, Plus } from 'lucide-react'
+import { FolderOpen, FolderInput, Server, Plus } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { useProjectActions } from '@/hooks/useProjectActions'
 import { LocalProjectBadge } from './LocalProjectBadge'
+import { CreateSshProjectDialog } from './CreateSshProjectDialog'
 
 /** Popover hover 关闭延迟（ms），与项目其他 hover popover 一致 */
 const HOVER_CLOSE_DELAY = 150
@@ -27,7 +28,8 @@ interface CollapsedWorkspacePopoverProps {
 export function CollapsedWorkspacePopover({
   children,
 }: CollapsedWorkspacePopoverProps): React.ReactElement {
-  const { workspaces, currentWorkspaceId, selectProject, createProject, createProjectFromFolder } = useProjectActions()
+  const { workspaces, currentWorkspaceId, selectProject, createProject, createProjectFromFolder, createProjectFromSsh } = useProjectActions()
+  const [sshDialogOpen, setSshDialogOpen] = React.useState(false)
 
   const [open, setOpen] = React.useState(false)
   const closeTimerRef = React.useRef<number | null>(null)
@@ -94,6 +96,7 @@ export function CollapsedWorkspacePopover({
   }
 
   return (
+    <>
     <Popover open={open} onOpenChange={(v) => {
       setOpen(v)
       if (!v) setCreating(false)
@@ -132,6 +135,17 @@ export function CollapsedWorkspacePopover({
           <div className="flex items-center gap-0.5">
             <button
               type="button"
+              onClick={() => {
+                setOpen(false)
+                setSshDialogOpen(true)
+              }}
+              className="p-1 rounded hover:bg-foreground/[0.06] text-foreground/35 hover:text-foreground/60 transition-colors"
+              title="通过 SSH 创建项目"
+            >
+              <Server size={13} />
+            </button>
+            <button
+              type="button"
               onClick={() => void createProjectFromFolder()}
               className="p-1 rounded hover:bg-foreground/[0.06] text-foreground/35 hover:text-foreground/60 transition-colors"
               title="从本地文件夹创建项目"
@@ -168,6 +182,8 @@ export function CollapsedWorkspacePopover({
               <LocalProjectBadge
                 projectRootPath={ws.projectRootPath}
                 projectRootStatus={ws.projectRootStatus}
+                sshTarget={ws.sshTarget}
+                sshStatus={ws.sshStatus}
               />
             </button>
           ))}
@@ -190,5 +206,14 @@ export function CollapsedWorkspacePopover({
         </div>
       </PopoverContent>
     </Popover>
+    <CreateSshProjectDialog
+      open={sshDialogOpen}
+      onOpenChange={setSshDialogOpen}
+      onSubmit={async (name, sshTarget) => {
+        const created = await createProjectFromSsh(name, sshTarget)
+        return created !== null
+      }}
+    />
+    </>
   )
 }

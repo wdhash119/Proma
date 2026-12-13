@@ -12,6 +12,7 @@ import type { Dirent } from 'node:fs'
 import { writeExistingSkillFile } from './skill-file-write'
 import { rmSyncWithRetry, renameIfDestinationAbsentWithRetry, renameWithRetry } from './fs-retry'
 import { getLocalProjectRootStatus } from './project-root-health'
+import { normalizeSshProjectTarget } from './ssh-config-parser'
 import { writeJsonFileAtomic, readJsonFileSafe, writeTextFileAtomic } from './safe-file'
 import { randomUUID } from 'node:crypto'
 import { join, resolve, relative, isAbsolute, dirname, basename } from 'node:path'
@@ -49,7 +50,7 @@ export {
   STEWARD_WORKSPACE_NAME,
 } from './workspace-kind-policy'
 import { inferMcpTransportType, normalizeMcpTransportType } from '@proma/shared'
-import type { AgentWorkspace, AgentWorkspaceKind, CreateAgentWorkspaceInput, WorkspaceMcpConfig, SkillMeta, SkillImportSource, OtherWorkspaceSkillsGroup, WorkspaceCapabilities, SkillFileNode, SkillFileContent, WorkspaceMemorySummary, BulkImportSkillItemResult, BulkImportSkillsResult, BulkImportWorkspaceSelection } from '@proma/shared'
+import type { AgentWorkspace, AgentWorkspaceKind, CreateAgentWorkspaceInput, SshProjectTarget, WorkspaceMcpConfig, SkillMeta, SkillImportSource, OtherWorkspaceSkillsGroup, WorkspaceCapabilities, SkillFileNode, SkillFileContent, WorkspaceMemorySummary, BulkImportSkillItemResult, BulkImportSkillsResult, BulkImportWorkspaceSelection } from '@proma/shared'
 
 interface AgentWorkspacesIndex {
   version: number
@@ -306,10 +307,18 @@ async function createWorkspaceInternal(
   input: string | InternalCreateWorkspaceInput,
   options: CreateWorkspaceInternalOptions = {},
 ): Promise<AgentWorkspace> {
-  const { name, projectRootPath, kind } = typeof input === 'string'
-    ? { name: input, projectRootPath: undefined, kind: undefined }
+  const { name, projectRootPath, sshTarget, kind } = typeof input === 'string'
+    ? { name: input, projectRootPath: undefined, sshTarget: undefined, kind: undefined }
     : input
+  if (projectRootPath && sshTarget) {
+    throw new Error('本地项目根目录与 SSH 远端项目配置不能同时设置')
+  }
   let normalizedProjectRootPath: string | undefined
+  let normalizedSshTarget: SshProjectTarget | undefined
+
+  if (sshTarget) {
+    normalizedSshTarget = normalizeSshProjectTarget(sshTarget)
+  }
 
   if (projectRootPath) {
     try {
@@ -348,7 +357,8 @@ async function createWorkspaceInternal(
     name,
     slug,
     kind: kind ?? 'project',
-    projectRootPath: normalizedProjectRootPath,
+    ...(normalizedProjectRootPath ? { projectRootPath: normalizedProjectRootPath } : {}),
+    ...(normalizedSshTarget ? { sshTarget: normalizedSshTarget } : {}),
     createdAt: now,
     updatedAt: now,
   }
@@ -499,6 +509,26 @@ export async function restoreAgentWorkspaceProjectRoot(id: string): Promise<Agen
   mkdirSync(projectRootPath, { recursive: true })
   console.log(`[Agent 工作区] 已在原路径恢复空项目根: ${projectRootPath}`)
   return { ...latestWorkspace, projectRootStatus: 'available' }
+}
+
+/** 更新 SSH 项目的远端连接或目录配置，保留项目、会话与本地工作区配置。 */
+export function updateAgentWorkspaceSshTarget(id: string, sshTarget: SshProjectTarget): AgentWorkspace {
+  const normalizedSshTarget = normalizeSshProjectTarget(sshTarget)
+  const index = readIndex()
+  const idx = index.workspaces.findIndex((workspace) => workspace.id === id)
+  if (idx === -1) throw new Error(`项目不存在: ${id}`)
+
+  const existing = index.workspaces[idx]!
+  const { projectRootPath: _droppedLocalRoot, projectRootStatus: _droppedStatus, ...rest } = existing
+  const updated: AgentWorkspace = {
+    ...rest,
+    sshTarget: normalizedSshTarget,
+    updatedAt: Date.now(),
+  }
+  index.workspaces[idx] = updated
+  writeIndex(index)
+  console.log(`[Agent 工作区] 已更新 SSH 项目目标: ${updated.name} → ${normalizedSshTarget.host}:${normalizedSshTarget.remotePath}`)
+  return updated
 }
 
 /**

@@ -8,17 +8,22 @@ import {
   estimateTokens,
   exitCodeOf,
   failureKeptLines,
+  formatCardUsageLine,
   hasProtectedToolFact,
+  insertCardUsageLine,
   isLocalHost,
   isToolFailure,
   keptToolRounds,
   lookupProviderURL,
+  MARK,
   planText,
+  POINTER_CARD_FOOTER_LINE,
   pointerOnlyText,
   pointerSpanAllowed,
   resolveEngine,
   selectCutIndexes,
   toolExcerpt,
+  unresolvedAssistantDecision,
   type CardSpan,
   type CutItem,
   type RoundEvent,
@@ -728,4 +733,66 @@ test("hard-fact failed diagnostics fit the budget without duplicate lines (1.1.1
   const card = buildCard(text, "", [span]);
   assert.equal(card.ok, true);
   assert.equal(card.failureDiagnosticsComplete, true);
+});
+
+test("selectCutIndexes steps left past an indivisible oversized tool group (1.1.18 #91)", () => {
+  // The newest phase's only span starts mid tool-pair: trimming its
+  // unbalanced head leaves a 50-token tail under chunkMin, and the old
+  // expandBack selection returned null. selectBalancedSpan steps left
+  // past the indivisible 1200-token group (over chunkMax jointly,
+  // neither node over pointerMax) and cuts the older balanced phase.
+  const list: CutItem[] = [
+    { type: "user", tokens: 100, untrustedNotice: true, balancedBefore: true, balancedAfter: true },
+    { type: "assistant", tokens: 100, balancedBefore: true, balancedAfter: false },
+    { type: "tool", tokens: 400, balancedBefore: false, balancedAfter: true },
+    { type: "assistant", tokens: 600, balancedBefore: true, balancedAfter: false },
+    { type: "tool", tokens: 600, balancedBefore: false, balancedAfter: true },
+    { type: "tool", tokens: 50, balancedBefore: true, balancedAfter: true },
+  ];
+  const pick = selectCutIndexes(list, { engine: "cloud", totalTokens: 60000, chunkMax: 1000, chunkMin: 100, pointerMax: 1000 });
+  assert.ok(pick);
+  assert.equal(pick.start, 1);
+  assert.equal(pick.end, 2);
+});
+
+test("formatCardUsageLine formats a static post-cut snapshot (1.1.18 #89)", () => {
+  assert.equal(
+    formatCardUsageLine({ usedTokens: 12345, contextWindow: 200000 }),
+    "上下文快照（本刀切后估算，非实时）：约 12,345 / 200,000 tokens（6.2%）。",
+  );
+  assert.equal(formatCardUsageLine({ usedTokens: -1, contextWindow: 200000 }), "");
+  assert.equal(formatCardUsageLine({ usedTokens: 100, contextWindow: 0 }), "");
+  assert.equal(formatCardUsageLine(null), "");
+  assert.equal(formatCardUsageLine({}), "");
+});
+
+test("insertCardUsageLine inserts after Matched lines, once (1.1.18 #89)", () => {
+  const card = `${MARK}\nheader\nMatched lines: 2. Missing facts: 0.\nKept lines:\n- kept`;
+  const inserted = insertCardUsageLine(card, { usedTokens: 1000, contextWindow: 8000 });
+  assert.ok(inserted.includes("Matched lines: 2. Missing facts: 0.\n上下文快照（本刀切后估算，非实时）：约 1,000 / 8,000 tokens（12.5%）。\nKept lines:"));
+  assert.equal(insertCardUsageLine(inserted, { usedTokens: 1000, contextWindow: 8000 }), inserted);
+  assert.equal(insertCardUsageLine("no mark here", { usedTokens: 1, contextWindow: 2 }), "no mark here");
+  assert.equal(insertCardUsageLine(card, { usedTokens: -1, contextWindow: 8000 }), card);
+});
+
+test("unresolvedAssistantDecision: bare 选择 no longer matches UI nouns (1.1.19)", () => {
+  assert.equal(unresolvedAssistantDecision("选择器已就绪"), false);
+  assert.equal(unresolvedAssistantDecision("选择框弹出"), false);
+  assert.equal(unresolvedAssistantDecision("选择菜单展开"), false);
+  // Proma 补齐：六个 UI 名词逐个钉住（上游用例只显式覆盖前三个）。
+  assert.equal(unresolvedAssistantDecision("选择项需要刷新"), false);
+  assert.equal(unresolvedAssistantDecision("选择列表为空"), false);
+  assert.equal(unresolvedAssistantDecision("选择符写法合规"), false);
+  assert.equal(unresolvedAssistantDecision("选择项目已定"), true);
+  assert.equal(unresolvedAssistantDecision("选择框架已定"), true);
+  assert.equal(unresolvedAssistantDecision("从列表中选择一项"), true);
+  assert.equal(unresolvedAssistantDecision("我们选择 Postgres"), true);
+});
+
+test("pointerOnlyText shares the exported pointer card footer line (Proma #53)", () => {
+  // 指针卡落到 toolResult 上时，select.ts 的 isCardEntry 靠这条页脚把它认成地板；
+  // 页脚只能有一份真源，pointerOnlyText 必须直接用它。
+  assert.equal(POINTER_CARD_FOOTER_LINE, "序号是本会话日志里的事件号，不是备份文件路径。");
+  const text = pointerOnlyText([{ role: "toolResult", text: "output", name: "read", command: "big.ts", seq: 3, callSeq: 2 }]);
+  assert.ok(text.includes(POINTER_CARD_FOOTER_LINE));
 });

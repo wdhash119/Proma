@@ -8,11 +8,11 @@ Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**�
 
 | 项 | 值 |
 | --- | --- |
-| Pi 端口基线 | [carrotciallo/pi-live-compact](https://github.com/carrotciallo/pi-live-compact) `0.13.0`（commit `b3474033`） |
-| DSH 原版 | [MerkyorLynn/dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact) `1.1.14` |
-| Pi 原生独立实现（上游对照） | [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) `0.1.6` |
+| Pi 端口基线 | [carrotciallo/pi-live-compact](https://github.com/carrotciallo/pi-live-compact) `0.17.0`（commit `12ae5c2`） |
+| DSH 原版 | [MerkyorLynn/dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact) `1.1.18`–`1.1.19` |
+| Pi 原生独立实现（上游对照） | [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) `0.1.8` |
 | 许可 | MIT，见 `LICENSE`，原作者 MerkyorLynn |
-| 基线同步日期 | 2026-11-29 |
+| 基线同步日期 | 2026-12-14（上一基线 0.13.0 / `b3474033`，2026-11-29） |
 
 本包**不是** MerkyorLynn Pi 原生实现线的直接代码：算法语义来自 DSH 原版，经 carrotciallo 的 Pi 端口 vendored 进来。MerkyorLynn 的 Pi 原生仓库是同一作者的另一条独立实现线（按单个 toolResult 切、shadow 备份、分页召回），只用于上游对照与致谢，不参与本包运行。
 
@@ -22,14 +22,27 @@ Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**�
 
 | 受管文件 | 上游路径 | 相对上游的差异 | 台账 |
 | --- | --- | --- | --- |
-| `src/cooldown.ts` | `extensions/cooldown.ts` | 逐字节一致（含上游遗留的 `latestOfficialCompaction(projected: any[])`） | — |
-| `src/recall.ts` | `extensions/recall.ts` | 逐字节一致 | — |
-| `src/plan.ts` | `extensions/plan.ts` | 导出 `CARD_HEADER_LINE_2` 供 `buildCard` 复用；`estimateTokens` 的 CJK 字符类扩为 Han＋Hangul＋Hiragana＋Katakana | `PORTING.md` #43、#49 |
-| `src/select.ts` | `extensions/select.ts` | `isCardEntry` 认「toolResult + 完整普通卡头」为卡片 | `PORTING.md` #43 |
-| `tests/plan.test.ts`、`tests/recall.test.ts`、`tests/cooldown.test.ts` | 同名 | 只把 `../extensions/*.ts` 导入改写为 `../src/*.ts`；`plan.test.ts` 另加 CJK 字符类回归 | `PORTING.md` #49 |
-| `tests/select.test.ts` | 同名 | 导入本地化，另加 #43 的卡片识别与地板回归 | `PORTING.md` #43 |
+| `src/cooldown.ts` | `extensions/cooldown.ts` | 逐字节一致（0.17.0 的 `ProjectedCompactionEntry` 类型化原样保留） | — |
+| `src/recall.ts` | `extensions/recall.ts` | 逐字节一致（0.17.0 的 `mode: 0o600`、`tmpdir()` 兜底与写文件失败降级原样保留） | — |
+| `src/plan.ts` | `extensions/plan.ts` | 导出 `CARD_HEADER_LINE_2` 供 `buildCard` 复用、`POINTER_CARD_FOOTER_LINE` 供 `pointerOnlyText`／`isCardEntry` 共用；保留上游 0.17.0 已删除的 `callFilePath` 与 `CardSpan.filePath` | `PORTING.md` #43、#53、#55（`estimateTokens` 的 CJK 字符类在 0.17.0 已与上游一致：那是相对 DSH 1.1.13 的历史差异，只剩 `tests/plan.test.ts` 的三例台账 #49） |
+| `src/select.ts` | `extensions/select.ts` | `isCardEntry` 认「toolResult + 完整普通卡头」与「toolResult + 指针卡页脚」为卡片；`CallInfo` 保留必填 `filePath`；`SelectOptions` 新增 `monotonicFloor`、`estimate`、`prefixBase`、`leftUncompactedBase` 四个可选注入 | `PORTING.md` #43、#53、#54、#55、#56、#59、#60 |
+| `tests/plan.test.ts`、`tests/recall.test.ts`、`tests/cooldown.test.ts` | 同名 | 只把 `../extensions/*.ts` 导入改写为 `../src/*.ts`；`plan.test.ts` 另加 CJK 字符类与指针卡页脚回归 | `PORTING.md` #49、#53 |
+| `tests/select.test.ts` | 同名 | 导入本地化与 `CallInfo.filePath` 夹具，另加 #43/#53/#54/#56/#59/#60 的卡片识别、地板、指针卡、单调地板、估算器注入、窗口 prefix 基数与左侧未压缩量基数回归 | `PORTING.md` #43、#53、#54、#55、#56、#59、#60 |
 
 `src/index.ts` 是 Proma 自有文件（只做再导出），不在上游受管集合内。
+
+### 胶层接入的四个可选 API
+
+算法层对外多出四个可选项，都由 `apps/electron` 的胶层按需注入，缺省即上游行为：
+
+- `SelectOptions.estimate?: (text: string) => number`：1.1.19 新增的卡片尺寸门（卡片不缩小就不切）默认用 `plan.estimateTokens`。胶层应该传自己的 CJK 校准估算器，让逐条目 tokens 与卡片尺寸判定同一个来源：`algorithm.selectNewestChunk(entries, { …, estimate: estimateLiveCompactTokens })`（`PORTING.md` #56）。
+- `SelectOptions.monotonicFloor?: boolean`：单调地板守护，防止先切更靠后的长读轮（或右裁落到长读轮起点）把左侧数万 token 的未压缩历史冻结到官方压缩。胶层在迟滞模式下按压力线开启（`PORTING.md` #54）。
+- `SelectOptions.prefixBase?: number`：截断窗口左侧**全部** token 的基数。胶层为跳过未信任 custom 边界会 `work.slice(windowStart)` 重选，此时必须把 `work.slice(0, windowStart)` 的 token 和传进来，否则窗口内 `prefix` 会变小甚至为 0，drain 1% 门与卡片用量行的判断会被放宽（`PORTING.md` #59）。
+- `SelectOptions.leftUncompactedBase?: number`：截断窗口左侧**未压缩普通历史**的基数（只算左侧最新 checkpoint 之后、非 checkpoint 的 tokens，并与算法 `first` 一致跳过数组首条的 system）。单调地板靠它才能在右移窗口里看到窗口外的陈旧历史；窗口内已有 checkpoint 时算法忽略该基数并从该卡之后重扫，不会双计（`PORTING.md` #60）。
+
+`prefixBase` 与 `leftUncompactedBase` 的口径不同，**不能互相替代**：前者含 user 与 checkpoint，只服务卡片用量与 1% 门；后者只服务单调地板的未压缩量判断。
+
+`Chunk` 在 0.17.0 新增 `prefix`（切段左侧保留的 token 数），供胶层做最小节省与卡片用量侧判断；传入 `prefixBase` 后它同样是全量口径。
 
 ## 改动护栏
 
@@ -40,7 +53,7 @@ Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**�
 ## 测试
 
 ```bash
-bun test packages/live-compact   # 99 例：算法四件与 Proma 补丁回归
+bun test packages/live-compact   # 118 例：算法四件与 Proma 补丁回归
 bun run typecheck                # 根 --filter '*' 会带上本包
 ```
 

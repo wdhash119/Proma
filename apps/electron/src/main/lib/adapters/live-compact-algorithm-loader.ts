@@ -26,6 +26,8 @@ export const REQUIRED_ALGORITHM_EXPORTS = [
   'estimateTokens',
   'fallbackProviderURL',
   'inCooldownWindow',
+  'insertCardUsageLine',
+  'isCheckpointEntry',
   'latestOfficialCompaction',
   'lookupProviderURL',
   'recallHint',

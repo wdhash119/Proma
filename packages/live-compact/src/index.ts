@@ -1,9 +1,14 @@
 // @proma/live-compact 统一出口。
 //
 // 本包托管 Proma 第一方维护的 Live Compact 算法层（plan / select / cooldown / recall），
-// 供 apps/electron 内的胶层调用。基线是 carrotciallo/pi-live-compact 0.13.0
-// （commit b3474033086f08684aadf46be474463f2126ab79，port 自 dsh-live-compact 1.1.14），
-// 加上 PORTING.md 登记的 Proma 补丁（#43 卡片落点、#49 CJK 估算字符类）。
+// 供 apps/electron 内的胶层调用。基线是 carrotciallo/pi-live-compact 0.17.0
+// （commit 12ae5c2766218b2ea58fd7350abb4b8ff476d9e2，port 自 dsh-live-compact
+// 1.1.18–1.1.19），加上 PORTING.md 登记的 Proma 补丁（#43/#53 卡片落点与识别、
+// #54 单调地板、#55 callFilePath 与 CallInfo.filePath 字段保留、#56 卡片尺寸门的
+// 估算器注入、#59 截断窗口的全量 prefix 基数、#60 截断窗口的左侧未压缩量基数）。
+// #59 与 #60 是两种口径、不能互相替代：#59 是左侧全部 token（卡片用量与 1% 门），
+// #60 是左侧最新 checkpoint 之后的非 checkpoint token（单调地板）。#49 的 CJK 估算
+// 字符类在 0.17.0 上游已一致，只剩本包测试台账，不再算代码差异。
 //
 // 约束：
 // 1. 运行时不再在线同步上游；UPSTREAM.json 与漂移脚本已删除。算法改动仍须在

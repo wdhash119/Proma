@@ -10,7 +10,7 @@ import type { PiRetryUpdate } from './pi-retry-control'
  * - 只把确定信息（HTTP 状态、`Retry-After` 语义、本轮响应序号、观测时间）转成结构化回调，
  *   由调用方决定如何呈现；本模块不推断原因、不计算新的重试策略。
  *
- * 事件时序（依据 `@earendil-works/pi-coding-agent@1.7.0` 与 `@earendil-works/pi-ai` 源码）：
+ * 事件时序（依据 `@earendil-works/pi-coding-agent@1.10.0` 与 `@earendil-works/pi-ai` 源码）：
  * 1. `createAgentSession` 把 `onResponse` 挂到 Agent 配置上（`core/sdk.js`
  *    `handleProviderResponse`），仅当注册了 `after_provider_response` handler 时才 emit。
  * 2. `@earendil-works/pi-agent-core` 的 `streamAssistantResponse` 以

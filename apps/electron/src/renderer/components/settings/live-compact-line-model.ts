@@ -10,8 +10,8 @@
  * 1. 比例缺省 0.5 / 0.35 / 0.75 / 0.9，绝对值缺省等于上游 Origin
  *    （20000 / 32000 / 48000 / 650000）；
  * 2. 比例组必须满足 `keepRound ≤ trigger < urgent < bigGate`，组内顺序非法整组回落缺省；
- *    绝对值组只校验 `trigger < urgent < bigGate`（上游 Origin 的保留线 32000 高于起切线 20000
- *    是既定顺序：云端每轮收尾最多一刀）；
+ *    绝对值组只校验 `trigger < urgent < bigGate`（上游 Origin 的收尾线 32000 高于起切线 20000
+ *    是既定顺序：drain 只在达到起切线之后才可能发生）；
  * 3. 取整一律 `Math.max(1, Math.round(窗口 × 占比))`，与主进程 `toThresholdValue` 一致。
  *
  * 所有数值字段必须先转成 `number` 再落盘：`normalizeLiveCompactSettings` 只认数字类型，
@@ -116,7 +116,7 @@ export const LIVE_COMPACT_ORIGIN_LINE_ROWS: readonly LiveCompactOriginRow[] = [
     unit: 'token',
     configurability: 'env',
     envKey: 'SPINE_KEEP_ROUND_TOKENS',
-    note: '保留轮总预算，同时是云端收尾（drain）的停止水位',
+    note: 'drain 收尾停止水位；最新三轮按 KEEP_ROUNDS 恒定保留，不受这条线限制',
   },
   {
     key: 'urgent',
@@ -124,7 +124,7 @@ export const LIVE_COMPACT_ORIGIN_LINE_ROWS: readonly LiveCompactOriginRow[] = [
     value: 48_000,
     unit: 'token',
     configurability: 'fixed',
-    note: '云端占用达到它即强制收尾；上游硬编码，不可配',
+    note: '本地与云端占用达到它即强制收尾；上游硬编码，不可配',
   },
   {
     key: 'bigGate',

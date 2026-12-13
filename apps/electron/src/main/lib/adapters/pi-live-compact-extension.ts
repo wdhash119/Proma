@@ -16,12 +16,16 @@
  * 4. engine 判定：`ctx.model.provider/baseUrl` + `ctx.modelRegistry.getAll()` 兜底查
  *    provider/baseUrl，最后回落 `fallbackProviderURL`，交给算法层 `resolveEngine`
  *    （含 SPINE_ENGINE 覆盖与 Strata/本地地址识别）。
- * 5. 云端 drain：按“观测到的最大单轮增长”预测下一轮是否越过保留轮预算，或直接到紧急线。
+ * 5. drain（收尾模式，上游 1.1.16 #80 起两条触发路径）：云端按“观测到的最大单轮增长”
+ *    预测下一轮是否越过保留轮收尾目标，或直接到紧急线；本地只在总量达到紧急线且高于
+ *    收尾目标时进入（本地没有增量预测状态，只看当前总量，避免小窗口会话每轮都跑多趟）。
  * 6. 选段与草案：`selectNewestChunk` → 头部保留、卡片落到工具结果、其余置 null 省略；
  *    卡片追加 `recallHint`，本刀全部原文先原子提交进存档（写失败/冲突/容量超限则不出草案）；
  *    卡片比原段还大时放弃这一刀。
- * 7. 多趟：云端 drain 在多轮里连续切，直到压后总量落在保留轮预算内（上游把多趟折进一次
- *    turn_end）。
+ * 7. 多趟：drain 在同一轮 turn_end 里连续切，直到压后总量落在 `keepRoundTokens`（0.17 起
+ *    只是 drain 收尾目标，不再限制最新 `KEEP_ROUNDS` 轮的保留），最多 `MAX_PASSES` 趟。
+ * 8. 卡片用量行（上游 1.1.18 #89，`SPINE_CARD_USAGE=1` opt-in，默认关）：普通卡在全部既有门
+ *    通过之后追加一行静态用量快照；指针卡不加，且不得绕过 `cardTokens >= chunk.tokens` 的次序。
  *
  * 借鉴 MerkyorLynn/pi-live-compact 0.1.4（独立实现线，非本文件上游 DSH 版本）的四项护栏：
  * 截断/中止轮不切、usage 未知 fail-closed、图片块保留、决策事件日志（live-compact-events）。
@@ -32,7 +36,7 @@
  * - 当前轮/投影末尾护栏由 `protectCurrentTurn` 门控（缺省开；关时回到上游纯算法行为）；
  * - `ctx.ui.notify` 在 utility 进程没有真正的 UI 落点（FINDINGS §5.7），改为
  *   `onCut` 结构化回调，由主进程/日志侧消费；同时**不**把总量交给算法的内部紧急线，
- *   避免算法里硬编码的 48000 抢先触发云端切段、压过 Proma 的 0.75W 紧急线（见 turn_end 注释）。
+ *   避免算法里硬编码的 48000 抢先触发切段、压过 Proma 的 0.75W 紧急线（见 turn_end 注释）。
  *
  * 输出触顶恢复（PORTING #47，Proma 专属）：`stopReason === 'length'` 原先直接早退，交给 Pi 的
  * overflow / recoverable-length 路径。Pi 只处理「输出没打满就被截断」的两种形态；真正打满模型
@@ -59,6 +63,7 @@ import type { LiveCompactStrategy } from '../../../types'
 import { Type } from 'typebox'
 import type {
   CallInfo,
+  Engine,
   EngineResolution,
   OfficialCompaction,
   ProviderListing,
@@ -189,7 +194,7 @@ export interface LiveCompactCutRecord {
   simulatedTokens: number
   /** 本次总共节省的 token。 */
   savedTokens: number
-  /** 本次是否走云端 drain。 */
+  /** 本次是否走 drain（收尾模式；本地达紧急线也会进入）。 */
   drain: boolean
   spans: LiveCompactCutSpanRecord[]
   /** 记录时间（毫秒时间戳）。 */
@@ -607,14 +612,34 @@ type ChunkSelection = NonNullable<ReturnType<LiveCompactAlgorithm['selectNewestC
  */
 const MAX_BOUNDARY_SKIPS = 16
 
+/**
+ * 窗口左侧已有历史的两个基数（PORTING #59 / #60）。
+ *
+ * 二者口径不同、不能互相替代：`prefixBase` 是左侧**全部** token 的和（卡片用量与最小节省
+ * 用），`leftUncompactedBase` 只算左侧最新 checkpoint 之后、非 checkpoint 的 token（单调
+ * 地板用）。
+ */
+interface WindowLeftBases {
+  prefixBase: number
+  leftUncompactedBase: number
+}
+
 interface BoundaryAwareSelectionOptions {
   work: SpanEntry[]
   /** 被保守折算成 user 的未知 custom 条目 id：任何候选 span 都不得覆盖它们。 */
   untrustedBoundaryIds: ReadonlySet<string>
-  /** 在给定窗口上调用算法选段（与上游相同的 opts）。 */
-  select: (window: SpanEntry[]) => ChunkSelection | null
+  /**
+   * 在给定窗口上调用算法选段（与上游相同的 opts + 窗口左侧基数）。
+   *
+   * 算法层只能看到窗口：不给 `prefixBase`，窗口首条起点的 `prefix` 会被算成 0（drain 1%
+   * 门与卡片用量判断被放宽）；不给 `leftUncompactedBase`，单调地板会以为左侧没有未压缩
+   * 历史（#60）。
+   */
+  select: (window: SpanEntry[], leftBases: WindowLeftBases) => ChunkSelection | null
   /** 每跳过一次冲突边界记一次：冲突候选的头部与它横穿的那条边界。 */
   onConflict: (boundary: SpanEntry, conflictHead: SpanEntry) => void
+  /** 算法层的 checkpoint 判定（卡片与官方压缩摘要），用于左侧未压缩量分类。 */
+  isCheckpoint: (entry: SpanEntry) => boolean
 }
 
 /**
@@ -629,13 +654,22 @@ interface BoundaryAwareSelectionOptions {
  * - 每次冲突后 `windowStart` 至少 +1（新窗口从冲突边界之后开始），最多 `MAX_BOUNDARY_SKIPS` 次，
  *   右移不会回退，因此不会死循环；
  * - 窗口截断会让算法看不到左侧条目，因此按右侧条目重算 `after`（只影响胶层的尾长守卫，
- *   让它在重选时同样按真实右侧尾巴判断），`keptTokens` 仍是算法给的卡片保留量。
+ *   让它在重选时同样按真实右侧尾巴判断），`keptTokens` 仍是算法给的卡片保留量；
+ * - 同样因为截断，窗口内的 `prefix` 只是局部值。这里把 `work.slice(0, windowStart)` 的
+ *   token 和作为 `prefixBase` 交给算法（PORTING #59），算法内部的 drain 1% 门与返回的
+ *   `Chunk.prefix` 因此都是全量口径，不需要在返回后补丁式改写 prefix；
+ * - 单调地板看的是「左侧未压缩普通历史」，与 prefix 口径不同：只算左侧最新 checkpoint
+ *   之后、非 checkpoint 的 tokens（`leftUncompactedBase`，PORTING #60）。两者一起传，缺一
+ *   就会在右移窗口里要么放宽 1% 门、要么让 #54 失效。
  */
 function selectChunkAwayFromBoundaries(options: BoundaryAwareSelectionOptions): ChunkSelection | null {
-  const { work, untrustedBoundaryIds, select, onConflict } = options
+  const { work, untrustedBoundaryIds, select, onConflict, isCheckpoint } = options
   let windowStart = 0
   for (let attempt = 0; attempt <= MAX_BOUNDARY_SKIPS; attempt += 1) {
-    const chunk = select(windowStart === 0 ? work : work.slice(windowStart))
+    const chunk = select(
+      windowStart === 0 ? work : work.slice(windowStart),
+      measureWindowLeftBases(work, windowStart, isCheckpoint),
+    )
     if (!chunk) return null
     // 算法返回的是相对窗口的下标；加回偏移就是 `work` 的绝对下标。
     const start = windowStart + chunk.start
@@ -706,6 +740,40 @@ function resolveEngineForContext(
   return algorithm.resolveEngine({ provider, baseURL, env: process.env })
 }
 
+/**
+ * 统计 `work` 在 `windowStart` 左侧的两个历史基数（PORTING #59 / #60）。
+ *
+ * - `prefixBase`：左侧全部 token（含 user 与 checkpoint），用于卡片用量与最小节省判断；
+ * - `leftUncompactedBase`：只算**左侧最新 checkpoint 之后**、非 checkpoint 的 token；与算法
+ *   `first` 一致地跳过数组首条的 system 条目。更早的历史已被那张卡覆盖，不再算未压缩。
+ *
+ * checkpoint 判定复用算法层的 `isCheckpointEntry`（卡片 + 官方压缩摘要），胶层不复制规则。
+ */
+function measureWindowLeftBases(
+  work: SpanEntry[],
+  windowStart: number,
+  isCheckpoint: (entry: SpanEntry) => boolean,
+): WindowLeftBases {
+  let prefixBase = 0
+  for (let i = 0; i < windowStart; i += 1) prefixBase += work[i]?.tokens ?? 0
+  if (windowStart <= 0) return { prefixBase, leftUncompactedBase: 0 }
+  // 与算法 `first` 同口径：只有数组首条是 system 时才把它排除在未压缩量之外。
+  let start = work[0]?.role === 'system' ? 1 : 0
+  for (let i = windowStart - 1; i >= start; i -= 1) {
+    const entry = work[i]
+    if (entry && isCheckpoint(entry)) {
+      start = i + 1
+      break
+    }
+  }
+  let leftUncompactedBase = 0
+  for (let i = start; i < windowStart; i += 1) {
+    const entry = work[i]
+    if (entry && !isCheckpoint(entry)) leftUncompactedBase += entry.tokens
+  }
+  return { prefixBase, leftUncompactedBase }
+}
+
 /** 读取会话文件路径，供 RecallStore 绑定 sidecar。 */
 function readSessionFile(ctx: ExtensionContext): string | undefined {
   try {
@@ -753,6 +821,39 @@ export function createLiveCompactExtension(
   )
   const coldCacheTtlMs = Math.max(0, options.coldCacheTtlMs ?? DEFAULT_COLD_CACHE_TTL_MS)
   const isHysteresisMode = thresholds.keepRoundTokens <= thresholds.minPressureTokens
+
+  /**
+   * 上游 1.1.18（#89）的卡片用量行，PORTING #58。
+   *
+   * `SPINE_CARD_USAGE=1` 才启用（缺省关，与上游宿主层 opt-in 一致）。用量行只能让卡片变大，
+   * 所以插入后必须再算一次尺寸：
+   * - `usageTokens >= chunk.tokens`：卡片不再小于原段，放弃用量行、保留原卡；
+   * - drain 且左侧有非零前缀时，节省不足 1% 同样放弃（与算法层 cardSavesEnough 同口径）。
+   * 两个条件都只回退到原卡，不改变既有 `card_not_smaller` 拒绝次序，也不跳过后续门。
+   */
+  const applyCardUsageLine = (input: {
+    cardText: string
+    cardTokens: number
+    chunk: Pick<ChunkSelection, 'tokens' | 'prefix'>
+    drain: boolean
+    simulatedTotal: number
+    pointerOnly: boolean
+  }): { cardText: string; cardTokens: number } => {
+    const unchanged = { cardText: input.cardText, cardTokens: input.cardTokens }
+    if (process.env.SPINE_CARD_USAGE !== '1') return unchanged
+    // 指针卡只留调用与退出码，没有卡片正文可挂用量行（上游同样跳过 pointerOnly）。
+    if (input.pointerOnly) return unchanged
+    // 用量口径与上游一致：本趟模拟总量 - 段 + 卡后卡片 tokens。模拟量从不低于本刀的真实跨度。
+    const usedTokens = Math.max(0, input.simulatedTotal - input.chunk.tokens + input.cardTokens)
+    const withUsage = algorithm.insertCardUsageLine(input.cardText, { usedTokens, contextWindow })
+    if (withUsage === input.cardText) return unchanged
+    const usageTokens = estimate(withUsage)
+    const drainsUnderOnePercent = input.drain
+      && input.chunk.prefix > 0
+      && input.chunk.tokens - usageTokens < Math.ceil(input.chunk.tokens * 0.01)
+    if (usageTokens >= input.chunk.tokens || drainsUnderOnePercent) return unchanged
+    return { cardText: withUsage, cardTokens: usageTokens }
+  }
 
   return (pi: ExtensionAPI) => {
     // 每会话的增量状态：从主进程恢复并在变更时回传，解决每次 user query 重建 utility 进程失忆问题（Bug #4）。
@@ -1146,7 +1247,12 @@ export function createLiveCompactExtension(
       }
 
       const projectedOver = maxTurnGrowth > 0 && hostTotal + maxTurnGrowth > thresholds.keepRoundTokens
-      const drain = cloud && (isHysteresisMode ? true : (projectedOver || hostTotal >= thresholds.urgentTokens))
+      // 上游 1.1.16（#80）：projected drain 仍是云端专属，但紧急线对每条引擎都生效——
+      // 本地端点在总量达到紧急线（且高于收尾目标）时同样进入 drain。
+      // 保留既有 cache_warm_hold 迟滞与双水位 gating：本地/绝对值模式不经过它，行为不变。
+      const drain = engine === 'local'
+        ? hostTotal >= thresholds.urgentTokens && hostTotal > thresholds.keepRoundTokens
+        : (isHysteresisMode ? true : (projectedOver || hostTotal >= thresholds.urgentTokens))
 
       const protectCurrentTurn = options.protectCurrentTurn !== false
       const protectedEntryIds = protectCurrentTurn
@@ -1181,7 +1287,7 @@ export function createLiveCompactExtension(
       projectedById: Map<string, ProjectedSessionEntry>
       projection: SpanProjection
       hostTotal: number
-      engine: string
+      engine: Engine
       resolutionSource: string
       drain: boolean
       isCacheCold: boolean
@@ -1324,9 +1430,19 @@ export function createLiveCompactExtension(
         const chunk = selectChunkAwayFromBoundaries({
           work,
           untrustedBoundaryIds,
-          select: (entries) => algorithm.selectNewestChunk(entries, {
+          select: (entries, leftBases) => algorithm.selectNewestChunk(entries, {
             engine,
             drain,
+            // PORTING #56：卡片尺寸门（cardSavesEnough/netSavedOf）与逐条目 tokens 必须用同一个
+            // CJK 校准估算器；不注入就退回 plan.estimateTokens，从尺寸门侧绕过校准。
+            estimate,
+            // PORTING #59：窗口左侧全部 token 的基数，缺省 0 即窗口从 `work` 头部开始。
+            ...(leftBases.prefixBase > 0 ? { prefixBase: leftBases.prefixBase } : {}),
+            // PORTING #60：只给单调地板用，口径是「左侧最新 checkpoint 之后的非 checkpoint
+            // tokens」；未开启单调地板时不传，保持与旧行为完全一致。
+            ...(enableMonotonicFloor && leftBases.leftUncompactedBase > 0
+              ? { leftUncompactedBase: leftBases.leftUncompactedBase }
+              : {}),
             ...(enableMonotonicFloor ? { monotonicFloor: true } : {}),
             ...(drain ? { totalTokens: simulatedTotal } : {}),
           }),
@@ -1335,6 +1451,7 @@ export function createLiveCompactExtension(
             headEntryId: conflictHead.id,
             boundaryEntryId: boundary.id,
           }),
+          isCheckpoint: (entry) => algorithm.isCheckpointEntry(entry),
         })
         if (!chunk) {
           emit('skip', { reason: 'no_candidate', cuts, simulatedTokens: simulatedTotal })
@@ -1410,11 +1527,25 @@ export function createLiveCompactExtension(
         } else if (droppedImagesCount > 0) {
           cardText += `\n${IMAGE_RELEASE_NOTE_PREFIX}${droppedImagesCount} 张历史图片以节省上下文。`
         }
-        const cardTokens = estimate(cardText)
+        let cardTokens = estimate(cardText)
         if (cardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens })
           break
         }
+
+        // PORTING #58（上游 1.1.18 #89）：`SPINE_CARD_USAGE=1` 时给普通卡追加一行静态用量快照。
+        // 插入点在 recallHint、provisional 卡门、卡片落点、图片合并与最终卡门之后：
+        // 用量行只能让卡片变大，所以它自己还要再过一遍尺寸门，且不得绕过 `card_not_smaller` 次序。
+        const usage = applyCardUsageLine({
+          cardText,
+          cardTokens,
+          chunk,
+          drain,
+          simulatedTotal,
+          pointerOnly: isPointerOnly,
+        })
+        cardText = usage.cardText
+        cardTokens = usage.cardTokens
 
         // 保留口径保持文本一致（图片不计入 spine 选段模拟，仅限制合并数量防历史截图无限膨胀）。
         const keptTokens = placement.keptTokens - provisionalCardTokens + cardTokens

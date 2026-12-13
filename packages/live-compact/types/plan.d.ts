@@ -5,7 +5,8 @@ export declare const POINTER_CARD_FOOTER_LINE = "\u5E8F\u53F7\u662F\u672C\u4F1A\
 export declare const RAIL_TOKENS = 32000;
 export declare const TRUNK_SCOPE = "dynamic-v1";
 export declare function estimateTokens(text: string): number;
-export declare function sourceRole(role: string | undefined | null): string;
+export type SourceRole = "user" | "assistant" | "tool" | "other";
+export declare function sourceRole(role: string | undefined | null): SourceRole;
 export interface CardSpan {
     id?: number;
     role: string;
@@ -38,20 +39,19 @@ export declare function hasProtectedToolFact(line: string): boolean;
 export declare function unresolvedAssistantDecision(line: string): boolean;
 export interface AttributedLine {
     sourceId?: number;
-    role: string;
+    role: SourceRole;
     line: string;
 }
-export declare function attributedLines(text: string, spans: CardSpan[] | null): AttributedLine[];
-export declare function normalizeSourceLine(role: string, text: string): string;
+export declare function normalizeSourceLine(role: SourceRole, text: string): string;
 interface CoverageLine {
     sourceId?: number;
-    role?: string;
+    role: SourceRole;
     line: string;
 }
 export declare function checkCoverage(opts: {
     sources: {
         id?: number;
-        role: string;
+        role: SourceRole;
     }[];
     requiredLines: CoverageLine[];
     keptLines: {
@@ -70,8 +70,6 @@ export declare function checkCoverage(opts: {
         reason: string;
     }[];
 };
-export declare function hardItems(text: string, spans?: CardSpan[] | null): string[];
-export declare function errorKeptLines(text: string): string[];
 export declare function failureKeptLines(text: string): string[];
 export declare function unknownKeptLines(text: string): string[];
 export declare function isToolFailure(text: string, isError?: boolean): boolean;
@@ -79,9 +77,7 @@ export declare function exitCodeOf(text: string): number | null;
 export declare function parseToolArguments(raw: unknown): Record<string, unknown>;
 export declare function callCommand(name: string, raw: unknown): string;
 export declare function callFilePath(raw: unknown): string;
-export declare function callJobId(raw: unknown): string;
 export declare function backgroundJobId(text: string): string;
-export declare function readResultLabel(name: string, filePath: string, turn: number | null | undefined): string;
 export declare function toolEvidenceLine(span: CardSpan): string;
 export declare function evidenceLines(spans: CardSpan[]): string[];
 export declare function demoteEvidence(line: string, ids: Set<string>): string;
@@ -101,7 +97,6 @@ export declare function roundHasLongRead(events: RoundEvent[], round: ToolRound)
 export declare function keptToolRounds(events: RoundEvent[], limit?: number, afterIndex?: number): ToolRound[];
 export declare function cutLongReadRound(items: CutItem[], start: number, end: number, options?: SelectCutOptions): CutPick | null;
 export declare function reservedCutEnd(keepStart: number, first: number): number | null;
-export declare function chooseKeptSpan(rounds: ToolRound[], spanTokens: (from: ToolRound, to: ToolRound) => number, budget: number): ToolRound | null;
 export declare function hostOf(baseURL: string): string;
 export declare function isLocalHost(host: string): boolean;
 export interface ProviderModelListing {
@@ -119,17 +114,20 @@ export interface ProviderListing {
 }
 export declare function lookupProviderURL(provider: string, listed: ProviderListing[], model?: string): string;
 export declare function fallbackProviderURL(provider: string): string;
+export type Engine = "local" | "cloud";
+export type EngineSource = "env" | "provider" | "unknown" | "address";
 export interface EngineResolution {
-    engine: string;
-    source: string;
+    engine: Engine;
+    source: EngineSource;
 }
 export declare function resolveEngine(input?: {
     provider?: string;
     baseURL?: string;
     env?: Record<string, string | undefined>;
 }): EngineResolution;
+export type CutItemType = "user" | "assistant" | "tool" | "system" | "other";
 export interface CutItem {
-    type: string;
+    type: CutItemType;
     tokens: number;
     checkpoint?: boolean;
     balancedBefore?: boolean;
@@ -145,7 +143,7 @@ export interface CutPick {
 }
 export declare function cutCrossesNewerCheckpoint(items: CutItem[], end: number): boolean;
 export interface SelectCutOptions {
-    engine?: string;
+    engine?: Engine;
     chunkMin?: number;
     chunkMax?: number;
     pointerMax?: number;
@@ -155,8 +153,23 @@ export interface SelectCutOptions {
     drain?: boolean;
     urgentTokens?: number;
 }
+export declare function selectBalancedSpan(items: CutItem[], initialEnd: number, stopAt: number, opts: {
+    crossUser: boolean;
+    chunkMin: number;
+    chunkMax: number;
+    pointerMax?: number;
+    lastUser?: number;
+}): CutPick | null;
 export declare function selectCutIndexes(items: CutItem[], opts?: SelectCutOptions): CutPick | null;
-export declare function pointerSpanAllowed(items: CutItem[], start: number, end: number, engine?: string): boolean;
+export declare function formatCardUsageLine(usage: {
+    usedTokens?: unknown;
+    contextWindow?: unknown;
+} | null | undefined): string;
+export declare function insertCardUsageLine(text: string, usage: {
+    usedTokens?: unknown;
+    contextWindow?: unknown;
+}): string;
+export declare function pointerSpanAllowed(items: CutItem[], start: number, end: number, engine?: Engine): boolean;
 export declare function earlierUsers(spans: CardSpan[]): string;
 export declare function pointerOnlyText(pieces: CardSpan[]): string;
 interface JobLine {
@@ -191,15 +204,14 @@ export declare function toolExcerpt(spans: CardSpan[], backupId?: string): ToolE
 export interface Card {
     ok: boolean;
     failureDiagnosticsComplete: boolean;
-    verdict: string;
     scope: string;
     hardLines: string[];
     hardFacts: {
-        role: string;
+        role: SourceRole;
         line: string;
     }[];
     missingFacts: {
-        role: string;
+        role: SourceRole | "unknown";
         line: string;
     }[];
     hardCount: number;
@@ -210,7 +222,6 @@ export interface Card {
     uncovered: string;
     keptChars: number;
     needsBackup: boolean;
-    rawPaths: string[];
     text: string;
 }
 export declare function buildCard(spanText: string, liveText?: string, spans?: CardSpan[] | null): Card;

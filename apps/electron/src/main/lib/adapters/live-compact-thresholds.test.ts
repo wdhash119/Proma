@@ -250,7 +250,7 @@ describe('Live Compact 阈值：非法输入', () => {
     expect(() => computeLiveCompactThresholds(-1)).toThrow(TypeError)
   })
 
-  test('Given 保留轮预算高于触发线 When 换算 Then 拒绝', () => {
+  test('Given 收尾目标高于触发线 When 换算 Then 拒绝', () => {
     expect(() => computeLiveCompactThresholds(200000, { keepRoundTokens: 200000 })).toThrow(TypeError)
   })
 

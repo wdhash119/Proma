@@ -314,9 +314,10 @@ export type LiveCompactStrategy = 'observation_masking' | 'spine_cards'
  * 比例模式下四条线的窗口占比（0..1）。
  *
  * - `trigger`：起切线（上游 MIN_TOKENS 的 Proma 化），上下文低于它整个 turn 直接返回，缺省 0.5；
- * - `keepRound`：保留线（上游 KEEP_ROUND_TOKENS 的 Proma 化），既是尾部不可动的 token 预算，
- *   也是云端 drain 的收尾停止水位（压到这个量就停），缺省 0.35；
- * - `urgent`：紧急线（上游硬编码 URGENT_TOKENS 的 Proma 化），转入主动收尾（强制 drain）的门槛，缺省 0.75；
+ * - `keepRound`：收尾线（上游 KEEP_ROUND_TOKENS 的 Proma 化），只是 drain 的收尾停止水位
+ *   （压到这个量就停）；最新三轮由 `KEEP_ROUNDS` 恒定保留，不受这条线限制，缺省 0.35；
+ * - `urgent`：紧急线（上游硬编码 URGENT_TOKENS 的 Proma 化），本地与云端转入主动收尾
+ *   （强制 drain）的门槛，缺省 0.75；
  * - `bigGate`：停手线（上游 BIG_GATE 的 Proma 化），总量到这里即完全让位给官方压缩，缺省 0.9。
  *
  * 组内必须满足 `keepRound ≤ trigger < urgent < bigGate`，否则整组回落缺省。
@@ -332,8 +333,8 @@ export interface LiveCompactLineRatios {
  * 绝对值模式下四条线的 token 数。
  *
  * 语义与比例模式逐项对应，只是不再乘窗口。缺省等于上游 Origin 值
- * （20000 / 32000 / 48000 / 650000），其中保留线 32000 高于起切线 20000
- * 是上游既定顺序（每轮 drain 最多一刀），绝对值模式不把这种情况当非法。
+ * （20000 / 32000 / 48000 / 650000），其中收尾线 32000 高于起切线 20000
+ * 是上游既定顺序（drain 只在达到起切线后才可能发生），绝对值模式不把这种情况当非法。
  */
 export interface LiveCompactLineAbsolute {
   triggerTokens: number

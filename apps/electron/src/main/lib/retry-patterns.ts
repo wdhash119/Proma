@@ -1,7 +1,7 @@
 /**
  * Proma 对 Pi 上游 `RETRYABLE_PROVIDER_ERROR_PATTERN` 的补丁单源。
  *
- * 背景：Pi 1.7.0 的 `dist/utils/retry.js` 用一个字面量数组拼成可重试错误正则。
+ * 背景：Pi 1.10.0 的 `dist/utils/retry.js` 用一个字面量数组拼成可重试错误正则。
  * Proma 需要补充若干上游尚未覆盖的瞬时断流措辞，这些补充只能通过
  * `patches/@earendil-works%2Fpi-ai@<version>.patch` 落到 node_modules。
  *
@@ -88,7 +88,7 @@ export interface RetryPatternGroup {
 /**
  * 补丁单源。
  *
- * 顺位与注释文本刻意与现有 `patches/@earendil-works%2Fpi-ai@1.7.0.patch` 保持一致：
+ * 顺位与注释文本刻意与现有 `patches/@earendil-works%2Fpi-ai@1.10.0.patch` 保持一致：
  * 生成脚本以「重新生成的 patch 与磁盘 patch 逐字节相同」为通过条件。
  */
 export const PI_RETRY_PATCH_GROUPS: readonly RetryPatternGroup[] = [

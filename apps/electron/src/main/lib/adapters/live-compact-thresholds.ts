@@ -10,14 +10,22 @@
  * 这些上游默认值面向约 32K–50K 的小窗口（MIN_PRESSURE=20000、KEEP_ROUND_TOKENS=32000），
  * 直接照搬到 Proma 的 128K–200K+ 云端会话会把上下文压到 32K 左右，比 Proma 现有
  * “约 80% 窗口才自动压缩”激进一个数量级。因此 Proma 按模型窗口比例换算四条线：
- * 触发线 0.5W、保留轮预算 0.35W、紧急线 0.75W（紧急线刻意低于 Proma 自带自动压缩的
+ * 触发线 0.5W、收尾目标 0.35W、紧急线 0.75W（紧急线刻意低于 Proma 自带自动压缩的
  * 0.8W：spine 先行、官方压缩兜底；开启 Live Compact 后官方压缩改由本会话停手线接手）、停手线 0.9W。算法层的四个选段旋钮（单段最小/最大、
  * 指针化阈值、保留轮数）沿用上游默认值。
  *
+ * 0.17.0 语义更新（数值一律未改）：
+ * - `keepRoundTokens` 只是 drain 的收尾目标，不再是最新若干工具轮的总预算：算法层恒定保留
+ *   最新 `KEEP_ROUNDS`（默认 3）轮，与这条线的取值无关；
+ * - `urgentTokens` 对 local 与 cloud 都生效：本地在总量达到紧急线且高于收尾目标时进入 drain，
+ *   云端另保留「按最大单轮增长预测」的触发路径；
+ * - drain 的多趟（上游 1.1.19 的多窗口规划）在同一轮 turn_end 内连续切，直到压后总量落到
+ *   `keepRoundTokens` 以下，最多 8 趟。
+ *
  * 用户可在设置里把四条线改成**绝对值模式**（不随窗口变化，值即上游 Origin token 数）。
  * 两种模式共用本表求值：比例模式按窗口乘占比，绝对值模式直取 `absoluteOrigin`。
- * 唯一随模式变化的校验是“保留预算 ≤ 触发线”：上游 Origin 里 32000 > 20000 是既定顺序
- * （云端 drain 每轮最多一刀），所以绝对值模式放开这一条，其余顺序不变式照常。
+ * 唯一随模式变化的校验是“收尾目标 ≤ 触发线”：上游 Origin 里 32000 > 20000 是既定顺序
+ * （drain 只在达到触发线后才可能发生），所以绝对值模式放开这一条，其余顺序不变式照常。
  *
  * 本文件同时产出两种形态，且**只在这张表里求值一次**：
  * - typed 对象：胶层（pi-live-compact-extension.ts）直接消费；
@@ -29,12 +37,13 @@ import type { LiveCompactLineAbsolute, LiveCompactLineMode, LiveCompactLineRatio
 
 /** 窗口占比：触发线（上游 MIN_PRESSURE=20000 的 Proma 化）。 */
 export const LIVE_COMPACT_TRIGGER_RATIO = 0.5
-/** 窗口占比：保留轮预算 / 云端 drain 目标线（上游 KEEP_ROUND_TOKENS=32000 的 Proma 化）。 */
+/** 窗口占比：drain 收尾目标线（上游 KEEP_ROUND_TOKENS=32000 的 Proma 化）。 */
 export const LIVE_COMPACT_KEEP_ROUND_RATIO = 0.35
 /**
  * 窗口占比：紧急线（上游硬编码 URGENT_TOKENS=48000 的 Proma 化）。
  * 必须严格低于 Proma 自带自动压缩的 0.8W；Live Compact 开启后官方压缩改由本会话停手线
  * 接手（缺省 0.9W，见 `PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO`），紧急线仍然必须先于两者。
+ * 0.17 起本地与云端共用这条线（上游 1.1.16 #80）：本地只在达到它时进入 drain。
  */
 export const LIVE_COMPACT_URGENT_RATIO = 0.75
 /**
@@ -70,7 +79,7 @@ const UPSTREAM_COOLDOWN_MS = 0
  * 这些是**绝对 token 数、不随模型窗口变化**，设置页的 Origin 只读卡直接展示它们。
  *
  * 注意保留线 32000 高于触发线 20000 是上游既定顺序（等价于云端 drain 每轮最多一刀），
- * 所以绝对值模式必须放开“保留预算 ≤ 触发线”这条校验。
+ * 所以绝对值模式必须放开“收尾目标 ≤ 触发线”这条校验。
  */
 export const UPSTREAM_MIN_TOKENS = 20_000
 export const UPSTREAM_KEEP_ROUND_TOKENS = 32_000
@@ -100,9 +109,9 @@ export const DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE: LiveCompactLineAbsolute = {
 export interface LiveCompactThresholdValues {
   /** 触发线：上下文占用低于它时整个 turn 直接返回。 */
   minPressureTokens: number
-  /** 保留轮预算 / 云端 drain 目标线。 */
+  /** drain 收尾目标线（0.17 起不再是最新若干轮的总预算）。 */
   keepRoundTokens: number
-  /** 紧急线：云端占用达到它即强制 drain。 */
+  /** 紧急线：本地与云端占用达到它即强制 drain。 */
   urgentTokens: number
   /** 停手线：总量达到即完全让位给官方压缩。 */
   bigGateTokens: number
@@ -161,10 +170,10 @@ export interface LiveCompactThresholdSpec {
 /**
  * 键 → 语义 → 取值来源。
  *
- * 语义核对结论（对照 select.ts / plan.ts 实读）：
- * - KEEP_ROUND_TOKENS 有两处消费：(a) `chooseKeptSpan(rounds, spanTokens, budget)` 的
- *   保留轮总预算；(b) 胶层云端 drain 的停止目标（`simTotal <= KEEP_ROUND_TOKENS`）。
- *   两者都是“压后想留住的窗口大小”，所以 0.35W 的映射语义成立，不是“单轮预算”。
+ * 语义核对结论（对照 0.17.0 的 select.ts / plan.ts 实读）：
+ * - KEEP_ROUND_TOKENS 只剩 drain 的停止目标（`simTotal <= KEEP_ROUND_TOKENS`）。0.17 起保留轮
+ *   恒定取最新 KEEP_ROUNDS 轮，不再按这条线的预算截断，所以它是“压后想留住的窗口大小”，
+ *   不是“三轮总预算”，也不是“单轮预算”。
  * - POINTER_TOKENS 的默认值等于 CHUNK_MAX，是“单条工具结果大到可以直接换成指针卡”的线。
  * - CHUNK_MIN 同时是本地引擎的 gain 门槛、长读轮判定线、指针切分的下限。
  */
@@ -179,13 +188,13 @@ export const LIVE_COMPACT_THRESHOLD_SPECS: readonly LiveCompactThresholdSpec[] =
   {
     field: 'keepRoundTokens',
     envKey: 'SPINE_KEEP_ROUND_TOKENS',
-    semantics: '保留轮预算：最新若干工具轮的总 token 预算，同时是云端 drain 的压后目标线',
+    semantics: 'drain 收尾目标：压后总量落到它以下即停手；0.17 起不再限制最新 KEEP_ROUNDS 轮的保留',
     absoluteOrigin: UPSTREAM_KEEP_ROUND_TOKENS,
     resolve: ({ contextWindow }) => contextWindow * LIVE_COMPACT_KEEP_ROUND_RATIO,
   },
   {
     field: 'urgentTokens',
-    semantics: '紧急线：云端占用达到它即强制 drain（上游硬编码 48000，Proma 改为窗口比例）',
+    semantics: '紧急线：本地与云端占用达到它即强制 drain（上游硬编码 48000，Proma 改为窗口比例）',
     absoluteOrigin: UPSTREAM_URGENT_TOKENS,
     resolve: ({ contextWindow }) => contextWindow * LIVE_COMPACT_URGENT_RATIO,
   },
@@ -253,7 +262,7 @@ export interface LiveCompactThresholdOptions {
  *
  * overrides 只用于（a）测试构造确定的取值、（b）设置项；缺省一律按窗口比例与上游默认值求值。
  * `options.lineMode === 'absolute'` 时，四条线没给 override 就取上游 Origin 绝对值；
- * 该模式同时放开“保留预算 ≤ 触发线”（上游 Origin 就是 32000 > 20000）。
+ * 该模式同时放开“收尾目标 ≤ 触发线”（上游 Origin 就是 32000 > 20000）。
  * 返回对象里的 env 记录由**同一批已求值结果**生成，因此胶层参数与子进程 env 不可能出现两份来源。
  */
 export function computeLiveCompactThresholds(
@@ -291,8 +300,9 @@ export function computeLiveCompactThresholds(
 /**
  * 表内不变量：比例换算一旦被覆盖成不合理组合，宁可报错也不要发出错误 env。
  *
- * 绝对值模式只放宽“保留预算 ≤ 触发线”一条：上游 Origin 的保留线 32000 高于触发线 20000，
- * 语义上是“每轮 drain 最多一刀”。其余顺序（触发 < 紧急 < 停手、单段最小 ≤ 最大）不变。
+ * 绝对值模式只放宽“收尾目标 ≤ 触发线”一条：上游 Origin 的收尾线 32000 高于触发线 20000，
+ * 语义上是“drain 只在达到触发线之后才可能发生”。其余顺序（触发 < 紧急 < 停手、
+ * 单段最小 ≤ 最大）不变。
  */
 function assertThresholdInvariants(
   values: Record<LiveCompactThresholdField, number>,
@@ -300,7 +310,7 @@ function assertThresholdInvariants(
 ): void {
   if (lineMode !== 'absolute' && values.keepRoundTokens > values.minPressureTokens) {
     throw new TypeError(
-      `Live Compact 保留轮预算（${values.keepRoundTokens}）不应高于触发线（${values.minPressureTokens}）：` +
+      `Live Compact 收尾目标（${values.keepRoundTokens}）不应高于触发线（${values.minPressureTokens}）：` +
       '压后目标线高于触发线会让每次 drain 立即停止',
     )
   }

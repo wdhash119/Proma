@@ -393,3 +393,37 @@ describe('Live Compact × Pi 原生自动压缩：真实 read 结果上的一次
     probe.close()
   })
 })
+
+describe('Pi SDK 1.10 会话目录契约（适配器的 piSessionDir 路径）', () => {
+  test('Given 显式自定义会话目录 When create 并落一条消息 Then 目录与文件都落在这个目录里', async () => {
+    // 适配器用 `SessionManager.create(cwd, input.piSessionDir)` 建会话，并把 sidecar
+    // （`<会话文件>.spine.jsonl`）绑在同一目录：目录必须真的是自定义的那个，不能被默认
+    // `~/.pi/agent/sessions/<encoded-cwd>/` 顶掉。
+    const realSdk = await loadRealPiSdk()
+    const root = mkdtempSync(join(tmpdir(), 'proma-session-dir-'))
+    roots.push(root)
+    const customDir = join(root, 'custom-sessions')
+    const cwd = join(root, 'project')
+    const manager = realSdk.SessionManager.create(cwd, customDir)
+    expect(manager.getSessionDir()).toBe(customDir)
+    expect(manager.getCustomSessionDir()).toBe(customDir)
+    expect(manager.usesDefaultSessionDir()).toBe(false)
+    manager.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: 'hello' }],
+      timestamp: 0,
+    } as Message)
+    const sessionFile = manager.getSessionFile()
+    expect(sessionFile?.startsWith(customDir)).toBe(true)
+    expect(existsSync(sessionFile ?? '')).toBe(true)
+  })
+
+  test('Given 内存态会话 When 取会话文件 Then 没有落盘文件（存档退化为内存态）', async () => {
+    const realSdk = await loadRealPiSdk()
+    const root = mkdtempSync(join(tmpdir(), 'proma-session-mem-'))
+    roots.push(root)
+    const manager = realSdk.SessionManager.inMemory(root)
+    expect(manager.getSessionFile()).toBeUndefined()
+    expect(manager.usesDefaultSessionDir()).toBe(true)
+  })
+})

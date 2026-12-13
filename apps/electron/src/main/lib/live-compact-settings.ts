@@ -141,7 +141,7 @@ export function resolveLiveCompactLineOverrides(
 ): { lineMode: LiveCompactLineMode; overrides: LiveCompactThresholdOverrides } {
   const configuredMode = settings?.lineMode
   // origin 档对外仍是“绝对值语义”：computeLiveCompactThresholds 只认 ratio/absolute，
-  // 这里显式降成 'absolute'，同时放开“保留预算 ≤ 触发线”（上游 Origin 就是 32000 > 20000）。
+  // 这里显式降成 'absolute'，同时放开“收尾目标 ≤ 触发线”（上游 Origin 就是 32000 > 20000）。
   if (configuredMode === 'origin') {
     return {
       lineMode: 'absolute',

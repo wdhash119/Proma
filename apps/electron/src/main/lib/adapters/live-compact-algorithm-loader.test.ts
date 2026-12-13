@@ -46,6 +46,8 @@ describe('Live Compact 算法加载器：形状闸', () => {
         'estimateTokens',
         'fallbackProviderURL',
         'inCooldownWindow',
+        'insertCardUsageLine',
+        'isCheckpointEntry',
         'latestOfficialCompaction',
         'lookupProviderURL',
         'recallHint',

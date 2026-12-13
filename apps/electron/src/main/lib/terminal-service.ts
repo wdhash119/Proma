@@ -76,7 +76,11 @@ export async function createTerminal(
   if (existing) return existing
   const pending = pendingTerminals.get(input.terminalId)
   if (pending) return pending
-  const cwd = options.strictCwd ? requireTerminalCwd(input.cwd) : resolveTerminalCwd(input.cwd)
+  const cwd = input.sshTarget
+    ? (input.sshRemoteCwd ?? input.sshTarget.remotePath)
+    : options.strictCwd
+      ? requireTerminalCwd(input.cwd)
+      : resolveTerminalCwd(input.cwd)
 
   // Record ownership before spawning so a concurrent session deletion can cancel it.
   terminalSessionOwners.set(input.terminalId, input.sessionId)

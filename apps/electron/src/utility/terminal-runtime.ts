@@ -12,6 +12,7 @@ import {
   type TerminalState,
 } from '@proma/shared'
 import { resolveTerminalShell } from './terminal-shell-resolver'
+import { resolveSshTerminalCommand } from './terminal-ssh-resolver'
 
 type MessagePortLike = {
   on(event: 'message', listener: (event: { data: unknown }) => void): void
@@ -124,21 +125,27 @@ function createTerminal(input: RuntimeTerminalCreateInput): void {
   }
   const profile = isTerminalProfile(input.profile) ? input.profile : 'default'
   try {
-    const shell = resolveTerminalShell(profile)
-    const cwd = getSafeCwd(input.cwd, input.strictCwd === true)
     const cols = normalizeDimension(input.cols)
     const rows = normalizeDimension(input.rows)
-    const pty = spawn(shell.file, shell.args, {
+    const sshLaunch = input.sshTarget
+      ? resolveSshTerminalCommand(input.sshTarget, input.sshRemoteCwd)
+      : null
+    const localShell = sshLaunch ? null : resolveTerminalShell(profile)
+    const spawnFile = sshLaunch ? sshLaunch.file : localShell!.file
+    const spawnArgs = sshLaunch ? sshLaunch.args : localShell!.args
+    // SSH 终端在本地仅需一个必然存在的工作目录（homedir），远端目录由 ssh 命令自行 cd
+    const spawnCwd = sshLaunch ? homedir() : getSafeCwd(input.cwd, input.strictCwd === true)
+    const pty = spawn(spawnFile, spawnArgs, {
       name: 'xterm-256color',
       cols,
       rows,
-      cwd,
+      cwd: spawnCwd,
       env: { ...process.env, TERM: 'xterm-256color' },
     })
     const state: TerminalState = {
       terminalId: input.terminalId,
-      title: shell.title,
-      cwd,
+      title: sshLaunch ? sshLaunch.title : localShell!.title,
+      cwd: sshLaunch ? sshLaunch.remoteCwd : spawnCwd,
       profile,
       pid: pty.pid,
       cols,

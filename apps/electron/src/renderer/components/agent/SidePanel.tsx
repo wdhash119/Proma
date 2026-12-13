@@ -28,6 +28,8 @@ import { DiffPanelTabBar } from '@/components/diff/DiffPanelTabBar'
 import type { RightWorkspaceTabDragState, WorkspacePanelTab } from '@/components/diff/DiffPanelTabBar'
 import { DiffChangesList } from '@/components/diff/DiffChangesList'
 import { AgentView } from '@/components/agent/AgentView'
+import { SshRemoteFileBrowser } from '@/components/agent/SshRemoteFileBrowser'
+import type { SshProjectTarget } from '@proma/shared'
 import { VaultView } from '@/components/vault/VaultView'
 import { OBSIDIAN_NAME, ObsidianIcon } from '@/components/obsidian/obsidian-brand'
 import {
@@ -564,6 +566,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
   const currentWorkspace = workspaces.find((workspace) => workspace.id === currentWorkspaceId)
   const workspaceSlug = currentWorkspace?.slug ?? null
   const projectRootPath = currentWorkspace?.projectRootPath ?? null
+  const sshTarget = currentWorkspace?.sshTarget ?? null
   const isProjectRootUnavailable = Boolean(
     currentWorkspace?.projectRootPath
     && currentWorkspace.projectRootStatus
@@ -1213,7 +1216,29 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     }
   }, [browserState, ensureBrowserOpen, handleWorkspaceTabChange, publishBrowserState, sessionId])
 
+  const handleOpenSshTerminal = React.useCallback((target: SshProjectTarget, remoteCwd?: string, title?: string) => {
+    const terminalId = crypto.randomUUID()
+    const resolvedCwd = remoteCwd ?? target.remotePath
+    const tabTitle = title ?? `SSH · ${target.hostAlias || target.host}`
+    setTerminalTabsMap((previous) => {
+      const next = new Map(previous)
+      next.set(sessionId, [...(next.get(sessionId) ?? []), {
+        terminalId,
+        title: tabTitle,
+        cwd: resolvedCwd,
+        sshTarget: target,
+        sshRemoteCwd: resolvedCwd,
+      }])
+      return next
+    })
+    handleWorkspaceTabChange(getTerminalSidePanelTab(terminalId))
+  }, [sessionId, setTerminalTabsMap, handleWorkspaceTabChange])
+
   const handleOpenTerminal = React.useCallback((cwd?: string, title = '终端') => {
+    if (!cwd && sshTarget) {
+      handleOpenSshTerminal(sshTarget, sshTarget.remotePath)
+      return
+    }
     const terminalId = crypto.randomUUID()
     setTerminalTabsMap((previous) => {
       const next = new Map(previous)
@@ -1221,7 +1246,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
       return next
     })
     handleWorkspaceTabChange(getTerminalSidePanelTab(terminalId))
-  }, [handleWorkspaceTabChange, sessionId, setTerminalTabsMap])
+  }, [handleOpenSshTerminal, handleWorkspaceTabChange, sessionId, setTerminalTabsMap, sshTarget])
 
   const handleOpenWorktreeTerminal = React.useCallback((worktree: WorktreeInfo) => {
     handleOpenTerminal(worktree.path, `终端 · ${worktree.branch}`)
@@ -1545,7 +1570,11 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
             <AttachedDirsSection scope="project" attachedDirs={wsAttachedDirs} onDetach={handleDetachWorkspaceDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} allowedPaths={basePathsRef.current} sessionId={sessionId} />
           )}
           {!isSession && isProjectRootUnavailable && <div className="mx-2 my-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">本地项目根目录不可用；当前会话文件仍可访问。</div>}
-          <FileBrowser roots={roots} access={fileAccess} projectRootPath={isProjectRootUnavailable ? null : workspaceFilesPath} showSessionBadge={false} hideToolbar embedded hideEmpty={hasAttachedItems} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} />
+          {!isSession && sshTarget ? (
+            <SshRemoteFileBrowser sshTarget={sshTarget} onOpenSshTerminal={handleOpenSshTerminal} />
+          ) : (
+            <FileBrowser roots={roots} access={fileAccess} projectRootPath={isProjectRootUnavailable ? null : workspaceFilesPath} showSessionBadge={false} hideToolbar embedded hideEmpty={hasAttachedItems} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} />
+          )}
           {workspaceSlug && (isSession ? (
             <FileDropZone workspaceSlug={workspaceSlug} sessionId={sessionId} target="session" onFilesUploaded={handleFilesUploaded} onFilesAttached={handleSessionFilesAttached} onAttachFolder={handleAttachSessionFolder} onFoldersDropped={handleSessionFoldersDropped} />
           ) : !isProjectRootUnavailable ? (
@@ -1594,6 +1623,8 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
             terminalId={paneTerminal.terminalId}
             sessionId={sessionId}
             cwd={paneTerminal.cwd ?? sessionPath ?? undefined}
+            sshTarget={paneTerminal.sshTarget}
+            sshRemoteCwd={paneTerminal.sshRemoteCwd}
             terminateOnUnmount={false}
           />
         </div>
@@ -1753,7 +1784,11 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
                     本地项目根目录不可用；当前会话文件仍可访问。
                   </div>
                 )}
-                <FileBrowser roots={visibleFileRoots} access={fileAccess} projectRootPath={isProjectRootUnavailable ? null : workspaceFilesPath} showSessionBadge={false} hideToolbar embedded hideEmpty={hasVisibleSessionAttachedItems || hasVisibleWorkspaceAttachedItems} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} />
+                {showProjectFiles && sshTarget ? (
+                  <SshRemoteFileBrowser sshTarget={sshTarget} onOpenSshTerminal={handleOpenSshTerminal} />
+                ) : (
+                  <FileBrowser roots={visibleFileRoots} access={fileAccess} projectRootPath={isProjectRootUnavailable ? null : workspaceFilesPath} showSessionBadge={false} hideToolbar embedded hideEmpty={hasVisibleSessionAttachedItems || hasVisibleWorkspaceAttachedItems} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} />
+                )}
                 {showSessionFiles && workspaceSlug && (
                   <FileDropZone workspaceSlug={workspaceSlug} sessionId={sessionId} target="session" onFilesUploaded={handleFilesUploaded} onFilesAttached={handleSessionFilesAttached} onAttachFolder={handleAttachSessionFolder} onFoldersDropped={handleSessionFoldersDropped} />
                 )}

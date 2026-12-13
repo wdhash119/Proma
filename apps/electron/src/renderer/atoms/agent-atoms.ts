@@ -9,7 +9,7 @@ import { atom } from 'jotai'
 import type { Getter } from 'jotai'
 import { atomWithStorage, selectAtom } from 'jotai/utils'
 import { atomFamily } from 'jotai-family'
-import type { AgentSessionMeta, AgentEvent, AgentEventUsage, AgentWorkspace, AgentPendingFile, RetryAttempt, AskUserRequest, ThinkingConfig, AgentEffort, SDKMessage, UnstagedChangesResult } from '@proma/shared'
+import type { AgentSessionMeta, AgentEvent, AgentEventUsage, AgentWorkspace, AgentPendingFile, RetryAttempt, AskUserRequest, ThinkingConfig, AgentEffort, SDKMessage, UnstagedChangesResult, SshProjectTarget } from '@proma/shared'
 import { calculateDockBadgeCount, countPendingRequests } from '@/lib/dock-badge-count'
 import type { AgentQueuedMessage } from '@/lib/agent-message-queue'
 import type { SessionFileChange } from '@/lib/session-file-changes'
@@ -722,7 +722,11 @@ export function getPreviewIdFromSidePanelTab(tab: AgentSidePanelTab | 'preview')
 }
 
 /** 终端仅在本次应用运行期存在，按 Agent 会话归属右侧工作区。 */
-interface AgentTerminalTab {
+export interface AgentTerminalTab {
+  /** 若存在，则在受控终端中直接建立交互式 SSH PTY 连接。 */
+  sshTarget?: SshProjectTarget
+  /** 可选：SSH 终端初始远端目录（默认 sshTarget.remotePath）。 */
+  sshRemoteCwd?: string
   terminalId: string
   title: string
   /** 用户从 Worktree 入口打开时，终端固定在对应根目录。 */

@@ -1,9 +1,11 @@
 /**
- * 本地终端 Tab 的跨进程数据契约。
+ * 本地与远端 SSH 终端 Tab 的跨进程数据契约。
  *
- * Renderer 只能传递 profile/cwd/尺寸和终端输入，不能指定任意可执行文件，
- * 具体 shell 始终在受控的 Terminal Runtime 中解析。
+ * Renderer 只能传递 profile/cwd/sshTarget/尺寸和终端输入，不能指定任意可执行文件，
+ * 具体 shell 或 ssh 命令始终在受控的 Terminal Runtime 中解析。
  */
+
+import type { SshProjectTarget } from './ssh'
 
 export const TERMINAL_IPC_CHANNELS = {
   CREATE: 'terminal:create',
@@ -44,6 +46,10 @@ export interface TerminalCreateInput {
   sessionId: string
   cwd?: string
   profile?: TerminalProfile
+  /** 可选：若提供则通过受控系统 ssh 建立远端交互式 PTY，而非本地 shell。 */
+  sshTarget?: SshProjectTarget
+  /** 可选：远端 SSH 终端初始目录，默认取 sshTarget.remotePath。 */
+  sshRemoteCwd?: string
   cols: number
   rows: number
 }

@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
-import type { TerminalOutputEvent } from '@proma/shared'
+import type { SshProjectTarget, TerminalOutputEvent } from '@proma/shared'
 import '@xterm/xterm/css/xterm.css'
 import { detectIsWindows } from '@/lib/platform'
 import {
@@ -31,6 +31,8 @@ interface TerminalTabContentProps {
   terminalId: string
   sessionId: string
   cwd?: string
+  sshTarget?: SshProjectTarget
+  sshRemoteCwd?: string
   /** 右侧工作区切换 Agent 时由所属 Tab 的关闭动作统一终止 PTY。 */
   terminateOnUnmount?: boolean
 }
@@ -39,7 +41,7 @@ interface TerminalTabContentProps {
  * 每个 Terminal Tab 保有自己的 xterm 实例和滚动缓冲。父层仅切换 CSS visibility，
  * 因此切 Tab 不会销毁 PTY 或终端屏幕。
  */
-export function TerminalTabContent({ terminalId, sessionId, cwd, terminateOnUnmount = true }: TerminalTabContentProps): React.ReactElement {
+export function TerminalTabContent({ terminalId, sessionId, cwd, sshTarget, sshRemoteCwd, terminateOnUnmount = true }: TerminalTabContentProps): React.ReactElement {
   const hostRef = React.useRef<HTMLDivElement>(null)
   const terminalRef = React.useRef<Terminal>()
   const fitAddonRef = React.useRef<FitAddon>()
@@ -198,6 +200,8 @@ export function TerminalTabContent({ terminalId, sessionId, cwd, terminateOnUnmo
           terminalId,
           sessionId,
           cwd,
+          sshTarget,
+          sshRemoteCwd,
           cols: initialCols,
           rows: initialRows,
         })
@@ -276,7 +280,7 @@ export function TerminalTabContent({ terminalId, sessionId, cwd, terminateOnUnmo
         else killIfStillUnmounted()
       }
     }
-  }, [cwd, sessionId, terminalId, terminateOnUnmount])
+  }, [cwd, sessionId, sshRemoteCwd, sshTarget, terminalId, terminateOnUnmount])
 
   return (
     <div className="h-full w-full overflow-hidden bg-[#111113] p-2">

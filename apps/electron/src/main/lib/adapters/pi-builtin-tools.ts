@@ -49,6 +49,7 @@ import { buildInstructionMigrationTools, resolveInstructionContext } from './pi-
 import { buildMemoryExtraTools } from './pi-memory-extra-tools'
 import { buildComputerUseTools } from './pi-computer-use-tools'
 import { buildStewardTools } from './pi-steward-tools'
+import { buildSshWorkspaceTools } from './pi-ssh-tools'
 import { getWorktreeRepos, getAgentWorkspace, listAgentWorkspaces, listAgentWorkspacesWithProjectRootStatus } from '../agent-workspace-manager'
 import { resolveAutomationWorkspace, summarizeAutomationWorkspace } from './automation-workspace'
 import { downloadInstaller, launchInstaller } from '../installer-downloader'
@@ -1811,6 +1812,13 @@ export async function buildPiBuiltinTools(
     tools.push(...await buildVisionRelayTools(sdk, ctx))
   } catch (error) {
     console.error('[Pi 桥接] 注入视觉助手失败:', error)
+  }
+
+  // SSH 远端项目工具：仅在当前工作区绑定 sshTarget 时注入远端命令与远端文件读写能力。
+  try {
+    tools.push(...buildSshWorkspaceTools(sdk, { workspaceId: ctx.workspaceId }))
+  } catch (error) {
+    console.error('[Pi 桥接] 注入 SSH 远端项目工具失败:', error)
   }
 
   const cloudTools = buildPromaCloudTools(sdk, ctx)

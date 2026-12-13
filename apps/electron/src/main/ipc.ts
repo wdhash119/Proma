@@ -174,6 +174,7 @@ import { acknowledgeTerminalOutput, closeTerminalsForSession, createTerminal, ge
 import { getMainWindow } from './lib/main-window-store'
 import { resolveBrowserProfileKey } from './lib/browser-profile-policy'
 import { getUnstagedChanges, invalidateGitDiffCache, revertFile, getDiffContents, listWorktrees, getWorktreeChanges, getMainRepoRoot } from './lib/git-diff-service'
+import { getSshDiffContents, getSshUnstagedChanges, revertSshFile } from './lib/ssh-git-diff-service'
 import { registerPromaDirectoryPath, registerPromaFilePath } from './lib/local-file-protocol'
 import {
   authorizeDiscoveredVault,
@@ -1494,6 +1495,11 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.GET_UNSTAGED_CHANGES,
     async (_, dirPath: string, sessionPath?: string, workspaceFilesPath?: string, extraPaths?: string[], sessionId?: string) => {
+      if (sessionId) {
+        const sshWorkspaceId = getAgentSessionMeta(sessionId)?.workspaceId
+        const sshTarget = sshWorkspaceId ? getAgentWorkspace(sshWorkspaceId)?.sshTarget : undefined
+        if (sshTarget) return getSshUnstagedChanges(sshTarget)
+      }
       if (!dirPath || typeof dirPath !== 'string') {
         console.warn('[IPC] git:get-unstaged-changes 收到无效的目录路径')
         return { isGitRepo: false, files: [], untrackedFiles: [], gitRootNames: [] }
@@ -1526,6 +1532,14 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.REVERT_FILE,
     async (_, input: RevertFileInput) => {
+      if (input.sessionId && input.filePath) {
+        const sshWorkspaceId = getAgentSessionMeta(input.sessionId)?.workspaceId
+        const sshTarget = sshWorkspaceId ? getAgentWorkspace(sshWorkspaceId)?.sshTarget : undefined
+        if (sshTarget) {
+          await revertSshFile(sshTarget, input.filePath)
+          return
+        }
+      }
       const { dirPath, filePath, gitRoot, sessionId } = input
       if (!dirPath || !filePath || typeof dirPath !== 'string' || typeof filePath !== 'string') {
         console.warn('[IPC] git:revert-file 收到无效参数')
@@ -1541,6 +1555,11 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.GET_DIFF_CONTENTS,
     async (_, input: GetFileDiffInput) => {
+      if (input.sessionId && input.filePath) {
+        const sshWorkspaceId = getAgentSessionMeta(input.sessionId)?.workspaceId
+        const sshTarget = sshWorkspaceId ? getAgentWorkspace(sshWorkspaceId)?.sshTarget : undefined
+        if (sshTarget) return getSshDiffContents(sshTarget, input.filePath, input.baseRef)
+      }
       const { dirPath, filePath, gitRoot, sessionId } = input
       if (!dirPath || !filePath || typeof dirPath !== 'string' || typeof filePath !== 'string') {
         console.warn('[IPC] git:get-diff-contents 收到无效参数')

@@ -6,6 +6,7 @@ import {
   getCollaborationBoard,
   updateCollaborationBoardTask,
 } from './agent-collaboration-board'
+import { buildDelegationPrompt } from './agent-collaboration-utils'
 
 const SESSION_ID = 'board-unit-test-session'
 
@@ -100,5 +101,33 @@ describe('协作模式共享实时看板', () => {
     expect(afterVerifier.task.status).toBe('done')
     expect(afterVerifier.task.updatedBy).toBe('verifier')
     expect(getCollaborationBoard(SESSION_ID).tasks[0]?.status).toBe('done')
+  })
+
+  test('buildDelegationPrompt 正确注入协作看板任务绑定/快照与深研阶段指令', () => {
+    const collabPrompt = buildDelegationPrompt({
+      parentSessionId: SESSION_ID,
+      delegationId: 'del-1',
+      role: 'implement',
+      task: '实现接口',
+      agentName: 'worker-api',
+      boardEnabled: true,
+      boardTaskId: 'T-1',
+      boardSnapshotText: '- T-1 [in_progress] (worker-api): 实现接口',
+    })
+    expect(collabPrompt).toContain('具名：worker-api')
+    expect(collabPrompt).toContain('你当前认领的共享看板任务 ID 为 `T-1`')
+    expect(collabPrompt).toContain('### 当前共享看板快照')
+    expect(collabPrompt).toContain('- T-1 [in_progress] (worker-api): 实现接口')
+
+    const challengePrompt = buildDelegationPrompt({
+      parentSessionId: SESSION_ID,
+      delegationId: 'del-2',
+      role: 'review',
+      task: '审查实现是否存在缺陷',
+      agentName: 'critic',
+      pipelineStage: 'challenge',
+    })
+    expect(challengePrompt).toContain('## 深研流水线阶段：质疑（challenge）')
+    expect(challengePrompt).toContain('独立批判与对抗审查')
   })
 })

@@ -20,11 +20,14 @@ type PromptBuilderModule = typeof import('./agent-prompt-builder')
 type MemoryServiceModule = typeof import('./memory-service')
 
 let buildSystemPrompt: PromptBuilderModule['buildSystemPrompt']
+let buildDynamicContext: PromptBuilderModule['buildDynamicContext']
 let setMemoryRootsForTesting: MemoryServiceModule['setMemoryRootsForTesting']
 let memoryRoot: string
 
 beforeAll(async () => {
-  buildSystemPrompt = (await import('./agent-prompt-builder')).buildSystemPrompt
+  const promptBuilder = await import('./agent-prompt-builder')
+  buildSystemPrompt = promptBuilder.buildSystemPrompt
+  buildDynamicContext = promptBuilder.buildDynamicContext
   setMemoryRootsForTesting = (await import('./memory-service')).setMemoryRootsForTesting
 })
 
@@ -157,5 +160,56 @@ describe('系统提示词的委派策略段', () => {
     expect(prompt).not.toContain('不要也不能为委派指定其他模型。')
     expect(prompt).not.toContain('委派模型已由用户策略固定')
     expect(prompt).toContain('主模型负责规划、协调和审核')
+  })
+
+  test('Given 非标准执行模式 When 构建每轮动态上下文 Then 注入 execution_mode 与协作看板快照', () => {
+    const standardCtx = buildDynamicContext({
+      executionContext: { mode: 'standard' },
+    })
+    expect(standardCtx).not.toContain('<execution_mode')
+
+    const delegationCtx = buildDynamicContext({
+      executionContext: { mode: 'delegation' },
+    })
+    expect(delegationCtx).toContain('<execution_mode mode="delegation">')
+    expect(delegationCtx).toContain('主模型负责规划、协调与审核')
+
+    const emptyCollabCtx = buildDynamicContext({
+      executionContext: {
+        mode: 'collaboration',
+        board: { sessionId: 's-1', updatedAt: 0, tasks: [] },
+      },
+    })
+    expect(emptyCollabCtx).toContain('<execution_mode mode="collaboration">')
+    expect(emptyCollabCtx).toContain('board_create_tasks')
+    expect(emptyCollabCtx).toContain('boardTaskId')
+
+    const activeCollabCtx = buildDynamicContext({
+      executionContext: {
+        mode: 'collaboration',
+        board: {
+          sessionId: 's-1',
+          updatedAt: 100,
+          tasks: [
+            {
+              id: 'T-1',
+              title: '实现后端接口',
+              status: 'in_review',
+              assignee: 'worker-api',
+              notes: '待 verifier 核验',
+              updatedAt: 100,
+              updatedBy: 'worker-api',
+            },
+          ],
+        },
+      },
+    })
+    expect(activeCollabCtx).toContain('T-1 [in_review] (worker-api): 实现后端接口 — 待 verifier 核验')
+
+    const deepCtx = buildDynamicContext({
+      executionContext: { mode: 'deep_research' },
+    })
+    expect(deepCtx).toContain('<execution_mode mode="deep_research">')
+    expect(deepCtx).toContain('implement / challenge / fix / reverify')
   })
 })

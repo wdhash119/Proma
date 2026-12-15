@@ -149,6 +149,29 @@ export function buildRecoveredDelegationState(input: {
   }
 }
 
+export type DeepResearchStage = 'implement' | 'challenge' | 'fix' | 'reverify'
+
+export const DEEP_RESEARCH_STAGES: readonly DeepResearchStage[] = [
+  'implement',
+  'challenge',
+  'fix',
+  'reverify',
+]
+
+export const DEEP_RESEARCH_STAGE_LABELS: Record<DeepResearchStage, string> = {
+  implement: '实现',
+  challenge: '质疑',
+  fix: '修复',
+  reverify: '重新验证',
+}
+
+export const DEEP_RESEARCH_STAGE_INSTRUCTIONS: Record<DeepResearchStage, string> = {
+  implement: '本阶段负责产出候选方案或具体代码实现，明确列出改动文件、核心设计依据及初步自检结果。',
+  challenge: '本阶段负责独立批判与对抗审查：专门寻找上一阶段方案/实现中的逻辑漏洞、边界条件、性能与安全隐患、未覆盖场景及潜在回归，不要轻易背书，必须给出可复现或可定位的具体问题清单。',
+  fix: '本阶段负责逐项响应质疑阶段提出的问题清单：用最小必要改动修复确认的缺陷，对驳回的质疑给出充分技术依据，并补充对应测试或验证记录。',
+  reverify: '本阶段负责独立重新验证：端到端核对修复是否彻底解决所有质疑点、是否存在新回归，并给出明确的 PASS / FAIL 结论与可核查证据。',
+}
+
 export function buildDelegationPrompt(input: {
   parentSessionId: string
   delegationId: string
@@ -157,14 +180,28 @@ export function buildDelegationPrompt(input: {
   expectedOutput?: string
   agentName?: string
   boardEnabled?: boolean
+  boardTaskId?: string
+  boardSnapshotText?: string
+  pipelineStage?: DeepResearchStage
 }): string {
   const expectedOutput = input.expectedOutput?.trim()
   const agentName = input.agentName?.trim()
+  const boardTaskId = input.boardTaskId?.trim()
+  const boardSnapshotText = input.boardSnapshotText?.trim()
   const identityLine = agentName
     ? `你是 Proma 协作子 Agent「${agentName}」。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
     : `你是 Proma 协作子 Agent。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
+  const boardTaskLine = boardTaskId
+    ? `\n- 你当前认领的共享看板任务 ID 为 \`${boardTaskId}\`（系统已自动绑定当前委派并将状态置为 \`in_progress\`）。`
+    : ''
+  const boardSnapshotBlock = boardSnapshotText
+    ? `\n\n### 当前共享看板快照\n\n${boardSnapshotText}`
+    : ''
   const boardSection = input.boardEnabled
-    ? `\n\n## 共享实时看板协作约定\n\n- 当前会话处于**协作模式**，你与协调器、其他具名工作 Agent 以及 verifier 共享同一块实时看板。\n- 可随时调用 \`mcp__collaboration__board_get\` 查看全局任务状态，开工时调用 \`mcp__collaboration__board_update_task\` 将你负责的任务更新为 \`in_progress\`，完成后更新为 \`in_review\`（若你是 verifier，核验通过请置为 \`done\`，发现缺陷请置为 \`blocked\` 并写明具体问题）。`
+    ? `\n\n## 共享实时看板协作约定\n\n- 当前会话处于**协作模式**，你与协调器、其他具名工作 Agent 以及 verifier 共享同一块实时看板。${boardTaskLine}\n- 可随时调用 \`mcp__collaboration__board_get\` 查看全局任务状态；完成后务必调用 \`mcp__collaboration__board_update_task\` 将你负责的任务更新为 \`in_review\` 并写明改动/验证摘要（若你是 verifier，核验通过请置为 \`done\`，发现缺陷请置为 \`blocked\` 并写明具体问题）。${boardSnapshotBlock}`
+    : ''
+  const stageSection = input.pipelineStage
+    ? `\n\n## 深研流水线阶段：${DEEP_RESEARCH_STAGE_LABELS[input.pipelineStage]}（${input.pipelineStage}）\n\n${DEEP_RESEARCH_STAGE_INSTRUCTIONS[input.pipelineStage]}`
     : ''
   return `${identityLine}
 
@@ -173,7 +210,7 @@ export function buildDelegationPrompt(input: {
 - 只处理下面的子任务，不要扩展到父任务的其他部分。
 - 不要创建新的协作子会话。
 - 如需修改文件，保持改动最小，并在最终回复说明文件路径和验证结果。
-- 如果信息不足，直接列出缺口，不要编造。${boardSection}
+- 如果信息不足，直接列出缺口，不要编造。${boardSection}${stageSection}
 
 ## 子任务角色
 

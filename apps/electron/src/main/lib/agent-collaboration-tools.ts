@@ -31,6 +31,8 @@ import {
 } from './agent-headless-runner-registry'
 import {
   DEFAULT_DELEGATION_WAIT_SECONDS,
+  DEEP_RESEARCH_STAGES,
+  DEEP_RESEARCH_STAGE_LABELS,
   MAX_DELEGATION_WAIT_SECONDS,
   MAX_RUNNING_DELEGATIONS_PER_PARENT,
   buildRecoveredDelegationState,
@@ -41,6 +43,7 @@ import {
   waitForDelegationCompletion,
   normalizeDelegationStatus,
   resolveDelegationPermissionMode,
+  type DeepResearchStage,
 } from './agent-collaboration-utils'
 import { listChannels } from './channel-manager'
 import {
@@ -50,7 +53,12 @@ import {
   type DelegationPolicyResolution,
   type DelegationPolicySnapshot,
 } from './delegation-target'
-import { resolveAgentExecutionMode, resolveDelegationConcurrencyCap, type CollaborationBoardTaskStatus } from '@proma/shared'
+import {
+  resolveAgentExecutionMode,
+  resolveDelegationConcurrencyCap,
+  type CollaborationBoardState,
+  type CollaborationBoardTaskStatus,
+} from '@proma/shared'
 import {
   createCollaborationBoardTasks,
   getCollaborationBoard,
@@ -77,6 +85,9 @@ interface DelegationRecord {
   channelId: string
   modelId?: string
   title: string
+  agentName?: string
+  boardTaskId?: string
+  pipelineStage?: DeepResearchStage
   thinkingLevel?: AgentThinkingLevel
   role: AgentDelegationRole
   goal: string
@@ -247,8 +258,12 @@ function assertNonBlank(value: string | undefined, field: string): string {
 
 interface DelegateAgentArgs {
   title?: string
-  /** 具名工作 Agent 标识（协作模式/深研模式推荐指定，如 worker-frontend / verifier / critic） */
+  /** 具名工作 Agent 标识（协作模式必填；深研模式推荐指定，如 worker-frontend / verifier / critic） */
   agentName?: string
+  /** 协作模式必填：绑定共享实时看板中的任务 ID（例如 T-1） */
+  boardTaskId?: string
+  /** 深研模式必填：流水线阶段（implement / challenge / fix / reverify） */
+  stage?: DeepResearchStage
   role?: AgentDelegationRole
   task: string
   expectedOutput?: string
@@ -258,6 +273,107 @@ interface DelegateAgentArgs {
   modelId?: string
   /** 子会话的目标思考强度；未传入时保持新会话默认值。 */
   thinkingLevel?: AgentThinkingLevel
+}
+
+function formatBoardSnapshotForPrompt(board: CollaborationBoardState): string {
+  if (board.tasks.length === 0) return '（看板暂无任务）'
+  return board.tasks
+    .map((task) => {
+      const notePart = task.notes ? ` — ${task.notes}` : ''
+      return `- ${task.id} [${task.status}] (${task.assignee}): ${task.title}${notePart}`
+    })
+    .join('\n')
+}
+
+function assertExecutionModeDelegationArgs(
+  ctx: CollaborationToolContext,
+  args: DelegateAgentArgs,
+): { boardTaskId?: string; stage?: DeepResearchStage } {
+  const executionMode = resolveAgentExecutionMode(ctx.delegationPolicy?.policy)
+  if (executionMode === 'collaboration') {
+    const board = getCollaborationBoard(ctx.sessionId)
+    if (board.tasks.length === 0) {
+      throw new Error('协作模式要求先调用 mcp__collaboration__board_create_tasks 创建共享看板任务，再委派具名子 Agent 执行。')
+    }
+    const agentName = args.agentName?.trim()
+    if (!agentName) {
+      throw new Error('协作模式要求在委派时提供具名工作 Agent 标识 agentName（例如 worker-api、worker-ui、verifier）。')
+    }
+    const boardTaskId = args.boardTaskId?.trim()
+    if (!boardTaskId) {
+      throw new Error('协作模式要求在委派时通过 boardTaskId 绑定共享看板中的任务 ID（例如 T-1）。')
+    }
+    if (!board.tasks.some((task) => task.id === boardTaskId)) {
+      throw new Error(`共享看板中未找到任务 ${boardTaskId}，请先调用 board_get 确认任务 ID 或用 board_create_tasks 新增任务。`)
+    }
+    return { boardTaskId }
+  }
+  if (executionMode === 'deep_research') {
+    if (!args.stage || !DEEP_RESEARCH_STAGES.includes(args.stage)) {
+      throw new Error('深研模式要求在委派时显式指定流水线阶段 stage（implement / challenge / fix / reverify），按「实现 → 质疑 → 修复 → 重新验证」推进。')
+    }
+    return { stage: args.stage }
+  }
+  return {}
+}
+
+function buildCollaborationBoardFeedback(parentSessionId: string): Record<string, unknown> {
+  const board = getCollaborationBoard(parentSessionId)
+  const counts: Record<CollaborationBoardTaskStatus, number> = {
+    todo: 0,
+    in_progress: 0,
+    in_review: 0,
+    done: 0,
+    blocked: 0,
+  }
+  for (const task of board.tasks) {
+    counts[task.status] = (counts[task.status] ?? 0) + 1
+  }
+  let nextStepHint: string
+  if (board.tasks.length === 0) {
+    nextStepHint = '共享看板尚无任务，请先调用 board_create_tasks 创建任务。'
+  } else if (counts.blocked > 0) {
+    nextStepHint = '看板存在 blocked 任务，请根据 verifier 或工作 Agent 反馈修复/重派后再进入核验。'
+  } else if (counts.in_review > 0) {
+    nextStepHint = '看板存在待核验（in_review）任务，请委派具名 verifier 进行独立核验并将任务状态更新为 done 或 blocked。'
+  } else if (counts.todo > 0 || counts.in_progress > 0) {
+    nextStepHint = '看板仍有未完成（todo / in_progress）任务，请继续委派或推进，直至全部任务通过核验达到 done。'
+  } else {
+    nextStepHint = '共享看板所有任务已全部完成（done），可以汇总结果交付给用户。'
+  }
+  return {
+    total: board.tasks.length,
+    counts,
+    tasks: board.tasks,
+    nextStepHint,
+  }
+}
+
+function buildDeepResearchPipelineFeedback(parentSessionId: string): Record<string, unknown> {
+  const completedSet = new Set<DeepResearchStage>()
+  for (const record of delegations.values()) {
+    if (record.parentSessionId !== parentSessionId) continue
+    if (record.status === 'completed' && record.pipelineStage) {
+      completedSet.add(record.pipelineStage)
+    }
+  }
+  const completedStages = DEEP_RESEARCH_STAGES.filter((stage) => completedSet.has(stage))
+  let nextStepHint: string
+  if (!completedSet.has('implement')) {
+    nextStepHint = '尚未完成实现阶段（implement），请先完成实现阶段委派。'
+  } else if (!completedSet.has('challenge')) {
+    nextStepHint = '实现阶段已完成，下一步必须委派质疑阶段（stage: "challenge"）独立挑战实现、查找缺陷与边界风险。'
+  } else if (!completedSet.has('fix') && !completedSet.has('reverify')) {
+    nextStepHint = '质疑阶段已完成；若发现缺陷请委派修复阶段（stage: "fix"）后再进入重新验证（stage: "reverify"）；若无缺陷请直接委派重新验证阶段（stage: "reverify"）。'
+  } else if (!completedSet.has('reverify')) {
+    nextStepHint = '修复阶段已完成，下一步必须委派重新验证阶段（stage: "reverify"）独立确认修复有效且无回归。'
+  } else {
+    nextStepHint = '深研流水线已完成至重新验证阶段（reverify），可汇总各阶段结论与证据交付给用户。'
+  }
+  return {
+    completedStages,
+    nextStepHint,
+  }
 }
 
 interface StartDelegationResult {
@@ -408,6 +524,9 @@ function getDelegationSummary(record: DelegationRecord): Record<string, unknown>
     modelId: record.modelId,
     ...getThinkingLevelSummary(getAgentSessionMeta(record.childSessionId)?.reasoningLevel ?? record.thinkingLevel),
     title: record.title,
+    ...(record.agentName ? { agentName: record.agentName } : {}),
+    ...(record.boardTaskId ? { boardTaskId: record.boardTaskId } : {}),
+    ...(record.pipelineStage ? { pipelineStage: record.pipelineStage } : {}),
     role: record.role,
     goal: record.goal,
     permissionMode: record.permissionMode,
@@ -706,10 +825,17 @@ function startDelegation(
   args: DelegateAgentArgs,
 ): StartDelegationResult {
   const task = assertNonBlank(args.task, 'task')
+  const modeCheck = assertExecutionModeDelegationArgs(ctx, args)
   const delegationId = randomUUID()
   const role = args.role ?? 'custom'
   const agentName = args.agentName?.trim() || undefined
-  const defaultTitlePrefix = agentName ? `[${agentName}] ` : '协作：'
+  const defaultTitlePrefix = modeCheck.stage
+    ? (agentName
+        ? `[深研:${DEEP_RESEARCH_STAGE_LABELS[modeCheck.stage]}·${agentName}] `
+        : `[深研:${DEEP_RESEARCH_STAGE_LABELS[modeCheck.stage]}] `)
+    : agentName
+      ? `[${agentName}] `
+      : '协作：'
   const title = normalizeTitle(args.title, `${defaultTitlePrefix}${task}`)
   const executionMode = resolveAgentExecutionMode(ctx.delegationPolicy?.policy)
   const boardEnabled = executionMode === 'collaboration'
@@ -797,6 +923,9 @@ function startDelegation(
     modelId: effectiveModelId,
     thinkingLevel: childThinkingLevel,
     title,
+    agentName,
+    boardTaskId: modeCheck.boardTaskId,
+    pipelineStage: modeCheck.stage,
     role,
     goal,
     permissionMode,
@@ -808,6 +937,21 @@ function startDelegation(
   delegations.set(delegationId, record)
   pruneFinishedDelegations()
 
+  let boardSnapshotText: string | undefined
+  if (boardEnabled && modeCheck.boardTaskId) {
+    const updatedBoard = updateCollaborationBoardTask(
+      ctx.sessionId,
+      modeCheck.boardTaskId,
+      {
+        status: 'in_progress',
+        ...(agentName ? { assignee: agentName } : {}),
+        delegationId,
+      },
+      'coordinator',
+    )
+    boardSnapshotText = formatBoardSnapshotForPrompt(updatedBoard.board)
+  }
+
   const prompt = buildDelegationPrompt({
     parentSessionId: ctx.sessionId,
     delegationId,
@@ -816,6 +960,9 @@ function startDelegation(
     expectedOutput: args.expectedOutput,
     agentName,
     boardEnabled,
+    boardTaskId: modeCheck.boardTaskId,
+    boardSnapshotText,
+    pipelineStage: modeCheck.stage,
   })
 
   runRegisteredHeadlessAgent(
@@ -917,9 +1064,33 @@ export function buildPiCollaborationTools(
     } : {}),
   }
 
+  const specifiedTarget = ctx.delegationPolicy?.policy
+  const executionMode = resolveAgentExecutionMode(specifiedTarget)
+
+  const deepResearchStageType = Type.Union([
+    Type.Literal('implement'),
+    Type.Literal('challenge'),
+    Type.Literal('fix'),
+    Type.Literal('reverify'),
+  ], { description: '必填：深研流水线阶段（implement=实现 / challenge=质疑 / fix=修复 / reverify=重新验证）' })
+
+  const modeRequiredParams: Record<string, TSchema> = executionMode === 'collaboration'
+    ? {
+        agentName: Type.String({ description: '必填：具名工作 Agent 标识（如 worker-frontend、worker-api、verifier）' }),
+        boardTaskId: Type.String({ description: '必填：绑定共享实时看板中的任务 ID（例如 T-1，需先通过 board_create_tasks 创建）' }),
+      }
+    : executionMode === 'deep_research'
+      ? {
+          agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 implementer、critic、fixer、re-verifier）' })),
+          stage: deepResearchStageType,
+        }
+      : {
+          agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 worker-frontend、worker-api、verifier、critic）' })),
+        }
+
   const delegateItemType = Type.Object({
     title: Type.Optional(Type.String({ description: '子会话标题' })),
-    agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 worker-frontend、worker-api、verifier、critic）' })),
+    ...modeRequiredParams,
     role: roleType,
     task: Type.String({ description: '发送给子 Agent 的完整任务说明' }),
     expectedOutput: Type.Optional(Type.String({ description: '希望子 Agent 最终返回的格式或要点' })),
@@ -936,8 +1107,6 @@ export function buildPiCollaborationTools(
   }
 
   // 委派策略固定模型时，工具文案开头改为策略说明；非标准执行模式同步声明分工协议。
-  const specifiedTarget = ctx.delegationPolicy?.policy
-  const executionMode = resolveAgentExecutionMode(specifiedTarget)
   // 本会话并发上限：每轮重建 schema，从第一次委派就对 Agent 可见，避免先超额再报错。
   const concurrencyCap = resolveDelegationConcurrencyCap(specifiedTarget, MAX_RUNNING_DELEGATIONS_PER_PARENT)
   const collaborationLead = executionMode === 'delegation'
@@ -979,7 +1148,7 @@ export function buildPiCollaborationTools(
       description: `${policyLead}创建一个真实可见的 Proma 协作子 Agent 会话来并行处理独立子任务。${modelParamsNote}${thinkingLevelNote}返回中的 configuredThinkingLevel/thinkingLevel 表示配置/请求值，不代表模型 capability normalization 后的实际运行档位。委派只表示子会话已启动。`,
       parameters: Type.Object({
         title: Type.Optional(Type.String({ description: '子会话标题' })),
-        agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 worker-frontend、worker-api、verifier、critic）' })),
+        ...modeRequiredParams,
         role: roleType,
         task: Type.String({ description: '发送给子 Agent 的完整任务说明，必须自包含必要上下文' }),
         expectedOutput: Type.Optional(Type.String({ description: '希望子 Agent 最终返回的格式或要点' })),
@@ -1023,8 +1192,11 @@ export function buildPiCollaborationTools(
         const args = params as { sharedContext?: string; items: DelegateAgentArgs[] }
         const batch = piDelegateAgentsCalls.getOrCreate(ctx.sessionId, toolCallId, () => {
           const parent = assertCanCreateDelegation(ctx, args.items.length)
-          // thinkingLevel 是整批的结构性输入；必须先完整校验，避免后续非法项导致前置子会话已创建。
-          args.items.forEach((item) => assertThinkingLevel(item.thinkingLevel))
+          // thinkingLevel 与执行模式必填字段均是整批的结构性输入；必须先完整校验，避免后续非法项导致前置子会话已创建。
+          args.items.forEach((item) => {
+            assertThinkingLevel(item.thinkingLevel)
+            assertExecutionModeDelegationArgs(ctx, item)
+          })
           const created: PiDelegationToolResult[] = []
           const failures: Array<{ index: number; title?: string; error: string }> = []
           args.items.forEach((item, index) => {
@@ -1130,6 +1302,12 @@ export function buildPiCollaborationTools(
           completedCount: allDelegations.filter((item) => item.status !== 'running').length,
           runningCount: allDelegations.filter((item) => item.status === 'running').length,
           delegations: allDelegations,
+          ...(executionMode === 'collaboration'
+            ? { collaborationBoard: buildCollaborationBoardFeedback(ctx.sessionId) }
+            : {}),
+          ...(executionMode === 'deep_research'
+            ? { deepResearchPipeline: buildDeepResearchPipelineFeedback(ctx.sessionId) }
+            : {}),
         }
         return abnormal
           ? { ...piJsonResult(payload), isError: true }

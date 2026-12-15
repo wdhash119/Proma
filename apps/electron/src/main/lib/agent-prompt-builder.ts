@@ -3,7 +3,7 @@
  * 静态提示词只保留 Proma 独有、且未由运行时或工具 schema 强制的行为契约。
  */
 
-import type { PromaPermissionMode, SessionWorkbenchLayout } from '@proma/shared'
+import type { AgentExecutionMode, CollaborationBoardState, PromaPermissionMode, SessionWorkbenchLayout } from '@proma/shared'
 import { buildPersonaPromptSection, resolveAgentExecutionMode, resolveDelegationConcurrencyCap, type Persona } from '@proma/shared'
 import { MAX_RUNNING_DELEGATIONS_PER_PARENT } from './agent-collaboration-utils'
 import { lstatSync } from 'node:fs'
@@ -334,6 +334,11 @@ interface DynamicContext {
   userVaultContext?: VaultUserContextSnapshot | null
   /** 智能会话（Router）的紧凑状态快照：管辖项目目录、运行中与近期终态 Worker。 */
   stewardContext?: StewardDynamicContextSnapshot | null
+  /** 当前会话的非标准执行模式与协作看板实时状态（每轮注入，防止长对话惯性漂移）。 */
+  executionContext?: {
+    mode: AgentExecutionMode
+    board?: CollaborationBoardState | null
+  } | null
 }
 
 function formatDurationCompact(ms: number | undefined): string {
@@ -447,6 +452,28 @@ export function buildDynamicContext(ctx: DynamicContext): string {
     }
 
     sections.push(`<steward_state>\n${lines.join('\n')}\n</steward_state>`)
+  }
+
+  if (ctx.executionContext && ctx.executionContext.mode !== 'standard') {
+    const { mode, board } = ctx.executionContext
+    if (mode === 'delegation') {
+      sections.push(`<execution_mode mode="delegation">
+当前会话处于【委派模式】：主模型负责规划、协调与审核，具体实现任务应通过委派子会话完成。
+</execution_mode>`)
+    } else if (mode === 'collaboration') {
+      const boardTasks = board?.tasks ?? []
+      const boardLines = boardTasks.length === 0
+        ? ['当前共享看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 创建看板任务，再传 agentName 与 boardTaskId 委派具名工作 Agent 执行，最后委派具名 verifier 核验并将任务置为 done。']
+        : [
+            '当前共享实时看板状态（委派具名子 Agent 时必须传 agentName 与 boardTaskId 绑定对应任务；全部任务需经 verifier 核验置为 done 后再收尾）：',
+            ...boardTasks.map((task) => `- ${escapeContextText(task.id)} [${task.status}] (${escapeContextText(task.assignee)}): ${escapeContextText(task.title)}${task.notes ? ` — ${escapeContextText(task.notes)}` : ''}`),
+          ]
+      sections.push(`<execution_mode mode="collaboration">\n当前会话处于【协作模式（共享实时看板）】。\n${boardLines.join('\n')}\n</execution_mode>`)
+    } else if (mode === 'deep_research') {
+      sections.push(`<execution_mode mode="deep_research">
+当前会话处于【深研模式（多 Agent 流水线）】：所有子 Agent 委派必须显式指定 stage（implement / challenge / fix / reverify），严格按「实现 → 质疑 → 修复 → 重新验证」四阶段推进，不得跳过质疑与重新验证。
+</execution_mode>`)
+    }
   }
 
   return sections.join('\n\n')

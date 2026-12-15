@@ -42,6 +42,25 @@ describe('协作策略与工具契约', () => {
     expect(source).toContain('mcp__collaboration__board_update_task')
   })
 
+  test('Given 协作模式与深研模式 When 委派或等待子会话 Then 具备运行时参数强校验与闭环反馈', () => {
+    const toolsSource = readLib('agent-collaboration-tools.ts')
+    const orchestratorSource = readLib('agent-orchestrator.ts')
+
+    // 协作模式硬约束：必须先建看板任务，且委派时必填 agentName + boardTaskId 并自动置为 in_progress
+    expect(toolsSource).toContain('协作模式要求先调用 mcp__collaboration__board_create_tasks 创建共享看板任务')
+    expect(toolsSource).toContain('协作模式要求在委派时提供具名工作 Agent 标识 agentName')
+    expect(toolsSource).toContain('协作模式要求在委派时通过 boardTaskId 绑定共享看板中的任务 ID')
+    expect(toolsSource).toContain('buildCollaborationBoardFeedback(ctx.sessionId)')
+
+    // 深研模式硬约束：委派时必填 stage 并返回流水线闭环反馈
+    expect(toolsSource).toContain('深研模式要求在委派时显式指定流水线阶段 stage')
+    expect(toolsSource).toContain('buildDeepResearchPipelineFeedback(ctx.sessionId)')
+
+    // 编排层每轮动态上下文注入执行模式与实时看板状态
+    expect(orchestratorSource).toContain('executionContext: executionDynamicContext')
+    expect(orchestratorSource).toContain('getCollaborationBoard(sessionId)')
+  })
+
   test('Given 模型选择弹窗 When 渲染执行模式与思考强度 Then 默认隐藏且勾选高级后以 1 行 4 列展示', () => {
     const panelSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentDelegationPanel.tsx'), 'utf8')
     const viewSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentView.tsx'), 'utf8')

@@ -31,6 +31,7 @@ import {
   resolveReasoningProfile,
   collectSkillActivations,
   mergeSkillActivations,
+  resolveAgentExecutionMode,
   resolveSessionPersona,
 } from '@proma/shared'
 import type { PromaPermissionMode, AskUserRequest, SDKSystemMessage } from '@proma/shared'
@@ -71,6 +72,7 @@ import { validateToolInput } from './agent-tool-input-validator'
 import { estimateTokenCount, WRITE_CONTENT_TOKEN_THRESHOLD } from './agent-tool-token-estimator'
 import { buildPiBuiltinTools } from './adapters/pi-builtin-tools'
 import { buildDelegationPolicySnapshot } from './delegation-target'
+import { getCollaborationBoard } from './agent-collaboration-board'
 import { shouldForceVisionRelayRead } from './vision-relay-policy'
 import { resolveInstructionContext } from './adapters/pi-instruction-migration-tools'
 import type { PromaSelfApprovalRequester } from './proma-self-controller'
@@ -1164,6 +1166,14 @@ export class AgentOrchestrator {
           }
         : undefined
 
+      const activeExecutionMode = resolveAgentExecutionMode(delegationPolicySnapshot?.policy)
+      const executionDynamicContext = input.triggeredBy !== 'delegation' && activeExecutionMode !== 'standard'
+        ? {
+            mode: activeExecutionMode,
+            board: activeExecutionMode === 'collaboration' ? getCollaborationBoard(sessionId) : undefined,
+          }
+        : undefined
+
       // 11. 构建动态上下文和最终 prompt
       const dynamicCtx = buildDynamicContext({
         workspaceName: workspace?.name,
@@ -1172,6 +1182,7 @@ export class AgentOrchestrator {
         userBrowserContext: browserController.getUserContext(sessionId),
         userVaultContext: vaultUserContext,
         stewardContext: stewardDynamicContext,
+        executionContext: executionDynamicContext,
       })
       // 11.5 注入 mention 引用指令（Skill/MCP/会话）— 仅影响 prompt，不影响持久化
       let enrichedMessage = userMessage

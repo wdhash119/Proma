@@ -95,16 +95,17 @@ import {
   agentSessionDraftHtmlAtom,
   agentSessionDraftHtmlAtomFamily,
   agentPromptSuggestionsAtom,
-  agentMessageRefreshAtom,
+  agentMessageRefreshVersionAtomFamily,
   agentSDKMessagesCacheAtom,
   setSessionMessagesCache,
   agentDiffRefreshVersionAtom,
   agentSessionsAtom,
+  agentSessionMetaAtomFamily,
   agentAttachedDirectoriesMapAtom,
   agentAttachedFilesMapAtom,
   workspaceAttachedDirectoriesMapAtom,
   workspaceAttachedFilesMapAtom,
-  liveMessagesMapAtom,
+  agentLiveMessagesAtomFamily,
   agentThinkingAtom,
   liveCompactGlobalEnabledAtom,
   agentEffortAtom,
@@ -116,6 +117,8 @@ import {
   agentSideTemporaryAgentMapAtom,
   getExplorationSidePanelTab,
 } from '@/atoms/agent-atoms'
+import { getAgentMessagesRevision, setAgentMessagesRevision } from '@/atoms/agent-messages-revision'
+import { registerEmbeddedAgentStreamVisibility } from '@/lib/embedded-agent-stream-visibility'
 import { settingsOpenAtom } from '@/atoms/settings-tab'
 import { longTextPasteAsAttachmentEnabledAtom } from '@/atoms/ui-preferences'
 import { channelsAtom, modelSelectorOpenAtom } from '@/atoms/channel-atoms'
@@ -340,6 +343,12 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     return () => clearStopGenerationTarget(stopShortcutTarget)
   }, [stopShortcutTarget])
 
+  // 右侧工作区内嵌视图按 sessionId 引用计数上报可见性，卸载/切换时自动清理。
+  React.useEffect(() => {
+    if (!embedded) return undefined
+    return registerEmbeddedAgentStreamVisibility(sessionId)
+  }, [embedded, sessionId])
+
   const initialCachedMessages = store.get(agentSDKMessagesCacheAtom).get(sessionId)
   const [persistedSDKMessages, setPersistedSDKMessages] = React.useState<SDKMessage[]>(
     () => initialCachedMessages ?? [],
@@ -362,7 +371,6 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const sendWithCmdEnter = useAtomValue(sendWithCmdEnterAtom)
   const longTextPasteAsAttachmentEnabled = useAtomValue(longTextPasteAsAttachmentEnabledAtom)
   const stoppedByUser = stoppedByUserSessions.has(sessionId)
-  const setLiveMessagesMap = useSetAtom(liveMessagesMapAtom)
   // Per-session 渠道/模型配置（优先读 session map，回退到全局默认值）
   const sessionChannelMap = useAtomValue(agentSessionChannelMapAtom)
   const sessionModelMap = useAtomValue(agentSessionModelMapAtom)
@@ -370,7 +378,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const setSessionModelMap = useSetAtom(agentSessionModelMapAtom)
   const [defaultChannelId, setDefaultChannelId] = useAtom(agentChannelIdAtom)
   const [defaultModelId, setDefaultModelId] = useAtom(agentModelIdAtom)
-  const sessions = useAtomValue(agentSessionsAtom)
+  const sessionMeta = useAtomValue(agentSessionMetaAtomFamily(sessionId))
   const planningGroups = useAtomValue(todoPlanningGroupsAtom)
   const [todoDialogOpen, setTodoDialogOpen] = React.useState(false)
   const [todoDraftTitle, setTodoDraftTitle] = React.useState('')
@@ -383,10 +391,6 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     const action = operation.action === 'created' ? '创建' : operation.action === 'updated' ? '更新' : '删除'
     toast.success(`已${action}${target}`, { description: `「${operation.title}」` })
   }), [sessionId])
-  const sessionMeta = React.useMemo(
-    () => sessions.find((s) => s.id === sessionId),
-    [sessions, sessionId],
-  )
   const sessionMetaChannelId = sessionMeta?.channelId
   const sessionMetaModelId = sessionMeta?.modelId
   // 委派策略：历史数据可能带脏字段，统一经 normalize 规范化；null = 默认模式。
@@ -896,9 +900,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     return dirs
   }, [attachedDirs, attachedFileDirectories])
 
-  // 监听消息刷新版本号
-  const refreshMap = useAtomValue(agentMessageRefreshAtom)
-  const refreshVersion = refreshMap.get(sessionId) ?? 0
+  // 监听当前会话的消息刷新版本号（其他会话刷新不会唤醒当前视图）
+  const refreshVersion = useAtomValue(agentMessageRefreshVersionAtomFamily(sessionId))
 
   // 持久化消息缓存 setter — 仅写入，读取时用 store.get 同步取值避免订阅触发重渲染
   const setMessagesCache = useSetAtom(agentSDKMessagesCacheAtom)
@@ -914,12 +917,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   }, [sessionId, setMessagesCache])
 
   const appendLiveUserMessage = React.useCallback((message: SDKMessage) => {
-    store.set(liveMessagesMapAtom, (prev) => {
-      const map = new Map(prev)
-      const current = map.get(sessionId) ?? []
-      map.set(sessionId, [...current, message])
-      return map
-    })
+    store.set(agentLiveMessagesAtomFamily(sessionId), (current) => [...current, message])
   }, [sessionId, store])
 
   const clearStoppedByUser = React.useCallback(() => {
@@ -1025,9 +1023,69 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     setMessagesRefreshing(true)
     const requestId = ++messagesRequestIdRef.current
     const requestMutationVersion = messagesMutationVersionRef.current
+    // 仅在 renderer 已有该会话消息缓存时附带 revision；主进程据此判断是否可跳过整份数组传输。
+    const hasCachedMessages = store.get(agentSDKMessagesCacheAtom).has(sessionId)
+    const knownRevision = hasCachedMessages ? getAgentMessagesRevision(sessionId) : undefined
     let cancelled = false
-    window.electronAPI.getAgentSessionSDKMessages(sessionId)
-      .then((sdkMsgs) => {
+
+    /**
+     * 消息读取完成后的收尾：结束加载态并清除已结束运行态的实时展示数据。
+     * notModified 与全量刷新都要执行，保持流式结束后的清理语义一致。
+     */
+    const finishLoadedState = (): void => {
+      setMessagesLoaded(true)
+      messagesRefreshingRef.current = false
+      setMessagesRefreshing(false)
+
+      // 同步清除流式展示状态和实时消息，
+      // 确保 React 在一次渲染中同时显示持久化消息并移除流式气泡/实时消息，
+      // 避免「实时消息已清 → 持久化消息未到」的空档闪烁
+      // 注意：保留 inputTokens/contextWindow 以维持上下文用量圆环显示
+      setStreamingStates((prev) => {
+        const state = prev.get(sessionId)
+        // 仍在运行中：不清除
+        if (!state || state.running) return prev
+        const map = new Map(prev)
+        // 软空闲态（后台任务等待）：必须保留 backgroundWaiting 标志（否则 handleSend 误走新建 run）。
+        // 实时文本只在 liveMessages 中，完成消息刷新时随其统一清理。
+        if (state.inputTokens !== undefined) {
+          // 保留 usage 数据，仅清除本轮工具活动展示状态。
+          map.set(sessionId, {
+            running: false,
+            backgroundWaiting: state.backgroundWaiting,
+            inputTokens: state.inputTokens,
+            outputTokens: state.outputTokens,
+            cacheReadTokens: state.cacheReadTokens,
+            cacheCreationTokens: state.cacheCreationTokens,
+            contextWindow: state.contextWindow,
+            contextWindowSource: state.contextWindowSource,
+            contextUsageIsEstimated: state.contextUsageIsEstimated,
+            model: state.model,
+            contextCompaction: state.contextCompaction,
+          })
+        } else if (state.backgroundWaiting || state.contextCompaction) {
+          // 无 usage 数据但处于软空闲或有待展示的压缩终态时，保留必要状态。
+          map.set(sessionId, {
+            running: false,
+            backgroundWaiting: state.backgroundWaiting,
+            contextCompaction: state.contextCompaction,
+          })
+        } else {
+          map.delete(sessionId)
+        }
+        return map
+      })
+      store.set(agentLiveMessagesAtomFamily(sessionId), (current) => {
+        if (current.length === 0) return current
+        // 仍在运行中，不清除实时消息（与 streamingStates 保护逻辑一致）
+        const streamingState = store.get(agentSessionStreamingStateAtomFamily(sessionId))
+        if (streamingState?.running) return current
+        return []
+      })
+    }
+
+    window.electronAPI.getAgentSessionSDKMessagesState({ sessionId, knownRevision })
+      .then((result) => {
         if (cancelled || requestId !== messagesRequestIdRef.current) return
         if (requestMutationVersion !== messagesMutationVersionRef.current) {
           // 请求期间已有本地消息变更，旧 IPC 快照不能覆盖当前内存消息。
@@ -1036,62 +1094,21 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           setMessagesRefreshing(false)
           return
         }
+        setAgentMessagesRevision(sessionId, result.revision)
+        if (result.notModified) {
+          // 磁盘文件未变化：保留内存中的持久化消息（可能含本地乐观追加），只做加载态与流状态收尾。
+          unstable_batchedUpdates(() => {
+            finishLoadedState()
+          })
+          return
+        }
+        const sdkMsgs = result.messages ?? []
         // 写入缓存（含 LRU 淘汰，防止会话数增长导致内存无限膨胀）
         setMessagesCache((prev) => setSessionMessagesCache(prev, sessionId, sdkMsgs))
         unstable_batchedUpdates(() => {
           persistedSDKMessagesRef.current = sdkMsgs
           setPersistedSDKMessages(sdkMsgs)
-          setMessagesLoaded(true)
-          messagesRefreshingRef.current = false
-          setMessagesRefreshing(false)
-
-          // 消息加载完成后，同步清除流式展示状态和实时消息，
-          // 确保 React 在一次渲染中同时显示持久化消息并移除流式气泡/实时消息，
-          // 避免「实时消息已清 → 持久化消息未到」的空档闪烁
-          // 注意：保留 inputTokens/contextWindow 以维持上下文用量圆环显示
-          setStreamingStates((prev) => {
-            const state = prev.get(sessionId)
-            // 仍在运行中：不清除
-            if (!state || state.running) return prev
-            const map = new Map(prev)
-            // 软空闲态（后台任务等待）：必须保留 backgroundWaiting 标志（否则 handleSend 误走新建 run）。
-            // 实时文本只在 liveMessages 中，完成消息刷新时随其统一清理。
-            if (state.inputTokens !== undefined) {
-              // 保留 usage 数据，仅清除本轮工具活动展示状态。
-              map.set(sessionId, {
-                running: false,
-                backgroundWaiting: state.backgroundWaiting,
-                inputTokens: state.inputTokens,
-                outputTokens: state.outputTokens,
-                cacheReadTokens: state.cacheReadTokens,
-                cacheCreationTokens: state.cacheCreationTokens,
-                contextWindow: state.contextWindow,
-                contextWindowSource: state.contextWindowSource,
-                contextUsageIsEstimated: state.contextUsageIsEstimated,
-                model: state.model,
-                contextCompaction: state.contextCompaction,
-              })
-            } else if (state.backgroundWaiting || state.contextCompaction) {
-              // 无 usage 数据但处于软空闲或有待展示的压缩终态时，保留必要状态。
-              map.set(sessionId, {
-                running: false,
-                backgroundWaiting: state.backgroundWaiting,
-                contextCompaction: state.contextCompaction,
-              })
-            } else {
-              map.delete(sessionId)
-            }
-            return map
-          })
-          setLiveMessagesMap((prev) => {
-            if (!prev.has(sessionId)) return prev
-            // 仍在运行中，不清除实时消息（与 streamingStates 保护逻辑一致）
-            const streamingState = store.get(agentSessionStreamingStateAtomFamily(sessionId))
-            if (streamingState?.running) return prev
-            const map = new Map(prev)
-            map.delete(sessionId)
-            return map
-          })
+          finishLoadedState()
         })
       })
       .catch((error) => {
@@ -1102,12 +1119,14 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         setMessagesRefreshing(false)
       })
     return () => { cancelled = true }
-  }, [sessionId, refreshVersion, setStreamingStates, setLiveMessagesMap, setMessagesCache, store])
+  }, [sessionId, refreshVersion, setStreamingStates, setMessagesCache, store])
+
+  const metaAttachedDirectories = sessionMeta?.attachedDirectories
+  const metaAttachedFiles = sessionMeta?.attachedFiles
 
   // 从会话元数据初始化附加目录（仅冷启动水合，后续由 handleAttachContent/handleDetachDirectory 实时写入）
   React.useEffect(() => {
-    const meta = sessions.find((s) => s.id === sessionId)
-    const dirs = meta?.attachedDirectories ?? []
+    const dirs = metaAttachedDirectories ?? []
     setAttachedDirsMap((prev) => {
       const existing = prev.get(sessionId)
       if (existing != null) return prev
@@ -1117,12 +1136,11 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       }
       return map
     })
-  }, [sessionId, sessions, setAttachedDirsMap])
+  }, [sessionId, metaAttachedDirectories, setAttachedDirsMap])
 
   // 从会话元数据初始化附加文件（仅冷启动水合，后续由 attachFile/detachFile 实时写入）
   React.useEffect(() => {
-    const meta = sessions.find((s) => s.id === sessionId)
-    const files = meta?.attachedFiles ?? []
+    const files = metaAttachedFiles ?? []
     setAttachedFilesMap((prev) => {
       const existing = prev.get(sessionId)
       if (existing != null) return prev
@@ -1132,7 +1150,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       }
       return map
     })
-  }, [sessionId, sessions, setAttachedFilesMap])
+  }, [sessionId, metaAttachedFiles, setAttachedFilesMap])
 
   // 外部入口创建的新会话只预填提示词；用户确认后再自行发送。
   // 等待 messagesLoaded，避免会话水合时覆盖刚写入的输入草稿。
@@ -2260,7 +2278,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         return map
       })
     })
-  }, [createBaseAdditionalDirectories, preparePendingFilesForSend, restoreQueuedAttachmentsToPending, sessionId, agentChannelId, agentModelId, agentChannelProvider, currentWorkspaceId, streaming, backgroundWaiting, suggestion, hasAvailableModel, store, consumeQuotedSelection, setStreamingStates, setAgentStreamErrors, setPromptSuggestions, setInputContent, setLiveMessagesMap, setDraftSessionIds, setAgentSessions, messagesLoaded, setQueuedMessages, setQuotedSelectionMap, sendPlainTextAgentMessage, isLegacyTranscript, isStopping])
+  }, [createBaseAdditionalDirectories, preparePendingFilesForSend, restoreQueuedAttachmentsToPending, sessionId, agentChannelId, agentModelId, agentChannelProvider, currentWorkspaceId, streaming, backgroundWaiting, suggestion, hasAvailableModel, store, consumeQuotedSelection, setStreamingStates, setAgentStreamErrors, setPromptSuggestions, setInputContent, setDraftSessionIds, setAgentSessions, messagesLoaded, setQueuedMessages, setQuotedSelectionMap, sendPlainTextAgentMessage, isLegacyTranscript, isStopping])
 
   /** 停止生成。异常流未发出终态时，允许再次下发幂等的 abort 请求。 */
   const handleStop = React.useCallback((): void => {
@@ -2304,12 +2322,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       _createdAt: streamStartedAt,
     } as unknown as import('@proma/shared').SDKMessage
 
-    store.set(liveMessagesMapAtom, (prev) => {
-      const map = new Map(prev)
-      const current = map.get(sessionId) ?? []
-      map.set(sessionId, [...current, syntheticMsg])
-      return map
-    })
+    store.set(agentLiveMessagesAtomFamily(sessionId), (current) => [...current, syntheticMsg])
 
     // 2. 初始化流式状态 + 乐观设 isCompacting=true（SDK compacting 事件之前就显示"正在压缩..."分隔符）
     setStreamingStates((prev) => {
@@ -2340,13 +2353,9 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     }).catch((error) => {
       console.error('[AgentView] /compact 发送失败:', error)
       // 回滚：移除合成用户消息 + 清除 isCompacting flag
-      store.set(liveMessagesMapAtom, (prev) => {
-        const map = new Map(prev)
-        const current = (map.get(sessionId) ?? []).filter(
-          (m) => (m as unknown as { uuid?: string }).uuid !== localUuid,
-        )
-        map.set(sessionId, current)
-        return map
+      store.set(agentLiveMessagesAtomFamily(sessionId), (current) => {
+        const next = current.filter((m) => (m as unknown as { uuid?: string }).uuid !== localUuid)
+        return next.length === current.length ? current : next
       })
       setStreamingStates((prev) => {
         const map = new Map(prev)
@@ -2615,11 +2624,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       })
 
       // 刷新消息列表
-      store.set(agentMessageRefreshAtom, (prev) => {
-        const map = new Map(prev)
-        map.set(sessionId, (prev.get(sessionId) ?? 0) + 1)
-        return map
-      })
+      store.set(agentMessageRefreshVersionAtomFamily(sessionId), (version) => version + 1)
 
       // 对话已截断，刷新基于会话消息展示的 diff；当前回退不修改文件。
       store.set(agentDiffRefreshVersionAtom, (prev) => {

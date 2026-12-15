@@ -28,6 +28,8 @@ import type {
   FileOrFolderDialogResult,
   AgentSessionMeta,
   AgentActiveSessionSnapshot,
+  AgentSdkMessagesRequest,
+  AgentSdkMessagesResponse,
   SetAgentSessionActiveWorktreeInput,
   SDKMessage,
   AgentSendInput,
@@ -537,6 +539,9 @@ export interface ElectronAPI {
   /** 获取 Agent 会话 SDKMessage（Phase 4 新格式） */
   getAgentSessionSDKMessages: (id: string) => Promise<SDKMessage[]>
 
+  /** 版本化获取 Agent 会话 SDKMessage；主进程确认未变化时返回 notModified 并省略 messages */
+  getAgentSessionSDKMessagesState: (request: AgentSdkMessagesRequest) => Promise<AgentSdkMessagesResponse>
+
   /** 更新 Agent 会话标题 */
   updateAgentSessionTitle: (id: string, title: string) => Promise<AgentSessionMeta>
 
@@ -827,6 +832,9 @@ export interface ElectronAPI {
 
   /** renderer 报告当前可见的 Agent 会话，用于提升其流式更新频率。 */
   setVisibleAgentStreamSession: (sessionId: string | null) => Promise<void>
+
+  /** renderer 报告嵌入视图（右侧面板等）当前可见的 Agent 会话。 */
+  setVisibleAgentStreamEmbeddedSessions: (sessionIds: string[]) => Promise<void>
 
   /** 订阅 Agent 流式事件（返回清理函数） */
   onAgentStreamEvent: (callback: (event: AgentStreamEvent) => void) => () => void
@@ -1761,6 +1769,10 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_SDK_MESSAGES, id)
   },
 
+  getAgentSessionSDKMessagesState: (request: AgentSdkMessagesRequest) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_SDK_MESSAGES_STATE, request)
+  },
+
   updateAgentSessionTitle: (id: string, title: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.UPDATE_TITLE, id, title)
   },
@@ -2187,6 +2199,10 @@ const electronAPI: ElectronAPI = {
 
   setVisibleAgentStreamSession: (sessionId: string | null) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.SET_VISIBLE_STREAM_SESSION, sessionId)
+  },
+
+  setVisibleAgentStreamEmbeddedSessions: (sessionIds: string[]) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.SET_VISIBLE_STREAM_EMBEDDED_SESSIONS, sessionIds)
   },
 
   onAgentStreamEvent: (callback: (event: AgentStreamEvent) => void) => {

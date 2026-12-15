@@ -74,6 +74,70 @@ function extractToolResultText(content: SDKToolResultBlock['content']): string |
   return undefined
 }
 
+interface MessageToolLookupContribution {
+  /** 本条消息携带的 tool_result（保留原始顺序，由应用阶段执行 first-wins 去重） */
+  toolResults: Array<{ toolUseId: string; data: ToolResultData }>
+  /** 本条消息携带的 task_notification（同一 tool_use_id 由应用阶段执行 first-wins 去重） */
+  notifications: Array<{ toolUseId: string; meta?: SubAgentMeta }>
+}
+
+/** 单条消息的派生结果只算一次；消息对象不变时复用同一份 ToolResultData/SubAgentMeta 对象。 */
+const messageToolLookupContributions = new WeakMap<object, MessageToolLookupContribution>()
+
+function buildMessageToolLookupContribution(msg: SDKMessage): MessageToolLookupContribution {
+  const contribution: MessageToolLookupContribution = { toolResults: [], notifications: [] }
+
+  if (msg.type === 'user') {
+    const userMsg = msg as SDKUserMessage
+    const contentBlocks = userMsg.message?.content
+    if (!Array.isArray(contentBlocks)) return contribution
+
+    const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
+    // 一条消息里带多个 tool_result 时，tool_use_result 无法确定属于哪一个，宁可不猜。
+    const fullOutputError = toolResultBlocks.length === 1
+      ? readBashFullOutputError(userMsg.tool_use_result)
+      : undefined
+    for (const block of toolResultBlocks) {
+      const resultBlock = block as SDKToolResultBlock
+      if (!resultBlock.tool_use_id) continue
+      contribution.toolResults.push({
+        toolUseId: resultBlock.tool_use_id,
+        data: {
+          result: extractToolResultText(resultBlock.content),
+          isError: resultBlock.is_error,
+          fullOutputError,
+        },
+      })
+    }
+    return contribution
+  }
+
+  if (msg.type === 'system') {
+    const sysMsg = msg as SDKSystemMessage
+    if (sysMsg.subtype !== 'task_notification' || !sysMsg.tool_use_id) return contribution
+    const usage = sysMsg.usage
+    contribution.notifications.push({
+      toolUseId: sysMsg.tool_use_id,
+      meta: usage
+        ? {
+            durationMs: usage.duration_ms ?? 0,
+            totalTokens: usage.total_tokens ?? 0,
+            toolUses: usage.tool_uses ?? 0,
+          }
+        : undefined,
+    })
+  }
+  return contribution
+}
+
+function getMessageToolLookupContribution(msg: SDKMessage): MessageToolLookupContribution {
+  const cached = messageToolLookupContributions.get(msg as unknown as object)
+  if (cached) return cached
+  const contribution = buildMessageToolLookupContribution(msg)
+  messageToolLookupContributions.set(msg as unknown as object, contribution)
+  return contribution
+}
+
 /** 一次性扫描消息列表构建 O(1) 工具结果与子代理统计索引，避免每个 ToolUseBlock O(N) 重扫。 */
 export function buildToolLookupMaps(allMessages: SDKMessage[]): ToolLookupMaps {
   const toolResults = new Map<string, ToolResultData>()
@@ -81,44 +145,112 @@ export function buildToolLookupMaps(allMessages: SDKMessage[]): ToolLookupMaps {
   const seenSubAgentNotifications = new Set<string>()
 
   for (const msg of allMessages) {
-    if (msg.type === 'user') {
-      const userMsg = msg as SDKUserMessage
-      const contentBlocks = userMsg.message?.content
-      if (!Array.isArray(contentBlocks)) continue
-
-      const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
-      // 一条消息里带多个 tool_result 时，tool_use_result 无法确定属于哪一个，宁可不猜。
-      const fullOutputError = toolResultBlocks.length === 1
-        ? readBashFullOutputError(userMsg.tool_use_result)
-        : undefined
-      for (const block of toolResultBlocks) {
-        const resultBlock = block as SDKToolResultBlock
-        if (!resultBlock.tool_use_id || toolResults.has(resultBlock.tool_use_id)) continue
-        toolResults.set(resultBlock.tool_use_id, {
-          result: extractToolResultText(resultBlock.content),
-          isError: resultBlock.is_error,
-          fullOutputError,
-        })
-      }
-      continue
+    const contribution = getMessageToolLookupContribution(msg)
+    for (const entry of contribution.toolResults) {
+      if (toolResults.has(entry.toolUseId)) continue
+      toolResults.set(entry.toolUseId, entry.data)
     }
-
-    if (msg.type === 'system') {
-      const sysMsg = msg as SDKSystemMessage
-      if (sysMsg.subtype !== 'task_notification' || !sysMsg.tool_use_id) continue
-      if (seenSubAgentNotifications.has(sysMsg.tool_use_id)) continue
-      seenSubAgentNotifications.add(sysMsg.tool_use_id)
-      const usage = sysMsg.usage
-      if (!usage) continue
-      subAgentMetas.set(sysMsg.tool_use_id, {
-        durationMs: usage.duration_ms ?? 0,
-        totalTokens: usage.total_tokens ?? 0,
-        toolUses: usage.tool_uses ?? 0,
-      })
+    for (const notification of contribution.notifications) {
+      if (seenSubAgentNotifications.has(notification.toolUseId)) continue
+      seenSubAgentNotifications.add(notification.toolUseId)
+      if (!notification.meta) continue
+      subAgentMetas.set(notification.toolUseId, notification.meta)
     }
   }
 
   return { toolResults, subAgentMetas }
+}
+
+interface AppliedToolLookupContribution {
+  toolUseIds: string[]
+  notificationIds: string[]
+}
+
+interface ToolLookupChainEntry {
+  contribution: MessageToolLookupContribution
+  applied: AppliedToolLookupContribution
+}
+
+interface ToolLookupMapsCacheState {
+  messages: SDKMessage[] | null
+  entries: ToolLookupChainEntry[]
+  toolResults: Map<string, ToolResultData>
+  subAgentMetas: Map<string, SubAgentMeta>
+  seenNotificationIds: Set<string>
+  result: ToolLookupMaps
+}
+
+export interface ToolLookupMapsCache {
+  /** 按消息列表公共前缀增量更新索引；派生结果未变化时返回同一个 ToolLookupMaps 引用。 */
+  update: (allMessages: SDKMessage[]) => ToolLookupMaps
+}
+
+/**
+ * 增量工具查找索引：流式 delta 每帧只改动尾部一条消息，公共前缀的消息不作任何处理；
+ * 未变化消息的 ToolResultData 对象引用保持稳定，让 ToolUseBlock memo 不会因每帧重建 Map 而全部失效。
+ */
+export function createToolLookupMapsCache(): ToolLookupMapsCache {
+  const state: ToolLookupMapsCacheState = {
+    messages: null,
+    entries: [],
+    toolResults: new Map(),
+    subAgentMetas: new Map(),
+    seenNotificationIds: new Set(),
+    result: { toolResults: new Map(), subAgentMetas: new Map() },
+  }
+
+  return {
+    update(allMessages: SDKMessage[]): ToolLookupMaps {
+      const previous = state.messages ?? []
+      const prefixLimit = Math.min(previous.length, allMessages.length, state.entries.length)
+      let commonPrefix = 0
+      while (commonPrefix < prefixLimit && previous[commonPrefix] === allMessages[commonPrefix]) {
+        commonPrefix += 1
+      }
+      if (state.messages !== null && commonPrefix === previous.length && commonPrefix === allMessages.length) {
+        return state.result
+      }
+
+      let changed = false
+      for (let index = state.entries.length - 1; index >= commonPrefix; index--) {
+        const applied = state.entries[index]!.applied
+        for (const toolUseId of applied.toolUseIds) {
+          if (state.toolResults.delete(toolUseId)) changed = true
+        }
+        for (const toolUseId of applied.notificationIds) {
+          if (state.subAgentMetas.delete(toolUseId)) changed = true
+          if (state.seenNotificationIds.delete(toolUseId)) changed = true
+        }
+      }
+      state.entries.length = commonPrefix
+
+      for (let index = commonPrefix; index < allMessages.length; index++) {
+        const contribution = getMessageToolLookupContribution(allMessages[index]!)
+        const applied: AppliedToolLookupContribution = { toolUseIds: [], notificationIds: [] }
+        for (const entry of contribution.toolResults) {
+          if (state.toolResults.has(entry.toolUseId)) continue
+          state.toolResults.set(entry.toolUseId, entry.data)
+          applied.toolUseIds.push(entry.toolUseId)
+          changed = true
+        }
+        for (const notification of contribution.notifications) {
+          if (state.seenNotificationIds.has(notification.toolUseId)) continue
+          state.seenNotificationIds.add(notification.toolUseId)
+          applied.notificationIds.push(notification.toolUseId)
+          changed = true
+          if (notification.meta) state.subAgentMetas.set(notification.toolUseId, notification.meta)
+        }
+        state.entries.push({ contribution, applied })
+      }
+
+      state.messages = allMessages
+      if (changed) {
+        // 包装对象换新引用以通知 Context 消费者；内部 Map 持续复用，只有新增/回退的条目会影响结果。
+        state.result = { toolResults: state.toolResults, subAgentMetas: state.subAgentMetas }
+      }
+      return state.result
+    },
+  }
 }
 
 const ToolLookupContext = React.createContext<ToolLookupMaps | null>(null)
@@ -347,6 +479,36 @@ interface ToolUseBlockProps {
   basePath?: string
   /** 是否正在流式输出中 */
   isStreaming?: boolean
+}
+
+function areSDKContentBlockArraysEquivalent(
+  previous: SDKContentBlock[] | undefined,
+  next: SDKContentBlock[] | undefined,
+): boolean {
+  if (previous === next) return true
+  if (!previous || !next) return false
+  if (previous.length !== next.length) return false
+  for (let index = 0; index < next.length; index++) {
+    if (previous[index] !== next[index]) return false
+  }
+  return true
+}
+
+/**
+ * 工具块只在意会影响展示的 props：
+ * - subagent childBlocks 数组每次重渲染都会新建，逐项比较块引用，避免未变化的子代理块失效；
+ * - allMessages 仅在没有 ToolLookupContext 的兜底查找中使用，有 Context 时工具结果通过 toolResult 稳定对象传递。
+ */
+function areToolUseBlockPropsEqual(previous: ToolUseBlockProps, next: ToolUseBlockProps): boolean {
+  return previous.block === next.block
+    && previous.toolResult === next.toolResult
+    && previous.subAgentMeta === next.subAgentMeta
+    && previous.animate === next.animate
+    && previous.index === next.index
+    && previous.dimmed === next.dimmed
+    && previous.basePath === next.basePath
+    && previous.isStreaming === next.isStreaming
+    && areSDKContentBlockArraysEquivalent(previous.childBlocks, next.childBlocks)
 }
 
 const ToolUseBlock = React.memo(function ToolUseBlock({
@@ -595,7 +757,7 @@ const ToolUseBlock = React.memo(function ToolUseBlock({
       )}
     </div>
   )
-})
+}, areToolUseBlockPropsEqual)
 
 // ===== 思考块（默认折叠，Thinking 标签 + 虚线边框） =====
 
@@ -747,9 +909,58 @@ const StreamingTextBlock = React.memo(function StreamingTextBlock({
 
 // ===== ContentBlock 主组件 =====
 
-export function ContentBlock({ block, allMessages, basePath, basePaths, animate = false, index = 0, dimmed = false, childBlocks, isStreaming }: ContentBlockProps): React.ReactElement | null {
-  const lookup = React.useContext(ToolLookupContext)
+interface ToolUseBlockWithLookupProps {
+  block: SDKToolUseBlock
+  allMessages: SDKMessage[]
+  animate?: boolean
+  index?: number
+  dimmed?: boolean
+  childBlocks?: SDKContentBlock[]
+  basePath?: string
+  isStreaming?: boolean
+}
 
+/**
+ * 只有工具块订阅 ToolLookupContext：
+ * 流式期间每次 tool_result 更新只需重算工具块的查找结果，文本/思考块不会跟着重渲染。
+ */
+function ToolUseBlockWithLookup({
+  block,
+  allMessages,
+  animate,
+  index,
+  dimmed,
+  childBlocks,
+  basePath,
+  isStreaming,
+}: ToolUseBlockWithLookupProps): React.ReactElement {
+  const lookup = React.useContext(ToolLookupContext)
+  const isAgentTool = block.name === 'Agent' || block.name === 'Task'
+  const toolResult = lookup
+    ? (lookup.toolResults.get(block.id) ?? null)
+    : findToolResultLinear(block.id, allMessages)
+  const subAgentMeta = isAgentTool
+    ? (lookup
+      ? (lookup.subAgentMetas.get(block.id) ?? null)
+      : findSubAgentMetaLinear(block.id, allMessages))
+    : null
+  return (
+    <ToolUseBlock
+      block={block}
+      allMessages={isAgentTool ? allMessages : EMPTY_MESSAGES}
+      toolResult={toolResult}
+      subAgentMeta={subAgentMeta}
+      animate={animate}
+      index={index}
+      dimmed={dimmed}
+      childBlocks={childBlocks}
+      basePath={basePath}
+      isStreaming={isStreaming}
+    />
+  )
+}
+
+export function ContentBlock({ block, allMessages, basePath, basePaths, animate = false, index = 0, dimmed = false, childBlocks, isStreaming }: ContentBlockProps): React.ReactElement | null {
   // text 块 — 主要内容，不受 dimmed 影响
   if (block.type === 'text') {
     const textBlock = block as SDKTextBlock
@@ -764,24 +975,12 @@ export function ContentBlock({ block, allMessages, basePath, basePaths, animate 
     )
   }
 
-  // tool_use 块：优先通过 ToolLookupContext O(1) 命中结果，无 Provider 时退回线性查找
+  // tool_use 块：交给只订阅 ToolLookupContext 的工具块容器，优先 O(1) 命中，无 Provider 时退回线性查找
   if (block.type === 'tool_use') {
-    const toolBlock = block as SDKToolUseBlock
-    const isAgentTool = toolBlock.name === 'Agent' || toolBlock.name === 'Task'
-    const toolResult = lookup
-      ? (lookup.toolResults.get(toolBlock.id) ?? null)
-      : findToolResultLinear(toolBlock.id, allMessages)
-    const subAgentMeta = isAgentTool
-      ? (lookup
-        ? (lookup.subAgentMetas.get(toolBlock.id) ?? null)
-        : findSubAgentMetaLinear(toolBlock.id, allMessages))
-      : null
     return (
-      <ToolUseBlock
-        block={toolBlock}
-        allMessages={isAgentTool ? allMessages : EMPTY_MESSAGES}
-        toolResult={toolResult}
-        subAgentMeta={subAgentMeta}
+      <ToolUseBlockWithLookup
+        block={block as SDKToolUseBlock}
+        allMessages={allMessages}
         animate={animate}
         index={index}
         dimmed={dimmed}

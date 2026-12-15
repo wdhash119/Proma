@@ -84,7 +84,7 @@ import { hasActiveAgentSessions, stopAllAgents } from './lib/agent-service'
 import { stopAllTerminals } from './lib/terminal-service'
 import { disposePiMcpConnections } from './lib/adapters/pi-mcp-tools'
 import { browserController } from './lib/browser-controller'
-import { markRunningDelegationsAsInterrupted } from './lib/agent-session-manager'
+import { flushAgentSessionIndexSync, markRunningDelegationsAsInterrupted } from './lib/agent-session-manager'
 import { configureUpdater, initAutoUpdater, cleanupUpdater } from './lib/updater/auto-updater'
 import { startWorkspaceWatcher, stopWorkspaceWatcher } from './lib/workspace-watcher'
 import { getIsQuitting, setQuitting } from './lib/app-lifecycle'
@@ -944,6 +944,12 @@ app.on('before-quit', () => {
   destroyVoiceDictationWindow()
   // 关闭 Pi MCP 桥接连接（释放 stdio 子进程）
   disposePiMcpConnections().catch(() => {})
+  // 退出前同步落盘合批中的会话索引，避免丢失最近的元数据变更
+  try {
+    flushAgentSessionIndexSync()
+  } catch (error) {
+    console.error('[退出] 刷新 Agent 会话索引失败:', error)
+  }
   // Clean up system tray before quitting
   destroyTray()
 })

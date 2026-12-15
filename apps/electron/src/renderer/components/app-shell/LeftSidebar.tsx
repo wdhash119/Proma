@@ -51,12 +51,12 @@ import {
   getDelegationSidePanelTab,
   openWorkspaceComponentAtom,
   agentStreamingStatesAtom,
-  liveMessagesMapAtom,
   agentSessionPendingFilesAtom,
   agentSessionStreamingStateAtomFamily,
   agentSessionViewStreamStateAtomFamily,
   agentSessionInputStreamStateAtomFamily,
   agentLiveMessagesAtomFamily,
+  removeAgentLiveMessagesAtomFamilyEntry,
   agentSessionDraftAtomFamily,
   agentSessionDraftHtmlAtomFamily,
   agentPendingFilesAtomFamily,
@@ -803,7 +803,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   const setDiffData = useSetAtom(agentDiffDataAtom)
   const setAgentSidePanelOpenMap = useSetAtom(agentSidePanelOpenMapAtom)
   const setStreamingStates = useSetAtom(agentStreamingStatesAtom)
-  const setLiveMessagesMap = useSetAtom(liveMessagesMapAtom)
   const setSessionPendingFiles = useSetAtom(agentSessionPendingFilesAtom)
   const setSessionViewStateMap = useSetAtom(sessionViewStateMapAtom)
   const clearBrowserSessionState = useSetAtom(clearBrowserSessionStateAtom)
@@ -857,7 +856,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
     // 重型流式数据：streamingStates（累积 content + toolActivities）与 liveMessages（SDK 消息数组）
     setStreamingStates(deleteKey)
-    setLiveMessagesMap(deleteKey)
+    store.set(agentLiveMessagesAtomFamily(id), (current) => (current.length === 0 ? current : []))
 
     // 待发送附件：先释放 blob URL 和 window 缓存中的 base64，再删 base map entry。
     // 与文字草稿不同，附件涉及 ObjectURL 和大体积二进制数据，删除/归档时不保留。
@@ -875,7 +874,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     agentSessionStreamingStateAtomFamily.remove(id)
     agentSessionViewStreamStateAtomFamily.remove(id)
     agentSessionInputStreamStateAtomFamily.remove(id)
-    agentLiveMessagesAtomFamily.remove(id)
+    removeAgentLiveMessagesAtomFamilyEntry(id)
     agentSessionDraftAtomFamily.remove(id)
     agentSessionDraftHtmlAtomFamily.remove(id)
     agentPendingFilesAtomFamily.remove(id)
@@ -883,7 +882,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     sessionExistsAtom.remove(id)
 
     clearPreviewCacheForSession(id)
-  }, [clearBrowserSessionState, setPreviewPanelOpen, setPreviewFile, setPreviewFiles, setPreviewContentRefreshVersion, setPreviewResolvedPaths, setQuotedSelections, setDiffPanelTab, setDiffRefreshVersion, setDiffUnseen, setDiffUnseenFiles, setNonGitFileChanges, setFileChangesCurrentRun, setDiffData, setAgentSidePanelOpenMap, setSessionChannelMap, setSessionModelMap, setSessionPathMap, setSessionViewStateMap, setStreamingStates, setLiveMessagesMap, setSessionPendingFiles, store])
+  }, [clearBrowserSessionState, setPreviewPanelOpen, setPreviewFile, setPreviewFiles, setPreviewContentRefreshVersion, setPreviewResolvedPaths, setQuotedSelections, setDiffPanelTab, setDiffRefreshVersion, setDiffUnseen, setDiffUnseenFiles, setNonGitFileChanges, setFileChangesCurrentRun, setDiffData, setAgentSidePanelOpenMap, setSessionChannelMap, setSessionModelMap, setSessionPathMap, setSessionViewStateMap, setStreamingStates, setSessionPendingFiles, store])
 
   const currentWorkspaceSlug = React.useMemo(() => {
     if (!currentWorkspaceId) return null

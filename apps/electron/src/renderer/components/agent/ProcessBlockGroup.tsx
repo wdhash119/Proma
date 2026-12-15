@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { ChevronRight, Scissors } from 'lucide-react'
+import { ChevronDown, ChevronRight, Scissors } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
   USER_DRIVE_WINDOW_MS,
@@ -16,8 +16,6 @@ import type { SpineCutEvent } from './SpineCutNotice'
 import type {
   SDKContentBlock,
   SDKToolUseBlock,
-  SDKTextBlock,
-  SDKThinkingBlock,
 } from '@proma/shared'
 
 /**
@@ -64,7 +62,10 @@ interface ProcessBlockGroupProps {
 
 const MAX_PROCESS_GROUP_ICONS = 4
 const PROCESS_GROUP_VIEWPORT_HEIGHT = 320
+/** 最近多少个过程子项参与高频更新；更早的已渲染子项在未变化时冻结。 */
 const PROCESS_GROUP_LIVE_CHILD_WINDOW = 4
+/** 流式过程组默认最多渲染最近多少个子项；更早的子项折叠为展开入口。 */
+export const PROCESS_GROUP_LIVE_VISIBLE_CHILD_LIMIT = 16
 const PROCESS_GROUP_COLLAPSE_DURATION_MS = 500
 const PROCESS_GROUP_AUTO_COLLAPSE_SOUND_DELAY_MS = 900
 const PROCESS_GROUP_AUTO_COLLAPSE_COUNTDOWN_SECONDS = 3
@@ -205,15 +206,19 @@ function buildProcessGroupItem(
  * an already-externalized final text block. Delta updates replace changed block
  * objects immutably, so reference identity is enough to detect process changes.
  */
-function stabilizeProcessBlockReferences(
-  previous: SDKContentBlock[],
-  next: SDKContentBlock[],
-): SDKContentBlock[] {
+function stabilizeArrayReferences<T>(previous: T[], next: T[]): T[] {
   if (previous.length !== next.length) return next
   for (let index = 0; index < next.length; index++) {
     if (previous[index] !== next[index]) return next
   }
   return previous
+}
+
+function stabilizeProcessBlockReferences(
+  previous: SDKContentBlock[],
+  next: SDKContentBlock[],
+): SDKContentBlock[] {
+  return stabilizeArrayReferences(previous, next)
 }
 
 function buildProcessGroupSummary(blocks: SDKContentBlock[], events: SpineCutEvent[] = []): string {
@@ -260,21 +265,100 @@ function getProcessChildKey(child: React.ReactNode, index: number): string {
 
 interface StableProcessChildCacheEntry {
   child: React.ReactNode
-  snapshot: string
 }
 
-function getProcessChildSnapshot(child: React.ReactNode): string | null {
-  if (!React.isValidElement(child) || child.type !== React.Fragment) return null
-  const fragmentProps = child.props as { children?: React.ReactNode }
-  const content = fragmentProps.children
-  if (!React.isValidElement(content)) return null
-  const contentProps = content.props as { block?: SDKContentBlock }
-  const block = contentProps.block
-  if (!block || (block.type !== 'text' && block.type !== 'thinking')) return null
-  const text = block.type === 'text'
-    ? (block as SDKTextBlock).text
-    : (block as SDKThinkingBlock).thinking
-  return `${block.type}:${text}`
+/**
+ * 冻结比较时忽略的 prop：工具结果通过 ToolLookupContext 下发，
+ * 流式期间 allMessages 每帧都是新数组引用，不应因此让未变化的工具块失去冻结。
+ */
+const PROCESS_CHILD_IGNORED_PROPS = new Set(['allMessages'])
+
+function areProcessPropValuesEquivalent(previous: unknown, next: unknown): boolean {
+  if (Object.is(previous, next)) return true
+  if (React.isValidElement(previous) && React.isValidElement(next)) {
+    return areProcessElementsEquivalent(previous, next)
+  }
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    if (previous.length !== next.length) return false
+    for (let index = 0; index < next.length; index++) {
+      if (!areProcessPropValuesEquivalent(previous[index], next[index])) return false
+    }
+    return true
+  }
+  return false
+}
+
+/**
+ * 比较两个 React 元素是否表示同一个未变化的过程子项。
+ * 文本/思考/工具块（含 tool_use 与子代理 childBlocks）都按元素 props 身份比较，
+ * 数组逐项比较，避免流式期间新建的同内容数组打破冻结。
+ */
+export function areProcessElementsEquivalent(
+  previous: React.ReactElement,
+  next: React.ReactElement,
+): boolean {
+  if (previous.type !== next.type || previous.key !== next.key) return false
+  const previousProps = previous.props as Record<string, unknown>
+  const nextProps = next.props as Record<string, unknown>
+  const previousKeys = Object.keys(previousProps).filter((key) => !PROCESS_CHILD_IGNORED_PROPS.has(key))
+  const nextKeys = Object.keys(nextProps).filter((key) => !PROCESS_CHILD_IGNORED_PROPS.has(key))
+  if (previousKeys.length !== nextKeys.length) return false
+  for (const key of previousKeys) {
+    if (!(key in nextProps)) return false
+    if (!areProcessPropValuesEquivalent(previousProps[key], nextProps[key])) return false
+  }
+  return true
+}
+
+/** 比较任意过程子节点（元素 / 数组 / 文本）是否等价。 */
+export function areProcessChildNodesEquivalent(previous: React.ReactNode, next: React.ReactNode): boolean {
+  if (Object.is(previous, next)) return true
+  if (React.isValidElement(previous) && React.isValidElement(next)) {
+    return areProcessElementsEquivalent(previous, next)
+  }
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    if (previous.length !== next.length) return false
+    for (let index = 0; index < next.length; index++) {
+      if (!areProcessChildNodesEquivalent(previous[index], next[index])) return false
+    }
+    return true
+  }
+  return false
+}
+
+/** 比较 renderChildren 产出的整组过程子项是否等价。 */
+export function areProcessChildrenEquivalent(previous: React.ReactNode, next: React.ReactNode): boolean {
+  if (Object.is(previous, next)) return true
+  const previousChildren = React.Children.toArray(previous)
+  const nextChildren = React.Children.toArray(next)
+  if (previousChildren.length !== nextChildren.length) return false
+  for (let index = 0; index < nextChildren.length; index++) {
+    if (!areProcessChildNodesEquivalent(previousChildren[index] ?? null, nextChildren[index] ?? null)) return false
+  }
+  return true
+}
+
+export interface LiveProcessRenderWindow {
+  /** 需要折叠为展开入口的更早子项数量 */
+  hiddenCount: number
+  /** 首个参与渲染的子项下标 */
+  startIndex: number
+}
+
+/**
+ * 流式过程组只渲染最近窗口内的子项，更早的子项折叠为可展开入口，
+ * 避免打开长 live turn 时一次性挂载数百个过程块。
+ */
+export function getLiveProcessRenderWindow(
+  totalChildren: number,
+  isStreaming: boolean,
+  visibleLimit: number = PROCESS_GROUP_LIVE_VISIBLE_CHILD_LIMIT,
+): LiveProcessRenderWindow {
+  if (!isStreaming || visibleLimit <= 0 || totalChildren <= visibleLimit) {
+    return { hiddenCount: 0, startIndex: 0 }
+  }
+  const hiddenCount = totalChildren - visibleLimit
+  return { hiddenCount, startIndex: hiddenCount }
 }
 
 const StableProcessChild = React.memo(
@@ -284,7 +368,7 @@ const StableProcessChild = React.memo(
   (previous, next) => previous.child === next.child,
 )
 
-export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChildren, isMessageTail = false, statusLabel, isTurnTerminal = false }: ProcessBlockGroupProps): React.ReactElement {
+function ProcessBlockGroupComponent({ blocks, events = [], isStreaming, renderChildren, isMessageTail = false, statusLabel, isTurnTerminal = false }: ProcessBlockGroupProps): React.ReactElement {
   // 中断或失败的轮次保持展开：用户需要看到停下之前做了什么。
   const keepExpanded = !!statusLabel && isTurnTerminal && !isStreaming
   const initialDisplayMode: ProcessGroupDisplayMode = keepExpanded || isStreaming
@@ -293,6 +377,8 @@ export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChil
   const [displayMode, setDisplayMode] = React.useState<ProcessGroupDisplayMode>(initialDisplayMode)
   const [shouldRenderContent, setShouldRenderContent] = React.useState(initialDisplayMode !== 'collapsed')
   const [keepProgressViewport, setKeepProgressViewport] = React.useState(!!isStreaming)
+  // 用户展开较早过程项后保持完整渲染；流式结束后窗口化自然失效。
+  const [showAllLiveChildren, setShowAllLiveChildren] = React.useState(false)
   const [collapseCountdown, setCollapseCountdown] = React.useState<number | null>(null)
   const userToggledRef = React.useRef(false)
   // 跟随状态复用外层对话列表的纯函数（lib/conversation-follow）：follow/detached 两态
@@ -307,6 +393,9 @@ export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChil
   const stableProcessBlocksRef = React.useRef(blocks)
   stableProcessBlocksRef.current = stabilizeProcessBlockReferences(stableProcessBlocksRef.current, blocks)
   const stableProcessBlocks = stableProcessBlocksRef.current
+  const stableEventsRef = React.useRef(events)
+  stableEventsRef.current = stabilizeArrayReferences(stableEventsRef.current, events)
+  const stableEvents = stableEventsRef.current
   const collapseFrameRef = React.useRef<number | null>(null)
   const [measuredHeight, setMeasuredHeight] = React.useState<number | undefined>(undefined)
 
@@ -475,41 +564,66 @@ export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChil
     }
   }, [isContentExpanded])
 
+  React.useEffect(() => {
+    if (!isStreaming) setShowAllLiveChildren(false)
+  }, [isStreaming])
+
   const summary = React.useMemo(
-    () => buildProcessGroupSummary(blocks, events),
-    [blocks, events],
+    () => buildProcessGroupSummary(stableProcessBlocks, stableEvents),
+    [stableProcessBlocks, stableEvents],
   )
-  const toolNames = React.useMemo(() => buildProcessGroupToolNames(blocks), [blocks])
+  const toolNames = React.useMemo(() => buildProcessGroupToolNames(stableProcessBlocks), [stableProcessBlocks])
   const visibleToolNames = toolNames.slice(0, MAX_PROCESS_GROUP_ICONS)
   const hiddenToolCount = Math.max(0, toolNames.length - visibleToolNames.length)
 
-  // 只让最近几项参与高频更新；旧项保留在 DOM 中供用户滚动查看，但冻结其 React 子树。
+  // 只让最近几项参与高频更新；更早的已渲染子项按元素身份冻结（文本/思考/工具块统一适用），
+  // 流式时更早的未渲染子项折叠为展开入口，避免首次挂载一次性渲染全部 live 过程块。
   const renderContentChildren = (): React.ReactNode => {
     const childArray = React.Children.toArray(visibleChildren)
     const liveStart = Math.max(0, childArray.length - PROCESS_GROUP_LIVE_CHILD_WINDOW)
+    const windowRange = getLiveProcessRenderWindow(
+      childArray.length,
+      !!isStreaming && !showAllLiveChildren,
+    )
     const activeKeys = new Set<string>()
+    const rendered: React.ReactNode[] = []
 
-    const rendered = childArray.map((child, i) => {
-      const key = getProcessChildKey(child, i)
+    if (windowRange.hiddenCount > 0) {
+      rendered.push(
+        <button
+          key="process-live-history-toggle"
+          type="button"
+          data-process-live-history-toggle="true"
+          className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[12.5px] text-muted-foreground/70 transition-colors hover:bg-muted/40 hover:text-muted-foreground"
+          onClick={() => setShowAllLiveChildren(true)}
+        >
+          <ChevronDown className="size-3 shrink-0" />
+          <span>展开更早的 {windowRange.hiddenCount} 项过程内容</span>
+        </button>,
+      )
+    }
+
+    for (let i = windowRange.startIndex; i < childArray.length; i++) {
+      const child = childArray[i]
+      const key = getProcessChildKey(child ?? null, i)
       activeKeys.add(key)
       const cachedEntry = stableChildrenRef.current.get(key)
-      const snapshot = getProcessChildSnapshot(child)
-      const shouldFreeze = !!isStreaming && i < liveStart && snapshot !== null
-      const stableChild = shouldFreeze && cachedEntry?.snapshot === snapshot
+      const shouldFreeze = !!isStreaming && i < liveStart && cachedEntry !== undefined
+      const stableChild = shouldFreeze && cachedEntry && areProcessChildNodesEquivalent(cachedEntry.child, child ?? null)
         ? cachedEntry.child
         : child
-      if (!shouldFreeze || !cachedEntry || cachedEntry.snapshot !== snapshot) {
-        stableChildrenRef.current.set(key, { child, snapshot: snapshot ?? '' })
+      if (!shouldFreeze || !cachedEntry || stableChild !== cachedEntry.child) {
+        stableChildrenRef.current.set(key, { child: child ?? null })
       }
 
       const isLast = i === childArray.length - 1
       const dimmed = isStreaming && !(isMessageTail && isLast)
-      return (
-        <div key={key} className={cn(dimmed && 'opacity-80')}>
+      rendered.push(
+        <div key={key} className={cn('agent-process-item', dimmed && 'opacity-80')}>
           <StableProcessChild child={stableChild} />
-        </div>
+        </div>,
       )
-    })
+    }
 
     for (const key of stableChildrenRef.current.keys()) {
       if (!activeKeys.has(key)) stableChildrenRef.current.delete(key)
@@ -582,7 +696,7 @@ export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChil
           ref={contentRef}
           data-agent-history-selection-excluded={isContentExpanded ? undefined : 'true'}
           className={cn(
-            'overflow-hidden focus:outline-none',
+            'agent-process-viewport overflow-hidden focus:outline-none',
             keepProgressViewport && 'overflow-y-auto overscroll-contain scrollbar-hover-thin',
           )}
           tabIndex={keepProgressViewport ? 0 : undefined}
@@ -608,3 +722,32 @@ export function ProcessBlockGroup({ blocks, events = [], isStreaming, renderChil
     </div>
   )
 }
+
+function areProcessBlockGroupPropsEqual(
+  previous: ProcessBlockGroupProps,
+  next: ProcessBlockGroupProps,
+): boolean {
+  if (
+    !!previous.isStreaming !== !!next.isStreaming
+    || (previous.isMessageTail ?? false) !== (next.isMessageTail ?? false)
+    || (previous.isTurnTerminal ?? false) !== (next.isTurnTerminal ?? false)
+    || previous.statusLabel !== next.statusLabel
+  ) {
+    return false
+  }
+  if (previous.blocks.length !== next.blocks.length) return false
+  for (let index = 0; index < next.blocks.length; index++) {
+    if (previous.blocks[index] !== next.blocks[index]) return false
+  }
+  const previousEvents = previous.events ?? []
+  const nextEvents = next.events ?? []
+  if (previousEvents.length !== nextEvents.length) return false
+  for (let index = 0; index < nextEvents.length; index++) {
+    if (previousEvents[index] !== nextEvents[index]) return false
+  }
+  // renderChildren 闭包每次父组件渲染都会新建；只有 blocks/events 未变时才比较子元素结构，
+  // 这样流式活跃组仍走正常重渲染，未变化的兄弟组可跳过整棵过程子树。
+  return areProcessChildrenEquivalent(previous.renderChildren(), next.renderChildren())
+}
+
+export const ProcessBlockGroup = React.memo(ProcessBlockGroupComponent, areProcessBlockGroupPropsEqual)

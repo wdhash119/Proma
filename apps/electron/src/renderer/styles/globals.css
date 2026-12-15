@@ -3003,8 +3003,40 @@ body {
   overflow-anchor: none;
 }
 
+/*
+ * 历史消息行离屏隔离（layout + style + paint containment）。
+ *
+ * 这里刻意不使用 content-visibility: auto + contain-intrinsic-size：
+ * 该组合会用占位高度替代屏幕外消息的真实高度，消息进入/离开视口时 scrollHeight 会跳变，
+ * 直接破坏本应用的滚动几何：
+ *   1) StickToBottom 依靠 scrollHeight 判定是否吸底并修正 scrollTop；
+ *   2) AgentTranscriptHistory 用相邻两次 layout 的 scrollHeight 差值给前插历史做锚定补偿；
+ *   3) ScrollMinimap 用 scrollHeight / getBoundingClientRect 计算缩略图比例与跳转位置。
+ * contain: layout style paint 不改变元素盒子尺寸与文档流几何（scrollHeight 保持稳定），
+ * 只把布局/绘制限制在消息行内部：屏幕外行的重排重绘不会扩散到整条信息流。
+ * 消息内的 Radix 弹层通过 Portal 挂到 body，不在行内绘制，因此不受 paint 裁剪影响；
+ * 代码块自身已有 contain: content。
+ */
 [data-message-id]:not([data-agent-live="true"]) {
-  contain: layout style;
+  contain: layout style paint;
+}
+
+/*
+ * 执行过程组内层内容视口（ProcessBlockGroup 承载 live 过程子项的滚动区）。
+ * 该节点已通过 overflow: hidden / overflow-y: auto 建立独立格式化上下文并裁剪溢出，
+ * 叠加 contain: layout style paint 不会改变尺寸、margin 折叠与 scrollHeight，
+ * 因而不干扰内层跟随滚动与展开/收起高度动画，同时阻断组内每帧更新向外部消息流扩散。
+ * 不把 layout/paint containment 加到单个过程子项包装 div 上：
+ * 子项根节点带 mb-3 / -mx-1.5 等外边距，新增独立格式化上下文会改变与 space-y-2 的
+ * margin 折叠（实际间距变大），paint 裁剪还会切掉 -mx-1.5 的 hover 背景。
+ * 过程子项包装因此只做不影响盒模型与几何的 style containment。
+ */
+.agent-process-viewport {
+  contain: layout style paint;
+}
+
+.agent-process-item {
+  contain: style;
 }
 
 .mask-fade-bottom {

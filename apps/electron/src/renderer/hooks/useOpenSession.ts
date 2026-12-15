@@ -94,12 +94,16 @@ export function useOpenSession(): OpenSessionFn {
         // 同步 workspaceId，确保与 TabBar 切换行为一致；管家工作区不写默认设置。
         const session = agentSessions.find((s) => s.id === sessionId)
         if (session?.workspaceId) {
+          // 目标工作区未变化时不重复触发 updateSettings 写盘（每次切换会话都落盘无意义）。
+          const workspaceChanged = store.get(currentAgentWorkspaceIdAtom) !== session.workspaceId
           setCurrentAgentWorkspaceId(session.workspaceId)
-          persistAgentWorkspaceSetting(
-            session.workspaceId,
-            agentWorkspaces,
-            (patch) => window.electronAPI.updateSettings(patch),
-          )
+          if (workspaceChanged) {
+            persistAgentWorkspaceSetting(
+              session.workspaceId,
+              agentWorkspaces,
+              (patch) => window.electronAPI.updateSettings(patch),
+            )
+          }
         }
       }
 

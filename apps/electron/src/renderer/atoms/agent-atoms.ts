@@ -152,6 +152,48 @@ interface AgentPendingPrompt {
 // ===== Atoms =====
 
 export const agentSessionsAtom = atom<AgentSessionMeta[]>([])
+
+/**
+ * 单个会话的元数据切片。
+ *
+ * 读取整个 agentSessionsAtom 时，任意无关子代理的 meta 更新都会形成新数组并唤醒所有订阅者；
+ * 这里按 sessionId 精确订阅，目标会话 meta 对象引用未变化时不会触发重渲染。
+ */
+export const agentSessionMetaAtomFamily = atomFamily((sessionId: string) =>
+  atom((get) => get(agentSessionsAtom).find((session) => session.id === sessionId)),
+)
+
+function areStringSetsEqual(previous: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
+  if (previous === next) return true
+  if (previous.size !== next.size) return false
+  for (const value of previous) {
+    if (!next.has(value)) return false
+  }
+  return true
+}
+
+function areSessionMetaArraysEqual(
+  previous: readonly AgentSessionMeta[],
+  next: readonly AgentSessionMeta[],
+): boolean {
+  if (previous === next) return true
+  if (previous.length !== next.length) return false
+  for (let index = 0; index < previous.length; index += 1) {
+    if (!Object.is(previous[index], next[index])) return false
+  }
+  return true
+}
+
+/**
+ * 已加载会话 ID 集合（内容相同保持引用稳定）。
+ * 高频事件路径用它 O(1) 判断会话是否已知，避免每帧线性扫描整张会话列表。
+ */
+export const agentSessionIdsAtom = selectAtom(
+  agentSessionsAtom,
+  (sessions) => new Set(sessions.map((session) => session.id)),
+  areStringSetsEqual,
+)
+
 export const agentWorkspacesAtom = atom<AgentWorkspace[]>([])
 export const currentAgentWorkspaceIdAtom = atom<string | null>(null)
 /** 侧栏「自动任务」合成项目组在项目列表中的位置索引（默认 0 = 最靠前；从 settings.json 加载） */
@@ -353,19 +395,84 @@ export const agentSessionRunActivityAtomFamily = atomFamily((sessionId: string) 
 )
 
 /**
- * 实时 SDKMessage 累积 Map — Phase 2 新增
+ * 实时 SDKMessage 累积 — 按会话独立存储 + 活跃会话 id 集合。
  *
- * 流式期间每条 SDKMessage 直接追加，供新 UI 渲染。
- * 流式完成后清空（持久化消息从 JSONL 加载）。
+ * 高频 delta / sdk_message 更新只写入目标会话的 storage atom，
+ * 不再每帧复制包含全部活跃会话的 Map，也不会唤醒其他会话的历史区。
+ * liveMessagesMapAtom 仅作为低频兼容读写入口保留。
  */
-export const liveMessagesMapAtom = atom<Map<string, SDKMessage[]>>(new Map())
+const liveMessagesIdsAtom = atom<Set<string>>(new Set<string>())
+const liveMessagesStorageAtomFamily = atomFamily((_sessionId: string) =>
+  atom<SDKMessage[] | undefined>(undefined),
+)
 
 const EMPTY_LIVE_SDK_MESSAGES: SDKMessage[] = []
 
-/** 单个 session 的实时消息切片；其他 session 流式更新不唤醒当前历史区。 */
+/** 单个 session 的实时消息切片（读写）；写入只更新目标会话，空数组等价于清除。 */
 export const agentLiveMessagesAtomFamily = atomFamily((sessionId: string) =>
-  atom((get) => get(liveMessagesMapAtom).get(sessionId) ?? EMPTY_LIVE_SDK_MESSAGES),
+  atom(
+    (get) => get(liveMessagesStorageAtomFamily(sessionId)) ?? EMPTY_LIVE_SDK_MESSAGES,
+    (
+      get,
+      set,
+      update: SDKMessage[] | ((current: SDKMessage[]) => SDKMessage[]),
+    ) => {
+      const previous = get(liveMessagesStorageAtomFamily(sessionId)) ?? EMPTY_LIVE_SDK_MESSAGES
+      const next = typeof update === 'function' ? update(previous) : update
+      if (Object.is(previous, next)) return
+
+      const cleared = next.length === 0
+      set(liveMessagesStorageAtomFamily(sessionId), cleared ? undefined : next)
+      set(liveMessagesIdsAtom, (prev) => {
+        const shouldContain = !cleared
+        if (prev.has(sessionId) === shouldContain) return prev
+        const ids = new Set(prev)
+        if (shouldContain) ids.add(sessionId)
+        else ids.delete(sessionId)
+        return ids
+      })
+    },
+  ),
 )
+
+function readLiveMessagesMap(get: Getter): Map<string, SDKMessage[]> {
+  const map = new Map<string, SDKMessage[]>()
+  for (const sessionId of get(liveMessagesIdsAtom)) {
+    const messages = get(liveMessagesStorageAtomFamily(sessionId))
+    if (messages && messages.length > 0) map.set(sessionId, messages)
+  }
+  return map
+}
+
+/**
+ * 兼容旧调用方的聚合视图。
+ * 高频路径不要写入此 atom，请使用 agentLiveMessagesAtomFamily(sessionId)。
+ */
+export const liveMessagesMapAtom = atom<
+  Map<string, SDKMessage[]>,
+  [Map<string, SDKMessage[]> | ((prev: Map<string, SDKMessage[]>) => Map<string, SDKMessage[]>)],
+  void
+>(
+  (get) => readLiveMessagesMap(get),
+  (get, set, update) => {
+    const previous = readLiveMessagesMap(get)
+    const next = typeof update === 'function' ? update(previous) : update
+    const sessionIds = new Set([...previous.keys(), ...next.keys()])
+    for (const sessionId of sessionIds) {
+      const previousMessages = previous.get(sessionId) ?? EMPTY_LIVE_SDK_MESSAGES
+      const nextMessages = next.get(sessionId) ?? EMPTY_LIVE_SDK_MESSAGES
+      if (Object.is(previousMessages, nextMessages)) continue
+      set(agentLiveMessagesAtomFamily(sessionId), nextMessages)
+    }
+  },
+)
+
+/** 会话删除/归档后清理实时消息 atomFamily 缓存；调用前需先通过 family 写入空数组清除 id 集合。 */
+export function removeAgentLiveMessagesAtomFamilyEntry(sessionId: string): void {
+  liveMessagesStorageAtomFamily.remove(sessionId)
+  agentLiveMessagesAtomFamily.remove(sessionId)
+}
+
 
 export const agentPendingPromptAtom = atom<AgentPendingPrompt | null>(null)
 
@@ -673,6 +780,36 @@ export interface AgentExplorationBranchTab {
  */
 export const agentSideTemporaryAgentMapAtom = atom<Map<string, AgentExplorationBranchTab[]>>(new Map())
 
+const EMPTY_EXPLORATION_BRANCHES: AgentExplorationBranchTab[] = []
+
+/**
+ * 指定主线会话的探索分支列表（按最近更新排序，内容不变保持引用稳定）。
+ * 无关子代理的 meta 更新不会改变结果引用，不会唤醒当前会话头部/侧栏。
+ */
+export const agentExplorationBranchesAtomFamily = atomFamily((sessionId: string) =>
+  selectAtom(
+    agentSessionsAtom,
+    (sessions) => sessions
+      .filter((item) => item.explorationParentSessionId === sessionId && item.explorationSourceMessageId)
+      .sort((a, b) => b.updatedAt - a.updatedAt),
+    areSessionMetaArraysEqual,
+  ),
+)
+
+/** 指定主线会话下已打开的探索分支对应标题（顺序与分支列表一致）。 */
+export const agentExplorationBranchTitlesAtomFamily = atomFamily((parentSessionId: string) =>
+  selectAtom(
+    atom((get) => {
+      const branches = get(agentSideTemporaryAgentMapAtom).get(parentSessionId) ?? EMPTY_EXPLORATION_BRANCHES
+      return branches.map((branch) => get(agentSessionMetaAtomFamily(branch.sessionId))?.title)
+    }),
+    (titles) => titles,
+    (previous, next) => (
+      previous.length === next.length && previous.every((title, index) => title === next[index])
+    ),
+  ),
+)
+
 export function getExplorationSidePanelTab(branchSessionId: string): AgentSidePanelTab {
   return `exploration:${branchSessionId}`
 }
@@ -686,6 +823,15 @@ export interface AgentSelectionSessionTab {
 /** 仅保存右侧展示关系。选区 Agent 是普通持久化会话，关闭 Tab 不删除历史。 */
 export const agentSideSelectionSessionMapAtom = atom<Map<string, AgentSelectionSessionTab>>(new Map())
 
+/** 指定主会话当前有效的选区 Agent 展示关系；会话被删除后回落为 null。 */
+export const agentValidSideSelectionSessionAtomFamily = atomFamily((parentSessionId: string) =>
+  atom((get) => {
+    const selected = get(agentSideSelectionSessionMapAtom).get(parentSessionId)
+    if (!selected) return null
+    return get(agentSessionIdsAtom).has(selected.sessionId) ? selected : null
+  }),
+)
+
 export function getSelectionAgentSidePanelTab(selectionSessionId: string): AgentSidePanelTab {
   return `selection-agent:${selectionSessionId}`
 }
@@ -696,6 +842,30 @@ export function getSelectionAgentSessionIdFromSidePanelTab(tab: AgentSidePanelTa
 
 /** 右侧当前观察的协作子 Agent：key 为父会话 ID，value 为唯一子会话 ID。 */
 export const agentSideDelegationMapAtom = atom<Map<string, string>>(new Map())
+
+/** 指定父会话当前观察的协作子会话元数据；子会话不存在或归属不匹配时为 null。 */
+export const agentSelectedDelegationSessionAtomFamily = atomFamily((parentSessionId: string) =>
+  atom((get) => {
+    const delegationSessionId = get(agentSideDelegationMapAtom).get(parentSessionId)
+    if (!delegationSessionId) return null
+    const meta = get(agentSessionMetaAtomFamily(delegationSessionId))
+    if (!meta || meta.parentSessionId !== parentSessionId || !meta.sourceDelegationId) return null
+    return meta
+  }),
+)
+
+/** 指定父会话直属协作子会话 ID 集合（内容相同保持引用稳定）。 */
+export const agentDelegatedChildIdsAtomFamily = atomFamily((parentSessionId: string) =>
+  selectAtom(
+    agentSessionsAtom,
+    (sessions) => new Set(
+      sessions
+        .filter((item) => item.parentSessionId === parentSessionId && !!item.sourceDelegationId)
+        .map((item) => item.id),
+    ),
+    areStringSetsEqual,
+  ),
+)
 
 export function getDelegationSidePanelTab(): AgentSidePanelTab {
   return 'delegation'
@@ -1387,6 +1557,26 @@ export function clearAgentStreamError(
  * AgentView 监听版本号变化来重新加载消息。
  */
 export const agentMessageRefreshAtom = atom<Map<string, number>>(new Map())
+
+/**
+ * 单个会话的消息刷新版本（读写）。
+ * 写入只更新目标会话；其他会话刷新版本递增不会唤醒当前 AgentView。
+ */
+export const agentMessageRefreshVersionAtomFamily = atomFamily((sessionId: string) =>
+  atom(
+    (get) => get(agentMessageRefreshAtom).get(sessionId) ?? 0,
+    (_get, set, update: number | ((previous: number) => number)) => {
+      set(agentMessageRefreshAtom, (previous) => {
+        const current = previous.get(sessionId) ?? 0
+        const next = typeof update === 'function' ? update(current) : update
+        if (next === current) return previous
+        const map = new Map(previous)
+        map.set(sessionId, next)
+        return map
+      })
+    },
+  ),
+)
 
 /**
  * 持久化 SDKMessage 的内存缓存 Map — 以 sessionId 为 key

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
@@ -114,6 +114,10 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  // 退出前把合批中的索引写入落到临时夹具目录，避免定时器在目录删除后触发。
+  try {
+    manager.flushAgentSessionIndexSync()
+  } catch { /* 测试清理阶段忽略 */ }
   if (originalHome === undefined) {
     delete process.env.HOME
   } else {
@@ -159,6 +163,110 @@ describe('Agent 会话 JSONL 读取', () => {
 
     expect(() => manager.truncateSDKMessages('session-truncate-bad-line', 'assistant-1'))
       .toThrow('JSONL 第 2 行解析失败')
+  })
+})
+
+describe('Agent 会话 SDKMessage 读取缓存与版本', () => {
+  function sessionFilePath(id: string): string {
+    return join(tempHome, '.proma', 'agent-sessions', `${id}.jsonl`)
+  }
+
+  test('Given 会话 JSONL 已读取 When 再次同步读取 Then 命中解析缓存并返回同一数组', () => {
+    const id = 'sdk-messages-cache-hit'
+    writeAgentSessionJsonl(id, [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '你好' }] } })])
+
+    const first = manager.getAgentSessionSDKMessages(id)
+    const second = manager.getAgentSessionSDKMessages(id)
+
+    expect(first).toHaveLength(1)
+    expect(second).toBe(first)
+  })
+
+  test('Given 会话 JSONL 被外部等长改写 When 再次同步读取 Then 通过 mtimeMs 感知失效并返回新内容', () => {
+    const id = 'sdk-messages-external-rewrite'
+    const row = (text: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } })
+    writeAgentSessionJsonl(id, [row('旧内容')])
+    const before = manager.getAgentSessionSDKMessages(id)
+    expect(before).toHaveLength(1)
+
+    // 等长改写：size 不变，只有 mtimeMs 变化，校验必须同时依赖两者。
+    writeAgentSessionJsonl(id, [row('新内容')])
+    const future = new Date(Date.now() + 5_000)
+    utimesSync(sessionFilePath(id), future, future)
+
+    const after = manager.getAgentSessionSDKMessages(id)
+    expect(after).not.toBe(before)
+    expect((after[0] as { message: { content: Array<{ text: string }> } }).message.content[0]!.text).toBe('新内容')
+  })
+
+  test('Given 缓存已命中的会话 When appendSDKMessages 追加 Then 下一次读取包含新消息', () => {
+    const id = 'sdk-messages-cache-append'
+    writeAgentSessionsIndex([{ id, title: '缓存追加会话', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1 }])
+    writeAgentSessionJsonl(id, [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '第一轮' }] } })])
+    expect(manager.getAgentSessionSDKMessages(id)).toHaveLength(1)
+
+    manager.appendSDKMessages(id, [{
+      type: 'assistant',
+      uuid: 'assistant-appended',
+      message: { content: [{ type: 'text', text: '第二轮' }] },
+    } as never])
+
+    const messages = manager.getAgentSessionSDKMessages(id)
+    expect(messages.map((message) => message.type)).toEqual(['user', 'assistant'])
+  })
+
+  test('Given 文件不存在 When 版本化读取 Then 返回 missing revision 且相同 knownRevision 时跳过传输', async () => {
+    const id = 'sdk-messages-version-missing'
+
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id)
+    expect(first).toEqual({ revision: 'missing', notModified: false, messages: [] })
+
+    const second = await manager.getAgentSessionSDKMessagesVersioned(id, 'missing')
+    expect(second).toEqual({ revision: 'missing', notModified: true })
+    expect(second.messages).toBeUndefined()
+  })
+
+  test('Given 会话文件存在 When 携带相同 revision 版本化读取 Then 返回 notModified 且不携带消息数组', async () => {
+    const id = 'sdk-messages-version-not-modified'
+    writeAgentSessionJsonl(id, [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '缓存内容' }] } })])
+
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id)
+    expect(first.notModified).toBe(false)
+    expect(first.messages?.length).toBe(1)
+
+    const second = await manager.getAgentSessionSDKMessagesVersioned(id, first.revision)
+    expect(second).toEqual({ revision: first.revision, notModified: true })
+    expect(second.messages).toBeUndefined()
+  })
+
+  test('Given 会话文件已异步读取 When 再次携带不同 revision 读取 Then 复用解析缓存', async () => {
+    const id = 'sdk-messages-version-async-cache'
+    writeAgentSessionJsonl(id, [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '缓存复用' }] } })])
+
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id)
+    const second = await manager.getAgentSessionSDKMessagesVersioned(id, 'stale-revision')
+
+    expect(second.notModified).toBe(false)
+    expect(second.revision).toBe(first.revision)
+    expect(second.messages).toBe(first.messages)
+  })
+
+  test('Given 会话文件在版本化读取后被外部改写 When 携带旧 revision 读取 Then 返回新消息与新 revision', async () => {
+    const id = 'sdk-messages-version-changed'
+    writeAgentSessionJsonl(id, [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '旧' }] } })])
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id)
+    expect(first.messages).toHaveLength(1)
+
+    writeAgentSessionJsonl(id, [
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '旧' }] } }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '新' }] } }),
+    ])
+
+    const second = await manager.getAgentSessionSDKMessagesVersioned(id, first.revision)
+    expect(second.notModified).toBe(false)
+    expect(second.revision).not.toBe(first.revision)
+    expect(second.messages?.map((message) => message.type)).toEqual(['user', 'assistant'])
+    expect((await manager.getAgentSessionSDKMessagesAsync(id)).map((message) => message.type)).toEqual(['user', 'assistant'])
   })
 })
 
@@ -322,6 +430,7 @@ describe('Agent 会话 runtime 元数据', () => {
       expect(manager.getAgentSessionMeta(firstSession.id)?.reasoningLevel).toBe('off')
       expect(manager.getAgentSessionMeta(secondSession.id)?.reasoningLevel).toBe('off')
     } finally {
+      manager.flushAgentSessionIndexSync()
       rmSync(settingsPath, { force: true })
       rmSync(indexPath, { force: true })
       rmSync(indexBackupPath, { force: true })
@@ -873,5 +982,175 @@ describe('后台元数据不改变归档态', () => {
 
     expect(updated.archived).toBe(false)
     expect(updated.updatedAt).toBeGreaterThan(100)
+  })
+})
+
+describe('Agent 会话索引写入合批与退出刷新', () => {
+  // 每次直写夹具都推高 mtime，确保绕开模块缓存时外部改写能被 stat 校验稳定感知。
+  let fixtureClock = Date.now() + 60_000
+
+  function agentSessionsIndexPath(): string {
+    return join(tempHome, '.proma', 'agent-sessions.json')
+  }
+
+  function readPersistedIndex(suffix = ''): {
+    version: number
+    sessions: Array<Record<string, unknown>>
+  } {
+    return JSON.parse(readFileSync(`${agentSessionsIndexPath()}${suffix}`, 'utf-8')) as {
+      version: number
+      sessions: Array<Record<string, unknown>>
+    }
+  }
+
+  function resetRawIndex(sessions: Array<Record<string, unknown>>): void {
+    // 先清掉前序用例可能的挂起写入，再以直写夹具作为新的磁盘基线。
+    manager.flushAgentSessionIndexSync()
+    const dir = join(tempHome, '.proma')
+    mkdirSync(dir, { recursive: true })
+    const target = agentSessionsIndexPath()
+    writeFileSync(target, JSON.stringify({
+      version: 2,
+      sessions,
+      openAIThinkingDefaultEnabledMigrationCompleted: true,
+    }), 'utf-8')
+    rmSync(`${target}.bak`, { force: true })
+    fixtureClock += 1_000
+    const stamp = new Date(fixtureClock)
+    utimesSync(target, stamp, stamp)
+  }
+
+  function sessionOf(
+    id: string,
+    title: string,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      id,
+      title,
+      workspaceId: 'workspace-a',
+      createdAt: 1,
+      updatedAt: 1,
+      ...extra,
+    }
+  }
+
+  test('Given 连续多次会话元数据更新 When 在合批窗口内检查并等待自动刷新 Then 仅最终状态落盘且内存与磁盘一致', async () => {
+    const id = 'batched-index-session'
+    resetRawIndex([sessionOf(id, '合批初始')])
+    expect(manager.getAgentSessionMeta(id)?.title).toBe('合批初始')
+
+    manager.updateAgentSessionMeta(id, { title: '合批中间标题' })
+    manager.updateAgentSessionMeta(id, { reasoningLevel: 'high' })
+    manager.updateAgentSessionMeta(id, { title: '合批终态' })
+
+    // 合批窗口内：内存立即权威，磁盘仍保持初始夹具。
+    expect(manager.getAgentSessionMeta(id)).toMatchObject({ title: '合批终态', reasoningLevel: 'high' })
+    expect(readPersistedIndex().sessions.find((session) => session.id === id)?.title).toBe('合批初始')
+
+    await Bun.sleep(200)
+
+    expect(readPersistedIndex().sessions.find((session) => session.id === id)).toMatchObject({
+      title: '合批终态',
+      reasoningLevel: 'high',
+    })
+    // 只发生一次合并后的写入：.bak 保留合批前的磁盘状态。
+    expect(readPersistedIndex('.bak').sessions.find((session) => session.id === id)?.title).toBe('合批初始')
+  })
+
+  test('Given 有待写的索引更新 When 调用 flushAgentSessionIndexSync Then 立即同步落盘且清除挂起', () => {
+    const id = 'flush-index-session'
+    resetRawIndex([sessionOf(id, '刷新初始')])
+    expect(manager.getAgentSessionMeta(id)?.title).toBe('刷新初始')
+
+    manager.updateAgentSessionMeta(id, { title: '刷新立即落盘' })
+    expect(readPersistedIndex().sessions.find((session) => session.id === id)?.title).toBe('刷新初始')
+
+    manager.flushAgentSessionIndexSync()
+
+    expect(readPersistedIndex().sessions.find((session) => session.id === id)?.title).toBe('刷新立即落盘')
+    expect(existsSync(`${agentSessionsIndexPath()}.bak`)).toBe(true)
+
+    // 再次 flush 不应产生额外写入。
+    const afterFlush = readFileSync(agentSessionsIndexPath(), 'utf-8')
+    manager.flushAgentSessionIndexSync()
+    expect(readFileSync(agentSessionsIndexPath(), 'utf-8')).toBe(afterFlush)
+  })
+
+  test('Given 已归档会话 When 仅更新完全相同的后台元数据 Then 跳过写盘且保持归档与更新时间', () => {
+    const id = 'noop-background-meta'
+    const binding = {
+      url: 'https://github.com/acme/app/pull/1',
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'app',
+      number: 1,
+      source: 'tracked' as const,
+      createdAt: 1,
+    }
+    resetRawIndex([sessionOf(id, '后台元数据会话', {
+      updatedAt: 100,
+      archived: true,
+      changeRequests: [binding],
+    })])
+    const beforeMeta = manager.getAgentSessionMeta(id)
+    expect(beforeMeta?.archived).toBe(true)
+    const beforeContent = readFileSync(agentSessionsIndexPath(), 'utf-8')
+    const beforeMtimeMs = statSync(agentSessionsIndexPath()).mtimeMs
+
+    const returned = manager.updateAgentSessionMeta(id, { changeRequests: [{ ...binding }] })
+
+    expect(returned.archived).toBe(true)
+    expect(returned.updatedAt).toBe(100)
+    expect(returned.changeRequests).toEqual([binding])
+    manager.flushAgentSessionIndexSync()
+    expect(readFileSync(agentSessionsIndexPath(), 'utf-8')).toBe(beforeContent)
+    expect(statSync(agentSessionsIndexPath()).mtimeMs).toBe(beforeMtimeMs)
+    expect(existsSync(`${agentSessionsIndexPath()}.bak`)).toBe(false)
+
+    // 后台字段确有变化时仍需正常写盘并保持归档与更新时间。
+    const changed = manager.updateAgentSessionMeta(id, {
+      changeRequests: [{ ...binding, number: 2, url: 'https://github.com/acme/app/pull/2' }],
+    })
+    expect(changed.archived).toBe(true)
+    expect(changed.updatedAt).toBe(100)
+    manager.flushAgentSessionIndexSync()
+    const persisted = readPersistedIndex().sessions.find((session) => session.id === id)
+    expect(persisted).toMatchObject({ archived: true, updatedAt: 100 })
+    expect(persisted?.changeRequests).toEqual([
+      { ...binding, number: 2, url: 'https://github.com/acme/app/pull/2' },
+    ])
+  })
+
+  test('Given 挂起写入期间索引被外部改写 When flush Then 不覆盖外部内容并以磁盘为准', () => {
+    const id = 'external-rewrite-index'
+    resetRawIndex([sessionOf(id, '外部改写前')])
+    expect(manager.getAgentSessionMeta(id)?.title).toBe('外部改写前')
+
+    manager.updateAgentSessionMeta(id, { title: '本地挂起标题' })
+
+    const target = agentSessionsIndexPath()
+    writeFileSync(target, JSON.stringify({
+      version: 2,
+      sessions: [sessionOf(id, '外部改写后的较长标题')],
+      openAIThinkingDefaultEnabledMigrationCompleted: true,
+    }), 'utf-8')
+    fixtureClock += 1_000
+    const stamp = new Date(fixtureClock)
+    utimesSync(target, stamp, stamp)
+
+    manager.flushAgentSessionIndexSync()
+
+    expect(readPersistedIndex().sessions.find((session) => session.id === id)?.title).toBe('外部改写后的较长标题')
+    expect(manager.getAgentSessionMeta(id)?.title).toBe('外部改写后的较长标题')
+  })
+
+  test('Given 主进程退出 When 检查 before-quit 钩子 Then 同步刷新会话索引', () => {
+    const mainSource = readFileSync(join(import.meta.dir, '..', 'index.ts'), 'utf-8')
+    expect(mainSource).toContain('flushAgentSessionIndexSync')
+
+    const beforeQuitStart = mainSource.indexOf("app.on('before-quit'")
+    expect(beforeQuitStart).toBeGreaterThanOrEqual(0)
+    expect(mainSource.slice(beforeQuitStart)).toContain('flushAgentSessionIndexSync()')
   })
 })

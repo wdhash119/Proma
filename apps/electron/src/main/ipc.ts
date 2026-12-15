@@ -54,6 +54,8 @@ import type {
   FileOrFolderDialogResult,
   AgentSessionMeta,
   AgentActiveSessionSnapshot,
+  AgentSdkMessagesRequest,
+  AgentSdkMessagesResponse,
   SetAgentSessionActiveWorktreeInput,
   AgentSendInput,
   AgentThinkingLevel,
@@ -311,7 +313,8 @@ import {
   createAgentSession,
   createAgentSessionLikeSource,
   getAgentSessionMeta,
-  getAgentSessionSDKMessages,
+  getAgentSessionSDKMessagesAsync,
+  getAgentSessionSDKMessagesVersioned,
   updateAgentSessionMeta,
   deleteAgentSession,
   moveSessionToWorkspace,
@@ -323,7 +326,8 @@ import {
   resolveAgentCwd,
   buildWorktreeClearUpdates,
 } from './lib/agent-session-manager'
-import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
+import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
+import { normalizeVisibleEmbeddedSessionIds } from './lib/agent-stream-forwarder'
 import { permissionService } from './lib/agent-permission-service'
 import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
 import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled } from './lib/steward-events'
@@ -2455,7 +2459,22 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_SDK_MESSAGES,
     async (_, id: string): Promise<SDKMessage[]> => {
-      return getAgentSessionSDKMessages(id)
+      // IPC 走异步读盘路径，避免缓存未命中时 readFileSync 阻塞主进程。
+      return getAgentSessionSDKMessagesAsync(id)
+    }
+  )
+
+  // 版本化获取 Agent 会话 SDKMessage：renderer 已有同一 revision 的缓存时跳过整份数组传输。
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.GET_SDK_MESSAGES_STATE,
+    async (_, request: AgentSdkMessagesRequest): Promise<AgentSdkMessagesResponse> => {
+      if (!request || typeof request.sessionId !== 'string' || request.sessionId.length === 0) {
+        throw new Error('会话 ID 无效')
+      }
+      const knownRevision = typeof request.knownRevision === 'string' && request.knownRevision.length > 0
+        ? request.knownRevision
+        : undefined
+      return getAgentSessionSDKMessagesVersioned(request.sessionId, knownRevision)
     }
   )
 
@@ -3584,6 +3603,14 @@ export function registerIpcHandlers(): void {
         throw new Error('可见 Agent 会话 ID 非法')
       }
       setVisibleAgentSession(event.sender, sessionId)
+    },
+  )
+
+  // renderer 的嵌入视图（右侧面板等）上报可见会话：集合内会话后台 4fps，其余不可见会话只缓冲合并。
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.SET_VISIBLE_STREAM_EMBEDDED_SESSIONS,
+    async (event, sessionIds: unknown): Promise<void> => {
+      setVisibleEmbeddedAgentSessions(event.sender, normalizeVisibleEmbeddedSessionIds(sessionIds))
     },
   )
 

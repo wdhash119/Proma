@@ -54,7 +54,7 @@ import { formatMessageTime } from '@/lib/format-message-time'
 import { getModelLogo, resolveModelDisplayName, resolveModelProvider } from '@/lib/model-logo'
 import { userProfileAtom } from '@/atoms/user-profile'
 import { channelsAtom, modelSelectorOpenAtom } from '@/atoms/channel-atoms'
-import { agentSessionPendingFilesAtom, agentSessionsAtom, agentWorkspacesAtom, liveCompactShowEventsAtom } from '@/atoms/agent-atoms'
+import { agentSessionPendingFilesAtom, agentSessionMetaAtomFamily, agentWorkspacesAtom, liveCompactShowEventsAtom } from '@/atoms/agent-atoms'
 import { activeSessionIdAtom } from '@/atoms/tab-atoms'
 import { automationsAtom, automationFormAtom, automationToDraft } from '@/atoms/automation-atoms'
 import { openWorkspaceComponentAtom } from '@/atoms/agent-atoms'
@@ -730,12 +730,11 @@ const SCHEDULED_RUN_MARKER = '<!--PROMA_SCHEDULED_RUN-->'
 
 function ScheduledRunBadge(): React.ReactElement {
   const activeSessionId = useAtomValue(activeSessionIdAtom)
-  const sessions = useAtomValue(agentSessionsAtom)
   const automations = useAtomValue(automationsAtom)
   const setForm = useSetAtom(automationFormAtom)
   const openWorkspaceComponent = useSetAtom(openWorkspaceComponentAtom)
 
-  const session = sessions.find((s) => s.id === activeSessionId)
+  const session = useAtomValue(agentSessionMetaAtomFamily(activeSessionId ?? ''))
   const automation = session?.sourceAutomationId && !session.sourceDelegationId
     ? automations.find((a) => a.id === session.sourceAutomationId)
     : undefined
@@ -996,9 +995,9 @@ function AssistantErrorTail({
   const isPromptTooLong = errorCode === 'prompt_too_long'
   const isLocalProjectRootUnavailable = errorCode === 'local_project_root_unavailable'
   const activeSessionId = useAtomValue(activeSessionIdAtom)
-  const sessions = useAtomValue(agentSessionsAtom)
+  const activeSessionMeta = useAtomValue(agentSessionMetaAtomFamily(activeSessionId ?? ''))
   const workspaces = useAtomValue(agentWorkspacesAtom)
-  const activeWorkspaceId = sessions.find((session) => session.id === activeSessionId)?.workspaceId
+  const activeWorkspaceId = activeSessionMeta?.workspaceId
   const projectRootStatus = workspaces.find((workspace) => workspace.id === activeWorkspaceId)?.projectRootStatus
   const canRestoreProjectRoot = shouldOfferProjectRootRestore(projectRootStatus)
 

@@ -7,7 +7,7 @@
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { Check, ChevronDown, PanelRight, Pencil, Split, X } from 'lucide-react'
-import { agentSessionsAtom, agentSideTemporaryAgentMapAtom, agentDiffPanelTabAtom, currentSessionSidePanelOpenAtom, getExplorationSidePanelTab } from '@/atoms/agent-atoms'
+import { agentSessionsAtom, agentSessionMetaAtomFamily, agentExplorationBranchesAtomFamily, agentSideTemporaryAgentMapAtom, agentDiffPanelTabAtom, currentSessionSidePanelOpenAtom, getExplorationSidePanelTab } from '@/atoms/agent-atoms'
 import { tabsAtom, updateTabTitle } from '@/atoms/tab-atoms'
 import { replaceAgentSessionInFreshnessOrder } from '@/lib/agent-session-list'
 import {
@@ -23,8 +23,8 @@ interface AgentHeaderProps {
 }
 
 export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement | null {
-  const sessions = useAtomValue(agentSessionsAtom)
-  const session = sessions.find((s) => s.id === sessionId) ?? null
+  const session = useAtomValue(agentSessionMetaAtomFamily(sessionId)) ?? null
+  const explorationBranches = useAtomValue(agentExplorationBranchesAtomFamily(sessionId))
   const setAgentSessions = useSetAtom(agentSessionsAtom)
   const setTabs = useSetAtom(tabsAtom)
   const setSideTemporaryAgentMap = useSetAtom(agentSideTemporaryAgentMapAtom)
@@ -33,10 +33,6 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
   const [editing, setEditing] = React.useState(false)
   const [editTitle, setEditTitle] = React.useState('')
   const inputRef = React.useRef<HTMLInputElement>(null)
-
-  const explorationBranches = React.useMemo(() => sessions
-    .filter((item) => item.explorationParentSessionId === sessionId && item.explorationSourceMessageId)
-    .sort((a, b) => b.updatedAt - a.updatedAt), [sessionId, sessions])
 
   const reopenExploration = React.useCallback((branch: typeof explorationBranches[number]): void => {
     const sourceMessageId = branch.explorationSourceMessageId

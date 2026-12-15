@@ -8,10 +8,12 @@
  * 沿用旧的 JSONL 追加写入模式。
  */
 
-import { readFileSync, appendFileSync, existsSync, unlinkSync, readdirSync, createReadStream, createWriteStream, statSync, openSync, readSync, closeSync, type WriteStream } from 'node:fs'
+import { readFileSync, appendFileSync, existsSync, unlinkSync, readdirSync, createReadStream, createWriteStream, statSync, openSync, readSync, closeSync, type Stats, type WriteStream } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { writeJsonFileAtomic, writeTextFileAtomic, readJsonFileSafe } from './safe-file'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { rmSyncWithRetry, renameWithRetry } from './fs-retry'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -45,6 +47,7 @@ import type {
   AgentActiveWorktree,
   SessionWorkbenchLayout,
   SessionCheckoutEntry,
+  AgentSdkMessagesResponse,
 } from '@proma/shared'
 import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
 // 旧格式 → SDKMessage 的转换逻辑下沉到 @proma/session-core 作为唯一真源，避免主进程与渲染层各存一份。
@@ -224,17 +227,70 @@ function migrateRetiredClaudeRuntime(index: AgentSessionsIndex): boolean {
  * 一轮 Agent 会多次读写索引，累计上百毫秒全部同步阻塞主进程，而键盘事件需要经主进程
  * IPC 转发到 renderer，因此表现为“renderer 内无长任务但输入延迟尖尖”。
  * 用 mtime+size 校验缓存：既避免重复解析，也允许测试与外部直接改写索引文件后被正确感知。
+ *
+ * 合批写入期间（pendingIndexFlush 存在）内存数据是权威：文件 stat 仍停留在待写前的基线，
+ * 读取直接返回内存数据；一旦磁盘 stat 偏离基线，说明索引被外部改写或路径切换，
+ * 此时放弃挂起写入并以磁盘为准，避免用旧内存覆盖外部更新。
  */
-let indexCache: { data: AgentSessionsIndex; mtimeMs: number; size: number } | null = null
+interface IndexDiskSignature {
+  mtimeMs: number
+  size: number
+}
+
+interface IndexCacheEntry {
+  indexPath: string
+  data: AgentSessionsIndex
+  /** 缓存数据对应的磁盘基线；null 表示文件当时不存在。 */
+  disk: IndexDiskSignature | null
+}
+
+interface PendingIndexFlush {
+  indexPath: string
+  data: AgentSessionsIndex
+  /** 首次挂起时的磁盘基线，用于写入前检测外部改写。 */
+  baseline: IndexDiskSignature | null
+  firstScheduledAt: number
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+/** 写盘合批窗口：减少多子代理生命周期内反复整份写入的同步阻塞。 */
+const INDEX_WRITE_DEBOUNCE_MS = 80
+const INDEX_WRITE_MAX_WAIT_MS = 240
+
+let indexCache: IndexCacheEntry | null = null
+let pendingIndexFlush: PendingIndexFlush | null = null
+
+function readIndexDiskSignature(indexPath: string): IndexDiskSignature | null {
+  try {
+    const stat = statSync(indexPath)
+    return { mtimeMs: stat.mtimeMs, size: stat.size }
+  } catch {
+    return null
+  }
+}
+
+function isSameDiskSignature(
+  a: IndexDiskSignature | null,
+  b: IndexDiskSignature | null,
+): boolean {
+  if (a === null || b === null) return a === b
+  return a.mtimeMs === b.mtimeMs && a.size === b.size
+}
 
 /** 按当前索引文件状态记录缓存；stat 失败时丢弃缓存而不是保留可疑数据。 */
-function cacheIndex(data: AgentSessionsIndex): void {
-  try {
-    const stat = statSync(getAgentSessionsIndexPath())
-    indexCache = { data, mtimeMs: stat.mtimeMs, size: stat.size }
-  } catch {
-    indexCache = null
-  }
+function cacheIndex(indexPath: string, data: AgentSessionsIndex): void {
+  indexCache = { indexPath, data, disk: readIndexDiskSignature(indexPath) }
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  // 定时器不应阻止测试或主进程退出。
+  const maybeUnref = timer as unknown as { unref?: () => void }
+  maybeUnref.unref?.()
+}
+
+function discardPendingIndexFlush(): void {
+  if (pendingIndexFlush?.timer) clearTimeout(pendingIndexFlush.timer)
+  pendingIndexFlush = null
 }
 
 /**
@@ -243,15 +299,22 @@ function cacheIndex(data: AgentSessionsIndex): void {
 function readIndex(): AgentSessionsIndex {
   const indexPath = getAgentSessionsIndexPath()
 
-  if (indexCache) {
-    try {
-      const stat = statSync(indexPath)
-      if (indexCache.mtimeMs === stat.mtimeMs && indexCache.size === stat.size) {
-        return indexCache.data
-      }
-    } catch {
-      indexCache = null
+  // 索引路径切换（测试隔离/数据根切换）：旧路径的挂起数据不再属于当前路径。
+  if (pendingIndexFlush && pendingIndexFlush.indexPath !== indexPath) {
+    discardPendingIndexFlush()
+  }
+
+  const cache = indexCache
+  if (cache && cache.indexPath === indexPath) {
+    const disk = readIndexDiskSignature(indexPath)
+    if (isSameDiskSignature(cache.disk, disk)) {
+      return cache.data
     }
+    // 磁盘与缓存基线不一致：外部改写或文件被删除/替换，以磁盘为准并放弃挂起写。
+    if (pendingIndexFlush && pendingIndexFlush.indexPath === indexPath) {
+      discardPendingIndexFlush()
+    }
+    indexCache = null
   }
 
   const data = readJsonFileSafe<AgentSessionsIndex>(indexPath)
@@ -261,7 +324,7 @@ function readIndex(): AgentSessionsIndex {
     const retiredClaudeRuntimeMigrated = migrateRetiredClaudeRuntime(data)
     if (permissionModeMigrated || thinkingDefaultMigrated || retiredClaudeRuntimeMigrated || data.version < INDEX_VERSION) {
       data.version = INDEX_VERSION
-      // writeIndex 会按写入后的文件状态刷新缓存。
+      // writeIndex 会把迁移结果挂起到合批队列并立即更新内存权威状态。
       writeIndex(data)
       if (permissionModeMigrated) {
         console.log('[Agent 会话] 已迁移历史权限模式 auto → bypassPermissions')
@@ -273,7 +336,7 @@ function readIndex(): AgentSessionsIndex {
         console.log('[Agent 会话] 已将历史 Claude 会话迁移为 Pi transcript-only 会话')
       }
     } else {
-      cacheIndex(data)
+      cacheIndex(indexPath, data)
     }
     return data
   }
@@ -285,14 +348,110 @@ function readIndex(): AgentSessionsIndex {
 }
 
 /**
- * 写入会话索引文件
+ * 写入会话索引（合批）：内存缓存立即权威，磁盘写入按 debounce + max wait 合并。
+ *
+ * 原子写与 .bak 语义由 writeJsonFileAtomic 承担；真正的同步落盘发生在定时器触发、
+ * 显式 flush 或进程退出前。
  */
 function writeIndex(index: AgentSessionsIndex): void {
   const indexPath = getAgentSessionsIndexPath()
 
+  // 路径切换后旧路径挂起数据直接丢弃，避免测试或数据根切换时写旧路径。
+  if (pendingIndexFlush && pendingIndexFlush.indexPath !== indexPath) {
+    discardPendingIndexFlush()
+  }
+
+  const baseline = indexCache && indexCache.indexPath === indexPath
+    ? indexCache.disk
+    : readIndexDiskSignature(indexPath)
+  indexCache = { indexPath, data: index, disk: baseline }
+
+  const now = Date.now()
+  const existing = pendingIndexFlush
+  const pending: PendingIndexFlush = existing ?? {
+    indexPath,
+    data: index,
+    baseline,
+    firstScheduledAt: now,
+    timer: null,
+  }
+  if (existing?.timer) clearTimeout(existing.timer)
+  pending.indexPath = indexPath
+  pending.data = index
+  pending.baseline = existing ? existing.baseline : baseline
+  const dueAt = existing
+    ? Math.min(now + INDEX_WRITE_DEBOUNCE_MS, existing.firstScheduledAt + INDEX_WRITE_MAX_WAIT_MS)
+    : now + INDEX_WRITE_DEBOUNCE_MS
+  const timer = setTimeout(() => {
+    if (pendingIndexFlush !== pending) return
+    // 定时器触发时若路径已切换，直接丢弃，不写旧路径。
+    if (getAgentSessionsIndexPath() !== pending.indexPath) {
+      discardPendingIndexFlush()
+      return
+    }
+    try {
+      flushPendingIndexSyncInternal()
+    } catch (error) {
+      console.error('[Agent 会话] 写入索引文件失败:', error)
+    }
+  }, Math.max(0, dueAt - now))
+  unrefTimer(timer)
+  pending.timer = timer
+  pendingIndexFlush = pending
+}
+
+/**
+ * 同步落盘当前挂起的索引写入；若期间磁盘被外部改写则放弃挂起数据。
+ * 调用方负责处理异常与日志。
+ */
+function flushPendingIndexSyncInternal(): void {
+  const pending = pendingIndexFlush
+  if (!pending) return
+
+  if (pending.timer) {
+    clearTimeout(pending.timer)
+    pending.timer = null
+  }
+  pendingIndexFlush = null
+
+  // 写入前再次校验基线：外部改写优先，避免用旧内存覆盖外部内容。
+  const diskNow = readIndexDiskSignature(pending.indexPath)
+  if (!isSameDiskSignature(pending.baseline, diskNow)) {
+    if (indexCache?.indexPath === pending.indexPath) indexCache = null
+    return
+  }
+
   try {
-    writeJsonFileAtomic(indexPath, index)
-    cacheIndex(index)
+    writeJsonFileAtomic(pending.indexPath, pending.data)
+  } catch (error) {
+    // 写失败时恢复挂起状态，等待后续写入或显式 flush 重试。
+    pendingIndexFlush = pending
+    throw error
+  }
+
+  if (getAgentSessionsIndexPath() === pending.indexPath) {
+    indexCache = {
+      indexPath: pending.indexPath,
+      data: pending.data,
+      disk: readIndexDiskSignature(pending.indexPath),
+    }
+  }
+}
+
+/**
+ * 立即同步落盘挂起的会话索引写入（供退出前与测试使用）。
+ *
+ * 索引路径已切换时丢弃旧路径挂起数据，不写入旧路径或新路径，避免跨测试/数据根污染。
+ */
+export function flushAgentSessionIndexSync(): void {
+  const pending = pendingIndexFlush
+  if (!pending) return
+  if (getAgentSessionsIndexPath() !== pending.indexPath) {
+    discardPendingIndexFlush()
+    return
+  }
+  try {
+    flushPendingIndexSyncInternal()
   } catch (error) {
     console.error('[Agent 会话] 写入索引文件失败:', error)
     throw new Error('写入 Agent 会话索引失败')
@@ -597,6 +756,8 @@ export function appendSDKMessages(id: string, messages: SDKMessage[]): void {
       payload += serializeSDKMessageForStorage(message) + '\n'
     }
     appendFileSync(filePath, payload, 'utf-8')
+    // 显式失效解析缓存：即使同一毫秒内发生追加，也保证下一次读取重新解析。
+    invalidateSdkMessagesCache(filePath)
   } catch (error) {
     console.error(`[Agent 会话] 追加 SDKMessage 失败 (${id}):`, error)
     throw new Error('追加 SDKMessage 失败')
@@ -651,26 +812,151 @@ function sanitizeOversizedMessage(msg: SDKMessage, originalLength: number): SDKM
   return clone as SDKMessage
 }
 
+/** 会话 SDKMessage 解析缓存条目：必须同时匹配 mtimeMs 与 size 才算命中。 */
+interface SdkMessagesCacheEntry {
+  mtimeMs: number
+  size: number
+  messages: SDKMessage[]
+}
+
+/**
+ * SDKMessage 解析缓存上限。
+ * 每个条目可能持有长会话的完整消息数组，必须有界避免主进程内存无限增长。
+ */
+const SDK_MESSAGES_CACHE_MAX = 16
+const sdkMessagesCache = new Map<string, SdkMessagesCacheEntry>()
+
+/** 文件不存在时的稳定 revision；文件出现后 revision 会变化并触发重新读取。 */
+const MISSING_SDK_MESSAGES_REVISION = 'missing'
+
+function buildSdkMessagesRevision(mtimeMs: number, size: number): string {
+  return `${mtimeMs}:${size}`
+}
+
+/** 会话消息文件被本进程改写或删除后调用，确保下一次读取不会命中旧缓存。 */
+function invalidateSdkMessagesCache(filePath: string): void {
+  sdkMessagesCache.delete(filePath)
+}
+
+function getCachedSdkMessages(filePath: string, stats: Pick<Stats, 'mtimeMs' | 'size'>): SDKMessage[] | undefined {
+  const cached = sdkMessagesCache.get(filePath)
+  if (!cached) return undefined
+  if (cached.mtimeMs !== stats.mtimeMs || cached.size !== stats.size) {
+    sdkMessagesCache.delete(filePath)
+    return undefined
+  }
+  // 刷新 LRU 顺序：重新插入使其成为最近使用项。
+  sdkMessagesCache.delete(filePath)
+  sdkMessagesCache.set(filePath, cached)
+  return cached.messages
+}
+
+function setCachedSdkMessages(
+  filePath: string,
+  stats: Pick<Stats, 'mtimeMs' | 'size'>,
+  messages: SDKMessage[],
+): void {
+  sdkMessagesCache.delete(filePath)
+  sdkMessagesCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, messages })
+  while (sdkMessagesCache.size > SDK_MESSAGES_CACHE_MAX) {
+    const oldest = sdkMessagesCache.keys().next().value
+    if (oldest === undefined) break
+    sdkMessagesCache.delete(oldest)
+  }
+}
+
+function parseStoredSdkMessages(raw: string, id: string): SDKMessage[] {
+  const lines = raw.split('\n').filter((line) => line.trim())
+  return parseJsonlLenient<unknown>(lines, `读取 SDKMessage (${id})`).map(normalizePersistedSDKMessage)
+}
+
 /**
  * 读取会话的所有 SDKMessage（兼容旧 AgentMessage 格式）
  *
  * 旧格式（有 `role` 字段）会被转换为近似的 SDKMessage。
  * 新格式（有 `type` 字段）直接返回。
+ *
+ * 保留同步签名供主进程内部调用；解析结果按文件路径 + mtimeMs + size 缓存，
+ * append 或外部改写后 stat 变化会自动失效，缓存命中时不重复读盘与解析。
  */
 export function getAgentSessionSDKMessages(id: string): SDKMessage[] {
   const filePath = getAgentSessionMessagesPath(id)
 
-  if (!existsSync(filePath)) {
+  let stats: Stats
+  try {
+    stats = statSync(filePath)
+  } catch {
+    invalidateSdkMessagesCache(filePath)
     return []
   }
 
+  const cached = getCachedSdkMessages(filePath, stats)
+  if (cached) return cached
+
   try {
     const raw = readFileSync(filePath, 'utf-8')
-    const lines = raw.split('\n').filter((line) => line.trim())
-    return parseJsonlLenient<unknown>(lines, `读取 SDKMessage (${id})`).map(normalizePersistedSDKMessage)
+    const messages = parseStoredSdkMessages(raw, id)
+    setCachedSdkMessages(filePath, stats, messages)
+    return messages
   } catch (error) {
     console.error(`[Agent 会话] 读取 SDKMessage 失败 (${id}):`, error)
     return []
+  }
+}
+
+/**
+ * 异步读取会话的所有 SDKMessage。
+ *
+ * IPC 路径使用：缓存未命中时通过 fs/promises 读盘，避免 readFileSync
+ * 阻塞主进程事件循环；缓存命中时仅一次异步 stat。
+ */
+export async function getAgentSessionSDKMessagesAsync(id: string): Promise<SDKMessage[]> {
+  return (await getAgentSessionSDKMessagesVersioned(id)).messages ?? []
+}
+
+/**
+ * 版本化异步读取会话 SDKMessage。
+ *
+ * 当 knownRevision 与当前文件 revision 一致时返回 notModified 且不携带 messages；
+ * 否则返回完整消息数组与最新 revision。文件不存在时 revision 为 missing。
+ */
+export async function getAgentSessionSDKMessagesVersioned(
+  id: string,
+  knownRevision?: string,
+): Promise<AgentSdkMessagesResponse> {
+  const filePath = getAgentSessionMessagesPath(id)
+
+  let stats: Stats
+  try {
+    stats = await stat(filePath)
+  } catch {
+    invalidateSdkMessagesCache(filePath)
+    const revision = MISSING_SDK_MESSAGES_REVISION
+    if (knownRevision === revision) {
+      return { revision, notModified: true }
+    }
+    return { revision, notModified: false, messages: [] }
+  }
+
+  const revision = buildSdkMessagesRevision(stats.mtimeMs, stats.size)
+  if (knownRevision && knownRevision === revision) {
+    return { revision, notModified: true }
+  }
+
+  const cached = getCachedSdkMessages(filePath, stats)
+  if (cached) {
+    return { revision, notModified: false, messages: cached }
+  }
+
+  try {
+    const raw = await readFile(filePath, 'utf-8')
+    const messages = parseStoredSdkMessages(raw, id)
+    setCachedSdkMessages(filePath, stats, messages)
+    return { revision, notModified: false, messages }
+  } catch (error) {
+    console.error(`[Agent 会话] 异步读取 SDKMessage 失败 (${id}):`, error)
+    invalidateSdkMessagesCache(filePath)
+    return { revision, notModified: false, messages: [] }
   }
 }
 
@@ -892,6 +1178,13 @@ export function updateAgentSessionMeta(
   const isBackgroundMetadataOnly = updateKeys.length > 0 && updateKeys.every((key) => (
     key === 'changeRequests' || key === 'pullRequest' || key === 'checkoutHistory' || key === 'projectInstructionState' || key === 'liveCompactState'
   ))
+  // 仅后台元数据且值完全一致时无需更新：保持归档、updatedAt 等语义不变，同时跳过一次整索引写盘。
+  if (isBackgroundMetadataOnly) {
+    const existingRecord = existing as unknown as Record<string, unknown>
+    const updatesRecord = updates as unknown as Record<string, unknown>
+    const unchanged = updateKeys.every((key) => isDeepStrictEqual(existingRecord[key], updatesRecord[key]))
+    if (unchanged) return existing
+  }
   // 非手动归档操作时，若会话已归档则自动恢复为活跃。
   // 仅更新 stoppedByUser / starred / PR 状态等后台元数据不触发解归档。
   const isStoppedByUserOnly = updateKeys.every((key) => key === 'stoppedByUser')
@@ -938,6 +1231,7 @@ export function deleteAgentSession(id: string): void {
       console.warn(`[Agent 会话] 删除消息文件失败 (${id}):`, error)
     }
   }
+  invalidateSdkMessagesCache(filePath)
 
   // Live Compact 存档随会话一起清：否则 Pi artifact 保留会让 sidecar 永远悬空。
   removeLiveCompactSidecar(removed.piSessionFile)
@@ -1252,6 +1546,7 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
   )
 
   writeTextFileAtomic(filePath, truncatedContent)
+  invalidateSdkMessagesCache(filePath)
   try {
     updateAgentSessionMeta(sessionId, {
       sdkSessionId: rewindManager.getSessionId(),
@@ -1259,7 +1554,10 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
       piEntryBindings: retainedBindings,
     })
   } catch (error) {
-    try { writeTextFileAtomic(filePath, originalContent) } catch { /* 保留原始 metadata 错误 */ }
+    try {
+      writeTextFileAtomic(filePath, originalContent)
+      invalidateSdkMessagesCache(filePath)
+    } catch { /* 保留原始 metadata 错误 */ }
     throw error
   }
 
@@ -1299,8 +1597,10 @@ async function copyForkStoredSDKMessages({
       }
     }
     await endWriteStream(out)
+    invalidateSdkMessagesCache(destPath)
   } catch (err) {
     out.destroy()
+    invalidateSdkMessagesCache(destPath)
     throw err
   }
 
@@ -1421,6 +1721,7 @@ export function truncateSDKMessages(id: string, upToUuidInclusive: string): SDKM
 
   const content = kept.map((m) => JSON.stringify(m)).join('\n') + (kept.length > 0 ? '\n' : '')
   writeTextFileAtomic(filePath, content)
+  invalidateSdkMessagesCache(filePath)
 
   console.log(`[Agent 会话] 消息已截断: sessionId=${id}, 保留 ${kept.length}/${messages.length} 条`)
   return kept
@@ -1448,6 +1749,7 @@ export function removeSDKErrorMessage(id: string, errorUuid: string): boolean {
   const kept = messages.filter((_, index) => index !== targetIndex)
   const content = kept.map((message) => JSON.stringify(message)).join('\n') + (kept.length > 0 ? '\n' : '')
   writeTextFileAtomic(filePath, content)
+  invalidateSdkMessagesCache(filePath)
   console.log(`[Agent 会话] 已删除重试前错误: sessionId=${id}, uuid=${errorUuid}`)
   return true
 }
@@ -1483,6 +1785,7 @@ export function updateSDKUserMessageSkillActivations(
   messages[targetIndex] = { ...target, skill_activations: merged }
   const content = messages.map((message) => JSON.stringify(message)).join('\n') + '\n'
   writeTextFileAtomic(filePath, content)
+  invalidateSdkMessagesCache(filePath)
   return true
 }
 

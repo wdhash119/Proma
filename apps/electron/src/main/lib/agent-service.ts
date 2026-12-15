@@ -80,7 +80,21 @@ import('./agent-collaboration-tools').then(({ registerCollaborationEventBus }) =
 const streamRoutes = new AgentStreamRouteRegistry<WebContents>()
 /** 每个 renderer 当前可见的 Agent 会话；仅该会话维持 20fps partial。 */
 const visibleAgentSessionByWebContents = new WeakMap<WebContents, string | null>()
+/** 每个 renderer 嵌入视图（右侧面板等）可见的 Agent 会话；维持 4fps partial。 */
+const visibleEmbeddedAgentSessionsByWebContents = new WeakMap<WebContents, Set<string>>()
 const streamForwarder = new AgentStreamForwarder()
+
+/** 会话对指定 webContents 是否可见：前台会话或嵌入可见集合内。 */
+function isAgentSessionVisibleTo(webContents: WebContents, sessionId: string): boolean {
+  if (visibleAgentSessionByWebContents.get(webContents) === sessionId) return true
+  return visibleEmbeddedAgentSessionsByWebContents.get(webContents)?.has(sessionId) === true
+}
+
+/** 会话对其当前投递目标是否可见；目标已销毁或无路由时视为不可见。 */
+function isAgentSessionVisible(sessionId: string): boolean {
+  const target = streamRoutes.get(sessionId)?.target
+  return target ? isAgentSessionVisibleTo(target, sessionId) : false
+}
 
 /**
  * 已挂载 destroyed 回收钩子的 webContents 集合。
@@ -102,6 +116,7 @@ function attachWebContentsCleanup(wc: WebContents): void {
       streamForwarder.clear(sessionIdToClear)
     }
     visibleAgentSessionByWebContents.delete(wc)
+    visibleEmbeddedAgentSessionsByWebContents.delete(wc)
   })
 }
 
@@ -140,6 +155,10 @@ function getStreamRouteTargets(): Map<string, WebContents> {
 function rebindActiveAgentStreams(webContents: WebContents): AgentActiveSessionSnapshot[] {
   const snapshots = orchestrator.listActiveSessionSnapshots()
   for (const snapshot of snapshots) {
+    // 路由已指向当前 renderer 时保持原样：clear 会丢弃 pending partial 并重置 lastSentAt，
+    // 在下一次可见性同步时造成集中 burst。只有目标真正变化或已失效才清理并重绑。
+    const currentTarget = streamRoutes.get(snapshot.sessionId)?.target
+    if (currentTarget === webContents) continue
     streamForwarder.clear(snapshot.sessionId)
     streamRoutes.rebind(snapshot.sessionId, webContents)
   }
@@ -225,11 +244,16 @@ function getSessionMetaForRenderer(sessionId: string) {
 eventBus.use((sessionId, payload, next) => {
   const wc = streamRoutes.get(sessionId)?.target
   if (wc && !wc.isDestroyed()) {
+    const foreground = visibleAgentSessionByWebContents.get(wc) === sessionId
+    // 嵌入视图可见的后台会话按 4fps 发送；完全不可见的会话 partial 只缓冲合并，不发 IPC。
+    const visible = foreground
+      || visibleEmbeddedAgentSessionsByWebContents.get(wc)?.has(sessionId) === true
     try {
       streamForwarder.forward(
         { sessionId, payload } as AgentStreamEvent,
         (event) => wc.send(AGENT_IPC_CHANNELS.STREAM_EVENT, event),
-        visibleAgentSessionByWebContents.get(wc) === sessionId,
+        foreground,
+        visible,
       )
     } catch (err) {
       console.error(`[EventBus] wc.send 失败: sessionId=${sessionId}, payload.kind=${(payload as Record<string, unknown>)?.kind}`, err)
@@ -245,14 +269,50 @@ eventBus.use((sessionId, payload, next) => {
 
 /** renderer 切换标签时更新流式优先级；切入会话立即 flush 等待中的后台快照。 */
 export function setVisibleAgentSession(webContents: WebContents, sessionId: string | null): void {
+  // 同一 webContents 对相同会话重复上报（布局副作用、重复订阅等）直接 no-op，
+  // 避免无意义的流路由重绑与重复 promote。
+  if (
+    visibleAgentSessionByWebContents.has(webContents)
+    && visibleAgentSessionByWebContents.get(webContents) === sessionId
+  ) {
+    return
+  }
   rebindActiveAgentStreams(webContents)
   const previousSessionId = visibleAgentSessionByWebContents.get(webContents)
-  if (previousSessionId && previousSessionId !== sessionId) {
-    // 切出后将已排队的前台帧按后台频率重排，避免继续以 20fps 发送。
-    streamForwarder.reprioritize(previousSessionId, false)
-  }
   visibleAgentSessionByWebContents.set(webContents, sessionId)
+  if (previousSessionId && previousSessionId !== sessionId) {
+    // 切出后仍可见（嵌入视图/其它窗口）则按后台频率重排；否则挂起为不可见缓冲。
+    if (isAgentSessionVisible(previousSessionId)) {
+      streamForwarder.reprioritize(previousSessionId, false)
+    } else {
+      streamForwarder.suspend(previousSessionId)
+    }
+  }
   if (sessionId) streamForwarder.promote(sessionId)
+}
+
+/**
+ * renderer 嵌入视图（右侧面板等）上报当前可见会话。
+ *
+ * 新增可见会话立即释放已合并的 pending 快照；移除且不再可见（非前台）的会话
+ * 转为挂起，仅继续合并缓存后续 partial。
+ */
+export function setVisibleEmbeddedAgentSessions(webContents: WebContents, sessionIds: string[]): void {
+  const next = new Set(sessionIds)
+  const previous = visibleEmbeddedAgentSessionsByWebContents.get(webContents)
+  if (next.size === 0) {
+    visibleEmbeddedAgentSessionsByWebContents.delete(webContents)
+  } else {
+    visibleEmbeddedAgentSessionsByWebContents.set(webContents, next)
+  }
+  for (const sessionId of previous ?? []) {
+    if (next.has(sessionId)) continue
+    if (!isAgentSessionVisible(sessionId)) streamForwarder.suspend(sessionId)
+  }
+  for (const sessionId of next) {
+    if (previous?.has(sessionId)) continue
+    if (isAgentSessionVisible(sessionId)) streamForwarder.release(sessionId)
+  }
 }
 
 // ===== IPC 薄包装函数 =====

@@ -16,7 +16,9 @@ import {
   agentStreamErrorsAtom,
   agentSessionMessageQueueAtom,
   agentSessionsAtom,
-  agentMessageRefreshAtom,
+  agentSessionIdsAtom,
+  agentSessionMetaAtomFamily,
+  agentMessageRefreshVersionAtomFamily,
   allPendingAskUserRequestsAtom,
   agentPromptSuggestionsAtom,
   agentToolLiveOutputAtomFamily,
@@ -27,7 +29,7 @@ import {
   clearAgentStreamError,
   resumeAgentStreamState,
   isRetryEventForCurrentStream,
-  liveMessagesMapAtom,
+  agentLiveMessagesAtomFamily,
   agentSessionModelMapAtom,
   agentSessionChannelMapAtom,
   agentModelIdAtom,
@@ -631,10 +633,9 @@ export function useGlobalAgentListeners(): void {
           else map.set(status.sessionId, next)
           return map
         })
-        store.set(liveMessagesMapAtom, (prev) => {
-          const current = prev.get(status.sessionId) ?? []
+        store.set(agentLiveMessagesAtomFamily(status.sessionId), (current) => {
           const uuid = status.messageId
-          if (current.some((message) => (message as unknown as { uuid?: string }).uuid === uuid)) return prev
+          if (current.some((message) => (message as unknown as { uuid?: string }).uuid === uuid)) return current
           const optimisticMessage: SDKMessage = {
             type: "user",
             uuid,
@@ -643,9 +644,7 @@ export function useGlobalAgentListeners(): void {
             _createdAt: status.startedAt,
             _promaLiveRunStartedAt: status.startedAt,
           } as unknown as SDKMessage
-          const map = new Map(prev)
-          map.set(status.sessionId, [...current, optimisticMessage])
-          return map
+          return [...current, optimisticMessage]
         })
         store.set(agentStreamErrorsAtom, (prev) => {
           if (!prev.has(status.sessionId)) return prev
@@ -722,7 +721,7 @@ export function useGlobalAgentListeners(): void {
         const duplicateRunStart = currentStreamState?.runGeneration != null && event.runGeneration != null
           ? currentStreamState.runGeneration === event.runGeneration
           : currentStreamState?.startedAt === event.startedAt
-        const knownSession = store.get(agentSessionsAtom).some((item) => item.id === event.sessionId)
+        const knownSession = store.get(agentSessionIdsAtom).has(event.sessionId)
         if (!duplicateRunStart || !knownSession) {
           store.set(agentSessionsAtom, (prev) => upsertAgentSession(prev, knownSession
             ? upserted
@@ -748,13 +747,10 @@ export function useGlobalAgentListeners(): void {
         // 让当前已打开的会话无需等待完整刷新也能立即看见微信输入。
         const externalUserMessage = createExternalAgentRunUserMessage(event)
         if (externalUserMessage) {
-          store.set(liveMessagesMapAtom, (prev) => {
-            const current = prev.get(event.sessionId) ?? []
+          store.set(agentLiveMessagesAtomFamily(event.sessionId), (current) => {
             const incomingUuid = (externalUserMessage as unknown as { uuid?: string }).uuid
-            if (current.some((message) => (message as unknown as { uuid?: string }).uuid === incomingUuid)) return prev
-            const map = new Map(prev)
-            map.set(event.sessionId, [...current, externalUserMessage])
-            return map
+            if (current.some((message) => (message as unknown as { uuid?: string }).uuid === incomingUuid)) return current
+            return [...current, externalUserMessage]
           })
         }
 
@@ -785,9 +781,9 @@ export function useGlobalAgentListeners(): void {
         return
       }
 
-      const knownSessions = store.get(agentSessionsAtom)
-      if (knownSessions.some((session) => session.id === event.sessionId)) {
-        applyActivation(knownSessions)
+      const knownSessionMeta = store.get(agentSessionMetaAtomFamily(event.sessionId))
+      if (knownSessionMeta) {
+        applyActivation([knownSessionMeta])
         return
       }
 
@@ -1065,7 +1061,7 @@ export function useGlobalAgentListeners(): void {
     // 使用 queueMessageId 去重，绝不覆盖用户在 reload 窗口内刚更新的本地投影。
     const restoreQueuedMessages = async (): Promise<void> => {
       const sessionIds = new Set<string>([
-        ...store.get(agentSessionsAtom).map((session) => session.id),
+        ...store.get(agentSessionIdsAtom),
         ...store.get(agentSessionMessageQueueAtom).keys(),
       ])
       for (const sessionId of sessionIds) {
@@ -1194,15 +1190,14 @@ export function useGlobalAgentListeners(): void {
           ? store.get(agentSessionStreamingStateAtomFamily(sessionId))
           : undefined
         if (payload.kind !== 'sdk_delta' || !currentRunForDelta) {
-          const knownSessions = store.get(agentSessionsAtom)
-          if (!knownSessions.some((s) => s.id === sessionId)) {
+          if (!store.get(agentSessionIdsAtom).has(sessionId)) {
             window.electronAPI.listAgentSessions()
               .then((sessions) => store.set(agentSessionsAtom, (prev) => mergeFetchedAgentSessions(prev, sessions)))
               .catch(console.error)
           }
         }
 
-        // Phase 2: 直接累积 SDKMessage 到 liveMessagesMapAtom（跳过 replay 消息，避免与持久化消息重复）
+        // Phase 2: 直接累积 SDKMessage 到目标会话的 liveMessages family（跳过 replay 消息，避免与持久化消息重复）
         if (payload.kind === 'sdk_delta') {
           const deltaPayload = payload.delta
           const currentRun = currentRunForDelta
@@ -1211,9 +1206,7 @@ export function useGlobalAgentListeners(): void {
             if (currentRun.runGeneration !== deltaPayload.runGeneration) return
           } else if (currentRun?.startedAt != null && deltaPayload.runStartedAt !== currentRun.startedAt) return
           const deltaRunStartedAt = deltaPayload.runStartedAt
-          store.set(liveMessagesMapAtom, (prev) => {
-            const map = new Map(prev)
-            const current = map.get(sessionId) ?? []
+          store.set(agentLiveMessagesAtomFamily(sessionId), (current) => {
             const existingIndex = current.findIndex((message) => {
               const record = message as unknown as Record<string, unknown>
               if (record.uuid !== deltaPayload.uuid) return false
@@ -1249,11 +1242,9 @@ export function useGlobalAgentListeners(): void {
             if (existingIndex >= 0) {
               const next = [...current]
               next[existingIndex] = markedMessage
-              map.set(sessionId, next)
-            } else {
-              map.set(sessionId, [...current, markedMessage])
+              return next
             }
-            return map
+            return [...current, markedMessage]
           })
 
           // 文本/思考恢复后只收束一次 retry 或已完成的压缩状态；正常 token
@@ -1364,10 +1355,7 @@ export function useGlobalAgentListeners(): void {
               }
             }
 
-            store.set(liveMessagesMapAtom, (prev) => {
-              const map = new Map(prev)
-              const current = map.get(sessionId) ?? []
-
+            store.set(agentLiveMessagesAtomFamily(sessionId), (current) => {
               // 队列用户消息仍可能与 SDK 推送同 UUID；Delta 预览先写入临时 assistant，
               // 终态 SDK message 到达后用同 UUID 替换并校正最终内容。
               const incomingUuid = msgRecord.uuid as string | undefined
@@ -1381,16 +1369,14 @@ export function useGlobalAgentListeners(): void {
                   if (incomingIsPartial || existingIsPartial) {
                     const next = [...current]
                     next[existingIndex] = payload.message
-                    map.set(sessionId, next)
-                    return map
+                    return next
                   }
 
-                  return prev
+                  return current
                 }
               }
 
-              map.set(sessionId, [...current, payload.message])
-              return map
+              return [...current, payload.message]
             })
           }
         }
@@ -1824,11 +1810,7 @@ export function useGlobalAgentListeners(): void {
 
         /** 递增消息刷新版本号，通知 AgentView 重新加载消息 */
         const bumpRefresh = (): void => {
-          store.set(agentMessageRefreshAtom, (prev) => {
-            const map = new Map(prev)
-            map.set(data.sessionId, (prev.get(data.sessionId) ?? 0) + 1)
-            return map
-          })
+          store.set(agentMessageRefreshVersionAtomFamily(data.sessionId), (version) => version + 1)
         }
 
         const finalize = (): void => {
@@ -1843,12 +1825,9 @@ export function useGlobalAgentListeners(): void {
           // 让每个 delta 的 Map 复制与聚合读取越来越慢（表现为“同样 1 个 Agent 越跑越卡”）。
           // 可见会话仍由 AgentView 在消息加载完成后清理，以保留防闪烁语义。
           if (store.get(activeSessionIdAtom) !== data.sessionId) {
-            store.set(liveMessagesMapAtom, (prev) => {
-              if (!prev.has(data.sessionId)) return prev
-              const map = new Map(prev)
-              map.delete(data.sessionId)
-              return map
-            })
+            store.set(agentLiveMessagesAtomFamily(data.sessionId), (current) => (
+              current.length === 0 ? current : []
+            ))
             store.set(agentSessionStreamingStateAtomFamily(data.sessionId), (state) => {
               if (!state || state.running || state.backgroundWaiting) return state
               // 上下文用量圆环需要 usage；其余运行态随本轮结束回收。
@@ -1930,11 +1909,7 @@ export function useGlobalAgentListeners(): void {
         // 递增消息刷新版本号，通知 AgentView 重新加载消息
         const state = store.get(agentStreamingStatesAtom).get(data.sessionId)
         if (!state?.running) {
-          store.set(agentMessageRefreshAtom, (prev) => {
-            const map = new Map(prev)
-            map.set(data.sessionId, (prev.get(data.sessionId) ?? 0) + 1)
-            return map
-          })
+          store.set(agentMessageRefreshVersionAtomFamily(data.sessionId), (version) => version + 1)
         }
         }) // unstable_batchedUpdates
       }
@@ -2121,22 +2096,45 @@ export function useGlobalAgentListeners(): void {
     }
     window.addEventListener('focus', onWindowFocus)
 
-    const syncVisibleAgentStreamSession = (): void => {
+    let visibleSyncDisposed = false
+    let visibleSyncScheduled = false
+    // 记录最后一次成功发出的可见会话，避免同一会话重复 IPC。
+    let lastSyncedVisibleSessionId: string | null | undefined
+    const pushVisibleAgentStreamSession = (): void => {
       const sessionId = store.get(activeSessionIdAtom)
       const activeTab = store.get(tabsAtom).find((tab) => tab.id === store.get(activeTabIdAtom))
       const visibleAgentSessionId = activeTab?.type === 'agent' || activeTab?.type === 'preview'
         ? sessionId
         : null
+      if (visibleAgentSessionId === lastSyncedVisibleSessionId) return
       // 开发时 renderer HMR 可能先于 preload/main 重启；缺少新 IPC 不应让整个应用白屏。
       const setVisibleAgentStreamSession = window.electronAPI.setVisibleAgentStreamSession
-      if (setVisibleAgentStreamSession) {
-        void setVisibleAgentStreamSession(visibleAgentSessionId).catch(console.error)
-      }
+      if (!setVisibleAgentStreamSession) return
+      lastSyncedVisibleSessionId = visibleAgentSessionId
+      void setVisibleAgentStreamSession(visibleAgentSessionId).catch((error) => {
+        // 发送失败时清掉去重记录，下一次同步可重试。
+        if (lastSyncedVisibleSessionId === visibleAgentSessionId) {
+          lastSyncedVisibleSessionId = undefined
+        }
+        console.error(error)
+      })
+    }
+    const syncVisibleAgentStreamSession = (): void => {
+      if (visibleSyncDisposed || visibleSyncScheduled) return
+      // useOpenSession 等入口会连续 set 多个 atom（tabs → activeTabId），同步订阅会在
+      // 中间态看到 activeSessionId 短暂为 null；合并到微任务后只上报最终可见会话。
+      visibleSyncScheduled = true
+      queueMicrotask(() => {
+        visibleSyncScheduled = false
+        if (visibleSyncDisposed) return
+        pushVisibleAgentStreamSession()
+      })
     }
     syncVisibleAgentStreamSession()
     const unsubscribeVisibleSession = store.sub(activeSessionIdAtom, syncVisibleAgentStreamSession)
 
     return () => {
+      visibleSyncDisposed = true
       cleanupEvent()
       streamEventBatcher.dispose()
       unsubscribeVisibleSession()

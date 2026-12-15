@@ -38,7 +38,8 @@ import {
   workspaceFilesVersionAtom,
   currentAgentWorkspaceIdAtom,
   agentWorkspacesAtom,
-  agentSessionsAtom,
+  agentSessionMetaAtomFamily,
+  agentSessionIdsAtom,
   agentAttachedDirectoriesMapAtom,
   agentAttachedFilesMapAtom,
   workspaceAttachedDirectoriesMapAtom,
@@ -62,6 +63,10 @@ import {
   agentSideTemporaryAgentMapAtom,
   agentSideSelectionSessionMapAtom,
   agentSideDelegationMapAtom,
+  agentExplorationBranchTitlesAtomFamily,
+  agentValidSideSelectionSessionAtomFamily,
+  agentSelectedDelegationSessionAtomFamily,
+  agentDelegatedChildIdsAtomFamily,
   agentSDKMessagesCacheAtom,
   agentLiveMessagesAtomFamily,
   agentSessionDraftsAtom,
@@ -109,7 +114,7 @@ import {
 import { PreviewPanel } from '@/components/diff/PreviewPanel'
 import { clearPreviewContentCacheForFile } from '@/lib/preview-content-cache'
 import { useOpenPreview } from '@/components/diff/preview-opener'
-import type { FileEntry, AgentPendingFile, AgentSessionMeta, SDKMessage, WorktreeInfo } from '@proma/shared'
+import type { FileEntry, AgentPendingFile, SDKMessage, WorktreeInfo } from '@proma/shared'
 import { setFilePanelDragData, getMediaTypeFromFilename, dispatchInsertFileMention } from '@/lib/file-panel-drag'
 import { CLOSE_ACTIVE_RIGHT_WORKSPACE_TAB_EVENT } from '@/lib/right-workspace-events'
 import {
@@ -392,12 +397,11 @@ function SideAgentSessionContent({
 function ExplorationBringBackAction({
   parentSessionId,
   branch,
-  sessions,
 }: {
   parentSessionId: string
   branch: AgentExplorationBranchTab
-  sessions: AgentSessionMeta[]
 }): React.ReactElement {
+  const branchTitle = useAtomValue(agentSessionMetaAtomFamily(branch.sessionId))?.title || '探索分支'
   const explorationMessagesCache = useAtomValue(agentSDKMessagesCacheAtom)
   const explorationLiveMessages = useAtomValue(agentLiveMessagesAtomFamily(branch.sessionId))
   const parentDrafts = useAtomValue(agentSessionDraftsAtom)
@@ -417,7 +421,6 @@ function ExplorationBringBackAction({
       toast.info('探索分支还没有可带回的 Agent 结论')
       return
     }
-    const branchTitle = sessions.find((item) => item.id === branch.sessionId)?.title || '探索分支'
     const referenceLabel = `探索后新增内容 · ${branchTitle}`
     const referenceMarkdown = `这是探索后的新增内容：&session:${branch.sessionId}::${encodeURIComponent(referenceLabel)}`
     const referenceHtml = `<p>这是探索后的新增内容：<span data-type="mention" data-id="${escapeHtml(branch.sessionId)}" data-label="${escapeHtml(referenceLabel)}" data-mention-suggestion-char="&">${escapeHtml(referenceLabel)}</span></p>`
@@ -440,7 +443,7 @@ function ExplorationBringBackAction({
       return next
     })
     toast.success('已添加探索引用', { description: '探索 Tab 保持打开；主会话发送后 Agent 会读取该标记。' })
-  }, [branch.sessionId, latestExplorationConclusion, parentDraftHtml, parentDrafts, parentSessionId, sessions, setParentDraftHtml, setParentDrafts, setParentDraftSyncVersions])
+  }, [branch.sessionId, branchTitle, latestExplorationConclusion, parentDraftHtml, parentDrafts, parentSessionId, setParentDraftHtml, setParentDrafts, setParentDraftSyncVersions])
 
   return (
     <Tooltip>
@@ -561,8 +564,8 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
   // 避免用户切换项目列表但仍查看旧会话时读写错误项目根目录。
   const selectedWorkspaceId = useAtomValue(currentAgentWorkspaceIdAtom)
   const workspaces = useAtomValue(agentWorkspacesAtom)
-  const sessions = useAtomValue(agentSessionsAtom)
-  const currentWorkspaceId = sessions.find((session) => session.id === sessionId)?.workspaceId ?? selectedWorkspaceId
+  const sessionMeta = useAtomValue(agentSessionMetaAtomFamily(sessionId))
+  const currentWorkspaceId = sessionMeta?.workspaceId ?? selectedWorkspaceId
   const currentWorkspace = workspaces.find((workspace) => workspace.id === currentWorkspaceId)
   const workspaceSlug = currentWorkspace?.slug ?? null
   const projectRootPath = currentWorkspace?.projectRootPath ?? null
@@ -857,12 +860,10 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
   const sideTemporaryAgentMap = useAtomValue(agentSideTemporaryAgentMapAtom)
   const setSideTemporaryAgentMap = useSetAtom(agentSideTemporaryAgentMapAtom)
   const sideTemporaryAgents = sideTemporaryAgentMap.get(sessionId) ?? []
-  const sideSelectionSessionMap = useAtomValue(agentSideSelectionSessionMapAtom)
+  const explorationBranchTitles = useAtomValue(agentExplorationBranchTitlesAtomFamily(sessionId))
   const setSideSelectionSessionMap = useSetAtom(agentSideSelectionSessionMapAtom)
-  const sideSelectionSession = sideSelectionSessionMap.get(sessionId) ?? null
-  const validSideSelectionSession = sideSelectionSession && sessions.some((session) => session.id === sideSelectionSession.sessionId)
-    ? sideSelectionSession
-    : null
+  const validSideSelectionSession = useAtomValue(agentValidSideSelectionSessionAtomFamily(sessionId))
+  const validSelectionSessionMeta = useAtomValue(agentSessionMetaAtomFamily(validSideSelectionSession?.sessionId ?? ''))
   const sideDelegationMap = useAtomValue(agentSideDelegationMapAtom)
   const setSideDelegationMap = useSetAtom(agentSideDelegationMapAtom)
   const setUnviewedDelegatedCompleted = useSetAtom(unviewedCompletedDelegatedSessionIdsAtom)
@@ -872,9 +873,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
   const setTerminalTabsMap = useSetAtom(agentTerminalTabsAtom)
   const terminalTabs = terminalTabsMap.get(sessionId) ?? []
   const activeTerminalId = getTerminalIdFromSidePanelTab(activeTab)
-  const selectedDelegationSession = sideDelegationSessionId
-    ? sessions.find((item) => item.id === sideDelegationSessionId && item.parentSessionId === sessionId && !!item.sourceDelegationId) ?? null
-    : null
+  const selectedDelegationSession = useAtomValue(agentSelectedDelegationSessionAtomFamily(sessionId))
   const selectedDelegationStatus = selectedDelegationSession
     ? getDelegatedChildSessionStatus(selectedDelegationSession, agentIndicatorMap)
     : null
@@ -1031,8 +1030,10 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
   }, [activeTab, returnToPreviousTabAfterClose, sessionId, setSideDelegationMap])
 
   // 分支是正常持久化会话，但若用户从左侧删除了它，右侧不能保留悬空 Tab。
+  const sessionIds = useAtomValue(agentSessionIdsAtom)
+  const delegatedChildIds = useAtomValue(agentDelegatedChildIdsAtomFamily(sessionId))
   React.useEffect(() => {
-    const validBranchIds = new Set(sessions.map((item) => item.id))
+    const validBranchIds = sessionIds
     const remaining = sideTemporaryAgents.filter((branch) => validBranchIds.has(branch.sessionId))
     if (remaining.length === sideTemporaryAgents.length) return
     setSideTemporaryAgentMap((prev) => {
@@ -1047,15 +1048,12 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     if (activeExplorationSessionId && !validBranchIds.has(activeExplorationSessionId)) {
       returnToPreviousTabAfterClose(getExplorationSidePanelTab(activeExplorationSessionId))
     }
-  }, [activeExplorationSessionId, returnToPreviousTabAfterClose, sessionId, sessions, setSideTemporaryAgentMap, sideTemporaryAgents])
+  }, [activeExplorationSessionId, returnToPreviousTabAfterClose, sessionId, sessionIds, setSideTemporaryAgentMap, sideTemporaryAgents])
 
   // 子 Agent 被从左侧删除后，同样移除右侧的悬空观察 Tab；不改变左侧树的现有渲染与排序。
   React.useEffect(() => {
     if (!sideDelegationSessionId) return
-    const validChildIds = new Set(sessions
-      .filter((item) => item.parentSessionId === sessionId && !!item.sourceDelegationId)
-      .map((item) => item.id))
-    if (validChildIds.has(sideDelegationSessionId)) return
+    if (delegatedChildIds.has(sideDelegationSessionId)) return
     setSideDelegationMap((prev) => {
       if (prev.get(sessionId) !== sideDelegationSessionId) return prev
       const next = new Map(prev)
@@ -1065,7 +1063,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     if (activeTab === 'delegation') {
       returnToPreviousTabAfterClose(getDelegationSidePanelTab())
     }
-  }, [activeTab, returnToPreviousTabAfterClose, sessionId, sessions, setSideDelegationMap, sideDelegationSessionId])
+  }, [activeTab, delegatedChildIds, returnToPreviousTabAfterClose, sessionId, setSideDelegationMap, sideDelegationSessionId])
 
   // 浏览器状态由 MainArea 的全局订阅同步到 atom；右侧工作区只负责呈现和显式打开。
   // 这样切换文件/改动时 BrowserSlot 会正确隐藏原生 WebContentsView，而不会销毁网页会话。
@@ -1341,13 +1339,13 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     })),
     ...(validSideSelectionSession ? [{
       id: getSelectionAgentSidePanelTab(validSideSelectionSession.sessionId),
-      label: sessions.find((item) => item.id === validSideSelectionSession.sessionId)?.title || '选区 Agent',
+      label: validSelectionSessionMeta?.title || '选区 Agent',
       icon: <MessageSquarePlus className="size-3.5" />,
       closable: true,
     }] : []),
-    ...sideTemporaryAgents.map((branch) => ({
+    ...sideTemporaryAgents.map((branch, index) => ({
       id: getExplorationSidePanelTab(branch.sessionId),
-      label: sessions.find((item) => item.id === branch.sessionId)?.title || '探索分支',
+      label: explorationBranchTitles[index] || '探索分支',
       icon: <Split className="size-3.5" />,
       closable: true,
     })),
@@ -1366,7 +1364,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
       closable: true,
       activity: showBrowserActivity && activeBrowserTabId !== tab.tabId && browserState.activeTabId === tab.tabId,
     })) ?? []),
-  ], [activeBrowserTabId, browserState, previewFiles, selectedDelegationSession, selectedDelegationStatus, sessions, showBrowserActivity, sideTemporaryAgents, terminalTabs, validSideSelectionSession, workspaceComponentTabs])
+  ], [activeBrowserTabId, browserState, explorationBranchTitles, previewFiles, selectedDelegationSession, selectedDelegationStatus, showBrowserActivity, sideTemporaryAgents, terminalTabs, validSelectionSessionMeta, validSideSelectionSession, workspaceComponentTabs])
   workspaceTabsRef.current = workspaceTabs
 
   React.useEffect(() => {
@@ -1599,9 +1597,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
       ? validSideSelectionSession
       : null
     const paneDelegationSessionId = paneTab === 'delegation' ? sideDelegationSessionId : null
-    const paneDelegationSession = paneDelegationSessionId
-      ? sessions.find((item) => item.id === paneDelegationSessionId && item.parentSessionId === sessionId && !!item.sourceDelegationId) ?? null
-      : null
+    const paneDelegationSession = paneDelegationSessionId ? selectedDelegationSession : null
     const paneTerminalId = getTerminalIdFromSidePanelTab(paneTab)
     const paneTerminal = paneTerminalId ? terminalTabs.find((terminal) => terminal.terminalId === paneTerminalId) ?? null : null
     // Files 的双来源布局必须由它所在 Pane 的真实宽度决定，而不是整个右侧工作区宽度。
@@ -1865,7 +1861,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
             onSplitTab={handleSplitTab}
             onCollapseSplit={split ? handleCollapseSplit : undefined}
             activeTabAction={activeExplorationBranch ? (
-              <ExplorationBringBackAction parentSessionId={sessionId} branch={activeExplorationBranch} sessions={sessions} />
+              <ExplorationBringBackAction parentSessionId={sessionId} branch={activeExplorationBranch} />
             ) : undefined}
             onClose={handleCloseSidePanel}
           />

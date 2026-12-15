@@ -141,6 +141,23 @@ describe('IPC 通道契约：preload 调用必须在主进程有注册', () => {
     }).toEqual({ invoke: [], send: [] })
   })
 
+  test('Given 版本化会话消息通道 When 检查 Then preload 桥接与主进程 handler 同时存在', () => {
+    const channel: string = sharedChannels.AGENT_IPC_CHANNELS.GET_SDK_MESSAGES_STATE
+    expect(preloadCalls.some((call) => call.channel === channel)).toBe(true)
+    expect(invokable.has(channel)).toBe(true)
+    expect(preloadSource).toContain('getAgentSessionSDKMessagesState:')
+  })
+
+  test('Given 嵌入可见会话通道 When 检查 Then preload 桥接与主进程 handler 同时存在', () => {
+    const channel: string = sharedChannels.AGENT_IPC_CHANNELS.SET_VISIBLE_STREAM_EMBEDDED_SESSIONS
+    const calls = preloadCalls.filter((call) => call.channel === channel)
+
+    expect(calls.length).toBe(1)
+    expect(calls[0]!.kind).toBe('invoke')
+    expect(invokable.has(channel)).toBe(true)
+    expect(preloadSource).toContain('setVisibleAgentStreamEmbeddedSessions:')
+  })
+
   test('Given 受管浏览器布局通道 When 检查 Then preload 桥接与主进程 handler 同时存在', () => {
     const layoutChannel: string = sharedChannels.AGENT_IPC_CHANNELS.SET_BROWSER_LAYOUT
     const layoutCalls = preloadCalls.filter((call) => call.channel === layoutChannel)

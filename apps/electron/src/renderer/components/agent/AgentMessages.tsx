@@ -43,7 +43,8 @@ import { toTranscript } from '@proma/session-core'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { AssistantLogo, MessageGroupRenderer, getGroupId, getGroupPreview, extractUserText, type MessageGroup, type RetryInBranchSource } from './SDKMessageRenderer'
-import { buildToolLookupMaps, ToolLookupProvider } from './ContentBlock'
+import { createToolLookupMapsCache, ToolLookupProvider, type ToolLookupMapsCache } from './ContentBlock'
+import { createSessionScopedRenderCacheStore } from './session-scoped-render-cache'
 import { buildLiveGroupSet } from './live-group-set'
 import { AgentBrowserLinkProvider } from '@/components/browser/AgentBrowserLinkProvider'
 import { AgentHistorySelectionLayer } from './AgentHistorySelectionLayer'
@@ -99,6 +100,292 @@ function getSDKMessageStableKey(message: SDKMessage): string {
 
   stableKeyCache.set(message, key)
   return key
+}
+
+const EMPTY_SDK_MESSAGES: SDKMessage[] = []
+
+type LiveMessageApplyRecord =
+  | { kind: 'appended'; key: string | null }
+  | { kind: 'replaced'; key: string; index: number; previous: SDKMessage }
+
+/** 持久化 + live 消息合并缓存：流式 delta 只重算公共前缀之后的尾部消息。 */
+export interface SDKMessagesMergeCache {
+  persistedInput: SDKMessage[] | null
+  liveInput: SDKMessage[] | null
+  working: SDKMessage[]
+  workingIndexByKey: Map<string, number>
+  liveRollback: LiveMessageApplyRecord[]
+  snapshot: SDKMessage[]
+}
+
+export function createSDKMessagesMergeCache(): SDKMessagesMergeCache {
+  return {
+    persistedInput: null,
+    liveInput: null,
+    working: [],
+    workingIndexByKey: new Map(),
+    liveRollback: [],
+    snapshot: [],
+  }
+}
+
+function stampSDKMessageStableKey(message: SDKMessage): SDKMessage {
+  const key = getSDKMessageStableKey(message)
+  const record = message as Record<string, unknown>
+  // 已标记且未变化时不重写：对老世代消息对象的属性写入会触发 GC 写屏障，
+  // 在数百条历史 × 高频 partial 下形成持续开销。
+  if (record._promaStableKey !== key) record._promaStableKey = key
+  return message
+}
+
+/**
+ * 合并持久化 + 实时 SDKMessage：同一 UUID 的 live 消息替换历史快照，避免
+ * 历史会话快速续跑时 live atom 尚未清空而把同一 assistant 渲染两次。
+ *
+ * 增量策略：persisted 引用未变时保留已压标的历史段，仅回退 live 变更下标之后的应用记录再重新应用；
+ * 每次变化返回新的快照数组，旧快照不被后续回退改动。
+ */
+export function mergePersistedAndLiveSDKMessages(
+  persistedInput: SDKMessage[] | undefined,
+  liveInput: SDKMessage[] | undefined,
+  cache: SDKMessagesMergeCache,
+): SDKMessage[] {
+  // 空数组统一归一到同一常量：调用方每次传入新的 [] 时也不会触发无意义的缓存失效。
+  const persisted = persistedInput && persistedInput.length > 0 ? persistedInput : EMPTY_SDK_MESSAGES
+  const live = liveInput && liveInput.length > 0 ? liveInput : EMPTY_SDK_MESSAGES
+  if (cache.persistedInput === persisted && cache.liveInput === live) {
+    return cache.snapshot
+  }
+
+  if (cache.persistedInput !== persisted) {
+    const stamped: SDKMessage[] = []
+    const indexes = new Map<string, number>()
+    for (const source of persisted) {
+      const message = stampSDKMessageStableKey(source)
+      const record = message as Record<string, unknown>
+      const uuid = record.uuid
+      if (typeof uuid === 'string' && uuid.length > 0) {
+        const key = record._promaStableKey as string
+        const existingIndex = indexes.get(key)
+        if (existingIndex != null) {
+          stamped[existingIndex] = message
+          continue
+        }
+        indexes.set(key, stamped.length)
+      }
+      stamped.push(message)
+    }
+    cache.working = stamped
+    cache.workingIndexByKey = indexes
+    cache.liveRollback = []
+    cache.liveInput = null
+  }
+
+  const previousLive = cache.liveInput
+  let commonPrefix = 0
+  if (previousLive) {
+    const limit = Math.min(previousLive.length, live.length, cache.liveRollback.length)
+    while (commonPrefix < limit && previousLive[commonPrefix] === live[commonPrefix]) {
+      commonPrefix += 1
+    }
+  }
+
+  for (let index = cache.liveRollback.length - 1; index >= commonPrefix; index--) {
+    const record = cache.liveRollback[index]!
+    if (record.kind === 'appended') {
+      const lastIndex = cache.working.length - 1
+      cache.working.pop()
+      if (record.key !== null && cache.workingIndexByKey.get(record.key) === lastIndex) {
+        cache.workingIndexByKey.delete(record.key)
+      }
+      continue
+    }
+    cache.working[record.index] = record.previous
+    cache.workingIndexByKey.set(record.key, record.index)
+  }
+  cache.liveRollback.length = commonPrefix
+
+  for (let index = commonPrefix; index < live.length; index++) {
+    const message = stampSDKMessageStableKey(live[index]!)
+    const record = message as Record<string, unknown>
+    const uuid = record.uuid
+    if (typeof uuid === 'string' && uuid.length > 0) {
+      const key = record._promaStableKey as string
+      const existingIndex = cache.workingIndexByKey.get(key)
+      if (existingIndex != null) {
+        cache.liveRollback.push({ kind: 'replaced', key, index: existingIndex, previous: cache.working[existingIndex]! })
+        cache.working[existingIndex] = message
+        continue
+      }
+      cache.liveRollback.push({ kind: 'appended', key })
+      cache.workingIndexByKey.set(key, cache.working.length)
+      cache.working.push(message)
+      continue
+    }
+    cache.liveRollback.push({ kind: 'appended', key: null })
+    cache.working.push(message)
+  }
+
+  cache.persistedInput = persisted
+  cache.liveInput = live
+  cache.snapshot = cache.working.slice()
+  return cache.snapshot
+}
+
+/** 跨 turn task_notification 稳定签名缓存：流式 delta 只扫描消息末尾变化段。 */
+export interface TaskNotificationSignatureCache {
+  messages: SDKMessage[] | null
+  /** 每个消息下标处理完后累计的 notification key 数量，用于回退时 O(1) 截断 keys */
+  cumulativeKeyCounts: number[]
+  keys: string[]
+  signature: string
+}
+
+export function createTaskNotificationSignatureCache(): TaskNotificationSignatureCache {
+  return { messages: null, cumulativeKeyCounts: [], keys: [], signature: '' }
+}
+
+export function computeTaskNotificationSignature(
+  messages: SDKMessage[],
+  cache: TaskNotificationSignatureCache,
+): string {
+  if (messages.length === 0) {
+    if (cache.messages !== EMPTY_SDK_MESSAGES) {
+      cache.messages = EMPTY_SDK_MESSAGES
+      cache.cumulativeKeyCounts.length = 0
+      cache.keys.length = 0
+      cache.signature = ''
+    }
+    return cache.signature
+  }
+  if (cache.messages === messages) return cache.signature
+  const previous = cache.messages ?? EMPTY_SDK_MESSAGES
+  const limit = Math.min(previous.length, messages.length, cache.cumulativeKeyCounts.length)
+  let commonPrefix = 0
+  while (commonPrefix < limit && previous[commonPrefix] === messages[commonPrefix]) {
+    commonPrefix += 1
+  }
+
+  const previousKeyCount = cache.keys.length
+  const prefixKeyCount = commonPrefix === 0 ? 0 : (cache.cumulativeKeyCounts[commonPrefix - 1] ?? 0)
+  const previousSuffixKeyCount = previousKeyCount - prefixKeyCount
+  cache.keys.length = prefixKeyCount
+  cache.cumulativeKeyCounts.length = commonPrefix
+
+  let keyCount = prefixKeyCount
+  for (let index = commonPrefix; index < messages.length; index++) {
+    const message = messages[index]!
+    if (message.type === 'system' && message.subtype === 'task_notification') {
+      cache.keys.push(getSDKMessageStableKey(message))
+      keyCount = cache.keys.length
+    }
+    cache.cumulativeKeyCounts.push(keyCount)
+  }
+
+  const addedKeyCount = keyCount - prefixKeyCount
+  if (previousSuffixKeyCount > 0 || addedKeyCount > 0) {
+    cache.signature = cache.keys.join('\u0000')
+  }
+  cache.messages = messages
+  return cache.signature
+}
+
+type MessageGroupRenderCacheValue = ReturnType<typeof createMessageGroupRenderCache>
+
+interface SessionGroupingInput {
+  messages: SDKMessage[]
+  sessionModelId: string | undefined
+  streaming: boolean
+}
+
+/**
+ * 单个会话在 AgentMessages 中复用的派生缓存集合。
+ *
+ * 四项缓存（消息合并、task_notification 签名、工具查找索引、消息分组）都只依赖
+ * 「消息数组引用/内容 + sessionModelId + streaming」确定结果，内部通过数组与元素引用前缀校验
+ * 发现变化并回退重算；因此按 sessionId 跨挂载保留不会返回陈旧结果。
+ */
+export interface AgentMessagesSessionCache {
+  readonly sessionId: string
+  readonly mergeCache: SDKMessagesMergeCache
+  readonly notificationSignatureCache: TaskNotificationSignatureCache
+  readonly toolLookupMapsCache: ToolLookupMapsCache
+  messageGroupCache: MessageGroupRenderCacheValue
+  groupingInput: SessionGroupingInput | null
+  groupingResult: MessageGroup[]
+}
+
+/** 渲染缓存保留的会话数量上限：超出后淘汰最久未访问的会话。 */
+export const AGENT_MESSAGES_SESSION_CACHE_LIMIT = 16
+
+const agentMessagesSessionCacheStore = createSessionScopedRenderCacheStore<AgentMessagesSessionCache>(
+  AGENT_MESSAGES_SESSION_CACHE_LIMIT,
+)
+
+/**
+ * 取得会话的渲染缓存集合并刷新 LRU 热度。
+ *
+ * 会话切走再切回（AgentMessages 卸载后重新挂载）时直接复用上次的合并/签名/工具索引/分组缓存，
+ * 不必重新标记历史消息稳定 key、重建工具索引；组件实例复用但 sessionId 变化时按 key 切换条目。
+ */
+export function getAgentMessagesSessionCache(sessionId: string): AgentMessagesSessionCache {
+  return agentMessagesSessionCacheStore.get(sessionId, (id) => ({
+    sessionId: id,
+    mergeCache: createSDKMessagesMergeCache(),
+    notificationSignatureCache: createTaskNotificationSignatureCache(),
+    toolLookupMapsCache: createToolLookupMapsCache(),
+    messageGroupCache: createMessageGroupRenderCache(),
+    groupingInput: null,
+    groupingResult: [],
+  }))
+}
+
+/** 只读查看会话缓存（不刷新 LRU 热度）。 */
+export function peekAgentMessagesSessionCache(sessionId: string): AgentMessagesSessionCache | undefined {
+  return agentMessagesSessionCacheStore.peek(sessionId)
+}
+
+/** 清除单个会话的渲染缓存；用于会话删除后的清理（不调用也不影响正确性，仅延迟释放内存）。 */
+export function removeAgentMessagesSessionCache(sessionId: string): boolean {
+  return agentMessagesSessionCacheStore.remove(sessionId)
+}
+
+/** 清空全部会话的渲染缓存（测试与重置场景）。 */
+export function clearAgentMessagesSessionCaches(): void {
+  agentMessagesSessionCacheStore.clear()
+}
+
+/** 当前保留的会话渲染缓存数量。 */
+export function getAgentMessagesSessionCacheSize(): number {
+  return agentMessagesSessionCacheStore.size()
+}
+
+/**
+ * 会话级消息分组：输入引用（合并结果数组、模型、流式态）未变化时直接复用上次分组结果，
+ * 切回历史会话不必重跑完整 groupIntoTurns；输入变化时交由 groupMessagesForRendering
+ * 的公共前缀增量路径处理。
+ */
+export function resolveSessionMessageGroups(
+  sessionCache: AgentMessagesSessionCache,
+  messages: SDKMessage[],
+  sessionModelId: string | undefined,
+  streaming: boolean,
+): MessageGroup[] {
+  const previous = sessionCache.groupingInput
+  if (
+    previous !== null
+    && previous.messages === messages
+    && previous.sessionModelId === sessionModelId
+    && previous.streaming === streaming
+  ) {
+    return sessionCache.groupingResult
+  }
+
+  const result = groupMessagesForRendering(messages, sessionModelId, streaming, sessionCache.messageGroupCache)
+  sessionCache.messageGroupCache = result.cache
+  sessionCache.groupingInput = { messages, sessionModelId, streaming }
+  sessionCache.groupingResult = result.groups
+  return result.groups
 }
 
 export function isCompactionControlHistoryGroup(group: MessageGroup): boolean {
@@ -919,6 +1206,9 @@ export const AgentMessages = React.memo(function AgentMessages({
   const historySelectionRootRef = React.useRef<HTMLDivElement>(null)
   const historyRef = React.useRef<AgentTranscriptHistoryHandle>(null)
   const visibleGroupsRef = React.useRef<MessageGroup[]>([])
+  // 四个派生缓存改为按 sessionId 索引的有界 LRU（跨挂载复用）：会话切走再切回时直接命中，
+  // 组件实例复用但 sessionId 变化时也会取到对应会话的缓存条目。
+  const sessionCache = getAgentMessagesSessionCache(sessionId)
   const selectionHighlightUsesBrowserSelectionRef = React.useRef(false)
   const clearHistoryQuoteHighlight = React.useCallback((): void => {
     getCustomHighlightRegistry()?.delete(AGENT_HISTORY_QUOTE_HIGHLIGHT_NAME)
@@ -1008,51 +1298,20 @@ export const AgentMessages = React.memo(function AgentMessages({
   // 历史消息加载都必须立即定位，避免 ResizeObserver 触发滚动 spring 动画。
   // 合并持久化 + 实时 SDKMessage：同一 UUID 的 live 消息替换历史快照，避免
   // 历史会话快速续跑时 live atom 尚未清空而把同一 assistant 渲染两次。
-  const allSDKMessages = React.useMemo(() => {
-    const persisted = persistedSDKMessages ?? []
-    const live = liveMessages ?? []
-    const stampStableKey = (message: SDKMessage): SDKMessage => {
-      const key = getSDKMessageStableKey(message)
-      const record = message as Record<string, unknown>
-      // 已标记且未变化时不重写：对老世代消息对象的属性写入会触发 GC 写屏障，
-      // 在数百条历史 × 高频 partial 下形成持续开销。
-      if (record._promaStableKey !== key) record._promaStableKey = key
-      return message
-    }
-    const hasUuid = (message: SDKMessage): boolean => {
-      const uuid = (message as Record<string, unknown>).uuid
-      return typeof uuid === 'string' && uuid.length > 0
-    }
-    const result: SDKMessage[] = []
-    const uuidIndexes = new Map<string, number>()
-    const upsert = (message: SDKMessage): void => {
-      const stamped = stampStableKey(message)
-      if (hasUuid(stamped)) {
-        const key = (stamped as Record<string, unknown>)._promaStableKey as string
-        const existingIndex = uuidIndexes.get(key)
-        if (existingIndex != null) {
-          result[existingIndex] = stamped
-          return
-        }
-        uuidIndexes.set(key, result.length)
-      }
-      result.push(stamped)
-    }
-
-    for (const message of persisted) upsert(message)
-    for (const message of live) upsert(message)
-    return result
-  }, [persistedSDKMessages, liveMessages])
-  const toolLookupMaps = React.useMemo(() => buildToolLookupMaps(allSDKMessages), [allSDKMessages])
+  // 合并、签名与工具索引均通过引用缓存增量更新：delta 只处理尾部变化段，未变化对象保持原引用。
+  const allSDKMessages = mergePersistedAndLiveSDKMessages(
+    persistedSDKMessages,
+    liveMessages,
+    sessionCache.mergeCache,
+  )
+  const toolLookupMaps = sessionCache.toolLookupMapsCache.update(allSDKMessages)
   const hasContent = allSDKMessages.length > 0
   // 跨 turn task_notification 是历史 Task 卡片唯一需要追踪的外部元数据。
   // 普通 token/live snapshot 不改变此签名，MessageGroupRenderer comparator 因而可忽略全消息数组新引用。
-  const taskNotificationSignature = React.useMemo(() => (
-    allSDKMessages
-      .filter((message) => message.type === 'system' && message.subtype === 'task_notification')
-      .map((message) => getSDKMessageStableKey(message))
-      .join('\u0000')
-  ), [allSDKMessages])
+  const taskNotificationSignature = computeTaskNotificationSignature(
+    allSDKMessages,
+    sessionCache.notificationSignatureCache,
+  )
 
   const contextCompaction = React.useMemo(
     () => getContextCompactionProgress(liveMessages ?? [], streamState?.isCompacting, streamState?.contextCompaction),
@@ -1065,19 +1324,13 @@ export const AgentMessages = React.memo(function AgentMessages({
   const suppressAgentRunning = streamState?.isCompacting
     || (streamState?.compactInFlight && contextCompaction != null)
 
-  // 流式更新只重新分组当前 turn；已完成历史复用 group 引用，使 memoized renderer
-  // 跳过历史 Markdown/代码高亮/工具结果树。非流式刷新仍保持完整 groupIntoTurns 语义。
-  const messageGroupCacheRef = React.useRef(createMessageGroupRenderCache())
-  const allGroups = React.useMemo(() => {
-    const result = groupMessagesForRendering(
-      allSDKMessages,
-      sessionModelId,
-      streaming,
-      messageGroupCacheRef.current,
-    )
-    messageGroupCacheRef.current = result.cache
-    return result.groups
-  }, [allSDKMessages, sessionModelId, streaming])
+  // 分组按会话缓存：输入引用（合并结果、模型、流式态）未变时直接复用上次分组结果，
+  // 切回历史会话不重跑完整 groupIntoTurns；输入变化时由 groupMessagesForRendering
+  // 按公共前缀复用已完成历史 group，使 memoized renderer 跳过历史 Markdown/代码高亮/工具结果树。
+  const allGroups = React.useMemo(
+    () => resolveSessionMessageGroups(sessionCache, allSDKMessages, sessionModelId, streaming),
+    [sessionCache, allSDKMessages, sessionModelId, streaming],
+  )
   // 标记哪些 group 属于实时流式消息（用于 isStreaming / onFork 差异化渲染）。
   // 该集合必须先于 visibleGroups 计算，让空 assistant snapshot 能在真正渲染前被过滤。
   const liveGroupSet = React.useMemo(() => {

@@ -133,9 +133,9 @@ export const EXECUTION_MODE_META: Record<AgentExecutionMode, ExecutionModeMeta> 
   deep_research: {
     id: 'deep_research',
     label: '深研',
-    shortDesc: '实现 → 质疑 → 修复 → 重验',
-    detailDesc: '多 Agent 质量闭环流水线：工作 Agent 依次实现方案、独立质疑找漏、定向修复并重新验证。',
-    workflowHint: '实现 → 对抗质疑 → 定向修复 → 重新验证',
+    shortDesc: 'Boost 深度推理，多轮对抗与主控抽检',
+    detailDesc: '对齐 Boost 多 Agent 深度推理流水线：先定性 DeepCoder（实现重构）或 DeepInvestigator（只读根因排查），在隔离上下文中多轮执行「实现/排查 → 对抗质疑 → 定向修复 → 独立重验」，最终由主控独立抽检后交付。',
+    workflowHint: '定性选轨 → 多轮 实现/质疑/修复/重验 → 主控独立抽检交付',
     icon: FlaskConical,
     accentTextClass: 'text-violet-600 dark:text-violet-400',
     activeCardClass: 'border-violet-500/60 bg-violet-500/[0.07] text-foreground shadow-2xs',

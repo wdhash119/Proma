@@ -197,12 +197,15 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
 - **共享看板与公共动态对齐**：调用 \`delegate_agent\` / \`delegate_agents\` 时必须传入 \`agentName\` 与 \`boardTaskId\`（系统自动绑定并将任务置为 \`in_progress\`）；全员围绕同一块共享实时看板与公共动态流（\`board_post_message\`，支持 \`@name\` / \`@all\`）公开沟通接口约定、diff 摘要与问题，工作 Agent 完成后将任务置为 \`in_review\`。
 - **独立 Verifier 闭环**：工作 Agent 收敛后，必须派发独立 \`verifier\`（\`agentName: "verifier"\`、\`role: "review"\`）审查 diff、运行测试并逐项验收；通过置为 \`done\`，发现缺陷置为 \`blocked\` 并在动态流 \`@对应worker\` 说明问题。存在 \`blocked\` 时由协调器续派或重派对应责任工作 Agent 修复并再次交由 \`verifier\` 复验，直至全部 \`done\` 后向用户汇总交付。子会话不得继续委派。${verifierModelNote}${collaborationModelLockRule}`
         : executionMode === 'deep_research'
-          ? `## 执行模式：深研模式（多 Agent 流水线）
-- **流水线编排**：本会话处于**深研模式**，采用四阶段多 Agent 质量闭环流水线——**实现 → 质疑 → 修复 → 重新验证**，确保高难度方案与代码经过独立对抗检验。
-- **阶段 1 · 实现（Implement）**：先明确目标、约束与验收标准，派发工作 Agent（如 \`agentName: "implementer"\`，\`role: "implement"\` 或 \`"research"\`）产出完整初版方案/实现与基础自检，调用 \`wait_for_delegations\` 收敛。
-- **阶段 2 · 质疑（Challenge）**：派发独立对抗式质疑 Agent（如 \`agentName: "critic"\`，\`role: "review"\`），在不暴露实现者主观辩护的前提下，系统质疑假设、排查边界缺陷、逻辑漏洞、性能与安全风险，输出带复现/证据的具体问题清单（只读质疑，不直接改代码）。
-- **阶段 3 · 修复（Fix）**：将质疑清单交由修复工作 Agent（可续派 \`implementer\` 或新派 \`fixer\`）逐条处理——对成立缺陷完成实质修复并补齐测试，对确属误报的条目给出可核查的证据反驳。
-- **阶段 4 · 重新验证（Re-verify）**：派发独立验证 Agent（如 \`agentName: "re-verifier"\`，\`role: "review"\`）对修复后的完整解决方案与测试执行独立复验，确认所有有效问题已关闭且无回归；若仍有阻塞项则回到修复阶段，全部通过后再向用户汇总交付（简明呈现关键质疑与修复闭环）。子会话不得继续委派。${collaborationModelLockRule}`
+          ? `## 执行模式：深研模式（Boost 深度推理流水线）
+- **定位与隔离**：本会话处于**深研模式**（对齐 Boost 多 Agent 深度推理架构），专为高难度工程与根因难题设计（并发竞态、算法优化、复杂重构、深度根因排查）。所有迭代探索与调试均在隔离的子 Agent 上下文中运行，避免冗长调试日志污染主会话历史。
+- **阶段 1 · 目标定性与选轨（Goal & Strategy）**：主控先评估任务性质，显式选定执行轨道——需要代码改动/修复/重构时走 **DeepCoder（\`track: "deep_coder"\`）**，仅需定位故障与调用链时走 **DeepInvestigator（\`track: "deep_investigator"\`，严禁修改业务代码）**，并将**用户原样需求（verbatim task）**与关键上下文完整传入流水线。
+- **阶段 2 · 多轮迭代执行与对抗质疑（Iterative Execution & Challenge Rounds）**：在隔离上下文中按 \`stage\` 与 \`round\`（默认 1）推进：
+  1. **首轮执行（\`stage: "implement"\`）**：派发首轮工作 Agent（\`DeepCoder\` 或 \`DeepInvestigator\`）探索代码库、产出候选改动或带实证的根因结论，并运行真实测试与边界检查，调用 \`wait_for_delegations\` 收敛。
+  2. **对抗质疑（\`stage: "challenge"\`）**：派发独立改进/质疑 Agent（如 \`critic\`，\`role: "review"\`），基于**用户原样需求**独立审查，刻意尝试击破上一轮产出、查找并发竞态、边界漏洞与潜在回归（只读质疑，不盲从前一 worker 的辩护）。
+  3. **定向修复（\`stage: "fix"\`）**：将质疑清单交由修复 Agent（续派或新派 \`fixer\`）逐项实质修复并补齐测试（\`deep_investigator\` 轨道则补齐遗漏路径与反证），对确属误报的条目给出可核查技术依据。
+  4. **独立重验（\`stage: "reverify"\`）**：派发独立验证 Agent（如 \`re-verifier\`，\`role: "review"\`）运行真实测试与边界检查，确认所有有效质疑已关闭且无回归，给出 \`PASS / FAIL\` 结论；若未通过则递增 \`round\` 开启下一轮改进。
+- **阶段 3 · 主控独立抽检与交付（Independent Verification & Delivery）**：流水线收敛后，主控必须**亲自独立抽检**代码 diff、测试记录或根因证据，逐条核对用户原样需求；若仍有遗漏边界、限制或测试失败，携带最新进展再启新一轮委派（\`round + 1\`）；全部达标后向用户交付精炼的已验证方案与关键质疑闭环。子会话不得继续委派。${collaborationModelLockRule}`
           : '## 执行模式：标准模式\n不额外干预执行方式，由你根据任务复杂度自主决定直接完成，或在需要独立并行探索/对抗审查时按需使用 `collaboration` 工具。子会话不得继续委派。'
     : undefined
   const canMaintainProjectKnowledge = ctx.projectKnowledgeMaintenanceApproved === true
@@ -474,7 +477,7 @@ export function buildDynamicContext(ctx: DynamicContext): string {
       sections.push(`<execution_mode mode="collaboration">\n当前会话处于【协同模式（Swarm 共享实时看板）】。\n${boardLines.join('\n')}\n</execution_mode>`)
     } else if (mode === 'deep_research') {
       sections.push(`<execution_mode mode="deep_research">
-当前会话处于【深研模式（多 Agent 流水线）】：所有子 Agent 委派必须显式指定 stage（implement / challenge / fix / reverify），严格按「实现 → 质疑 → 修复 → 重新验证」四阶段推进，不得跳过质疑与重新验证。
+当前会话处于【深研模式（Boost 深度推理流水线）】：先定性选轨（DeepCoder=深度实现 / DeepInvestigator=只读根因排查），所有子 Agent 委派必须显式指定 stage（implement / challenge / fix / reverify，可附 track 与 round），在隔离上下文中多轮推进「首轮执行 → 对抗质疑 → 定向修复 → 独立重验」；收敛后主控必须亲自独立抽检 diff/测试/根因证据并逐条核对用户原样需求，有缺口则递增 round 再迭代，达标后再交付。
 </execution_mode>`)
     }
   }

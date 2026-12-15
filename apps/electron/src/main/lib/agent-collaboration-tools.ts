@@ -33,6 +33,7 @@ import {
   DEFAULT_DELEGATION_WAIT_SECONDS,
   DEEP_RESEARCH_STAGES,
   DEEP_RESEARCH_STAGE_LABELS,
+  DEEP_RESEARCH_TRACKS,
   MAX_DELEGATION_WAIT_SECONDS,
   MAX_RUNNING_DELEGATIONS_PER_PARENT,
   buildRecoveredDelegationState,
@@ -44,6 +45,7 @@ import {
   normalizeDelegationStatus,
   resolveDelegationPermissionMode,
   type DeepResearchStage,
+  type DeepResearchTrack,
 } from './agent-collaboration-utils'
 import { listChannels } from './channel-manager'
 import {
@@ -91,6 +93,8 @@ interface DelegationRecord {
   agentName?: string
   boardTaskId?: string
   pipelineStage?: DeepResearchStage
+  pipelineTrack?: DeepResearchTrack
+  pipelineRound?: number
   thinkingLevel?: AgentThinkingLevel
   role: AgentDelegationRole
   goal: string
@@ -267,6 +271,10 @@ interface DelegateAgentArgs {
   boardTaskId?: string
   /** 深研模式必填：流水线阶段（implement / challenge / fix / reverify） */
   stage?: DeepResearchStage
+  /** 深研模式可选：轨道定性（deep_coder=深度实现 / deep_investigator=只读根因排查） */
+  track?: DeepResearchTrack
+  /** 深研模式可选：当前迭代轮次（默认 1，重验不通过或主控抽检发现缺口时递增） */
+  round?: number
   role?: AgentDelegationRole
   task: string
   expectedOutput?: string
@@ -307,7 +315,7 @@ function formatBoardMessagesForPrompt(board: CollaborationBoardState, limit = 8)
 function assertExecutionModeDelegationArgs(
   ctx: CollaborationToolContext,
   args: DelegateAgentArgs,
-): { boardTaskId?: string; stage?: DeepResearchStage } {
+): { boardTaskId?: string; stage?: DeepResearchStage; track?: DeepResearchTrack; round?: number } {
   const executionMode = resolveAgentExecutionMode(ctx.delegationPolicy?.policy)
   if (executionMode === 'collaboration') {
     const board = getCollaborationBoard(ctx.sessionId)
@@ -329,9 +337,15 @@ function assertExecutionModeDelegationArgs(
   }
   if (executionMode === 'deep_research') {
     if (!args.stage || !DEEP_RESEARCH_STAGES.includes(args.stage)) {
-      throw new Error('深研模式要求在委派时显式指定流水线阶段 stage（implement / challenge / fix / reverify），按「实现 → 质疑 → 修复 → 重新验证」推进。')
+      throw new Error('深研模式（Boost）要求在委派时显式指定流水线阶段 stage（implement / challenge / fix / reverify），按「定性选轨 → 多轮迭代实现/质疑/修复/重验 → 主控独立抽检」推进。')
     }
-    return { stage: args.stage }
+    if (args.track !== undefined && !DEEP_RESEARCH_TRACKS.includes(args.track)) {
+      throw new Error('深研模式（Boost）的 track 仅支持 deep_coder（深度实现）或 deep_investigator（只读根因排查）。')
+    }
+    const round = args.round !== undefined && Number.isFinite(args.round)
+      ? Math.max(1, Math.floor(args.round))
+      : 1
+    return { stage: args.stage, track: args.track, round }
   }
   return {}
 }
@@ -370,27 +384,42 @@ function buildCollaborationBoardFeedback(parentSessionId: string): Record<string
 }
 
 function buildDeepResearchPipelineFeedback(parentSessionId: string): Record<string, unknown> {
-  const completedSet = new Set<DeepResearchStage>()
+  let currentRound = 1
+  let activeTrack: DeepResearchTrack | null = null
+  const completedByRound = new Map<number, Set<DeepResearchStage>>()
+
   for (const record of delegations.values()) {
     if (record.parentSessionId !== parentSessionId) continue
+    const round = record.pipelineRound ?? 1
+    if (round > currentRound) currentRound = round
+    if (record.pipelineTrack) activeTrack = record.pipelineTrack
     if (record.status === 'completed' && record.pipelineStage) {
-      completedSet.add(record.pipelineStage)
+      let set = completedByRound.get(round)
+      if (!set) {
+        set = new Set<DeepResearchStage>()
+        completedByRound.set(round, set)
+      }
+      set.add(record.pipelineStage)
     }
   }
-  const completedStages = DEEP_RESEARCH_STAGES.filter((stage) => completedSet.has(stage))
+
+  const latestRoundCompleted = completedByRound.get(currentRound) ?? new Set<DeepResearchStage>()
+  const completedStages = DEEP_RESEARCH_STAGES.filter((stage) => latestRoundCompleted.has(stage))
   let nextStepHint: string
-  if (!completedSet.has('implement')) {
-    nextStepHint = '尚未完成实现阶段（implement），请先完成实现阶段委派。'
-  } else if (!completedSet.has('challenge')) {
-    nextStepHint = '实现阶段已完成，下一步必须委派质疑阶段（stage: "challenge"）独立挑战实现、查找缺陷与边界风险。'
-  } else if (!completedSet.has('fix') && !completedSet.has('reverify')) {
-    nextStepHint = '质疑阶段已完成；若发现缺陷请委派修复阶段（stage: "fix"）后再进入重新验证（stage: "reverify"）；若无缺陷请直接委派重新验证阶段（stage: "reverify"）。'
-  } else if (!completedSet.has('reverify')) {
-    nextStepHint = '修复阶段已完成，下一步必须委派重新验证阶段（stage: "reverify"）独立确认修复有效且无回归。'
+  if (!latestRoundCompleted.has('implement')) {
+    nextStepHint = `第 ${currentRound} 轮尚未完成首轮实现/排查（implement），请先明确 DeepCoder / DeepInvestigator 轨道并完成首轮委派。`
+  } else if (!latestRoundCompleted.has('challenge')) {
+    nextStepHint = `第 ${currentRound} 轮首轮执行已完成，下一步必须委派独立对抗质疑（stage: "challenge", round: ${currentRound}），对照用户原样需求尝试击破当前方案并排查边界/竞态缺陷。`
+  } else if (!latestRoundCompleted.has('fix') && !latestRoundCompleted.has('reverify')) {
+    nextStepHint = `第 ${currentRound} 轮对抗质疑已完成；若发现缺陷请委派定向修复（stage: "fix", round: ${currentRound}）后再重新验证；若确认无缺陷请直接委派独立重新验证（stage: "reverify", round: ${currentRound}）。`
+  } else if (!latestRoundCompleted.has('reverify')) {
+    nextStepHint = `第 ${currentRound} 轮定向修复已完成，下一步必须委派独立重新验证（stage: "reverify", round: ${currentRound}）运行真实测试确认修复有效且无回归。`
   } else {
-    nextStepHint = '深研流水线已完成至重新验证阶段（reverify），可汇总各阶段结论与证据交付给用户。'
+    nextStepHint = `第 ${currentRound} 轮已收敛至重新验证（reverify）。进入阶段 3（主控独立抽检）：请亲自抽检代码 diff、测试记录或根因证据并逐条核对用户原样需求；若仍有遗漏或失败请携最新上下文开启第 ${currentRound + 1} 轮（round: ${currentRound + 1}），全部达标后再精炼交付。`
   }
   return {
+    currentRound,
+    activeTrack,
     completedStages,
     nextStepHint,
   }
@@ -547,6 +576,8 @@ function getDelegationSummary(record: DelegationRecord): Record<string, unknown>
     ...(record.agentName ? { agentName: record.agentName } : {}),
     ...(record.boardTaskId ? { boardTaskId: record.boardTaskId } : {}),
     ...(record.pipelineStage ? { pipelineStage: record.pipelineStage } : {}),
+    ...(record.pipelineTrack ? { pipelineTrack: record.pipelineTrack } : {}),
+    ...(record.pipelineRound ? { pipelineRound: record.pipelineRound } : {}),
     role: record.role,
     goal: record.goal,
     permissionMode: record.permissionMode,
@@ -849,10 +880,11 @@ function startDelegation(
   const delegationId = randomUUID()
   const role = args.role ?? 'custom'
   const agentName = args.agentName?.trim() || undefined
+  const roundPrefix = modeCheck.round && modeCheck.round > 1 ? `·R${modeCheck.round}` : ''
   const defaultTitlePrefix = modeCheck.stage
     ? (agentName
-        ? `[深研:${DEEP_RESEARCH_STAGE_LABELS[modeCheck.stage]}·${agentName}] `
-        : `[深研:${DEEP_RESEARCH_STAGE_LABELS[modeCheck.stage]}] `)
+        ? `[深研${roundPrefix}:${DEEP_RESEARCH_STAGE_LABELS[modeCheck.stage]}·${agentName}] `
+        : `[深研${roundPrefix}:${DEEP_RESEARCH_STAGE_LABELS[modeCheck.stage]}] `)
     : agentName
       ? `[${agentName}] `
       : '协作：'
@@ -956,6 +988,8 @@ function startDelegation(
     agentName,
     boardTaskId: modeCheck.boardTaskId,
     pipelineStage: modeCheck.stage,
+    pipelineTrack: modeCheck.track,
+    pipelineRound: modeCheck.round,
     role,
     goal,
     permissionMode,
@@ -999,6 +1033,8 @@ function startDelegation(
     boardSnapshotText,
     boardMessagesText,
     pipelineStage: modeCheck.stage,
+    pipelineTrack: modeCheck.track,
+    pipelineRound: modeCheck.round,
   })
 
   runRegisteredHeadlessAgent(
@@ -1108,7 +1144,16 @@ export function buildPiCollaborationTools(
     Type.Literal('challenge'),
     Type.Literal('fix'),
     Type.Literal('reverify'),
-  ], { description: '必填：深研流水线阶段（implement=实现 / challenge=质疑 / fix=修复 / reverify=重新验证）' })
+  ], { description: '必填：深研（Boost）流水线阶段（implement=首轮实现/排查 / challenge=对抗质疑 / fix=定向修复 / reverify=独立重验）' })
+
+  const deepResearchTrackType = Type.Optional(Type.Union([
+    Type.Literal('deep_coder'),
+    Type.Literal('deep_investigator'),
+  ], { description: '推荐：深研轨道定性（deep_coder=深度实现/重构 / deep_investigator=只读根因排查，不修改业务代码）' }))
+
+  const deepResearchRoundType = Type.Optional(Type.Number({
+    description: '可选：深研迭代轮次（正整数，默认 1；重验失败或主控抽检发现缺口时递增至 2、3…）',
+  }))
 
   const modeRequiredParams: Record<string, TSchema> = executionMode === 'collaboration'
     ? {
@@ -1117,8 +1162,10 @@ export function buildPiCollaborationTools(
       }
     : executionMode === 'deep_research'
       ? {
-          agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 implementer、critic、fixer、re-verifier）' })),
+          agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 DeepCoder、DeepInvestigator、critic、fixer、re-verifier）' })),
           stage: deepResearchStageType,
+          track: deepResearchTrackType,
+          round: deepResearchRoundType,
         }
       : {
           agentName: Type.Optional(Type.String({ description: '具名工作 Agent 标识（如 worker-frontend、worker-api、verifier、critic）' })),
@@ -1153,7 +1200,7 @@ export function buildPiCollaborationTools(
     : executionMode === 'collaboration'
       ? `本会话已开启协同模式（Swarm 多 Agent 协同：协调器按无冲突归属边界拆分看板任务分配给具名工作 Agent 与独立 verifier，全员通过共享看板与公共动态流对齐进展）。${verifierLead}`
       : executionMode === 'deep_research'
-        ? '本会话已开启深研模式（多 Agent 流水线：工作 Agent 依次执行「实现 → 质疑 → 修复 → 重新验证」，每阶段独立收敛与校验）。'
+        ? '本会话已开启深研模式（Boost 深度推理流水线：阶段 1 定性选轨 DeepCoder/DeepInvestigator → 阶段 2 隔离多轮迭代「实现/排查 → 对抗质疑 → 定向修复 → 独立重验」→ 阶段 3 主控独立抽检后交付）。'
         : ''
   const policyLead = effectiveMode === 'inherit'
     ? `${collaborationLead}本会话委派模型已固定为当前对话模型（用户设定），同时运行的子会话上限 ${concurrencyCap} 个；参数中不提供 channelId/modelId，不要尝试指定模型。`

@@ -36,7 +36,7 @@ describe('协作策略与工具契约', () => {
 
     expect(source).toContain('本会话已开启委派模式（主模型负责规划、协调和审核，委派子会话负责具体实施）。')
     expect(source).toContain('本会话已开启协同模式（Swarm 多 Agent 协同：协调器按无冲突归属边界拆分看板任务分配给具名工作 Agent 与独立 verifier')
-    expect(source).toContain('本会话已开启深研模式（多 Agent 流水线：工作 Agent 依次执行「实现 → 质疑 → 修复 → 重新验证」')
+    expect(source).toContain('本会话已开启深研模式（Boost 深度推理流水线：阶段 1 定性选轨 DeepCoder/DeepInvestigator')
     expect(source).toContain('mcp__collaboration__board_create_tasks')
     expect(source).toContain('mcp__collaboration__board_get')
     expect(source).toContain('mcp__collaboration__board_update_task')
@@ -54,8 +54,9 @@ describe('协作策略与工具契约', () => {
     expect(toolsSource).toContain('协同模式要求在委派时通过 boardTaskId 绑定共享协同看板中的任务 ID')
     expect(toolsSource).toContain('buildCollaborationBoardFeedback(ctx.sessionId)')
 
-    // 深研模式硬约束：委派时必填 stage 并返回流水线闭环反馈
-    expect(toolsSource).toContain('深研模式要求在委派时显式指定流水线阶段 stage')
+    // 深研模式（Boost）硬约束：委派时必填 stage，支持 track/round 并返回多轮闭环反馈
+    expect(toolsSource).toContain('深研模式（Boost）要求在委派时显式指定流水线阶段 stage')
+    expect(toolsSource).toContain('深研模式（Boost）的 track 仅支持 deep_coder（深度实现）或 deep_investigator（只读根因排查）')
     expect(toolsSource).toContain('buildDeepResearchPipelineFeedback(ctx.sessionId)')
 
     // 编排层每轮动态上下文注入执行模式与实时看板状态

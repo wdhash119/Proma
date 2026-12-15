@@ -207,8 +207,13 @@ describe('协作模式共享实时看板', () => {
       task: '审查实现是否存在缺陷',
       agentName: 'critic',
       pipelineStage: 'challenge',
+      pipelineTrack: 'deep_investigator',
+      pipelineRound: 2,
     })
-    expect(challengePrompt).toContain('## 深研流水线阶段：质疑（challenge）')
-    expect(challengePrompt).toContain('独立批判与对抗审查')
+    expect(challengePrompt).toContain('## 深研流水线（Boost）：对抗质疑（challenge · 第 2 轮）')
+    expect(challengePrompt).toContain('DeepInvestigator（深度根因排查）')
+    expect(challengePrompt).toContain('严禁直接修改业务代码')
+    expect(challengePrompt).toContain('用户原样需求')
+    expect(challengePrompt).toContain('上下文隔离')
   })
 })

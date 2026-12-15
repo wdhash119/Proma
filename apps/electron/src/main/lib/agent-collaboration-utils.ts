@@ -149,6 +149,23 @@ export function buildRecoveredDelegationState(input: {
   }
 }
 
+export type DeepResearchTrack = 'deep_coder' | 'deep_investigator'
+
+export const DEEP_RESEARCH_TRACKS: readonly DeepResearchTrack[] = [
+  'deep_coder',
+  'deep_investigator',
+]
+
+export const DEEP_RESEARCH_TRACK_LABELS: Record<DeepResearchTrack, string> = {
+  deep_coder: 'DeepCoder · 深度实现',
+  deep_investigator: 'DeepInvestigator · 深度根因排查',
+}
+
+export const DEEP_RESEARCH_TRACK_INSTRUCTIONS: Record<DeepResearchTrack, string> = {
+  deep_coder: '当前轨道为 **DeepCoder（深度实现/重构）**：面向高难度缺陷、并发竞态、算法优化或复杂重构。请在隔离上下文中探索代码库、完成最小必要改动，并运行真实测试与边界检查。',
+  deep_investigator: '当前轨道为 **DeepInvestigator（深度根因排查）**：面向跨代码库执行路径追踪与偶发故障定位。**严禁直接修改业务代码**，请通过调用链、状态与日志证据锁定精确根因与复现条件。',
+}
+
 export type DeepResearchStage = 'implement' | 'challenge' | 'fix' | 'reverify'
 
 export const DEEP_RESEARCH_STAGES: readonly DeepResearchStage[] = [
@@ -159,17 +176,17 @@ export const DEEP_RESEARCH_STAGES: readonly DeepResearchStage[] = [
 ]
 
 export const DEEP_RESEARCH_STAGE_LABELS: Record<DeepResearchStage, string> = {
-  implement: '实现',
-  challenge: '质疑',
-  fix: '修复',
+  implement: '首轮实现/排查',
+  challenge: '对抗质疑',
+  fix: '定向修复',
   reverify: '重新验证',
 }
 
 export const DEEP_RESEARCH_STAGE_INSTRUCTIONS: Record<DeepResearchStage, string> = {
-  implement: '本阶段负责产出候选方案或具体代码实现，明确列出改动文件、核心设计依据及初步自检结果。',
-  challenge: '本阶段负责独立批判与对抗审查：专门寻找上一阶段方案/实现中的逻辑漏洞、边界条件、性能与安全隐患、未覆盖场景及潜在回归，不要轻易背书，必须给出可复现或可定位的具体问题清单。',
-  fix: '本阶段负责逐项响应质疑阶段提出的问题清单：用最小必要改动修复确认的缺陷，对驳回的质疑给出充分技术依据，并补充对应测试或验证记录。',
-  reverify: '本阶段负责独立重新验证：端到端核对修复是否彻底解决所有质疑点、是否存在新回归，并给出明确的 PASS / FAIL 结论与可核查证据。',
+  implement: '本阶段对应 Boost 阶段 2 首轮执行：DeepCoder 轨道负责产出候选实现并运行真实测试与边界检查；DeepInvestigator 轨道负责追踪调用链并给出带实证的根因定位（不改业务代码）。请明确列出改动文件/关键证据与自检结果。',
+  challenge: '本阶段对应 Boost 对抗改进轮次（Challenge Round）：请以**用户原样需求**为唯一基准独立审查，刻意尝试击破上一轮方案或根因结论——排查边界条件、并发竞态、性能与安全隐患、未覆盖需求及潜在回归，不要受前一 worker 的解释误导，必须给出可复现或可定位的具体问题清单。',
+  fix: '本阶段对应 Boost 缺陷修复轮次：逐项响应质疑清单——DeepCoder 轨道用最小必要改动修复确认的缺陷并补齐测试；DeepInvestigator 轨道补齐遗漏路径证据或反证；对确属误报的条目给出可核查技术依据。',
+  reverify: '本阶段对应 Boost 独立重新验证：运行真实测试与边界检查，端到端确认所有质疑项已关闭且无新回归，给出明确 `PASS / FAIL` 结论与可核查证据；若为 `FAIL`，说明阻塞项以供主控开启下一轮（round + 1）改进。',
 }
 
 export function buildDelegationPrompt(input: {
@@ -185,6 +202,8 @@ export function buildDelegationPrompt(input: {
   boardSnapshotText?: string
   boardMessagesText?: string
   pipelineStage?: DeepResearchStage
+  pipelineTrack?: DeepResearchTrack
+  pipelineRound?: number
 }): string {
   const expectedOutput = input.expectedOutput?.trim()
   const agentName = input.agentName?.trim()
@@ -214,8 +233,12 @@ export function buildDelegationPrompt(input: {
   const boardSection = input.boardEnabled
     ? `\n\n## 共享实时协同看板约定（Swarm 协同）\n\n- 当前会话处于**协同模式**，你与协调器、其他具名工作 Agent 以及独立 \`@verifier\` 共享同一块实时看板与公共动态流。${boardTaskLine}${ownedScopeLine}${roleSpecificBoardRule}\n- 可随时调用 \`mcp__collaboration__board_get\` 查看全局任务与全部公共动态。${boardSnapshotBlock}${boardMessagesBlock}`
     : ''
+  const roundTag = input.pipelineRound && input.pipelineRound > 0 ? ` · 第 ${input.pipelineRound} 轮` : ''
+  const trackBlock = input.pipelineTrack
+    ? `\n- ${DEEP_RESEARCH_TRACK_INSTRUCTIONS[input.pipelineTrack]}`
+    : ''
   const stageSection = input.pipelineStage
-    ? `\n\n## 深研流水线阶段：${DEEP_RESEARCH_STAGE_LABELS[input.pipelineStage]}（${input.pipelineStage}）\n\n${DEEP_RESEARCH_STAGE_INSTRUCTIONS[input.pipelineStage]}`
+    ? `\n\n## 深研流水线（Boost）：${DEEP_RESEARCH_STAGE_LABELS[input.pipelineStage]}（${input.pipelineStage}${roundTag}）\n\n- ${DEEP_RESEARCH_STAGE_INSTRUCTIONS[input.pipelineStage]}${trackBlock}\n- **上下文隔离**：冗长调试日志与临时尝试保留在当前子会话内，最终回复只输出精炼结论、改动清单与可核查测试/路径证据，便于主控在阶段 3 独立抽检。`
     : ''
   return `${identityLine}
 

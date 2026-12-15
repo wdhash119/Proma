@@ -124,7 +124,7 @@ describe('系统提示词的委派策略段', () => {
     expect(prompt).toContain('gpt-5-codex')
   })
 
-  test('Given 深研模式 When 构建提示词 Then 声明实现-质疑-修复-重新验证四阶段流水线', () => {
+  test('Given 深研模式 When 构建提示词 Then 声明 Boost 三阶段深度推理、DeepCoder/DeepInvestigator 选轨与主控独立抽检', () => {
     const prompt = buildSystemPrompt({
       ...baseContext,
       delegationPolicy: {
@@ -132,8 +132,10 @@ describe('系统提示词的委派策略段', () => {
         effectiveMode: 'inherit',
       },
     })
-    expect(prompt).toContain('## 执行模式：深研模式（多 Agent 流水线）')
-    expect(prompt).toContain('实现 → 质疑 → 修复 → 重新验证')
+    expect(prompt).toContain('## 执行模式：深研模式（Boost 深度推理流水线）')
+    expect(prompt).toContain('DeepCoder')
+    expect(prompt).toContain('DeepInvestigator')
+    expect(prompt).toContain('阶段 3 · 主控独立抽检与交付')
     expect(prompt).toContain('re-verifier')
   })
 
@@ -223,6 +225,9 @@ describe('系统提示词的委派策略段', () => {
       executionContext: { mode: 'deep_research' },
     })
     expect(deepCtx).toContain('<execution_mode mode="deep_research">')
+    expect(deepCtx).toContain('Boost 深度推理流水线')
+    expect(deepCtx).toContain('DeepCoder')
+    expect(deepCtx).toContain('DeepInvestigator')
     expect(deepCtx).toContain('implement / challenge / fix / reverify')
   })
 })

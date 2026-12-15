@@ -489,6 +489,8 @@ interface SDKToolProgressMessage {
   tool_name: string
   parent_tool_use_id: string | null
   elapsed_time_seconds?: number
+  /** 工具执行中的增量输出文本，目前仅 Bash 通过 onUpdate 提供 */
+  partial_output?: string
   /** 所属 SDK 子任务 / SubAgent 任务 ID */
   task_id?: string
   session_id?: string

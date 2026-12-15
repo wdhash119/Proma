@@ -19,6 +19,7 @@ import {
   agentMessageRefreshAtom,
   allPendingAskUserRequestsAtom,
   agentPromptSuggestionsAtom,
+  agentToolLiveOutputAtomFamily,
   agentCollaborationBoardsAtom,
   recentlyModifiedPathsAtom,
   RECENTLY_MODIFIED_TTL_MS,
@@ -594,6 +595,8 @@ export function useGlobalAgentListeners(): void {
     }>()
     /** 正在执行的 git 突变 Bash 命令：toolUseId → sessionId（完成后触发 diff 刷新） */
     const pendingGitMutateTools = new Map<string, string>()
+    /** 每个会话写入过增量输出的 tool_use_id，流终态时据此回收 atom family 槽位 */
+    const liveToolOutputIdsBySession = new Map<string, Set<string>>()
 
     const cleanupQueuedMessageStatus = window.electronAPI.onAgentQueuedMessageStatus((status) => {
       unstable_batchedUpdates(() => {
@@ -1296,6 +1299,32 @@ export function useGlobalAgentListeners(): void {
 
           // prompt_suggestion 不是对话转录消息，不能进入 liveMessages（会被错误渲染到最后一条助手消息中）
           // 它通过下方 legacyEvents 分支写入 agentPromptSuggestionsAtom，显示在输入框上方
+          if (msgRecord.type === 'tool_progress') {
+            // 工具执行中的增量输出按 tool_use_id 写入独立 atom，空串也写入以反映最新快照
+            const toolUseId = typeof msgRecord.tool_use_id === 'string' ? msgRecord.tool_use_id : undefined
+            if (toolUseId && typeof msgRecord.partial_output === 'string') {
+              store.set(agentToolLiveOutputAtomFamily(toolUseId), msgRecord.partial_output)
+              let ownedIds = liveToolOutputIdsBySession.get(sessionId)
+              if (!ownedIds) {
+                ownedIds = new Set()
+                liveToolOutputIdsBySession.set(sessionId, ownedIds)
+              }
+              ownedIds.add(toolUseId)
+            }
+          }
+          if (msgRecord.type === 'user') {
+            // 工具结果已到达（执行完成）：清掉对应的实时输出，后续由结果渲染器接管
+            const userContent = (msgRecord.message as { content?: unknown } | undefined)?.content
+            if (Array.isArray(userContent)) {
+              for (const contentBlock of userContent) {
+                if (!contentBlock || typeof contentBlock !== 'object') continue
+                const blockRecord = contentBlock as { type?: unknown; tool_use_id?: unknown }
+                if (blockRecord.type !== 'tool_result' || typeof blockRecord.tool_use_id !== 'string') continue
+                store.set(agentToolLiveOutputAtomFamily(blockRecord.tool_use_id), undefined)
+                liveToolOutputIdsBySession.get(sessionId)?.delete(blockRecord.tool_use_id)
+              }
+            }
+          }
           if (msgRecord.type === 'prompt_suggestion') {
             // 跳过写入 liveMessages
           } else if (msgRecord.type === 'system' && msgRecord.subtype === 'thinking_tokens') {
@@ -1854,6 +1883,14 @@ export function useGlobalAgentListeners(): void {
             if (sid === data.sessionId) {
               pendingGitMutateTools.delete(toolId)
             }
+          }
+          // 回收本会话遗留的实时输出槽位，避免 atom family 无限增长
+          const ownedLiveOutputIds = liveToolOutputIdsBySession.get(data.sessionId)
+          if (ownedLiveOutputIds) {
+            for (const toolId of ownedLiveOutputIds) {
+              store.set(agentToolLiveOutputAtomFamily(toolId), undefined)
+            }
+            liveToolOutputIdsBySession.delete(data.sessionId)
           }
 
           // 注意：liveMessages 的清理已移至 AgentView 消息加载完成后执行，

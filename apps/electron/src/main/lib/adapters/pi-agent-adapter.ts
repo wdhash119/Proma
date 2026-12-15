@@ -98,6 +98,7 @@ import {
 import { DEFAULT_CONTEXT_WINDOW, buildModel } from './pi-model-registry'
 import { PendingPromptSkillActivationTracker } from './pi-skill-activation-tracker'
 import { normalizePiToolResultDetails, serializePiToolResultPayload } from './pi-tool-result-json'
+import { extractPiToolPartialOutput } from './pi-tool-progress'
 import { createVisionRelayReadToolDefinition } from './pi-vision-relay-read'
 import { inspectImageWithVisionRelay } from '../vision-relay-service'
 import { createPiRetryTerminalGate, mapPiNativeRetryEvent } from './pi-retry-control'
@@ -2124,6 +2125,8 @@ export class PiAgentAdapter implements AgentProviderAdapter {
                 tool_use_id: event.toolCallId,
                 tool_name: displayToolName(event.toolName, event.args as Record<string, unknown> | undefined),
                 parent_tool_use_id: null,
+                // 工具执行中的累计输出快照，供前端运行中展开面板实时展示
+                partial_output: extractPiToolPartialOutput(event.partialResult),
               } as unknown as SDKMessage)
               break
             case 'compaction_start': {

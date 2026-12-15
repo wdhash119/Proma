@@ -1483,6 +1483,16 @@ export const workspaceAttachedFilesMapAtom = atom<Map<string, string[]>>(new Map
 /** Agent 提示建议 Map — 以 sessionId 为 key，存储最近一条建议 */
 export const agentPromptSuggestionsAtom = atom<Map<string, string>>(new Map())
 
+// ===== 工具运行中实时输出 =====
+
+/**
+ * 单个工具调用的执行中增量输出（tool_use_id → 输出文本）。
+ * 按 tool_use_id 拆成独立 atom，避免一个汇总大 atom 让全部工具块重渲染。
+ */
+export const agentToolLiveOutputAtomFamily = atomFamily((_toolUseId: string) =>
+  atom<string | undefined>(undefined),
+)
+
 /** 协作模式共享实时看板 Map — 以父会话 sessionId 为 key */
 export const agentCollaborationBoardsAtom = atom<Map<string, CollaborationBoardState>>(new Map())
 

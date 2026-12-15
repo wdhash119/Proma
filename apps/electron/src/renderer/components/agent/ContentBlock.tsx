@@ -8,6 +8,7 @@
  */
 
 import * as React from 'react'
+import { useAtomValue } from 'jotai'
 import {
   ChevronRight,
   AlertTriangle,
@@ -23,6 +24,8 @@ import { MessageResponse } from '@/components/ai-elements/message'
 import { getToolIcon, extractFilePath } from './tool-utils'
 import { getToolPhrase, getToolResultSummary, shouldShowToolKindLabel } from './tool-phrase'
 import { ToolResultRenderer } from './tool-result-renderers'
+import { ToolRunningInvocationPanel } from './tool-result-renderers/running-invocation'
+import { agentToolLiveOutputAtomFamily } from '@/atoms/agent-atoms'
 import { readBashFullOutputError, shouldShowShellFullOutputError } from './tool-result-renderers/bash-full-output'
 import { PreviewOpenButton } from './tool-result-renderers/preview-open-button'
 import { formatDuration } from './AgentMessages'
@@ -360,6 +363,8 @@ const ToolUseBlock = React.memo(function ToolUseBlock({
 }: ToolUseBlockProps): React.ReactElement {
   const [expanded, setExpanded] = React.useState(false)
   const [resultFullyExpanded, setResultFullyExpanded] = React.useState(false)
+  // 运行中的增量输出（按 tool_use_id 独立订阅，避免其他工具块跟着重渲染）
+  const liveOutput = useAtomValue(agentToolLiveOutputAtomFamily(block.id))
   const resultText = toolResult?.result
   const isError = toolResult?.isError === true
   const shouldShowResult = !!resultText
@@ -563,19 +568,29 @@ const ToolUseBlock = React.memo(function ToolUseBlock({
         </div>
       )}
 
-      {shouldShowResult && resultText && expanded && (
+      {expanded && (
         <div className={cn(
           'ml-5.5 mt-1 mb-2 pl-3 border-l-2 border-border/30',
           animate && 'animate-in fade-in slide-in-from-top-1 duration-150',
         )}>
-          <ToolResultRenderer
-            toolName={block.name}
-            input={block.input}
-            result={resultText}
-            isError={isError}
-            basePath={basePath}
-            onExpandedChange={setResultFullyExpanded}
-          />
+          {shouldShowResult && resultText ? (
+            <ToolResultRenderer
+              toolName={block.name}
+              input={block.input}
+              result={resultText}
+              isError={isError}
+              basePath={basePath}
+              onExpandedChange={setResultFullyExpanded}
+            />
+          ) : (
+            // 执行中或尚无结果：展示输入与实时输出，而不是空白面板
+            <ToolRunningInvocationPanel
+              toolName={block.name}
+              input={block.input}
+              partialOutput={liveOutput}
+              basePath={basePath}
+            />
+          )}
         </div>
       )}
     </div>

@@ -1,8 +1,8 @@
 /**
  * AgentArtifactsBar — 会话顶部的交付物区
  *
- * Agent 通过 `Present` 工具登记的最终成品集中显示在这里：默认收起为一行，
- * 展开后逐个文件可打开；源码、配置与临时脚本不会进入这个列表。
+ * Agent 通过 `Present` 工具登记的最终成品集中显示在这里：默认折叠为最新 2 项，
+ * 点击头部展开后显示全部并支持滚动（高度上限 240px）；源码、配置与临时脚本不会进入这个列表。
  */
 
 import * as React from 'react'
@@ -24,13 +24,21 @@ function takeFileName(path: string): string {
   return parts[parts.length - 1] || path
 }
 
+/** 折叠态展示的最新交付物数量上限。 */
+export const COLLAPSED_ARTIFACT_LIMIT = 2
+
+/** 按展开状态选择可见交付物：主进程已按最新在前返回，折叠时取前 2 项。 */
+export function selectVisibleArtifacts(artifacts: SessionArtifact[], expanded: boolean): SessionArtifact[] {
+  return expanded ? artifacts : artifacts.slice(0, COLLAPSED_ARTIFACT_LIMIT)
+}
+
 /**
  * 交付物只在轮次结束时可能变化：Present 一定在工具调用结束时完成，
  * 因此依赖 streaming 的下降沿刷新即可，不需要轮询。
  */
 export function AgentArtifactsBar({ sessionId, streaming, basePaths }: AgentArtifactsBarProps): React.ReactElement | null {
   const [artifacts, setArtifacts] = React.useState<SessionArtifact[]>([])
-  const [expanded, setExpanded] = React.useState(true)
+  const [expanded, setExpanded] = React.useState(false)
   const [removing, setRemoving] = React.useState<string | null>(null)
 
   React.useEffect(() => {
@@ -64,6 +72,8 @@ export function AgentArtifactsBar({ sessionId, streaming, basePaths }: AgentArti
 
   if (artifacts.length === 0) return null
 
+  const visibleArtifacts = selectVisibleArtifacts(artifacts, expanded)
+
   return (
     <div className="mx-4 mb-1 mt-2 shrink-0 rounded-lg border border-border/60 bg-content-area/80">
       <button
@@ -82,9 +92,8 @@ export function AgentArtifactsBar({ sessionId, streaming, basePaths }: AgentArti
         <span className="text-[11px] tabular-nums text-muted-foreground/70">{artifacts.length}</span>
       </button>
 
-      {expanded && (
-        <ul className="space-y-1 px-3 pb-2">
-          {artifacts.map((artifact) => (
+      <ul className="max-h-[240px] space-y-1 overflow-y-auto scrollbar-thin pb-2 pl-3 pr-2">
+          {visibleArtifacts.map((artifact) => (
             <li key={artifact.path} className="group flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-muted/40">
               <FileText className="size-3.5 shrink-0 text-muted-foreground/60" />
               <button
@@ -116,8 +125,7 @@ export function AgentArtifactsBar({ sessionId, streaming, basePaths }: AgentArti
               </button>
             </li>
           ))}
-        </ul>
-      )}
+      </ul>
     </div>
   )
 }

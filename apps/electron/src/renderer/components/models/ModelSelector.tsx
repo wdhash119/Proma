@@ -114,12 +114,18 @@ interface ModelSelectorProps {
   excludedProviders?: readonly ProviderType[]
   /** 是否使用全局 modelSelectorOpenAtom 控制打开状态（用于外部拉起，如错误提示按钮） */
   useSharedOpenState?: boolean
-  /** 渲染在搜索行最右端的节点（如「协作」复选框） */
+  /** 渲染在搜索行最右端的节点（可选） */
   searchRowEnd?: React.ReactNode
-  /** 提供时弹层扩展为双栏，此节点渲染为右栏（如协作设置面板） */
+  /** 渲染在左栏模型列表底部的节点（如思考强度选择栏） */
+  footer?: React.ReactNode
+  /** 提供时弹层扩展为双栏，此节点渲染为右栏（如执行模式设置面板） */
   sidePanel?: React.ReactNode
-  /** 触发按钮右上角的状态小标识（如「已开启协作」小圆点） */
+  /** 触发按钮内模型名与下拉箭头之间的紧凑状态标识（如思考强度 / 执行模式胶囊） */
+  triggerSuffix?: React.ReactNode
+  /** 触发按钮右上角的状态小标识（可选） */
   triggerBadge?: React.ReactNode
+  /** 悬浮提示的补充说明（可选） */
+  tooltipExtra?: string
 }
 
 export function ModelSelector({
@@ -131,8 +137,11 @@ export function ModelSelector({
   excludedProviders,
   useSharedOpenState = false,
   searchRowEnd,
+  footer,
   sidePanel,
+  triggerSuffix,
   triggerBadge,
+  tooltipExtra,
 }: ModelSelectorProps = {}): React.ReactElement {
   const channels = useAtomValue(channelsAtom)
   const channelsLoaded = useAtomValue(channelsLoadedAtom)
@@ -267,7 +276,7 @@ export function ModelSelector({
 
   // 模型列表：单栏与双栏布局共用，避免两份拷贝。
   const modelList = (
-    <div className="max-h-[min(360px,55vh)] overflow-y-auto scrollbar-thin">
+    <div className={cn('overflow-y-auto scrollbar-thin', footer ? 'max-h-[min(320px,46vh)] flex-1 min-h-0' : 'max-h-[min(360px,55vh)]')}>
       {filteredGrouped.size === 0 ? (
         <div className="py-8 text-center text-sm text-muted-foreground">
           未找到模型
@@ -390,40 +399,45 @@ export function ModelSelector({
                   ? (showChannelInTrigger ? `${displayModelInfo.channelName} · ${displayModelInfo.modelName}` : displayModelInfo.modelName)
                   : '选择模型'}
               </span>
-              <ChevronDown className="size-3" />
+              {triggerSuffix}
+              <ChevronDown className="size-3 shrink-0" />
               {triggerBadge}
             </button>
           </PopoverTrigger>
         </TooltipTrigger>
-        <TooltipContent side="top">渠道：{displayModelInfo?.channelName}</TooltipContent>
+        <TooltipContent side="top">
+          渠道：{displayModelInfo?.channelName}{tooltipExtra ? ` · ${tooltipExtra}` : ''}
+        </TooltipContent>
       </Tooltip>
 
       {/* 模型选择 Popover — 锚定触发按钮，向上展开（end 对齐，内容向左上延伸）。
           宽度优先让模型名称完整显示，并在窄窗口内保留 12px 的安全边距。
-          提供 sidePanel 时向左扩展为双栏：左栏模型列表，右栏由宿主渲染（如委派设置）。 */}
+          提供 sidePanel 时扩展为双栏：左栏模型列表 + 底部思考强度，右栏执行模式与子 Agent 配置。 */}
       <PopoverContent
         side="top"
         align="end"
         sideOffset={8}
         collisionPadding={12}
-        className={cn('p-0', sidePanel ? 'w-[min(712px,calc(100vw-24px))]' : 'w-[min(400px,calc(100vw-24px))]')}
+        className={cn('p-0', sidePanel ? 'w-[min(720px,calc(100vw-24px))]' : 'w-[min(400px,calc(100vw-24px))]')}
         aria-label="选择模型"
       >
         {sidePanel ? (
           <div className="flex items-stretch">
-            {/* 左栏：窄窗口下允许收缩（min-w-0），保证整体不超出视口。 */}
-            <div className="min-w-0 w-[400px] max-w-full shrink">
+            {/* 左栏：窄窗口下允许收缩（min-w-0），底部固定承载思考强度栏。 */}
+            <div className="flex min-w-0 w-[388px] max-w-full shrink flex-col">
               {searchRow}
               {modelList}
+              {footer}
             </div>
-            {/* 右栏：高度随左栏拉伸，面板内部自行滚动；限高避免弹出层超出视口。 */}
-            <div className="w-[300px] shrink-0 border-l border-border/60 overflow-hidden max-h-[min(560px,70vh)] min-h-[min(340px,50vh)]">{sidePanel}</div>
+            {/* 右栏：执行模式与子 Agent 配置面板，内部自行滚动。 */}
+            <div className="w-[332px] shrink-0 border-l border-border/60 overflow-hidden max-h-[min(560px,70vh)] min-h-[min(340px,50vh)]">{sidePanel}</div>
           </div>
         ) : (
-          <>
+          <div className="flex flex-col">
             {searchRow}
             {modelList}
-          </>
+            {footer}
+          </div>
         )}
       </PopoverContent>
     </Popover>

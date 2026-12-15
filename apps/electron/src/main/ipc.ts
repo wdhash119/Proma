@@ -13,6 +13,8 @@ import {
   writeRemoteFile,
   execRemoteCommand,
 } from './lib/ssh-service'
+import { getCollaborationBoard } from './lib/agent-collaboration-board'
+import type { CollaborationBoardState } from '@proma/shared'
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
@@ -2490,6 +2492,17 @@ export function registerIpcHandlers(): void {
         throw new Error('无效的委派策略')
       }
       return updateAgentSessionMeta(sessionId, { delegationPolicy: normalized })
+    },
+  )
+
+  // 获取会话的协作模式共享实时看板快照
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.GET_COLLABORATION_BOARD,
+    async (_, sessionId: string): Promise<CollaborationBoardState> => {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        return { sessionId: '', updatedAt: 0, tasks: [] }
+      }
+      return getCollaborationBoard(sessionId)
     },
   )
 

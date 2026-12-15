@@ -28,21 +28,31 @@ describe('协作策略与工具契约', () => {
 
     expect(source).toContain('maxRunningDelegations: concurrencyCap,')
     expect(source).toContain('if (runningCount + 1 > concurrencyCap)')
-    expect(source).toContain('可在模型选择弹窗的「协作」设置中调整')
+    expect(source).toContain('可在模型选择弹窗的「执行模式」设置中调整')
   })
 
-  test('Given 勾选协作模式 When 构建协作工具描述 Then 声明主从分工默认行为', () => {
+  test('Given 不同执行模式 When 构建协作工具描述 Then 声明对应分工与共享看板工具', () => {
     const source = readLib('agent-collaboration-tools.ts')
 
-    expect(source).toContain('本会话已开启协作模式（主模型负责规划、协调和审核，委派子会话负责具体执行）。')
+    expect(source).toContain('本会话已开启委派模式（主模型负责规划、协调和审核，委派子会话负责具体实施）。')
+    expect(source).toContain('本会话已开启协作模式（多 Agent 围着共享实时看板对齐工作')
+    expect(source).toContain('本会话已开启深研模式（多 Agent 流水线：工作 Agent 依次执行「实现 → 质疑 → 修复 → 重新验证」')
+    expect(source).toContain('mcp__collaboration__board_create_tasks')
+    expect(source).toContain('mcp__collaboration__board_get')
+    expect(source).toContain('mcp__collaboration__board_update_task')
   })
 
-  test('Given 模型选择弹窗 When 渲染协作复选框与面板 Then 文案使用协作且加载前不误报目标缺失', () => {
+  test('Given 模型选择弹窗 When 渲染执行模式与思考强度 Then 默认隐藏且勾选高级后以 1 行 4 列展示', () => {
     const panelSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentDelegationPanel.tsx'), 'utf8')
+    const viewSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentView.tsx'), 'utf8')
 
-    expect(panelSource).toContain('<span>协作</span>')
-    expect(panelSource).toContain('协作设置')
-    expect(panelSource).toContain('主模型负责规划、协调和审核，委派模型负责具体执行')
+    expect(panelSource).toContain('<span>高级</span>')
+    expect(panelSource).toContain('执行模式')
+    expect(panelSource).toContain('grid-cols-4')
+    expect(panelSource).toContain('TooltipContent')
+    expect(panelSource).toContain('思考强度')
     expect(panelSource).toContain('const targetMissing = channelsLoaded')
+    expect(viewSource).toContain('const [advancedModeOpen, setAdvancedModeOpen] = React.useState(false)')
+    expect(viewSource).toContain('advancedModeOpen ? (')
   })
 })

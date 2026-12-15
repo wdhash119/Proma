@@ -1,0 +1,183 @@
+/**
+ * 协作模式共享实时看板状态管理
+ *
+ * 为协作模式（collaboration）的父会话及其具名工作 Agent / verifier 提供统一的实时任务看板。
+ * - 内存按 rootSessionId 维护最新看板状态，确保高并发读写零冲突；
+ * - 每次变更通过 AgentEventBus 实时广播 `collaboration_board_updated` 事件到前端；
+ * - 同步提供只读查询供前端切会话时拉取初始快照。
+ */
+
+import type {
+  CollaborationBoardState,
+  CollaborationBoardTask,
+  CollaborationBoardTaskStatus,
+} from '@proma/shared'
+
+const VALID_BOARD_STATUSES: ReadonlySet<CollaborationBoardTaskStatus> = new Set([
+  'todo',
+  'in_progress',
+  'in_review',
+  'done',
+  'blocked',
+])
+
+const boards = new Map<string, CollaborationBoardState>()
+const taskCounters = new Map<string, number>()
+
+let boardEventBus: import('./agent-event-bus').AgentEventBus | null = null
+
+export function registerCollaborationBoardEventBus(
+  eventBus: import('./agent-event-bus').AgentEventBus,
+): void {
+  boardEventBus = eventBus
+}
+
+function cloneBoard(board: CollaborationBoardState): CollaborationBoardState {
+  return {
+    sessionId: board.sessionId,
+    updatedAt: board.updatedAt,
+    tasks: board.tasks.map((task) => ({ ...task })),
+  }
+}
+
+function emitBoardUpdated(board: CollaborationBoardState): void {
+  if (!boardEventBus) return
+  boardEventBus.emit(board.sessionId, {
+    kind: 'proma_event',
+    event: {
+      type: 'collaboration_board_updated',
+      board: cloneBoard(board),
+    },
+  })
+}
+
+function getOrCreateBoard(sessionId: string): CollaborationBoardState {
+  const existing = boards.get(sessionId)
+  if (existing) return existing
+  const created: CollaborationBoardState = {
+    sessionId,
+    updatedAt: Date.now(),
+    tasks: [],
+  }
+  boards.set(sessionId, created)
+  return created
+}
+
+function nextTaskId(sessionId: string): string {
+  const current = (taskCounters.get(sessionId) ?? 0) + 1
+  taskCounters.set(sessionId, current)
+  return `T-${current}`
+}
+
+/** 获取指定会话的共享实时看板快照；尚无任务时返回空看板。 */
+export function getCollaborationBoard(sessionId: string): CollaborationBoardState {
+  const existing = boards.get(sessionId)
+  if (!existing) {
+    return {
+      sessionId,
+      updatedAt: 0,
+      tasks: [],
+    }
+  }
+  return cloneBoard(existing)
+}
+
+export interface CreateCollaborationBoardTaskInput {
+  title: string
+  description?: string
+  assignee: string
+  status?: CollaborationBoardTaskStatus
+  delegationId?: string
+  notes?: string
+}
+
+/** 批量在共享实时看板上创建任务，并返回最新看板快照与新增任务列表。 */
+export function createCollaborationBoardTasks(
+  sessionId: string,
+  items: CreateCollaborationBoardTaskInput[],
+  actor = 'coordinator',
+): { board: CollaborationBoardState; created: CollaborationBoardTask[] } {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('至少需要创建一个看板任务')
+  }
+  const board = getOrCreateBoard(sessionId)
+  const now = Date.now()
+  const created: CollaborationBoardTask[] = []
+
+  for (const item of items) {
+    const title = item.title?.trim()
+    if (!title) {
+      throw new Error('看板任务标题不能为空')
+    }
+    const assignee = item.assignee?.trim() || 'worker'
+    const status: CollaborationBoardTaskStatus =
+      item.status && VALID_BOARD_STATUSES.has(item.status) ? item.status : 'todo'
+    const task: CollaborationBoardTask = {
+      id: nextTaskId(sessionId),
+      title,
+      ...(item.description?.trim() ? { description: item.description.trim() } : {}),
+      status,
+      assignee,
+      ...(item.delegationId?.trim() ? { delegationId: item.delegationId.trim() } : {}),
+      ...(item.notes?.trim() ? { notes: item.notes.trim() } : {}),
+      updatedAt: now,
+      updatedBy: actor,
+    }
+    board.tasks.push(task)
+    created.push({ ...task })
+  }
+
+  board.updatedAt = now
+  emitBoardUpdated(board)
+  return { board: cloneBoard(board), created }
+}
+
+export interface UpdateCollaborationBoardTaskPatch {
+  status?: CollaborationBoardTaskStatus
+  assignee?: string
+  notes?: string
+  delegationId?: string
+  title?: string
+  description?: string
+}
+
+/** 更新共享实时看板中的单个任务，并返回最新看板快照与更新后的任务。 */
+export function updateCollaborationBoardTask(
+  sessionId: string,
+  taskId: string,
+  patch: UpdateCollaborationBoardTaskPatch,
+  actor = 'coordinator',
+): { board: CollaborationBoardState; task: CollaborationBoardTask } {
+  const board = boards.get(sessionId)
+  if (!board) {
+    throw new Error(`当前会话尚未初始化协作看板（未找到任务 ${taskId}）`)
+  }
+  const normalizedId = taskId.trim()
+  const target = board.tasks.find((item) => item.id === normalizedId)
+  if (!target) {
+    throw new Error(`未找到看板任务: ${normalizedId}`)
+  }
+  if (patch.status !== undefined && !VALID_BOARD_STATUSES.has(patch.status)) {
+    throw new Error(`无效的看板任务状态: ${String(patch.status)}`)
+  }
+
+  const now = Date.now()
+  if (patch.status !== undefined) target.status = patch.status
+  if (patch.assignee !== undefined && patch.assignee.trim()) target.assignee = patch.assignee.trim()
+  if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim()
+  if (patch.description !== undefined) target.description = patch.description.trim() || undefined
+  if (patch.delegationId !== undefined) target.delegationId = patch.delegationId.trim() || undefined
+  if (patch.notes !== undefined) target.notes = patch.notes.trim() || undefined
+  target.updatedAt = now
+  target.updatedBy = actor
+
+  board.updatedAt = now
+  emitBoardUpdated(board)
+  return { board: cloneBoard(board), task: { ...target } }
+}
+
+/** 清理会话看板（测试或重置用）。 */
+export function clearCollaborationBoard(sessionId: string): void {
+  boards.delete(sessionId)
+  taskCounters.delete(sessionId)
+}

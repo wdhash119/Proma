@@ -155,20 +155,29 @@ export function buildDelegationPrompt(input: {
   role: AgentDelegationRole
   task: string
   expectedOutput?: string
+  agentName?: string
+  boardEnabled?: boolean
 }): string {
   const expectedOutput = input.expectedOutput?.trim()
-  return `你是 Proma 协作子 Agent。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。
+  const agentName = input.agentName?.trim()
+  const identityLine = agentName
+    ? `你是 Proma 协作子 Agent「${agentName}」。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
+    : `你是 Proma 协作子 Agent。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
+  const boardSection = input.boardEnabled
+    ? `\n\n## 共享实时看板协作约定\n\n- 当前会话处于**协作模式**，你与协调器、其他具名工作 Agent 以及 verifier 共享同一块实时看板。\n- 可随时调用 \`mcp__collaboration__board_get\` 查看全局任务状态，开工时调用 \`mcp__collaboration__board_update_task\` 将你负责的任务更新为 \`in_progress\`，完成后更新为 \`in_review\`（若你是 verifier，核验通过请置为 \`done\`，发现缺陷请置为 \`blocked\` 并写明具体问题）。`
+    : ''
+  return `${identityLine}
 
 ## 工作边界
 
 - 只处理下面的子任务，不要扩展到父任务的其他部分。
 - 不要创建新的协作子会话。
 - 如需修改文件，保持改动最小，并在最终回复说明文件路径和验证结果。
-- 如果信息不足，直接列出缺口，不要编造。
+- 如果信息不足，直接列出缺口，不要编造。${boardSection}
 
 ## 子任务角色
 
-${input.role}
+${input.role}${agentName ? `（具名：${agentName}）` : ''}
 
 ## 子任务
 

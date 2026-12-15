@@ -19,6 +19,7 @@ import {
   agentMessageRefreshAtom,
   allPendingAskUserRequestsAtom,
   agentPromptSuggestionsAtom,
+  agentCollaborationBoardsAtom,
   recentlyModifiedPathsAtom,
   RECENTLY_MODIFIED_TTL_MS,
   applyAgentEvent,
@@ -1171,6 +1172,16 @@ export function useGlobalAgentListeners(): void {
           window.electronAPI.listAgentSessions()
             .then((sessions) => store.set(agentSessionsAtom, (prev) => mergeFetchedAgentSessions(prev, sessions)))
             .catch(console.error)
+        }
+
+        // 协作模式共享实时看板更新：即时同步到前端看板状态
+        if (payload.kind === 'proma_event' && payload.event.type === 'collaboration_board_updated') {
+          const updatedBoard = payload.event.board
+          store.set(agentCollaborationBoardsAtom, (prev) => {
+            const next = new Map(prev)
+            next.set(updatedBoard.sessionId, updatedBoard)
+            return next
+          })
         }
 
 

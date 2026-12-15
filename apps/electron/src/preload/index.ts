@@ -32,6 +32,7 @@ import type {
   SDKMessage,
   AgentSendInput,
   AgentDelegationPolicy,
+  CollaborationBoardState,
   AgentThinkingLevel,
   AgentStreamEvent,
   AgentStreamCompletePayload,
@@ -562,8 +563,11 @@ export interface ElectronAPI {
   /** 更新 Agent 会话人设选择（下一轮生效；undefined 回退默认人设） */
   updateAgentSessionPersona: (id: string, personaId?: string) => Promise<AgentSessionMeta>
 
-  /** 更新会话委派策略（下一轮生效；null 清除回默认模式） */
+  /** 更新会话委派策略（下一轮生效；null 清除回标准模式） */
   updateAgentSessionDelegationPolicy: (sessionId: string, policy: AgentDelegationPolicy | null) => Promise<AgentSessionMeta>
+
+  /** 获取会话的协作模式共享实时看板快照 */
+  getCollaborationBoard: (sessionId: string) => Promise<CollaborationBoardState>
 
   /** 选择或清除当前会话的活动 worktree */
   setAgentSessionActiveWorktree: (input: SetAgentSessionActiveWorktreeInput) => Promise<AgentSessionMeta>
@@ -1789,6 +1793,10 @@ const electronAPI: ElectronAPI = {
 
   updateAgentSessionDelegationPolicy: (sessionId: string, policy: AgentDelegationPolicy | null) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.UPDATE_SESSION_DELEGATION_POLICY, sessionId, policy)
+  },
+
+  getCollaborationBoard: (sessionId: string) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_COLLABORATION_BOARD, sessionId)
   },
 
   setAgentSessionActiveWorktree: (input: SetAgentSessionActiveWorktreeInput) => {

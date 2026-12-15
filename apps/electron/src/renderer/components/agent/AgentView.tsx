@@ -17,15 +17,23 @@ import * as React from 'react'
 import { unstable_batchedUpdates } from 'react-dom'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { CornerDownLeft, Square, Settings, X, Brain, Sparkles, ListTodo, Paperclip, Layers } from 'lucide-react'
+import { CornerDownLeft, Square, Settings, X, Sparkles, ListTodo, Paperclip, Layers } from 'lucide-react'
 import { AgentMessages, type AgentHistoryQuoteNavigationRequest } from './AgentMessages'
 import { AgentHeader } from './AgentHeader'
 import { AgentMessageQueue } from './AgentMessageQueue'
 import { SkillMentionNamesProvider } from './SkillMentionNamesProvider'
 import { ContextUsageBadge } from './ContextUsageBadge'
 import { AskUserBanner } from './AskUserBanner'
+import { CollaborationBoardBar } from './CollaborationBoardBar'
 import { ModelSelector } from '@/components/models/ModelSelector'
-import { DelegationCheckbox, DelegationPanel } from '@/components/agent/AgentDelegationPanel'
+import {
+  AdvancedModeToggle,
+  EXECUTION_MODE_META,
+  ExecutionModePanel,
+  ModelThinkingFooter,
+  ModelTriggerMetaPills,
+  THINKING_LEVEL_LABELS,
+} from '@/components/agent/AgentDelegationPanel'
 import { ChannelPlanQuotaBadge } from '@/components/models/ChannelPlanQuotaBadge'
 import { AttachmentPreviewItem } from '@/components/ai-elements/AttachmentPreviewItem'
 import { QuotedSelectionChip } from '@/components/diff/QuotedSelectionChip'
@@ -40,14 +48,10 @@ import {
   inputToolbarDisabledButtonClass,
   inputToolbarSendButtonClass,
 } from '@/components/ai-elements/input-toolbar-styles'
-import { preventHoverPopoverFocusRestore } from '@/components/ai-elements/input-toolbar-popover-focus'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { Switch } from '@/components/ui/switch'
-import { Slider } from '@/components/ui/slider'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -121,7 +125,7 @@ import { draftSessionIdsAtom } from '@/atoms/draft-session-atoms'
 import { sendWithCmdEnterAtom } from '@/atoms/shortcut-atoms'
 import { useOpenPreview } from '@/components/diff/preview-opener'
 import type { AgentDeferredQueueMessageInput, AgentDelegationPolicy, AgentSendInput, AgentPendingFile, AgentThinkingLevel, FileDialogLargeFile, FileDialogResult, ModelOption, ReasoningCapability, SDKMessage, SDKUserMessage } from '@proma/shared'
-import { inferContextWindow, inferReasoningTransport, isCodexFastModeSupportedModel, MAX_ATTACHMENT_SIZE, normalizeDelegationPolicy, normalizeReasoningCapabilityLevel, normalizeReasoningLevel, resolveReasoningCapability, resolveReasoningProfile } from '@proma/shared'
+import { inferContextWindow, inferReasoningTransport, isCodexFastModeSupportedModel, MAX_ATTACHMENT_SIZE, normalizeDelegationPolicy, normalizeReasoningCapabilityLevel, normalizeReasoningLevel, resolveAgentExecutionMode, resolveReasoningCapability, resolveReasoningProfile } from '@proma/shared'
 import { fileToBase64, formatFileNames, getFileParentPath } from '@/lib/file-utils'
 import { getFilePanelDragData, getMediaTypeFromFilename, INSERT_FILE_MENTION_EVENT, type FilePanelDragItem } from '@/lib/file-panel-drag'
 import {
@@ -314,150 +318,10 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-// ===== 思考模式 Hover Popover =====
+// ===== 思考强度档位常量 =====
 
 const OPENAI_THINKING_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'] as const satisfies readonly AgentThinkingLevel[]
 const OPENAI_STANDARD_THINKING_LEVELS = OPENAI_THINKING_LEVELS.slice(0, -1)
-type OpenAIThinkingLevel = AgentThinkingLevel
-const OPENAI_THINKING_LABELS: Record<OpenAIThinkingLevel, string> = {
-  off: '关闭',
-  minimal: '最小',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '极高',
-  max: '最大',
-}
-
-function normalizeOpenAIThinkingLevel(
-  level: AgentThinkingLevel | undefined,
-  levels: readonly OpenAIThinkingLevel[],
-): OpenAIThinkingLevel {
-  if (level === 'minimal') return 'low'
-  // max 会话设置在切到非 GPT-5.6 时由主进程降级为 xhigh；UI 同步展示有效档位。
-  if (level === 'max' && !levels.includes('max')) return 'xhigh'
-  return levels.includes(level as OpenAIThinkingLevel) ? level as OpenAIThinkingLevel : 'off'
-}
-
-interface CodexThinkingConfig {
-  thinkingLevel: AgentThinkingLevel
-  levels: readonly OpenAIThinkingLevel[]
-  onThinkingLevelChange: (level: AgentThinkingLevel) => void
-}
-
-interface AgentThinkingPopoverProps {
-  agentThinking: import('@proma/shared').ThinkingConfig | undefined
-  onToggle: () => void
-  codexConfig?: CodexThinkingConfig
-}
-
-function AgentThinkingPopover({ agentThinking, onToggle, codexConfig }: AgentThinkingPopoverProps): React.ReactElement {
-  const [open, setOpen] = React.useState(false)
-  const hoverTimeout = React.useRef<ReturnType<typeof setTimeout> | null>(null)
-  const popoverReceivedFocusRef = React.useRef(false)
-  const isCodex = Boolean(codexConfig)
-  const thinkingLevels = codexConfig?.levels ?? OPENAI_STANDARD_THINKING_LEVELS
-  const normalizedLevel = normalizeOpenAIThinkingLevel(
-    codexConfig?.thinkingLevel,
-    thinkingLevels,
-  )
-  const supportsThinkingToggle = thinkingLevels.includes('off')
-  const isEnabled = isCodex ? !supportsThinkingToggle || normalizedLevel !== 'off' : agentThinking?.type === 'adaptive'
-  const sliderPosition = thinkingLevels.indexOf(normalizedLevel)
-
-  const handleMouseEnter = React.useCallback(() => {
-    if (hoverTimeout.current) clearTimeout(hoverTimeout.current)
-    setOpen(true)
-  }, [])
-
-  const handleMouseLeave = React.useCallback(() => {
-    hoverTimeout.current = setTimeout(() => setOpen(false), 150)
-  }, [])
-
-  React.useEffect(() => {
-    return () => {
-      if (hoverTimeout.current) clearTimeout(hoverTimeout.current)
-    }
-  }, [])
-
-  const handleButtonClick = (): void => {
-    if (codexConfig) {
-      if (!supportsThinkingToggle) return
-      codexConfig.onThinkingLevelChange(isEnabled ? 'off' : 'high')
-      return
-    }
-    onToggle()
-  }
-
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className={cn(inputToolbarButtonClass, isEnabled && inputToolbarActiveButtonClass)}
-          onClick={handleButtonClick}
-          onMouseEnter={handleMouseEnter}
-          onMouseLeave={handleMouseLeave}
-        >
-          <Brain className="size-5" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        side="top"
-        align="center"
-        sideOffset={8}
-        className="w-64 p-3"
-        onMouseEnter={handleMouseEnter}
-        onMouseLeave={handleMouseLeave}
-        onFocusCapture={() => {
-          popoverReceivedFocusRef.current = true
-        }}
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        onCloseAutoFocus={(event) => {
-          preventHoverPopoverFocusRestore(event, popoverReceivedFocusRef.current)
-          popoverReceivedFocusRef.current = false
-        }}
-      >
-        <div className="flex flex-col gap-3">
-          {codexConfig ? (
-            <>
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-4">
-                  <span className="text-xs font-medium text-foreground/80">思考深度</span>
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {OPENAI_THINKING_LABELS[normalizedLevel]}
-                  </span>
-                </div>
-                <Slider
-                  value={[sliderPosition]}
-                  onValueChange={([position]) => codexConfig.onThinkingLevelChange(thinkingLevels[position!]!)}
-                  min={0}
-                  max={thinkingLevels.length - 1}
-                  step={1}
-                  aria-label="思考深度"
-                />
-                <div className="flex justify-between text-[10px] text-muted-foreground">
-                  {thinkingLevels.map((level) => <span key={level}>{OPENAI_THINKING_LABELS[level]}</span>)}
-                </div>
-              </div>
-            </>
-          ) : (
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-xs text-foreground/70">思考模式</span>
-              <Switch
-                checked={isEnabled}
-                onCheckedChange={onToggle}
-                className="h-4 w-7 [&>span]:size-3 [&>span]:data-[state=checked]:translate-x-3"
-              />
-            </div>
-          )}
-        </div>
-      </PopoverContent>
-    </Popover>
-  )
-}
 
 interface AgentViewProps {
   sessionId: string
@@ -526,6 +390,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const sessionMetaChannelId = sessionMeta?.channelId
   const sessionMetaModelId = sessionMeta?.modelId
   // 委派策略：历史数据可能带脏字段，统一经 normalize 规范化；null = 默认模式。
+  const [advancedModeOpen, setAdvancedModeOpen] = React.useState(false)
   const delegationPolicy = React.useMemo(
     () => normalizeDelegationPolicy(sessionMeta?.delegationPolicy) ?? null,
     [sessionMeta?.delegationPolicy],
@@ -2989,26 +2854,6 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       ),
     }] : []),
     {
-      key: 'thinking',
-      node: (
-        <AgentThinkingPopover
-          agentThinking={agentThinking}
-          onToggle={() => {
-            const next = agentThinking?.type === 'adaptive'
-              ? { type: 'disabled' as const }
-              : { type: 'adaptive' as const }
-            setAgentThinking(next)
-            window.electronAPI.updateSettings({ agentThinking: next })
-          }}
-          codexConfig={isSessionThinkingAvailable ? {
-            thinkingLevel: openAIThinkingLevel,
-            levels: openAIThinkingLevels,
-            onThinkingLevelChange: (level) => { void updateReasoningLevel(level) },
-          } : undefined}
-        />
-      ),
-    },
-    {
       key: 'live-compact',
       node: (
         <Tooltip>
@@ -3084,14 +2929,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     isCodexFastModeAvailable,
     codexFastModeEnabled,
     handleCodexFastModeChange,
-    isSessionThinkingAvailable,
-    openAIThinkingLevel,
-    openAIThinkingLevels,
-    updateReasoningLevel,
     backgroundWaiting,
     sessionId,
-    agentThinking,
-    setAgentThinking,
     sessionMeta?.personaId,
     handlePersonaSelect,
     streaming,
@@ -3147,6 +2986,9 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     </>
   ) : sendButton
 
+  const currentExecutionMode = resolveAgentExecutionMode(delegationPolicy)
+  const modelTooltipExtra = `${isSessionThinkingAvailable ? `思考：${THINKING_LEVEL_LABELS[openAIThinkingLevel]}` : (agentThinking?.type === 'adaptive' ? '思考：开启' : '思考：关闭')} · ${EXECUTION_MODE_META[currentExecutionMode].label}模式`
+
   const inputTrailingNode = (
     <>
       <div className="flex min-w-0 items-center gap-1 [&_.model-selector-trigger>span]:max-w-[min(18rem,42vw)]">
@@ -3158,19 +3000,49 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           // 否则任一触发器打开时会同时挂载两侧的 Popover，遮挡并阻断模型切换。
           useSharedOpenState={!embedded}
           searchRowEnd={
-            <DelegationCheckbox
-              enabled={delegationPolicy !== null}
-              disabled={isDelegationChildSession}
-              disabledReason="协作子会话不会再继续发起协作"
-              onEnabledChange={(enabled) => handleDelegationPolicyChange(enabled ? { mode: 'inherit' } : null)}
+            <AdvancedModeToggle
+              checked={advancedModeOpen}
+              onCheckedChange={setAdvancedModeOpen}
+              activeExecutionMode={currentExecutionMode}
             />
           }
-          sidePanel={delegationPolicy ? (
-            <DelegationPanel policy={delegationPolicy} onChange={handleDelegationPolicyChange} currentModel={delegationCurrentModel} />
-          ) : undefined}
-          triggerBadge={delegationPolicy ? (
-            <span className="pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary" />
-          ) : undefined}
+          footer={
+            <ModelThinkingFooter
+              agentThinking={agentThinking}
+              onAdaptiveToggle={() => {
+                const next = agentThinking?.type === 'adaptive'
+                  ? { type: 'disabled' as const }
+                  : { type: 'adaptive' as const }
+                setAgentThinking(next)
+                window.electronAPI.updateSettings({ agentThinking: next })
+              }}
+              leveledConfig={isSessionThinkingAvailable ? {
+                thinkingLevel: openAIThinkingLevel,
+                levels: openAIThinkingLevels,
+                onThinkingLevelChange: (level) => { void updateReasoningLevel(level) },
+              } : undefined}
+            />
+          }
+          sidePanel={
+            advancedModeOpen ? (
+              <ExecutionModePanel
+                policy={delegationPolicy}
+                onChange={handleDelegationPolicyChange}
+                currentModel={delegationCurrentModel}
+                disabled={isDelegationChildSession}
+                disabledReason="协作子会话不能再切换执行模式或继续委派"
+              />
+            ) : undefined
+          }
+          triggerSuffix={
+            <ModelTriggerMetaPills
+              supportsLeveledThinking={isSessionThinkingAvailable}
+              thinkingLevel={openAIThinkingLevel}
+              adaptiveThinkingEnabled={agentThinking?.type === 'adaptive'}
+              executionMode={currentExecutionMode}
+            />
+          }
+          tooltipExtra={modelTooltipExtra}
         />
       </div>
       {sendControl}
@@ -3231,6 +3103,9 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
         {/* AskUserQuestion 交互式问答横幅 */}
         <AskUserBanner sessionId={sessionId} />
+
+        {/* 协作模式共享实时看板（有任务时自动出现，支持折叠） */}
+        <CollaborationBoardBar sessionId={sessionId} />
 
         {/* 输入区域 — 交互横幅显示时隐藏，由横幅替代 */}
         {!hasBannerOverlay && (

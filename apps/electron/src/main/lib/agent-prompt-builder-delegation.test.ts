@@ -55,41 +55,70 @@ const baseContext = {
 }
 
 describe('系统提示词的委派策略段', () => {
-  test('Given 无策略 When 构建提示词 Then 保持默认继承文案且不开启协作模式分工', () => {
+  test('Given 无策略 When 构建提示词 Then 处于标准模式且不干预执行方式', () => {
     const prompt = buildSystemPrompt(baseContext)
     expect(prompt).toContain('委派默认复用当前模型 `claude-sonnet-4-5`；用户指定其他模型时，先查询可用模型。')
     expect(prompt).not.toContain('不要也不能为委派指定其他模型。')
-    expect(prompt).toContain('独立并行探索或对抗审查才使用 `collaboration`')
+    expect(prompt).toContain('## 执行模式：标准模式')
+    expect(prompt).toContain('不额外干预执行方式')
     expect(prompt).not.toContain('主模型负责规划、协调和审核')
   })
 
-  test('Given inherit 策略 When 构建提示词 Then 说明固定为当前对话模型并启用协作模式分工', () => {
+  test('Given 委派模式（兼容旧版 inherit 策略）When 构建提示词 Then 说明固定当前模型并启用委派分工', () => {
     const prompt = buildSystemPrompt({
       ...baseContext,
       delegationPolicy: { policy: { mode: 'inherit' }, effectiveMode: 'inherit' },
     })
     expect(prompt).toContain('委派模型已由用户固定为当前对话模型；不要也不能为委派指定其他模型。')
     expect(prompt).not.toContain('委派默认复用当前模型')
-    // 协作段同步声明策略固定与主/从分工
+    expect(prompt).toContain('## 执行模式：委派模式')
     expect(prompt).toContain('委派模型已由用户策略固定')
     expect(prompt).toContain('主模型负责规划、协调和审核')
-    expect(prompt).toContain('委派模型（协作子会话）负责具体执行')
-    expect(prompt).not.toContain('独立并行探索或对抗审查才使用 `collaboration`')
+    expect(prompt).toContain('委派模型（子会话）负责具体实施')
+    expect(prompt).not.toContain('不额外干预执行方式')
   })
 
-  test('Given specified 策略 When 构建提示词 Then 文案含被固定的模型 id 且启用协作模式分工', () => {
+  test('Given specified 策略（委派模式）When 构建提示词 Then 文案含被固定的模型 id 且启用委派分工', () => {
     const prompt = buildSystemPrompt({
       ...baseContext,
       delegationPolicy: {
-        policy: { mode: 'specified', channelId: 'channel-a', modelId: 'deepseek-v3' },
+        policy: { mode: 'specified', executionMode: 'delegation', channelId: 'channel-a', modelId: 'deepseek-v3' },
         effectiveMode: 'specified',
         channelName: '自定义渠道',
       },
     })
     expect(prompt).toContain('委派模型已由用户固定为 `deepseek-v3`；不要也不能为委派指定其他模型。')
     expect(prompt).not.toContain('委派默认复用当前模型')
+    expect(prompt).toContain('## 执行模式：委派模式')
     expect(prompt).toContain('主模型负责规划、协调和审核')
-    expect(prompt).toContain('委派模型（协作子会话）负责具体执行')
+    expect(prompt).toContain('委派模型（子会话）负责具体实施')
+  })
+
+  test('Given 协作模式 When 构建提示词 Then 声明共享实时看板与具名工作 Agent + verifier 机制', () => {
+    const prompt = buildSystemPrompt({
+      ...baseContext,
+      delegationPolicy: {
+        policy: { mode: 'inherit', executionMode: 'collaboration' },
+        effectiveMode: 'inherit',
+      },
+    })
+    expect(prompt).toContain('## 执行模式：协作模式（共享实时看板）')
+    expect(prompt).toContain('mcp__collaboration__board_create_tasks')
+    expect(prompt).toContain('具名工作 Agent')
+    expect(prompt).toContain('verifier')
+  })
+
+  test('Given 深研模式 When 构建提示词 Then 声明实现-质疑-修复-重新验证四阶段流水线', () => {
+    const prompt = buildSystemPrompt({
+      ...baseContext,
+      delegationPolicy: {
+        policy: { mode: 'inherit', executionMode: 'deep_research' },
+        effectiveMode: 'inherit',
+      },
+    })
+    expect(prompt).toContain('## 执行模式：深研模式（多 Agent 流水线）')
+    expect(prompt).toContain('实现 → 质疑 → 修复 → 重新验证')
+    expect(prompt).toContain('re-verifier')
   })
 
   test('Given 策略设置了上限 When 构建提示词 Then 第一轮就声明并发上限', () => {
@@ -115,7 +144,7 @@ describe('系统提示词的委派策略段', () => {
     expect(buildSystemPrompt(baseContext)).not.toContain('本会话同时运行的委派子会话上限')
   })
 
-  test('Given specified 降级为 default When 构建提示词 Then 模型规则回落默认但仍保持协作模式分工', () => {
+  test('Given specified 降级为 default When 构建提示词 Then 模型规则回落默认但仍保持委派模式分工', () => {
     const prompt = buildSystemPrompt({
       ...baseContext,
       delegationPolicy: {

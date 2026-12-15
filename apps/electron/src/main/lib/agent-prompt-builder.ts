@@ -4,7 +4,7 @@
  */
 
 import type { PromaPermissionMode, SessionWorkbenchLayout } from '@proma/shared'
-import { buildPersonaPromptSection, resolveDelegationConcurrencyCap, type Persona } from '@proma/shared'
+import { buildPersonaPromptSection, resolveAgentExecutionMode, resolveDelegationConcurrencyCap, type Persona } from '@proma/shared'
 import { MAX_RUNNING_DELEGATIONS_PER_PARENT } from './agent-collaboration-utils'
 import { lstatSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -161,7 +161,7 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
   const sessionContextDir = workspace?.sessionContextDir ?? '.context'
   const projectContextDir = workspace?.workspaceContextDir ?? '.context'
   const delegationMode = ctx.delegationPolicy?.effectiveMode ?? 'default'
-  const collaborationModeEnabled = Boolean(ctx.delegationPolicy?.policy)
+  const executionMode = resolveAgentExecutionMode(ctx.delegationPolicy?.policy)
   const policyModelId = ctx.delegationPolicy?.policy?.modelId
   // 委派上限从第一轮就对 Agent 可见；用户未设置时不额外声明（与历史行为一致）。
   const delegationCap = ctx.delegationPolicy?.policy?.maxConcurrent !== undefined
@@ -181,13 +181,26 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
     ? ''
     : '\n- 委派模型已由用户策略固定，不要为委派选择模型。'
   const collaborationSection = ctx.collaborationAvailable
-    ? collaborationModeEnabled
-      ? `## 协作（已开启协作模式）
-- **默认分工**：本会话已开启协作模式，默认由**主模型负责规划、协调和审核**，**委派模型（协作子会话）负责具体执行**。
+    ? executionMode === 'delegation'
+      ? `## 执行模式：委派模式
+- **默认分工**：本会话处于**委派模式**，默认由**主模型负责规划、协调和审核**，**委派模型（子会话）负责具体实施**。
 - **主模型职责**：理解需求、拆解任务与边界、必要时做少量轻量只读探查以制定计划，通过 \`collaboration\` 工具派发执行子任务（独立任务并行派发，有依赖的任务分阶段派发），处理子会话阻塞问题，调用 \`wait_for_delegations\` 收敛结果，审核子会话的代码、方案与验证结果后向用户汇总交付。
-- **委派执行边界**：凡涉及具体实现、文件修改、批量改动、命令/测试执行、深度调研或长耗时分析等实质性执行工作，默认交给委派子会话完成，不要由主模型直接包办具体执行；简单问答、需求澄清、轻量只读核对（如检查 diff 或关键文件）可直接由主模型处理。
+- **委派执行边界**：凡涉及具体实现、文件修改、批量改动、命令/测试执行、深度调研或长耗时分析等实质性执行工作，默认交给委派子会话完成，不要由主模型直接包办具体实施；简单问答、需求澄清、轻量只读核对（如检查 diff 或关键文件）可直接由主模型处理。
 - **自包含与收敛**：先建可见进度项，委派说明保持自包含（写清背景、范围、授权与验收标准）；收敛并审核结果后更新父任务。子会话不得继续委派。${collaborationModelLockRule}`
-      : '## 协作\n独立并行探索或对抗审查才使用 `collaboration`；先建可见进度项，委派说明保持自包含，收敛结果后更新父任务。子会话不得继续委派。'
+      : executionMode === 'collaboration'
+        ? `## 执行模式：协作模式（共享实时看板）
+- **核心机制**：本会话处于**协作模式**，你作为**协调器（Coordinator）**，带领多个**具名工作 Agent** 与一个独立 **verifier** 围绕同一块**共享实时看板**对齐工作。
+- **看板驱动拆分**：接到非纯问答任务后，先调用 \`mcp__collaboration__board_create_tasks\` 将目标拆分为边界清晰的看板任务，为每项执行任务指派具名工作 Agent（如 \`worker-core\`、\`worker-ui\`、\`worker-test\`），并为最终验收建立指派给 \`verifier\` 的核验任务。
+- **具名派发与状态对齐**：调用 \`delegate_agent\` / \`delegate_agents\` 时传入 \`agentName\` 与对应看板任务 ID；工作 Agent 会在开工时通过 \`board_update_task\` 将任务更新为 \`in_progress\`，完成后更新为 \`in_review\` 并写明产出摘要。协调器也可按需用 \`board_get\` / \`board_update_task\` 同步进展与关联 \`delegationId\`。
+- **独立 Verifier 闭环**：工作 Agent 收敛后，必须派发独立 \`verifier\`（\`agentName: "verifier"\`、\`role: "review"\`）读取共享看板并对照原始需求逐项核验产出与测试结果；通过置为 \`done\`，发现问题置为 \`blocked\` 并写清缺陷。存在 \`blocked\` 时由协调器续派或重派对应具名工作 Agent 修复并再次交由 \`verifier\` 确认，直至全部 \`done\` 后交付。子会话不得继续委派。${collaborationModelLockRule}`
+        : executionMode === 'deep_research'
+          ? `## 执行模式：深研模式（多 Agent 流水线）
+- **流水线编排**：本会话处于**深研模式**，采用四阶段多 Agent 质量闭环流水线——**实现 → 质疑 → 修复 → 重新验证**，确保高难度方案与代码经过独立对抗检验。
+- **阶段 1 · 实现（Implement）**：先明确目标、约束与验收标准，派发工作 Agent（如 \`agentName: "implementer"\`，\`role: "implement"\` 或 \`"research"\`）产出完整初版方案/实现与基础自检，调用 \`wait_for_delegations\` 收敛。
+- **阶段 2 · 质疑（Challenge）**：派发独立对抗式质疑 Agent（如 \`agentName: "critic"\`，\`role: "review"\`），在不暴露实现者主观辩护的前提下，系统质疑假设、排查边界缺陷、逻辑漏洞、性能与安全风险，输出带复现/证据的具体问题清单（只读质疑，不直接改代码）。
+- **阶段 3 · 修复（Fix）**：将质疑清单交由修复工作 Agent（可续派 \`implementer\` 或新派 \`fixer\`）逐条处理——对成立缺陷完成实质修复并补齐测试，对确属误报的条目给出可核查的证据反驳。
+- **阶段 4 · 重新验证（Re-verify）**：派发独立验证 Agent（如 \`agentName: "re-verifier"\`，\`role: "review"\`）对修复后的完整解决方案与测试执行独立复验，确认所有有效问题已关闭且无回归；若仍有阻塞项则回到修复阶段，全部通过后再向用户汇总交付（简明呈现关键质疑与修复闭环）。子会话不得继续委派。${collaborationModelLockRule}`
+          : '## 执行模式：标准模式\n不额外干预执行方式，由你根据任务复杂度自主决定直接完成，或在需要独立并行探索/对抗审查时按需使用 `collaboration` 工具。子会话不得继续委派。'
     : undefined
   const canMaintainProjectKnowledge = ctx.projectKnowledgeMaintenanceApproved === true
   const agentsMaintenanceMode = canMaintainProjectKnowledge

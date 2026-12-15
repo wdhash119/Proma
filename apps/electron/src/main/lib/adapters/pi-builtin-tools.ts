@@ -10,7 +10,7 @@
 import { Type } from 'typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
-import { AGENT_IPC_CHANNELS, getTerminalProfilesForPlatform, normalizePathForCompare, parseTerminalProfile } from '@proma/shared'
+import { AGENT_IPC_CHANNELS, getTerminalProfilesForPlatform, normalizePathForCompare, parseTerminalProfile, resolveAgentExecutionMode } from '@proma/shared'
 import type {
   AgentWorkspace,
   CreateAutomationInput,
@@ -47,6 +47,7 @@ import { formatWebSearchOutcome, searchWeb } from '../web-search-service'
 import { buildPromaSelfTools } from './pi-proma-self-tools'
 import { buildInstructionMigrationTools, resolveInstructionContext } from './pi-instruction-migration-tools'
 import { buildMemoryExtraTools } from './pi-memory-extra-tools'
+import { buildPiCollaborationBoardTools } from '../agent-collaboration-tools'
 import { buildComputerUseTools } from './pi-computer-use-tools'
 import { buildStewardTools } from './pi-steward-tools'
 import { buildSshWorkspaceTools } from './pi-ssh-tools'
@@ -1708,6 +1709,25 @@ export async function buildPiBuiltinTools(
       tools.push(...collaborationTools as ToolDefinition[])
     } catch (error) {
       console.error('[Pi 桥接] 注入 collaboration 工具失败:', error)
+    }
+  } else if (ctx.triggeredBy === 'delegation') {
+    // 协作模式的子 Agent（具名工作 Agent 与 verifier）共享父会话的实时看板，仅开放读/改，不可再派子会话。
+    try {
+      const childMeta = getAgentSessionMeta(ctx.sessionId)
+      const boardSessionId = childMeta?.parentSessionId ?? childMeta?.rootSessionId
+      const parentMeta = boardSessionId ? getAgentSessionMeta(boardSessionId) : undefined
+      if (boardSessionId && resolveAgentExecutionMode(parentMeta?.delegationPolicy) === 'collaboration') {
+        const actorName = childMeta?.title?.match(/^\[([^\]]+)\]/)?.[1]
+          ?? (childMeta?.delegationRole === 'review' ? 'verifier' : childMeta?.title || 'worker')
+        const boardTools = buildPiCollaborationBoardTools(sdk, {
+          boardSessionId,
+          actorName,
+          allowCreate: false,
+        })
+        tools.push(...boardTools as ToolDefinition[])
+      }
+    } catch (error) {
+      console.error('[Pi 桥接] 注入协作子会话看板工具失败:', error)
     }
   }
 

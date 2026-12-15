@@ -97,11 +97,50 @@ export type AgentEffort = 'low' | 'medium' | 'high' | 'max'
 /** Agent 思考等级（用于 Pi runtime；Claude runtime 继续使用 ThinkingConfig/AgentEffort） */
 export type AgentThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+/** 会话执行模式：
+ * - standard: 标准模式（不干预，让模型自己决定如何完成任务）
+ * - delegation: 委派模式（主模型负责规划、协调和审核，子模型负责具体实施）
+ * - collaboration: 协作模式（多 Agent 围着共享的实时看板对齐工作，协调器拆分给具名工作 Agent 与 verifier）
+ * - deep_research: 深研模式（多 Agent 流水线：实现 → 质疑 → 修复 → 重新验证）
+ */
+export type AgentExecutionMode = 'standard' | 'delegation' | 'collaboration' | 'deep_research'
+
+/** 启用多 Agent 策略时的执行模式（非标准模式）。 */
+export type AgentMultiAgentExecutionMode = Exclude<AgentExecutionMode, 'standard'>
+
+/** 共享实时看板的任务状态。 */
+export type CollaborationBoardTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'blocked'
+
+/** 共享实时看板中的单个任务项。 */
+export interface CollaborationBoardTask {
+  id: string
+  title: string
+  description?: string
+  status: CollaborationBoardTaskStatus
+  /** 具名工作 Agent 或 verifier（如 worker-frontend / verifier） */
+  assignee: string
+  /** 关联的子会话委派 ID（可选） */
+  delegationId?: string
+  /** 进展或 verifier 核验备注 */
+  notes?: string
+  updatedAt: number
+  updatedBy?: string
+}
+
+/** 会话级共享实时看板快照。 */
+export interface CollaborationBoardState {
+  sessionId: string
+  updatedAt: number
+  tasks: CollaborationBoardTask[]
+}
+
 /** 委派策略模式。default 不写入 meta（缺省即 default）。 */
 export type AgentDelegationMode = 'default' | 'inherit' | 'specified'
 
-/** 会话级委派策略；写在 AgentSessionMeta.delegationPolicy 上。 */
+/** 会话级执行/委派策略；写在 AgentSessionMeta.delegationPolicy 上。 */
 export interface AgentDelegationPolicy {
+  /** 执行模式；历史仅含 mode='inherit'|'specified' 的策略兼容视为 'delegation' */
+  executionMode?: AgentMultiAgentExecutionMode
   mode: AgentDelegationMode
   /** 仅 mode='specified' 有意义；与 modelId 成对出现 */
   channelId?: string
@@ -110,6 +149,20 @@ export interface AgentDelegationPolicy {
   maxConcurrent?: number
   /** 委派子会话思考强度；设置后硬覆盖 Agent 传参 */
   thinkingLevel?: AgentThinkingLevel
+}
+
+/** 非标准执行模式白名单。 */
+const AGENT_MULTI_AGENT_MODES: readonly string[] = ['delegation', 'collaboration', 'deep_research']
+
+/** 从会话策略解析当前执行模式；未配置策略一律为 standard。 */
+export function resolveAgentExecutionMode(
+  policy: AgentDelegationPolicy | null | undefined,
+): AgentExecutionMode {
+  if (!policy) return 'standard'
+  if (policy.executionMode && AGENT_MULTI_AGENT_MODES.includes(policy.executionMode)) {
+    return policy.executionMode
+  }
+  return 'delegation'
 }
 
 /** 思考强度七档白名单，用于丢弃非法值。 */
@@ -127,16 +180,24 @@ function clampDelegationConcurrency(value: number): number | undefined {
 }
 
 /**
- * 兼容读取：非对象、mode 缺失/非法/'default'、specified 缺 channelId+modelId → undefined（= 默认模式），绝不抛错。
+ * 兼容读取：非对象、mode 缺失/非法/'default'、specified 缺 channelId+modelId → undefined（= 标准模式），绝不抛错。
  *
+ * executionMode 缺省或非法时兼容归一化为 'delegation'；
  * maxConcurrent 仅保留数字（越界钳制到 [1,50]，非有限数字丢弃）；thinkingLevel 非七档值时丢弃。
  */
 export function normalizeDelegationPolicy(raw: unknown): AgentDelegationPolicy | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const record = raw as Record<string, unknown>
   const mode = record.mode
-  // default 缺省、非法值一律视为未设置策略。
-  if (mode !== 'inherit' && mode !== 'specified') return undefined
+  const hasExplicitExecutionMode =
+    typeof record.executionMode === 'string' && AGENT_MULTI_AGENT_MODES.includes(record.executionMode)
+  // 历史仅含 mode='default'（无明确多 Agent 执行模式）或非法 mode 一律视为未设置策略（标准模式）；
+  // 若已显式指定多 Agent 执行模式且 mode='default'，表示「子 Agent 模型来源：自动（不干预主模型派发）」。
+  if (mode === 'default') {
+    if (!hasExplicitExecutionMode) return undefined
+  } else if (mode !== 'inherit' && mode !== 'specified') {
+    return undefined
+  }
 
   let channelId: string | undefined
   let modelId: string | undefined
@@ -149,7 +210,12 @@ export function normalizeDelegationPolicy(raw: unknown): AgentDelegationPolicy |
     modelId = rawModelId
   }
 
-  const policy: AgentDelegationPolicy = { mode }
+  const executionMode: AgentMultiAgentExecutionMode =
+    typeof record.executionMode === 'string' && AGENT_MULTI_AGENT_MODES.includes(record.executionMode)
+      ? record.executionMode as AgentMultiAgentExecutionMode
+      : 'delegation'
+
+  const policy: AgentDelegationPolicy = { executionMode, mode }
   if (channelId !== undefined) policy.channelId = channelId
   if (modelId !== undefined) policy.modelId = modelId
 
@@ -671,6 +737,8 @@ export type AgentEvent =
   | { type: 'model_resolved'; model: string }
   // 权限模式变更（Plan → bypassPermissions 等）
   | { type: 'permission_mode_changed'; mode: PromaPermissionMode }
+  // 协作模式共享实时看板更新
+  | { type: 'collaboration_board_updated'; board: CollaborationBoardState }
 
 // ===== Proma 内部事件（SDK 不覆盖的场景） =====
 
@@ -699,6 +767,8 @@ export type PromaEvent =
   | { type: 'run_stopped'; startedAt?: number; runGeneration?: number }
   // 协作子会话阻塞事件上浮
   | { type: 'delegation_blocked'; delegationId: string; blockedEvent: unknown }
+  // 协作模式共享实时看板更新
+  | { type: 'collaboration_board_updated'; board: CollaborationBoardState }
   // 自动任务会话被用户接管（毕业）
   | { type: 'automation_graduated' }
 
@@ -2249,6 +2319,8 @@ export const AGENT_IPC_CHANNELS = {
   UPDATE_SESSION_REASONING_LEVEL: 'agent:update-session-reasoning-level',
   /** 更新指定会话的委派策略（下一轮运行生效） */
   UPDATE_SESSION_DELEGATION_POLICY: 'agent:update-session-delegation-policy',
+  /** 获取会话的协作模式共享实时看板快照 */
+  GET_COLLABORATION_BOARD: 'agent:get-collaboration-board',
 
   // AskUserQuestion 交互式问答
   /** AskUser 响应（渲染进程 → 主进程） */

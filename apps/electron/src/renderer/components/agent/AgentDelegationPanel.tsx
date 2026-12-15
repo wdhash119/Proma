@@ -1,19 +1,29 @@
 /**
- * AgentDelegationPanel - 会话「协作」策略 UI
+ * AgentDelegationPanel - 模型选择弹窗内的「思考强度」与「执行模式」配置 UI
  *
- * 两块导出：
- * - DelegationCheckbox：模型选择器搜索行最右端的「协作」复选框；勾选 = 开启协作模式
- *   （主模型负责规划、协调和审核，委派模型负责具体执行；默认模型来源为「继承」），
- *   取消勾选 = 清除策略（回到默认模式）；
- * - DelegationPanel：模型选择器弹层扩展出的右栏，含模式、委派模型、运行上限、思考强度。
- *
- * 面板内所有控件即改即存，由宿主（AgentView）负责乐观更新与持久化；
- * 委派模型用固定显示的下拉框：继承模式展示禁用的当前主模型，指定模式可切换。
+ * 导出模块：
+ * - ModelThinkingFooter：合并进模型选择弹窗左栏底部的思考强度选择器（一键分段切换 / 自适应开关）；
+ * - ExecutionModePanel：模型选择弹窗右栏的执行模式与子 Agent 配置面板，支持四种执行模式：
+ *   1. 标准模式（standard）：不干预，让模型自己决定如何完成任务；
+ *   2. 委派模式（delegation）：主模型负责规划、协调和审核，子模型负责具体实施；
+ *   3. 协作模式（collaboration）：多 Agent 围着共享的实时看板对齐工作，协调器拆分给具名工作 Agent 与 verifier；
+ *   4. 深研模式（deep_research）：多 Agent 流水线，依次实现、质疑、修复并重新验证解决方案。
+ * - ModelTriggerMetaPills：模型触发按钮内的紧凑状态胶囊（当前思考强度 + 非标准执行模式）。
  */
 
 import * as React from 'react'
 import { useAtomValue } from 'jotai'
-import { AlertTriangle, Minus, Plus } from 'lucide-react'
+import {
+  AlertTriangle,
+  Brain,
+  FlaskConical,
+  GitFork,
+  Kanban,
+  Lock,
+  Minus,
+  Plus,
+  Sparkles,
+} from 'lucide-react'
 import {
   Select,
   SelectContent,
@@ -23,6 +33,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import {
   Tooltip,
   TooltipContent,
@@ -31,12 +42,30 @@ import {
 import { channelsAtom, channelsLoadedAtom } from '@/atoms/channel-atoms'
 import { getModelLogo } from '@/lib/model-logo'
 import { cn } from '@/lib/utils'
-import type { AgentDelegationPolicy, AgentThinkingLevel, Channel } from '@proma/shared'
+import {
+  resolveAgentExecutionMode,
+  type AgentDelegationPolicy,
+  type AgentExecutionMode,
+  type AgentMultiAgentExecutionMode,
+  type AgentThinkingLevel,
+  type Channel,
+  type ThinkingConfig,
+} from '@proma/shared'
 
-/** 未设置思考强度时 Select 的占位值（Radix Select 不接受空字符串 value）。 */
+/** 未设置子会话思考强度时 Select 的占位值（Radix Select 不接受空字符串 value）。 */
 const THINKING_LEVEL_UNSET = '__unset__'
 
-/** 思考强度七档的中文标签，与 AgentView 工具栏的思考模式文案保持一致。 */
+/** 思考强度七档的中文标签。 */
+export const THINKING_LEVEL_LABELS: Record<AgentThinkingLevel, string> = {
+  off: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
+}
+
 const THINKING_LEVEL_OPTIONS: readonly { value: AgentThinkingLevel; label: string }[] = [
   { value: 'off', label: '关闭' },
   { value: 'minimal', label: '极低' },
@@ -51,17 +80,77 @@ const THINKING_LEVEL_OPTIONS: readonly { value: AgentThinkingLevel; label: strin
 const MAX_CONCURRENT_MIN = 1
 const MAX_CONCURRENT_MAX = 50
 
-/** 面板内的小节标题样式。 */
-const SECTION_LABEL_CLASS = 'text-xs font-medium text-muted-foreground/80'
-/** 面板内的说明文字样式。 */
-const SECTION_HINT_CLASS = 'text-[11px] leading-relaxed text-muted-foreground/70'
+const SECTION_LABEL_CLASS = 'text-xs font-medium text-muted-foreground/85'
 
-/** 渠道是否参与委派模型候选：渠道启用且有至少一个启用的模型。 */
+interface ExecutionModeMeta {
+  id: AgentExecutionMode
+  label: string
+  shortDesc: string
+  detailDesc: string
+  workflowHint?: string
+  icon: React.ComponentType<{ className?: string }>
+  accentTextClass: string
+  activeCardClass: string
+  pillClass: string
+}
+
+export const EXECUTION_MODE_META: Record<AgentExecutionMode, ExecutionModeMeta> = {
+  standard: {
+    id: 'standard',
+    label: '标准',
+    shortDesc: '不干预，模型自主决策',
+    detailDesc: '不额外干预执行策略，由模型根据任务复杂度自主选择直接完成或按需调用工具。',
+    icon: Sparkles,
+    accentTextClass: 'text-foreground',
+    activeCardClass: 'border-primary/60 bg-primary/[0.06] text-foreground shadow-2xs',
+    pillClass: 'bg-muted/70 text-muted-foreground',
+  },
+  delegation: {
+    id: 'delegation',
+    label: '委派',
+    shortDesc: '主模型规划审核，子模型实施',
+    detailDesc: '主模型负责需求拆解、协调与最终审核，具体实现与调研默认委派给子会话执行。',
+    workflowHint: '主模型规划 → 派发子模型实施 → 收敛审核交付',
+    icon: GitFork,
+    accentTextClass: 'text-indigo-600 dark:text-indigo-400',
+    activeCardClass: 'border-indigo-500/60 bg-indigo-500/[0.07] text-foreground shadow-2xs',
+    pillClass: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
+  },
+  collaboration: {
+    id: 'collaboration',
+    label: '协作',
+    shortDesc: '共享实时看板，具名分工核验',
+    detailDesc: '多 Agent 围着共享实时看板对齐工作，协调器拆分给具名工作 Agent 与独立 verifier 闭环核验。',
+    workflowHint: '协调器拆看板 → 具名 Worker 并行 → Verifier 验收',
+    icon: Kanban,
+    accentTextClass: 'text-emerald-600 dark:text-emerald-400',
+    activeCardClass: 'border-emerald-500/60 bg-emerald-500/[0.07] text-foreground shadow-2xs',
+    pillClass: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+  },
+  deep_research: {
+    id: 'deep_research',
+    label: '深研',
+    shortDesc: '实现 → 质疑 → 修复 → 重验',
+    detailDesc: '多 Agent 质量闭环流水线：工作 Agent 依次实现方案、独立质疑找漏、定向修复并重新验证。',
+    workflowHint: '实现 → 对抗质疑 → 定向修复 → 重新验证',
+    icon: FlaskConical,
+    accentTextClass: 'text-violet-600 dark:text-violet-400',
+    activeCardClass: 'border-violet-500/60 bg-violet-500/[0.07] text-foreground shadow-2xs',
+    pillClass: 'bg-violet-500/12 text-violet-600 dark:text-violet-400',
+  },
+}
+
+const EXECUTION_MODE_ORDER: readonly AgentExecutionMode[] = [
+  'standard',
+  'delegation',
+  'collaboration',
+  'deep_research',
+]
+
 function isChannelSelectable(channel: Channel): boolean {
   return channel.enabled && channel.models.some((model) => model.enabled)
 }
 
-/** 策略指定的目标在渠道数据中是否仍然可用。 */
 function isPolicyTargetAvailable(policy: AgentDelegationPolicy, channels: Channel[]): boolean {
   if (policy.mode !== 'specified' || !policy.channelId || !policy.modelId) return false
   const channel = channels.find((item) => item.id === policy.channelId)
@@ -69,7 +158,6 @@ function isPolicyTargetAvailable(policy: AgentDelegationPolicy, channels: Channe
   return channel.models.some((model) => model.id === policy.modelId && model.enabled)
 }
 
-/** 模型下拉的复合 value：channelId 与 modelId 用 :: 连接，避免跨渠道同 id 歧义。 */
 function encodeModelValue(channelId: string, modelId: string): string {
   return `${channelId}::${modelId}`
 }
@@ -80,103 +168,249 @@ function decodeModelValue(value: string): { channelId: string; modelId: string }
   return { channelId: value.slice(0, separator), modelId: value.slice(separator + 2) }
 }
 
-interface DelegationCheckboxProps {
-  /** 策略是否已启用（非默认模式） */
-  enabled: boolean
-  /** 勾选/取消回调；勾选时上层写入 { mode: 'inherit' }，取消时写入 null */
-  onEnabledChange: (enabled: boolean) => void
-  /** 委派子会话中禁用 */
-  disabled?: boolean
-  disabledReason?: string
+// ===== 1. 触发按钮内状态胶囊 =====
+
+interface ModelTriggerMetaPillsProps {
+  /** 当前模型是否支持分档思考强度 */
+  supportsLeveledThinking: boolean
+  /** 分档思考当前有效值 */
+  thinkingLevel: AgentThinkingLevel
+  /** 仅自适应开关模型时的思考状态 */
+  adaptiveThinkingEnabled: boolean
+  /** 当前执行模式 */
+  executionMode: AgentExecutionMode
 }
 
-/**
- * 「协作」复选框（搜索行最右端）。
- *
- * 用 button + role="checkbox" 实现，键盘 Enter/Space 可切换；
- * disabled 时包一层 span 承载 Tooltip（禁用按钮自身不派发鼠标事件）。
- */
-export function DelegationCheckbox({
-  enabled,
-  onEnabledChange,
-  disabled = false,
-  disabledReason,
-}: DelegationCheckboxProps): React.ReactElement {
-  const checkbox = (
-    <button
-      type="button"
-      role="checkbox"
-      aria-checked={enabled}
-      aria-disabled={disabled}
-      disabled={disabled}
-      onClick={() => onEnabledChange(!enabled)}
-      className={cn(
-        'inline-flex shrink-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-xs transition-colors',
-        'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
-        disabled
-          ? 'cursor-not-allowed text-muted-foreground/40'
-          : 'text-muted-foreground/70 hover:text-foreground',
-      )}
-    >
+function resolveThinkingBarCount(
+  supportsLeveledThinking: boolean,
+  thinkingLevel: AgentThinkingLevel,
+  adaptiveThinkingEnabled: boolean,
+): number {
+  if (!supportsLeveledThinking) return adaptiveThinkingEnabled ? 3 : 0
+  switch (thinkingLevel) {
+    case 'off':
+      return 0
+    case 'minimal':
+    case 'low':
+      return 1
+    case 'medium':
+      return 2
+    case 'high':
+    case 'xhigh':
+    case 'max':
+      return 3
+  }
+}
+
+export function ModelTriggerMetaPills({
+  supportsLeveledThinking,
+  thinkingLevel,
+  adaptiveThinkingEnabled,
+  executionMode,
+}: ModelTriggerMetaPillsProps): React.ReactElement {
+  const thinkingActive = supportsLeveledThinking
+    ? thinkingLevel !== 'off'
+    : adaptiveThinkingEnabled
+  const activeBars = resolveThinkingBarCount(supportsLeveledThinking, thinkingLevel, adaptiveThinkingEnabled)
+  const thinkingText = supportsLeveledThinking
+    ? THINKING_LEVEL_LABELS[thinkingLevel]
+    : (adaptiveThinkingEnabled ? '思考' : '关')
+  const modeMeta = EXECUTION_MODE_META[executionMode]
+  const ModeIcon = modeMeta.icon
+
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 pl-0.5">
+      <span className="h-2.5 w-px bg-border/60" aria-hidden="true" />
       <span
-        aria-hidden="true"
+        aria-label={`思考强度：${thinkingText}`}
         className={cn(
-          'flex size-3.5 items-center justify-center rounded-[4px] border transition-colors',
-          enabled && !disabled
-            ? 'border-primary bg-primary text-primary-foreground'
-            : 'border-border bg-transparent',
-          disabled && 'opacity-50',
+          'inline-flex items-center leading-none transition-colors',
+          thinkingActive ? 'text-foreground/85' : 'text-muted-foreground/55',
         )}
       >
-        {enabled ? (
-          <svg viewBox="0 0 12 12" className="size-2.5" fill="none" aria-hidden="true">
-            <path d="M2.5 6.5L5 9L9.5 3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        ) : null}
+        <span className="inline-flex h-2.5 items-end gap-[1.5px]" aria-hidden="true">
+          {[0, 1, 2].map((index) => {
+            const heights = ['h-1', 'h-[6px]', 'h-2.5']
+            const lit = index < activeBars
+            return (
+              <span
+                key={index}
+                className={cn(
+                  'w-[2px] rounded-full transition-colors',
+                  heights[index],
+                  lit ? 'bg-current' : 'bg-current/25',
+                )}
+              />
+            )
+          })}
+        </span>
       </span>
-      <span>协作</span>
-    </button>
+      <span className="h-2.5 w-px bg-border/60" aria-hidden="true" />
+      <span
+        aria-label={`执行模式：${modeMeta.label}模式`}
+        className={cn(
+          'inline-flex items-center leading-none',
+          executionMode === 'standard' ? 'text-muted-foreground/80' : modeMeta.accentTextClass,
+        )}
+      >
+        <ModeIcon className="size-3 shrink-0" aria-hidden="true" />
+      </span>
+    </span>
   )
+}
 
-  if (!disabled || !disabledReason) return checkbox
+// ===== 1.5 搜索行右侧「高级」复选框 =====
 
+interface AdvancedModeToggleProps {
+  checked: boolean
+  onCheckedChange: (checked: boolean) => void
+  activeExecutionMode?: AgentExecutionMode
+}
+
+export function AdvancedModeToggle({
+  checked,
+  onCheckedChange,
+  activeExecutionMode = 'standard',
+}: AdvancedModeToggleProps): React.ReactElement {
+  const hasNonStandardMode = activeExecutionMode !== 'standard'
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        {/* 禁用态按钮不触发鼠标事件，用包一层 span 承担 Tooltip 的悬浮目标 */}
-        <span className="inline-flex">{checkbox}</span>
+        <label className="inline-flex shrink-0 cursor-pointer select-none items-center gap-1.5 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(e) => onCheckedChange(e.target.checked)}
+            className="size-3.5 cursor-pointer rounded border-border accent-primary"
+          />
+          <span>高级</span>
+          {!checked && hasNonStandardMode ? (
+            <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
+          ) : null}
+        </label>
       </TooltipTrigger>
-      <TooltipContent side="top">{disabledReason}</TooltipContent>
+      <TooltipContent side="top">
+        展开执行模式与子 Agent 高级设置
+      </TooltipContent>
     </Tooltip>
   )
 }
 
-interface DelegationPanelProps {
-  /** 当前策略（保证非 null；enabled 时才渲染本面板） */
-  policy: AgentDelegationPolicy
-  onChange: (policy: AgentDelegationPolicy) => void
-  /** 当前会话的主模型（继承模式下拉框展示为禁用值）；缺失时显示「当前对话模型」占位 */
-  currentModel?: { channelId: string; modelId: string; modelName: string }
+// ===== 2. 合并进模型选择弹窗底部的思考强度栏 =====
+
+interface ModelThinkingFooterProps {
+  agentThinking: ThinkingConfig | undefined
+  onAdaptiveToggle: () => void
+  leveledConfig?: {
+    thinkingLevel: AgentThinkingLevel
+    levels: readonly AgentThinkingLevel[]
+    onThinkingLevelChange: (level: AgentThinkingLevel) => void
+  }
 }
 
-/**
- * 委派设置右栏。
- *
- * 结构自上而下：标题说明 → 模式 segmented → 委派模型下拉（固定显示）→ 运行上限 → 思考强度 → 生效提示。
- * 面板整体限高、内部滚动，避免把整个弹层撑高。
- */
-export function DelegationPanel({ policy, onChange, currentModel }: DelegationPanelProps): React.ReactElement {
+export function ModelThinkingFooter({
+  agentThinking,
+  onAdaptiveToggle,
+  leveledConfig,
+}: ModelThinkingFooterProps): React.ReactElement {
+  if (!leveledConfig) {
+    const isEnabled = agentThinking?.type === 'adaptive'
+    return (
+      <div className="flex items-center justify-between gap-3 border-t border-border/60 bg-muted/20 px-3.5 py-2.5">
+        <div className="flex items-center gap-1.5">
+          <Brain className="size-3.5 text-muted-foreground" aria-hidden="true" />
+          <span className="text-xs font-medium text-foreground/85">思考模式</span>
+        </div>
+        <Switch
+          checked={isEnabled}
+          onCheckedChange={onAdaptiveToggle}
+          aria-label="切换思考模式"
+          className="h-4 w-7 [&>span]:size-3 [&>span]:data-[state=checked]:translate-x-3"
+        />
+      </div>
+    )
+  }
+
+  const { thinkingLevel, levels, onThinkingLevelChange } = leveledConfig
+  const effectiveLevel = levels.includes(thinkingLevel)
+    ? thinkingLevel
+    : (thinkingLevel === 'max' && levels.includes('xhigh') ? 'xhigh' : levels[0] ?? 'off')
+
+  return (
+    <div className="flex flex-col gap-2 border-t border-border/60 bg-muted/20 px-3.5 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground/85">
+          <Brain className="size-3.5 text-primary/80" aria-hidden="true" />
+          <span>思考强度</span>
+        </span>
+        <span className="text-[11px] font-medium tabular-nums text-muted-foreground">
+          {THINKING_LEVEL_LABELS[effectiveLevel]}
+        </span>
+      </div>
+      <div
+        role="radiogroup"
+        aria-label="思考强度"
+        className="grid gap-1 rounded-lg bg-muted/70 p-0.5"
+        style={{ gridTemplateColumns: `repeat(${levels.length}, minmax(0, 1fr))` }}
+      >
+        {levels.map((level) => {
+          const active = effectiveLevel === level
+          return (
+            <button
+              key={level}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => onThinkingLevelChange(level)}
+              className={cn(
+                'rounded-md px-1.5 py-1 text-[11px] leading-none transition-all',
+                'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                active
+                  ? 'bg-background font-medium text-foreground shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {THINKING_LEVEL_LABELS[level]}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+// ===== 3. 右栏：执行模式与子 Agent 策略面板 =====
+
+interface ExecutionModePanelProps {
+  /** 当前策略；null 表示标准模式 */
+  policy: AgentDelegationPolicy | null
+  onChange: (policy: AgentDelegationPolicy | null) => void
+  /** 当前会话的主模型（继承模式展示为禁用值） */
+  currentModel?: { channelId: string; modelId: string; modelName: string }
+  /** 协作子会话内禁止切换执行模式 */
+  disabled?: boolean
+  disabledReason?: string
+}
+
+export function ExecutionModePanel({
+  policy,
+  onChange,
+  currentModel,
+  disabled = false,
+  disabledReason,
+}: ExecutionModePanelProps): React.ReactElement {
   const channels = useAtomValue(channelsAtom)
   const channelsLoaded = useAtomValue(channelsLoadedAtom)
-  // 切到「指定」但尚未选好模型的过渡态：只影响本面板展示，不落库。
-  // specified 缺 channelId/modelId 是无效策略，IPC 层会拒绝持久化。
-  const isSpecified = policy.mode === 'specified'
-  // 展示态直接由已落库的 mode 驱动：切「指定」时默认选中主模型并立即持久化，
-  // 不再需要未选模型的本地过渡态。
-  const isInherit = !isSpecified
 
-  /** 当前指定的模型是否已不可用（仅在渠道已加载且确实设置了渠道+模型时判断，避免加载前误闪警示条）。 */
+  const executionMode = resolveAgentExecutionMode(policy)
+  const activeModeMeta = EXECUTION_MODE_META[executionMode]
+  const isMultiAgent = executionMode !== 'standard' && policy !== null
+  const isAuto = policy?.mode === 'default'
+  const isSpecified = policy?.mode === 'specified'
+  const isInherit = policy?.mode === 'inherit'
+
   const targetMissing = channelsLoaded
+    && isMultiAgent
     && isSpecified
     && Boolean(policy.channelId && policy.modelId)
     && !isPolicyTargetAvailable(policy, channels)
@@ -186,9 +420,22 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
     [channels],
   )
 
-  /** 切换模式：切到指定时默认选中当前主模型，立即落库；无主模型信息时退而选第一个可用模型。 */
-  const handleModeChange = (mode: 'inherit' | 'specified'): void => {
-    if (mode === policy.mode) return
+  const handleExecutionModeSelect = (nextMode: AgentExecutionMode): void => {
+    if (disabled || nextMode === executionMode) return
+    if (nextMode === 'standard') {
+      onChange(null)
+      return
+    }
+    const targetExecutionMode: AgentMultiAgentExecutionMode = nextMode
+    if (policy) {
+      onChange({ ...policy, executionMode: targetExecutionMode })
+    } else {
+      onChange({ executionMode: targetExecutionMode, mode: 'default' })
+    }
+  }
+
+  const handleSubModelSourceChange = (mode: 'default' | 'inherit' | 'specified'): void => {
+    if (!policy || mode === policy.mode) return
     if (mode === 'specified') {
       if (policy.channelId && policy.modelId) {
         onChange({ ...policy, mode })
@@ -198,7 +445,6 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
         onChange({ ...policy, mode, channelId: currentModel.channelId, modelId: currentModel.modelId })
         return
       }
-      // 兑底：主模型信息缺失（渠道未加载等）时选第一个可用模型；都没有则保持继承不变。
       const firstChannel = selectableChannels[0]
       const firstModel = firstChannel?.models.find((model) => model.enabled)
       if (firstChannel && firstModel) {
@@ -210,13 +456,14 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
   }
 
   const handleSelectModel = (value: string): void => {
+    if (!policy) return
     const decoded = decodeModelValue(value)
     if (!decoded) return
     onChange({ ...policy, mode: 'specified', channelId: decoded.channelId, modelId: decoded.modelId })
   }
 
-  /** 上限输入：空串删除字段；数字钳制到 [1,50] 整数。 */
   const handleMaxConcurrentChange = (raw: string): void => {
+    if (!policy) return
     const trimmed = raw.trim()
     if (trimmed === '') {
       const next = { ...policy }
@@ -230,16 +477,16 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
     onChange({ ...policy, maxConcurrent: clamped })
   }
 
-  /** 步进器：未设置时从默认 50 起步；减到 1 / 加到 50 后对应按钮禁用。 */
   const handleMaxConcurrentStep = (delta: number): void => {
+    if (!policy) return
     const base = policy.maxConcurrent ?? MAX_CONCURRENT_MAX
     const clamped = Math.min(MAX_CONCURRENT_MAX, Math.max(MAX_CONCURRENT_MIN, base + delta))
     if (clamped === policy.maxConcurrent) return
     onChange({ ...policy, maxConcurrent: clamped })
   }
 
-  /** 思考强度：未设置删除字段，其余写入档位。 */
-  const handleThinkingLevelChange = (value: string): void => {
+  const handleSubThinkingLevelChange = (value: string): void => {
+    if (!policy) return
     if (value === THINKING_LEVEL_UNSET) {
       const next = { ...policy }
       delete next.thinkingLevel
@@ -251,253 +498,365 @@ export function DelegationPanel({ policy, onChange, currentModel }: DelegationPa
     onChange({ ...policy, thinkingLevel: level.value })
   }
 
-  /** 指定模式下拉的当前值：仅在目标仍在候选中时给出，失效/未选时显示占位。 */
-  const specifiedValue = policy.channelId && policy.modelId && !targetMissing
+  const specifiedValue = policy?.channelId && policy?.modelId && !targetMissing
     ? encodeModelValue(policy.channelId, policy.modelId)
     : undefined
-  const missingTargetName = targetMissing ? (policy.modelId ?? '') : undefined
+  const missingTargetName = targetMissing ? (policy?.modelId ?? '') : undefined
 
   return (
     <div className="flex h-full min-h-0 flex-col text-left">
-      {/* 头部 */}
-      <div className="shrink-0 border-b border-border/60 px-3.5 py-2.5">
-        <div className="text-sm font-medium text-foreground">协作设置</div>
-        <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground/70">
-          主模型负责规划、协调和审核，委派模型负责具体执行
-        </div>
+      {/* 头部：仅保留标题与当前模式徽标，说明统一通过悬浮提示呈现 */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2.5">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="cursor-default text-sm font-medium text-foreground">执行模式</span>
+          </TooltipTrigger>
+          <TooltipContent side="top" className="max-w-[240px]">
+            执行模式修改于下一轮生效；悬浮各模式可查看分工说明
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              className={cn(
+                'cursor-default rounded-full px-2 py-0.5 text-[10px] font-medium',
+                activeModeMeta.pillClass,
+              )}
+            >
+              {activeModeMeta.label}模式
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="top" className="max-w-[240px]">
+            {activeModeMeta.detailDesc}
+          </TooltipContent>
+        </Tooltip>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto scrollbar-thin px-3.5 py-3">
-        {/* 模式 */}
-        <div className="flex flex-col gap-1.5">
-          <span className={SECTION_LABEL_CLASS}>模式</span>
-          <div
-            role="radiogroup"
-            aria-label="委派模型来源"
-            className="flex items-center gap-1 rounded-md bg-muted/60 p-0.5"
-          >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isInherit}
-              onClick={() => handleModeChange('inherit')}
-              className={cn(
-                'flex-1 rounded-[5px] px-2 py-1 text-xs transition-colors',
-                'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
-                isInherit
-                  ? 'bg-background font-medium text-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              继承
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isSpecified}
-              onClick={() => handleModeChange('specified')}
-              className={cn(
-                'flex-1 rounded-[5px] px-2 py-1 text-xs transition-colors',
-                'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
-                isSpecified
-                  ? 'bg-background font-medium text-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              指定
-            </button>
-          </div>
-          <span className={SECTION_HINT_CLASS}>
-            {isInherit
-              ? '子会话使用当前对话模型，不可更改'
-              : '子会话固定使用下方选择的模型'}
-          </span>
-        </div>
+      {/* 主体：可滚动 */}
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto scrollbar-thin px-3.5 py-3">
+        {disabled ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div className="flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">子会话已锁定</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="max-w-[240px]">
+              {disabledReason ?? '当前子会话不可切换执行模式'}
+            </TooltipContent>
+          </Tooltip>
+        ) : null}
 
-        {/* 委派模型：固定显示的下拉框；继承模式禁用并展示主模型 */}
-        <div className="flex flex-col gap-1.5">
-          <span className={SECTION_LABEL_CLASS}>委派模型</span>
-          {isInherit ? (
-            <Select disabled value={currentModel ? encodeModelValue(currentModel.channelId, currentModel.modelId) : undefined}>
-              <SelectTrigger
-                aria-label="委派模型（继承当前对话模型）"
-                className="h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5"
-              >
-                <SelectValue placeholder="当前对话模型">
-                  {currentModel ? (
-                    <>
-                      <img
-                        src={getModelLogo(currentModel.modelId, channels.find((c) => c.id === currentModel.channelId)?.provider ?? 'openai')}
-                        alt=""
-                        className="size-3.5 shrink-0 rounded object-contain"
-                      />
-                      <span className="min-w-0 truncate">{currentModel.modelName}</span>
-                    </>
-                  ) : '当前对话模型'}
-                </SelectValue>
-              </SelectTrigger>
-              {/* 禁用态不会展开，提供一个合法 value 对应项以保证 SelectValue 正常回显 */}
-              {currentModel ? (
-                <SelectContent>
-                  <SelectItem value={encodeModelValue(currentModel.channelId, currentModel.modelId)}>
-                    {currentModel.modelName}
-                  </SelectItem>
-                </SelectContent>
-              ) : null}
-            </Select>
-          ) : (
-            <>
-              {targetMissing ? (
-                <div className="flex items-start gap-1.5 rounded-md bg-yellow-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-yellow-600 dark:text-yellow-400">
-                  <AlertTriangle className="mt-px size-3 shrink-0" aria-hidden="true" />
-                  <span>指定的模型已被禁用或删除，委派时将回落默认模式</span>
-                </div>
-              ) : null}
-              {!channelsLoaded ? (
-                <div className="flex h-8 items-center rounded-md border border-border/60 px-2.5 text-xs text-muted-foreground/70">
-                  加载渠道中…
-                </div>
-              ) : selectableChannels.length === 0 ? (
-                <div className="rounded-md border border-dashed border-border/60 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground/70">
-                  没有可用模型，请先在渠道设置中启用
-                </div>
-              ) : (
-                <Select value={specifiedValue} onValueChange={handleSelectModel}>
-                  <SelectTrigger
-                    aria-label="选择委派模型"
+        {/* 1 行 4 列执行模式选择器（说明采用悬浮提示，保持界面简洁） */}
+        <div
+          role="radiogroup"
+          aria-label="执行模式"
+          className="grid grid-cols-4 gap-1.5"
+        >
+          {EXECUTION_MODE_ORDER.map((modeId) => {
+            const meta = EXECUTION_MODE_META[modeId]
+            const Icon = meta.icon
+            const active = executionMode === modeId
+            return (
+              <Tooltip key={modeId}>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={disabled}
+                    onClick={() => handleExecutionModeSelect(modeId)}
                     className={cn(
-                      'h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5',
-                      !specifiedValue && 'text-muted-foreground/70',
+                      'group flex flex-col items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-center transition-all',
+                      'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                      disabled && 'cursor-not-allowed opacity-55',
+                      active
+                        ? meta.activeCardClass
+                        : 'border-border/50 bg-background/50 text-muted-foreground hover:border-border hover:bg-accent/50 hover:text-foreground',
                     )}
                   >
-                    <SelectValue placeholder={missingTargetName ? `${missingTargetName}（已不可用）` : '选择委派模型'}>
-                      <ModelTriggerLabel
-                        channelId={policy.channelId}
-                        modelId={policy.modelId}
-                        channels={channels}
-                      />
+                    <Icon
+                      className={cn(
+                        'size-3.5 shrink-0 transition-colors',
+                        active ? meta.accentTextClass : 'text-muted-foreground group-hover:text-foreground',
+                      )}
+                      aria-hidden="true"
+                    />
+                    <span className="text-[11px] font-medium leading-none text-foreground">
+                      {meta.label}
+                    </span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top" className="max-w-[240px] space-y-1">
+                  <div className="font-medium">{meta.label}模式 · {meta.shortDesc}</div>
+                  <div className="text-muted-foreground">{meta.detailDesc}</div>
+                </TooltipContent>
+              </Tooltip>
+            )
+          })}
+        </div>
+
+        {/* 非标准模式下的子 Agent 配置 */}
+        {isMultiAgent && policy ? (
+          <>
+            {/* 子模型来源 */}
+            <div className="flex flex-col gap-1.5">
+              <span className={SECTION_LABEL_CLASS}>子 Agent 模型来源</span>
+              <div
+                role="radiogroup"
+                aria-label="委派模型来源"
+                className="flex items-center gap-1 rounded-md bg-muted/60 p-0.5"
+              >
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={isAuto}
+                      disabled={disabled}
+                      onClick={() => handleSubModelSourceChange('default')}
+                      className={cn(
+                        'flex-1 rounded-[5px] px-2 py-1 text-xs transition-colors',
+                        'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                        isAuto
+                          ? 'bg-background font-medium text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      自动
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top" className="max-w-[220px]">
+                    不干预主模型派发，由主模型按需沿用当前模型或自主选择其他可用模型
+                  </TooltipContent>
+                </Tooltip>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isInherit}
+                  disabled={disabled}
+                  onClick={() => handleSubModelSourceChange('inherit')}
+                  className={cn(
+                    'flex-1 rounded-[5px] px-2 py-1 text-xs transition-colors',
+                    'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                    isInherit
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  继承主模型
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isSpecified}
+                  disabled={disabled}
+                  onClick={() => handleSubModelSourceChange('specified')}
+                  className={cn(
+                    'flex-1 rounded-[5px] px-2 py-1 text-xs transition-colors',
+                    'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                    isSpecified
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  指定模型
+                </button>
+              </div>
+            </div>
+
+            {/* 委派模型下拉：自动模式不做干预，不展示锁定下拉 */}
+            {!isAuto ? (
+              <div className="flex flex-col gap-1.5">
+                <span className={SECTION_LABEL_CLASS}>子 Agent 模型</span>
+                {isInherit ? (
+                <Select disabled value={currentModel ? encodeModelValue(currentModel.channelId, currentModel.modelId) : undefined}>
+                  <SelectTrigger
+                    aria-label="委派模型（继承当前对话模型）"
+                    className="h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5"
+                  >
+                    <SelectValue placeholder="当前对话模型">
+                      {currentModel ? (
+                        <>
+                          <img
+                            src={getModelLogo(currentModel.modelId, channels.find((c) => c.id === currentModel.channelId)?.provider ?? 'openai')}
+                            alt=""
+                            className="size-3.5 shrink-0 rounded object-contain"
+                          />
+                          <span className="min-w-0 truncate">{currentModel.modelName}</span>
+                        </>
+                      ) : '当前对话模型'}
                     </SelectValue>
                   </SelectTrigger>
-                  <SelectContent className="max-h-[280px]">
-                    {selectableChannels.map((channel) => (
-                      <SelectGroup key={channel.id}>
-                        <SelectLabel className="text-[11px]">{channel.name}</SelectLabel>
-                        {channel.models.filter((model) => model.enabled).map((model) => (
-                          <SelectItem
-                            key={`${channel.id}:${model.id}`}
-                            value={encodeModelValue(channel.id, model.id)}
-                            className="text-xs"
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <img
-                                src={getModelLogo(model.id, channel.provider)}
-                                alt=""
-                                className="size-3.5 shrink-0 rounded object-contain"
-                              />
-                              <span className="min-w-0 truncate">{model.name}</span>
-                            </span>
-                          </SelectItem>
+                  {currentModel ? (
+                    <SelectContent>
+                      <SelectItem value={encodeModelValue(currentModel.channelId, currentModel.modelId)}>
+                        {currentModel.modelName}
+                      </SelectItem>
+                    </SelectContent>
+                  ) : null}
+                </Select>
+              ) : (
+                <>
+                  {targetMissing ? (
+                    <div className="flex items-start gap-1.5 rounded-md bg-yellow-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-yellow-600 dark:text-yellow-400">
+                      <AlertTriangle className="mt-px size-3 shrink-0" aria-hidden="true" />
+                      <span>指定的模型已被禁用或删除，委派时将回落默认模式</span>
+                    </div>
+                  ) : null}
+                  {!channelsLoaded ? (
+                    <div className="flex h-8 items-center rounded-md border border-border/60 px-2.5 text-xs text-muted-foreground/70">
+                      加载渠道中…
+                    </div>
+                  ) : selectableChannels.length === 0 ? (
+                    <div className="rounded-md border border-dashed border-border/60 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground/70">
+                      没有可用模型，请先在渠道设置中启用
+                    </div>
+                  ) : (
+                    <Select value={specifiedValue} onValueChange={handleSelectModel} disabled={disabled}>
+                      <SelectTrigger
+                        aria-label="选择委派模型"
+                        className={cn(
+                          'h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5',
+                          !specifiedValue && 'text-muted-foreground/70',
+                        )}
+                      >
+                        <SelectValue placeholder={missingTargetName ? `${missingTargetName}（已不可用）` : '选择委派模型'}>
+                          <ModelTriggerLabel
+                            channelId={policy.channelId}
+                            modelId={policy.modelId}
+                            channels={channels}
+                          />
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent className="max-h-[280px]">
+                        {selectableChannels.map((channel) => (
+                          <SelectGroup key={channel.id}>
+                            <SelectLabel className="text-[11px]">{channel.name}</SelectLabel>
+                            {channel.models.filter((model) => model.enabled).map((model) => (
+                              <SelectItem
+                                key={`${channel.id}:${model.id}`}
+                                value={encodeModelValue(channel.id, model.id)}
+                                className="text-xs"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <img
+                                    src={getModelLogo(model.id, channel.provider)}
+                                    alt=""
+                                    className="size-3.5 shrink-0 rounded object-contain"
+                                  />
+                                  <span className="min-w-0 truncate">{model.name}</span>
+                                </span>
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
                         ))}
-                      </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  )}
+                </>
+              )}
+              </div>
+            ) : null}
+
+            {/* 并发上限 & 子会话思考强度：紧凑双列排布 */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-col gap-1.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <label htmlFor="delegation-max-concurrent" className={cn(SECTION_LABEL_CLASS, 'w-fit cursor-default')}>
+                      并发上限
+                    </label>
+                  </TooltipTrigger>
+                  <TooltipContent side="top" className="max-w-[220px]">
+                    同时运行的最大子会话数，留空默认 50
+                  </TooltipContent>
+                </Tooltip>
+                <div
+                  className={cn(
+                    'flex h-8 w-full items-center rounded-md border border-border/60 bg-background/40 shadow-xs',
+                    'transition-[border-color,box-shadow,background-color] duration-150 ease-out',
+                    'hover:border-border focus-within:border-ring focus-within:bg-background focus-within:ring-4 focus-within:ring-ring/15',
+                  )}
+                >
+                  <input
+                    id="delegation-max-concurrent"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="50"
+                    disabled={disabled}
+                    value={policy.maxConcurrent ?? ''}
+                    onChange={(event) => {
+                      const digits = event.target.value.replace(/[^0-9]/g, '')
+                      handleMaxConcurrentChange(digits)
+                    }}
+                    className={cn(
+                      'h-full min-w-0 flex-1 bg-transparent px-2 text-xs outline-none',
+                      'placeholder:text-muted-foreground/70',
+                    )}
+                  />
+                  <div className="flex h-full shrink-0 items-center border-l border-border/40">
+                    <button
+                      type="button"
+                      aria-label="减少同时运行上限"
+                      disabled={disabled || (policy.maxConcurrent ?? MAX_CONCURRENT_MAX) <= MAX_CONCURRENT_MIN}
+                      onClick={() => handleMaxConcurrentStep(-1)}
+                      className={cn(
+                        'flex h-full w-6 items-center justify-center text-muted-foreground/70 transition-colors',
+                        'hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none disabled:opacity-30',
+                      )}
+                    >
+                      <Minus className="size-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="增加同时运行上限"
+                      disabled={disabled || (policy.maxConcurrent ?? MAX_CONCURRENT_MAX) >= MAX_CONCURRENT_MAX}
+                      onClick={() => handleMaxConcurrentStep(1)}
+                      className={cn(
+                        'flex h-full w-6 items-center justify-center rounded-r-md text-muted-foreground/70 transition-colors',
+                        'hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none disabled:opacity-30',
+                      )}
+                    >
+                      <Plus className="size-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <label htmlFor="delegation-thinking-level" className={cn(SECTION_LABEL_CLASS, 'w-fit cursor-default')}>
+                      子思考强度
+                    </label>
+                  </TooltipTrigger>
+                  <TooltipContent side="top" className="max-w-[220px]">
+                    固定后子 Agent 无法覆盖，不支持思考的模型建议选「关闭」
+                  </TooltipContent>
+                </Tooltip>
+                <Select
+                  disabled={disabled}
+                  value={policy.thinkingLevel ?? THINKING_LEVEL_UNSET}
+                  onValueChange={handleSubThinkingLevelChange}
+                >
+                  <SelectTrigger id="delegation-thinking-level" className="h-8 text-xs">
+                    <SelectValue placeholder="跟随" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={THINKING_LEVEL_UNSET}>跟随 Agent</SelectItem>
+                    {THINKING_LEVEL_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
-              )}
-            </>
-          )}
-        </div>
-
-        {/* 同时运行上限：文本输入 + 自定义步进器，隐藏原生 spinner */}
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="delegation-max-concurrent" className={SECTION_LABEL_CLASS}>
-            同时运行上限
-          </label>
-          <div
-            className={cn(
-              'flex h-8 w-full items-center rounded-md border border-border/60 bg-background/40 shadow-xs',
-              'transition-[border-color,box-shadow,background-color] duration-150 ease-out',
-              'hover:border-border focus-within:border-ring focus-within:bg-background focus-within:ring-4 focus-within:ring-ring/15',
-            )}
-          >
-            <input
-              id="delegation-max-concurrent"
-              type="text"
-              inputMode="numeric"
-              placeholder="50"
-              value={policy.maxConcurrent ?? ''}
-              onChange={(event) => {
-                // 只收数字，阻止非法字符进入；清空即回默认 50。
-                const digits = event.target.value.replace(/[^0-9]/g, '')
-                handleMaxConcurrentChange(digits)
-              }}
-              className={cn(
-                'h-full min-w-0 flex-1 bg-transparent px-2.5 text-sm outline-none',
-                'placeholder:text-muted-foreground/70',
-              )}
-            />
-            <div className="flex h-full shrink-0 items-center border-l border-border/40">
-              <button
-                type="button"
-                aria-label="减少同时运行上限"
-                disabled={(policy.maxConcurrent ?? MAX_CONCURRENT_MAX) <= MAX_CONCURRENT_MIN}
-                onClick={() => handleMaxConcurrentStep(-1)}
-                className={cn(
-                  'flex h-full w-7 items-center justify-center text-muted-foreground/70 transition-colors',
-                  'hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none disabled:opacity-30',
-                  'focus:outline-none focus-visible:bg-accent/70',
-                )}
-              >
-                <Minus className="size-3" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                aria-label="增加同时运行上限"
-                disabled={(policy.maxConcurrent ?? MAX_CONCURRENT_MAX) >= MAX_CONCURRENT_MAX}
-                onClick={() => handleMaxConcurrentStep(1)}
-                className={cn(
-                  'flex h-full w-7 items-center justify-center rounded-r-md text-muted-foreground/70 transition-colors',
-                  'hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none disabled:opacity-30',
-                  'focus:outline-none focus-visible:bg-accent/70',
-                )}
-              >
-                <Plus className="size-3" aria-hidden="true" />
-              </button>
+              </div>
             </div>
-          </div>
-          <span className={SECTION_HINT_CLASS}>
-            同时运行的子会话数量上限，不强制派满；留空为 50
-          </span>
-        </div>
-
-        {/* 思考强度 */}
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="delegation-thinking-level" className={SECTION_LABEL_CLASS}>
-            子会话思考强度
-          </label>
-          <Select
-            value={policy.thinkingLevel ?? THINKING_LEVEL_UNSET}
-            onValueChange={handleThinkingLevelChange}
-          >
-            <SelectTrigger id="delegation-thinking-level" className="h-8 text-xs">
-              <SelectValue placeholder="未设置（跟随 Agent 选择）" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={THINKING_LEVEL_UNSET}>未设置（跟随 Agent 选择）</SelectItem>
-              {THINKING_LEVEL_OPTIONS.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <span className={SECTION_HINT_CLASS}>
-            设置后委派的子会话固定使用该强度，Agent 无法覆盖。使用不支持思考的模型时建议选「关闭」。
-          </span>
-        </div>
-      </div>
-
-      <div className="shrink-0 border-t border-border/60 px-3.5 py-2">
-        <span className={SECTION_HINT_CLASS}>修改于下一轮生效</span>
+          </>
+        ) : null}
       </div>
     </div>
   )

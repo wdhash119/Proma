@@ -9,7 +9,7 @@ import { atom } from 'jotai'
 import type { Getter } from 'jotai'
 import { atomWithStorage, selectAtom } from 'jotai/utils'
 import { atomFamily } from 'jotai-family'
-import type { AgentSessionMeta, AgentEvent, AgentEventUsage, AgentWorkspace, AgentPendingFile, RetryAttempt, AskUserRequest, ThinkingConfig, AgentEffort, SDKMessage, UnstagedChangesResult, SshProjectTarget } from '@proma/shared'
+import type { AgentSessionMeta, AgentEvent, AgentEventUsage, AgentWorkspace, AgentPendingFile, CollaborationBoardState, RetryAttempt, AskUserRequest, ThinkingConfig, AgentEffort, SDKMessage, UnstagedChangesResult, SshProjectTarget } from '@proma/shared'
 import { calculateDockBadgeCount, countPendingRequests } from '@/lib/dock-badge-count'
 import type { AgentQueuedMessage } from '@/lib/agent-message-queue'
 import type { SessionFileChange } from '@/lib/session-file-changes'
@@ -1482,6 +1482,9 @@ export const workspaceAttachedFilesMapAtom = atom<Map<string, string[]>>(new Map
 
 /** Agent 提示建议 Map — 以 sessionId 为 key，存储最近一条建议 */
 export const agentPromptSuggestionsAtom = atom<Map<string, string>>(new Map())
+
+/** 协作模式共享实时看板 Map — 以父会话 sessionId 为 key */
+export const agentCollaborationBoardsAtom = atom<Map<string, CollaborationBoardState>>(new Map())
 
 // ===== 用户打断状态 =====
 

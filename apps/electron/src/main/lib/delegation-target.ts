@@ -234,8 +234,11 @@ export function buildDelegationPolicySnapshot(
   channels: DelegationChannelView[],
 ): DelegationPolicySnapshot {
   const policy = normalizeDelegationPolicy(rawPolicy)
-  if (!policy || policy.mode === 'default') {
+  if (!policy) {
     return { effectiveMode: 'default' }
+  }
+  if (policy.mode === 'default') {
+    return { policy, effectiveMode: 'default' }
   }
 
   if (policy.mode === 'inherit') {

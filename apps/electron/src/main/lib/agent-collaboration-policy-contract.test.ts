@@ -35,21 +35,23 @@ describe('协作策略与工具契约', () => {
     const source = readLib('agent-collaboration-tools.ts')
 
     expect(source).toContain('本会话已开启委派模式（主模型负责规划、协调和审核，委派子会话负责具体实施）。')
-    expect(source).toContain('本会话已开启协作模式（多 Agent 围着共享实时看板对齐工作')
+    expect(source).toContain('本会话已开启协同模式（Swarm 多 Agent 协同：协调器按无冲突归属边界拆分看板任务分配给具名工作 Agent 与独立 verifier')
     expect(source).toContain('本会话已开启深研模式（多 Agent 流水线：工作 Agent 依次执行「实现 → 质疑 → 修复 → 重新验证」')
     expect(source).toContain('mcp__collaboration__board_create_tasks')
     expect(source).toContain('mcp__collaboration__board_get')
     expect(source).toContain('mcp__collaboration__board_update_task')
+    expect(source).toContain('mcp__collaboration__board_post_message')
+    expect(source).toContain('resolveVerifierDelegationTarget')
   })
 
-  test('Given 协作模式与深研模式 When 委派或等待子会话 Then 具备运行时参数强校验与闭环反馈', () => {
+  test('Given 协同模式与深研模式 When 委派或等待子会话 Then 具备运行时参数强校验与闭环反馈', () => {
     const toolsSource = readLib('agent-collaboration-tools.ts')
     const orchestratorSource = readLib('agent-orchestrator.ts')
 
-    // 协作模式硬约束：必须先建看板任务，且委派时必填 agentName + boardTaskId 并自动置为 in_progress
-    expect(toolsSource).toContain('协作模式要求先调用 mcp__collaboration__board_create_tasks 创建共享看板任务')
-    expect(toolsSource).toContain('协作模式要求在委派时提供具名工作 Agent 标识 agentName')
-    expect(toolsSource).toContain('协作模式要求在委派时通过 boardTaskId 绑定共享看板中的任务 ID')
+    // 协同模式硬约束：必须先建看板任务，且委派时必填 agentName + boardTaskId 并自动置为 in_progress
+    expect(toolsSource).toContain('协同模式要求先调用 mcp__collaboration__board_create_tasks 创建共享协同看板任务')
+    expect(toolsSource).toContain('协同模式要求在委派时提供具名工作 Agent 标识 agentName')
+    expect(toolsSource).toContain('协同模式要求在委派时通过 boardTaskId 绑定共享协同看板中的任务 ID')
     expect(toolsSource).toContain('buildCollaborationBoardFeedback(ctx.sessionId)')
 
     // 深研模式硬约束：委派时必填 stage 并返回流水线闭环反馈
@@ -63,6 +65,7 @@ describe('协作策略与工具契约', () => {
 
   test('Given 模型选择弹窗 When 渲染执行模式与思考强度 Then 默认隐藏且勾选高级后以 1 行 4 列展示', () => {
     const panelSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentDelegationPanel.tsx'), 'utf8')
+    const boardSource = readFileSync(join(rendererRoot, 'components', 'agent', 'CollaborationBoardBar.tsx'), 'utf8')
     const viewSource = readFileSync(join(rendererRoot, 'components', 'agent', 'AgentView.tsx'), 'utf8')
 
     expect(panelSource).toContain('<span>高级</span>')
@@ -70,7 +73,10 @@ describe('协作策略与工具契约', () => {
     expect(panelSource).toContain('grid-cols-4')
     expect(panelSource).toContain('TooltipContent')
     expect(panelSource).toContain('思考强度')
+    expect(panelSource).toContain('验证模型')
     expect(panelSource).toContain('const targetMissing = channelsLoaded')
+    expect(boardSource).toContain('实时协同看板')
+    expect(boardSource).toContain('md:mx-[18px]')
     expect(viewSource).toContain('const [advancedModeOpen, setAdvancedModeOpen] = React.useState(false)')
     expect(viewSource).toContain('advancedModeOpen ? (')
   })

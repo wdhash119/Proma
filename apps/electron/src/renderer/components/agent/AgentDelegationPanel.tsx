@@ -22,6 +22,7 @@ import {
   Lock,
   Minus,
   Plus,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react'
 import {
@@ -54,6 +55,8 @@ import {
 
 /** 未设置子会话思考强度时 Select 的占位值（Radix Select 不接受空字符串 value）。 */
 const THINKING_LEVEL_UNSET = '__unset__'
+/** 协同模式下验证模型跟随工作模型时的 Select 占位值。 */
+const VERIFIER_MODEL_FOLLOW = '__follow_worker__'
 
 /** 思考强度七档的中文标签。 */
 export const THINKING_LEVEL_LABELS: Record<AgentThinkingLevel, string> = {
@@ -118,10 +121,10 @@ export const EXECUTION_MODE_META: Record<AgentExecutionMode, ExecutionModeMeta> 
   },
   collaboration: {
     id: 'collaboration',
-    label: '协作',
-    shortDesc: '共享实时看板，具名分工核验',
-    detailDesc: '多 Agent 围着共享实时看板对齐工作，协调器拆分给具名工作 Agent 与独立 verifier 闭环核验。',
-    workflowHint: '协调器拆看板 → 具名 Worker 并行 → Verifier 验收',
+    label: '协同',
+    shortDesc: 'Swarm 共享看板，并行实施 + 独立验收',
+    detailDesc: '参考 Swarm 多 Agent 协同：协调器按无冲突边界拆分看板任务，具名工作 Agent 并行实施并在看板同步动态，独立 verifier 跨模型验收闭环。',
+    workflowHint: '协调器拆无冲突看板 → 具名 Worker 并行 → Verifier 跨模型验收',
     icon: Kanban,
     accentTextClass: 'text-emerald-600 dark:text-emerald-400',
     activeCardClass: 'border-emerald-500/60 bg-emerald-500/[0.07] text-foreground shadow-2xs',
@@ -156,6 +159,13 @@ function isPolicyTargetAvailable(policy: AgentDelegationPolicy, channels: Channe
   const channel = channels.find((item) => item.id === policy.channelId)
   if (!channel || !channel.enabled) return false
   return channel.models.some((model) => model.id === policy.modelId && model.enabled)
+}
+
+function isVerifierTargetAvailable(policy: AgentDelegationPolicy, channels: Channel[]): boolean {
+  if (!policy.verifierChannelId || !policy.verifierModelId) return false
+  const channel = channels.find((item) => item.id === policy.verifierChannelId)
+  if (!channel || !channel.enabled) return false
+  return channel.models.some((model) => model.id === policy.verifierModelId && model.enabled)
 }
 
 function encodeModelValue(channelId: string, modelId: string): string {
@@ -405,6 +415,7 @@ export function ExecutionModePanel({
   const executionMode = resolveAgentExecutionMode(policy)
   const activeModeMeta = EXECUTION_MODE_META[executionMode]
   const isMultiAgent = executionMode !== 'standard' && policy !== null
+  const isCollaboration = executionMode === 'collaboration' && policy !== null
   const isAuto = policy?.mode === 'default'
   const isSpecified = policy?.mode === 'specified'
   const isInherit = policy?.mode === 'inherit'
@@ -414,6 +425,11 @@ export function ExecutionModePanel({
     && isSpecified
     && Boolean(policy.channelId && policy.modelId)
     && !isPolicyTargetAvailable(policy, channels)
+
+  const verifierTargetMissing = channelsLoaded
+    && isCollaboration
+    && Boolean(policy.verifierChannelId && policy.verifierModelId)
+    && !isVerifierTargetAvailable(policy, channels)
 
   const selectableChannels = React.useMemo(
     () => channels.filter(isChannelSelectable),
@@ -428,7 +444,12 @@ export function ExecutionModePanel({
     }
     const targetExecutionMode: AgentMultiAgentExecutionMode = nextMode
     if (policy) {
-      onChange({ ...policy, executionMode: targetExecutionMode })
+      const next: AgentDelegationPolicy = { ...policy, executionMode: targetExecutionMode }
+      if (targetExecutionMode !== 'collaboration') {
+        delete next.verifierChannelId
+        delete next.verifierModelId
+      }
+      onChange(next)
     } else {
       onChange({ executionMode: targetExecutionMode, mode: 'default' })
     }
@@ -460,6 +481,24 @@ export function ExecutionModePanel({
     const decoded = decodeModelValue(value)
     if (!decoded) return
     onChange({ ...policy, mode: 'specified', channelId: decoded.channelId, modelId: decoded.modelId })
+  }
+
+  const handleSelectVerifierModel = (value: string): void => {
+    if (!policy) return
+    if (value === VERIFIER_MODEL_FOLLOW) {
+      const next = { ...policy }
+      delete next.verifierChannelId
+      delete next.verifierModelId
+      onChange(next)
+      return
+    }
+    const decoded = decodeModelValue(value)
+    if (!decoded) return
+    onChange({
+      ...policy,
+      verifierChannelId: decoded.channelId,
+      verifierModelId: decoded.modelId,
+    })
   }
 
   const handleMaxConcurrentChange = (raw: string): void => {
@@ -502,6 +541,10 @@ export function ExecutionModePanel({
     ? encodeModelValue(policy.channelId, policy.modelId)
     : undefined
   const missingTargetName = targetMissing ? (policy?.modelId ?? '') : undefined
+  const verifierSelectValue = policy?.verifierChannelId && policy?.verifierModelId && !verifierTargetMissing
+    ? encodeModelValue(policy.verifierChannelId, policy.verifierModelId)
+    : VERIFIER_MODEL_FOLLOW
+  const missingVerifierName = verifierTargetMissing ? (policy?.verifierModelId ?? '') : undefined
 
   return (
     <div className="flex h-full min-h-0 flex-col text-left">
@@ -757,6 +800,83 @@ export function ExecutionModePanel({
                   )}
                 </>
               )}
+              </div>
+            ) : null}
+
+            {/* 协同模式专属：独立验证模型（Verifier）选择器 */}
+            {isCollaboration ? (
+              <div className="flex flex-col gap-1.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className={cn(SECTION_LABEL_CLASS, 'inline-flex w-fit cursor-default items-center gap-1')}>
+                      <ShieldCheck className="size-3 text-violet-500 dark:text-violet-400" aria-hidden="true" />
+                      <span>验证模型</span>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent side="top" className="max-w-[230px]">
+                    协同模式下为独立 verifier 指定专用验证模型，实现跨模型交叉验收；选「跟随工作模型」则与上方子 Agent 保持一致
+                  </TooltipContent>
+                </Tooltip>
+                {verifierTargetMissing ? (
+                  <div className="flex items-start gap-1.5 rounded-md bg-yellow-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-yellow-600 dark:text-yellow-400">
+                    <AlertTriangle className="mt-px size-3 shrink-0" aria-hidden="true" />
+                    <span>指定的验证模型已被禁用或删除，验收时将回落至工作模型</span>
+                  </div>
+                ) : null}
+                {!channelsLoaded ? (
+                  <div className="flex h-8 items-center rounded-md border border-border/60 px-2.5 text-xs text-muted-foreground/70">
+                    加载渠道中…
+                  </div>
+                ) : (
+                  <Select
+                    value={verifierSelectValue}
+                    onValueChange={handleSelectVerifierModel}
+                    disabled={disabled}
+                  >
+                    <SelectTrigger
+                      aria-label="选择验证模型"
+                      className="h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5"
+                    >
+                      <SelectValue placeholder={missingVerifierName ? `${missingVerifierName}（已不可用）` : '跟随工作模型'}>
+                        {verifierSelectValue === VERIFIER_MODEL_FOLLOW ? (
+                          <span className="truncate text-muted-foreground">跟随工作模型</span>
+                        ) : (
+                          <ModelTriggerLabel
+                            channelId={policy.verifierChannelId}
+                            modelId={policy.verifierModelId}
+                            channels={channels}
+                          />
+                        )}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent className="max-h-[280px]">
+                      <SelectItem value={VERIFIER_MODEL_FOLLOW} className="text-xs">
+                        跟随工作模型
+                      </SelectItem>
+                      {selectableChannels.map((channel) => (
+                        <SelectGroup key={`verifier-${channel.id}`}>
+                          <SelectLabel className="text-[11px]">{channel.name}</SelectLabel>
+                          {channel.models.filter((model) => model.enabled).map((model) => (
+                            <SelectItem
+                              key={`verifier-${channel.id}:${model.id}`}
+                              value={encodeModelValue(channel.id, model.id)}
+                              className="text-xs"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <img
+                                  src={getModelLogo(model.id, channel.provider)}
+                                  alt=""
+                                  className="size-3.5 shrink-0 rounded object-contain"
+                                />
+                                <span className="min-w-0 truncate">{model.name}</span>
+                              </span>
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
               </div>
             ) : null}
 

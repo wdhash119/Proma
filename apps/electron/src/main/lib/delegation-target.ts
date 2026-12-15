@@ -202,6 +202,12 @@ export function listAvailableAgentModelsAcrossChannels(
   }
 }
 
+/** 判断具名子 Agent 是否为协同模式的独立验证者（verifier / @verifier / re-verifier 等）。 */
+export function isVerifierAgentName(agentName?: string): boolean {
+  const normalized = agentName?.trim().replace(/^@+/, '').toLowerCase() ?? ''
+  return normalized.length > 0 && normalized.includes('verifier')
+}
+
 /** 每轮运行开始时构建的生效快照：schema、系统提示词、结果体共用，保证同轮一致。 */
 export interface DelegationPolicySnapshot {
   /** 规范化后的原始策略；undefined = 默认模式 */
@@ -212,6 +218,54 @@ export interface DelegationPolicySnapshot {
   channelName?: string
   /** 降级信息，随委派结果体返回给 Agent */
   fallback?: { from: 'specified'; reason: 'model-unavailable'; channelId: string; modelId: string }
+  /** 协同模式下独立的验证模型目标（已校验可用） */
+  verifierTarget?: { channelId: string; modelId: string; channelName: string }
+  /** 协同模式下指定的验证模型不可用时的降级记录 */
+  verifierFallback?: { reason: 'model-unavailable'; channelId: string; modelId: string }
+}
+
+function resolveVerifierSnapshot(
+  policy: AgentDelegationPolicy,
+  channels: DelegationChannelView[],
+): Pick<DelegationPolicySnapshot, 'verifierTarget' | 'verifierFallback'> {
+  if (policy.executionMode !== 'collaboration') return {}
+  const channelId = policy.verifierChannelId?.trim()
+  const modelId = policy.verifierModelId?.trim()
+  if (!channelId || !modelId) return {}
+  const channel = channels.find((item) => item.id === channelId)
+  if (!channel || !channel.enabled || !enabledModels(channel).some((model) => model.id === modelId)) {
+    return {
+      verifierFallback: { reason: 'model-unavailable', channelId, modelId },
+    }
+  }
+  return {
+    verifierTarget: { channelId: channel.id, modelId, channelName: channel.name },
+  }
+}
+
+/** 协同模式独立验证模型解析：可用时返回强制验证目标，不可用返回降级信息。 */
+export function resolveVerifierDelegationTarget(
+  policy: AgentDelegationPolicy | undefined,
+  parentChannelId: string,
+  channels: DelegationChannelView[],
+): { target?: DelegationTarget; fallback?: { reason: 'model-unavailable'; channelId: string; modelId: string } } {
+  if (!policy || policy.executionMode !== 'collaboration') return {}
+  const channelId = policy.verifierChannelId?.trim()
+  const modelId = policy.verifierModelId?.trim()
+  if (!channelId || !modelId) return {}
+  const channel = channels.find((item) => item.id === channelId)
+  if (!channel || !channel.enabled || !enabledModels(channel).some((model) => model.id === modelId)) {
+    return { fallback: { reason: 'model-unavailable', channelId, modelId } }
+  }
+  return {
+    target: {
+      channelId: channel.id,
+      channelName: channel.name,
+      provider: channel.provider,
+      modelId,
+      crossChannel: channel.id !== parentChannelId,
+    },
+  }
 }
 
 /** 策略指定的目标是否可用：渠道存在且 enabled、模型存在且 enabled。非 specified 模式恒 true。 */
@@ -237,12 +291,13 @@ export function buildDelegationPolicySnapshot(
   if (!policy) {
     return { effectiveMode: 'default' }
   }
+  const verifierMeta = resolveVerifierSnapshot(policy, channels)
   if (policy.mode === 'default') {
-    return { policy, effectiveMode: 'default' }
+    return { policy, effectiveMode: 'default', ...verifierMeta }
   }
 
   if (policy.mode === 'inherit') {
-    return { policy, effectiveMode: 'inherit' }
+    return { policy, effectiveMode: 'inherit', ...verifierMeta }
   }
 
   // specified：目标不可用时降级为默认模式，并保留降级信息供结果体说明。
@@ -253,13 +308,14 @@ export function buildDelegationPolicySnapshot(
       policy,
       effectiveMode: 'default',
       fallback: { from: 'specified', reason: 'model-unavailable', channelId, modelId },
+      ...verifierMeta,
     }
   }
 
   const channelName = channels.find((item) => item.id === channelId)?.name
   return channelName === undefined
-    ? { policy, effectiveMode: 'specified' }
-    : { policy, effectiveMode: 'specified', channelName }
+    ? { policy, effectiveMode: 'specified', ...verifierMeta }
+    : { policy, effectiveMode: 'specified', channelName, ...verifierMeta }
 }
 
 export interface DelegationPolicyTargetRequest {

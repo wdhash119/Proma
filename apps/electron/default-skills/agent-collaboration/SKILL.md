@@ -16,7 +16,7 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 - `collaboration.list_available_agent_models`：查看父会话当前渠道下可用于协作子 Agent 的模型。
 - `collaboration.delegate_agent`：创建单个真实子会话；可选传入 `title`、`agentName`（具名工作 Agent 标识，如 `worker-core`、`verifier`、`critic`）、`role`（explore / research / implement / review / custom）、`expectedOutput`，以及 `thinkingLevel`（`off/minimal/low/medium/high/xhigh/max`）为子会话设置思考强度与产出约束。**返回只代表启动成功，不代表子任务完成**。记下返回的 `delegationId`，后续凡是需要该子任务结果才能回复、决策或交付，都必须调用 `collaboration.wait_for_delegations` 收敛；只有完全独立的主线可以先继续。
 - `collaboration.delegate_agents`：批量创建真实子会话，适合已经明确分片的大型并行任务；每个 `items[]` 可独立指定 `title`、`agentName`、`role`、`expectedOutput` 与 `thinkingLevel`。**批量创建成功也不等于批次完成**。保存返回的全部 `delegationIds`，需要完整批次结果时必须用 `wait_for_delegations(mode=all)`。
-- `collaboration.board_create_tasks` / `collaboration.board_get` / `collaboration.board_update_task`：协作模式（共享实时看板）专用工具。协调器用 `board_create_tasks` 将工作拆分为看板任务并分配给具名工作 Agent 与 `verifier`；所有参与 Agent 用 `board_get` / `board_update_task` 实时对齐状态（`todo` / `in_progress` / `in_review` / `done` / `blocked`）与结果说明。
+- `collaboration.board_create_tasks` / `collaboration.board_get` / `collaboration.board_update_task` / `collaboration.board_post_message`：协同模式（Swarm 共享实时看板）专用工具。协调器用 `board_create_tasks` 按无冲突文件/模块边界（`ownedScope`）拆分看板任务并分配给具名工作 Agent 与独立 `verifier`；全员用 `board_get` / `board_update_task` / `board_post_message` 实时对齐状态（`todo` / `in_progress` / `in_review` / `done` / `blocked`）与公共动态。
 - `collaboration.wait_for_delegations`：父会话的结果收敛屏障。只要当前回复、下一步判断或交付依赖已委派任务，父会话必须在回复前调用；不能仅凭 delegate 工具返回就结束本轮或声称任务完成。`mode=any` 只用于明确接受部分结果的场景，完整交付使用 `mode=all`。
 
 - `collaboration.list_delegations`：查看当前父会话创建的子会话状态。
@@ -31,7 +31,7 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 > **执行模式优先规则**：系统提示词会声明本会话当前的执行模式（在模型选择弹窗中切换）：
 > - **标准模式**：不额外干预，按下方规则自主判断是否使用子会话。
 > - **委派模式**：主模型负责规划、协调和审核，委派子会话负责具体实施；实质性执行工作默认委派给子会话，不受下方“仅并行探索或对抗审查才委派”的限制。
-> - **协作模式**：多 Agent 围着共享实时看板对齐工作；协调器先用 `board_create_tasks` 拆分看板任务并分配给具名工作 Agent 与独立 `verifier`，全员用 `board_get` / `board_update_task` 同步状态直至全部 `done`。
+> - **协同模式**：参考 Swarm 多 Agent 协同机制，协调器不亲自实施，先用 `board_create_tasks` 按无冲突边界拆分看板任务并指派具名工作 Agent 与独立 `verifier`（支持独立验证模型），全员通过共享看板与 `board_post_message` 公共动态流同步状态直至全部 `done`。
 > - **深研模式**：多 Agent 流水线，依次执行「实现 → 质疑 → 修复 → 重新验证」四阶段闭环。
 
 处于标准模式时，优先按下面顺序判断，不要把所有复杂任务都拆成子会话。

@@ -100,7 +100,7 @@ export type AgentThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' |
 /** 会话执行模式：
  * - standard: 标准模式（不干预，让模型自己决定如何完成任务）
  * - delegation: 委派模式（主模型负责规划、协调和审核，子模型负责具体实施）
- * - collaboration: 协作模式（多 Agent 围着共享的实时看板对齐工作，协调器拆分给具名工作 Agent 与 verifier）
+ * - collaboration: 协同模式（参考 Swarm 多 Agent 协同：协调器按无冲突边界拆分任务、具名工作 Agent 并行实施、共享看板同步动态、独立 verifier 跨模型验收）
  * - deep_research: 深研模式（多 Agent 流水线：实现 → 质疑 → 修复 → 重新验证）
  */
 export type AgentExecutionMode = 'standard' | 'delegation' | 'collaboration' | 'deep_research'
@@ -116,6 +116,8 @@ export interface CollaborationBoardTask {
   id: string
   title: string
   description?: string
+  /** 该任务划定的文件或模块归属边界（防止多 Worker 写冲突） */
+  ownedScope?: string
   status: CollaborationBoardTaskStatus
   /** 具名工作 Agent 或 verifier（如 worker-frontend / verifier） */
   assignee: string
@@ -127,11 +129,26 @@ export interface CollaborationBoardTask {
   updatedBy?: string
 }
 
+/** 共享实时看板的动态消息（参考 Swarm 公共消息流，全员按时间顺序沟通）。 */
+export interface CollaborationBoardMessage {
+  id: string
+  /** 发布者（coordinator / worker-xxx / verifier） */
+  author: string
+  /** 提及成员（如 @worker-api / @verifier / @all） */
+  mentions?: string[]
+  /** 动态正文（任务简报、diff 摘要、提问或 verifier 审查意见） */
+  content: string
+  /** 可选关联看板任务 ID */
+  taskId?: string
+  createdAt: number
+}
+
 /** 会话级共享实时看板快照。 */
 export interface CollaborationBoardState {
   sessionId: string
   updatedAt: number
   tasks: CollaborationBoardTask[]
+  messages?: CollaborationBoardMessage[]
 }
 
 /** 委派策略模式。default 不写入 meta（缺省即 default）。 */
@@ -145,6 +162,9 @@ export interface AgentDelegationPolicy {
   /** 仅 mode='specified' 有意义；与 modelId 成对出现 */
   channelId?: string
   modelId?: string
+  /** 协同模式下可选的独立验证模型（verifier 专用）；成对出现，未设置时跟随工作模型策略 */
+  verifierChannelId?: string
+  verifierModelId?: string
   /** 同时运行的子会话上限；读取时钳制 [1,50]，undefined 表示用系统默认 */
   maxConcurrent?: number
   /** 委派子会话思考强度；设置后硬覆盖 Agent 传参 */
@@ -218,6 +238,15 @@ export function normalizeDelegationPolicy(raw: unknown): AgentDelegationPolicy |
   const policy: AgentDelegationPolicy = { executionMode, mode }
   if (channelId !== undefined) policy.channelId = channelId
   if (modelId !== undefined) policy.modelId = modelId
+
+  if (executionMode === 'collaboration') {
+    const rawVerifierChannelId = typeof record.verifierChannelId === 'string' ? record.verifierChannelId.trim() : ''
+    const rawVerifierModelId = typeof record.verifierModelId === 'string' ? record.verifierModelId.trim() : ''
+    if (rawVerifierChannelId && rawVerifierModelId) {
+      policy.verifierChannelId = rawVerifierChannelId
+      policy.verifierModelId = rawVerifierModelId
+    }
+  }
 
   if (typeof record.maxConcurrent === 'number') {
     const cap = clampDelegationConcurrency(record.maxConcurrent)
@@ -2035,6 +2064,29 @@ export interface PermissionRequest {
 // ===== IPC 通道常量 =====
 
 /**
+ * 版本化读取会话 SDKMessage 的请求。
+ *
+ * renderer 在已有内存缓存时传入已知 revision；主进程确认文件未变化则只返回
+ * notModified，跳过整份消息数组的序列化与跨进程传输。
+ */
+export interface AgentSdkMessagesRequest {
+  sessionId: string
+  /** 调用方已知的会话消息文件 revision；未传表示强制返回完整消息。 */
+  knownRevision?: string
+}
+
+/**
+ * 版本化读取会话 SDKMessage 的响应。
+ *
+ * notModified 为 true 时 messages 省略，调用方保留本地已有数组。
+ */
+export interface AgentSdkMessagesResponse {
+  revision: string
+  notModified: boolean
+  messages?: SDKMessage[]
+}
+
+/**
  * Agent 相关 IPC 通道常量
  */
 export const AGENT_IPC_CHANNELS = {
@@ -2057,6 +2109,8 @@ export const AGENT_IPC_CHANNELS = {
   GET_QUEUED_MESSAGES: 'agent:get-queued-messages',
   /** 获取会话 SDKMessage（Phase 4 新格式） */
   GET_SDK_MESSAGES: 'agent:get-sdk-messages',
+  /** 版本化获取会话 SDKMessage：未变化时返回 notModified，避免整份数组传输 */
+  GET_SDK_MESSAGES_STATE: 'agent:get-sdk-messages-state',
   /** 更新会话标题 */
   UPDATE_TITLE: 'agent:update-title',
   /** 更新会话模型选择 */
@@ -2231,6 +2285,8 @@ export const AGENT_IPC_CHANNELS = {
   STREAM_ERROR: 'agent:stream:error',
   /** renderer 报告当前可见的 Agent 会话，用于流式优先级。 */
   SET_VISIBLE_STREAM_SESSION: 'agent:set-visible-stream-session',
+  /** renderer 报告右侧面板等嵌入视图中可见的 Agent 会话，避免抑制其流式增量。 */
+  SET_VISIBLE_STREAM_EMBEDDED_SESSIONS: 'agent:set-visible-stream-embedded-sessions',
 
   // 附件
   /** 保存文件到 Agent session 工作目录 */

@@ -97,18 +97,31 @@ describe('系统提示词的委派策略段', () => {
     expect(prompt).toContain('委派模型（子会话）负责具体实施')
   })
 
-  test('Given 协作模式 When 构建提示词 Then 声明共享实时看板与具名工作 Agent + verifier 机制', () => {
+  test('Given 协同模式 When 构建提示词 Then 声明 Swarm 共享实时看板、归属边界与独立验证模型', () => {
     const prompt = buildSystemPrompt({
       ...baseContext,
       delegationPolicy: {
-        policy: { mode: 'inherit', executionMode: 'collaboration' },
+        policy: {
+          mode: 'inherit',
+          executionMode: 'collaboration',
+          verifierChannelId: 'channel-v',
+          verifierModelId: 'gpt-5-codex',
+        },
         effectiveMode: 'inherit',
+        verifierTarget: {
+          channelId: 'channel-v',
+          modelId: 'gpt-5-codex',
+          channelName: 'OpenAI',
+        },
       },
     })
-    expect(prompt).toContain('## 执行模式：协作模式（共享实时看板）')
+    expect(prompt).toContain('## 执行模式：协同模式（Swarm 多 Agent 共享看板）')
     expect(prompt).toContain('mcp__collaboration__board_create_tasks')
+    expect(prompt).toContain('ownedScope')
+    expect(prompt).toContain('board_post_message')
     expect(prompt).toContain('具名工作 Agent')
     expect(prompt).toContain('verifier')
+    expect(prompt).toContain('gpt-5-codex')
   })
 
   test('Given 深研模式 When 构建提示词 Then 声明实现-质疑-修复-重新验证四阶段流水线', () => {
@@ -204,7 +217,7 @@ describe('系统提示词的委派策略段', () => {
         },
       },
     })
-    expect(activeCollabCtx).toContain('T-1 [in_review] (worker-api): 实现后端接口 — 待 verifier 核验')
+    expect(activeCollabCtx).toContain('T-1 [in_review] (@worker-api): 实现后端接口 — 待 verifier 核验')
 
     const deepCtx = buildDynamicContext({
       executionContext: { mode: 'deep_research' },

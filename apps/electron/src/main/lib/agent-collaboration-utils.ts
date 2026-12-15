@@ -181,24 +181,38 @@ export function buildDelegationPrompt(input: {
   agentName?: string
   boardEnabled?: boolean
   boardTaskId?: string
+  boardOwnedScope?: string
   boardSnapshotText?: string
+  boardMessagesText?: string
   pipelineStage?: DeepResearchStage
 }): string {
   const expectedOutput = input.expectedOutput?.trim()
   const agentName = input.agentName?.trim()
   const boardTaskId = input.boardTaskId?.trim()
+  const boardOwnedScope = input.boardOwnedScope?.trim()
   const boardSnapshotText = input.boardSnapshotText?.trim()
+  const boardMessagesText = input.boardMessagesText?.trim()
+  const isVerifier = Boolean(agentName && agentName.replace(/^@+/, '').toLowerCase().includes('verifier'))
   const identityLine = agentName
-    ? `你是 Proma 协作子 Agent「${agentName}」。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
+    ? `你是 Proma 协同子 Agent「${agentName}」。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
     : `你是 Proma 协作子 Agent。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
   const boardTaskLine = boardTaskId
     ? `\n- 你当前认领的共享看板任务 ID 为 \`${boardTaskId}\`（系统已自动绑定当前委派并将状态置为 \`in_progress\`）。`
     : ''
+  const ownedScopeLine = boardOwnedScope
+    ? `\n- **文件/模块归属边界（Ownership）**：你仅负责 \`${boardOwnedScope}\`，严禁修改其他工作 Agent 归属的文件，避免并行写冲突。`
+    : ''
+  const roleSpecificBoardRule = isVerifier
+    ? '\n- **独立验证者职责**：作为 `@verifier`，请独立审查各工作 Agent 的代码 diff 与测试结果，不得草率背书；逐项验收后通过 `mcp__collaboration__board_update_task` 将对应任务更新为 `done`（通过）或 `blocked`（发现缺陷并写清文件、行号与复现方式），并通过 `mcp__collaboration__board_post_message` 向责任 `@worker` 公开反馈审查意见。'
+    : '\n- **具名工作 Agent 职责**：专注完成你归属范围内的实现与自测；如需与协调器或其他成员对齐接口/依赖，通过 `mcp__collaboration__board_post_message`（可附 `@name` / `@all`）在共享看板公开发布；完成后务必调用 `mcp__collaboration__board_update_task` 将你的任务置为 `in_review` 并写明改动文件与验证结果。'
   const boardSnapshotBlock = boardSnapshotText
-    ? `\n\n### 当前共享看板快照\n\n${boardSnapshotText}`
+    ? `\n\n### 当前共享协同看板任务\n\n${boardSnapshotText}`
+    : ''
+  const boardMessagesBlock = boardMessagesText
+    ? `\n\n### 近期共享看板动态\n\n${boardMessagesText}`
     : ''
   const boardSection = input.boardEnabled
-    ? `\n\n## 共享实时看板协作约定\n\n- 当前会话处于**协作模式**，你与协调器、其他具名工作 Agent 以及 verifier 共享同一块实时看板。${boardTaskLine}\n- 可随时调用 \`mcp__collaboration__board_get\` 查看全局任务状态；完成后务必调用 \`mcp__collaboration__board_update_task\` 将你负责的任务更新为 \`in_review\` 并写明改动/验证摘要（若你是 verifier，核验通过请置为 \`done\`，发现缺陷请置为 \`blocked\` 并写明具体问题）。${boardSnapshotBlock}`
+    ? `\n\n## 共享实时协同看板约定（Swarm 协同）\n\n- 当前会话处于**协同模式**，你与协调器、其他具名工作 Agent 以及独立 \`@verifier\` 共享同一块实时看板与公共动态流。${boardTaskLine}${ownedScopeLine}${roleSpecificBoardRule}\n- 可随时调用 \`mcp__collaboration__board_get\` 查看全局任务与全部公共动态。${boardSnapshotBlock}${boardMessagesBlock}`
     : ''
   const stageSection = input.pipelineStage
     ? `\n\n## 深研流水线阶段：${DEEP_RESEARCH_STAGE_LABELS[input.pipelineStage]}（${input.pipelineStage}）\n\n${DEEP_RESEARCH_STAGE_INSTRUCTIONS[input.pipelineStage]}`

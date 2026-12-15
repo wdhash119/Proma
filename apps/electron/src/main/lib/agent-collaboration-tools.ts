@@ -47,9 +47,11 @@ import {
 } from './agent-collaboration-utils'
 import { listChannels } from './channel-manager'
 import {
+  isVerifierAgentName,
   listAvailableAgentModelsAcrossChannels,
   resolveDelegationTarget,
   resolveDelegationTargetWithPolicy,
+  resolveVerifierDelegationTarget,
   type DelegationPolicyResolution,
   type DelegationPolicySnapshot,
 } from './delegation-target'
@@ -62,6 +64,7 @@ import {
 import {
   createCollaborationBoardTasks,
   getCollaborationBoard,
+  postCollaborationBoardMessage,
   registerCollaborationBoardEventBus,
   updateCollaborationBoardTask,
 } from './agent-collaboration-board'
@@ -279,8 +282,24 @@ function formatBoardSnapshotForPrompt(board: CollaborationBoardState): string {
   if (board.tasks.length === 0) return '（看板暂无任务）'
   return board.tasks
     .map((task) => {
+      const scopePart = task.ownedScope ? ` {${task.ownedScope}}` : ''
       const notePart = task.notes ? ` — ${task.notes}` : ''
-      return `- ${task.id} [${task.status}] (${task.assignee}): ${task.title}${notePart}`
+      return `- ${task.id} [${task.status}] (@${task.assignee.replace(/^@+/, '')})${scopePart}: ${task.title}${notePart}`
+    })
+    .join('\n')
+}
+
+function formatBoardMessagesForPrompt(board: CollaborationBoardState, limit = 8): string | undefined {
+  const messages = board.messages ?? []
+  if (messages.length === 0) return undefined
+  return messages
+    .slice(-limit)
+    .map((msg) => {
+      const mentionPart = msg.mentions && msg.mentions.length > 0
+        ? ` → ${msg.mentions.map((m) => `@${m}`).join(' ')}`
+        : ''
+      const taskPart = msg.taskId ? ` [${msg.taskId}]` : ''
+      return `- ${msg.id} @${msg.author}${mentionPart}${taskPart}: ${msg.content}`
     })
     .join('\n')
 }
@@ -293,18 +312,18 @@ function assertExecutionModeDelegationArgs(
   if (executionMode === 'collaboration') {
     const board = getCollaborationBoard(ctx.sessionId)
     if (board.tasks.length === 0) {
-      throw new Error('协作模式要求先调用 mcp__collaboration__board_create_tasks 创建共享看板任务，再委派具名子 Agent 执行。')
+      throw new Error('协同模式要求先调用 mcp__collaboration__board_create_tasks 创建共享协同看板任务（明确各成员归属范围），再委派具名子 Agent 执行。')
     }
     const agentName = args.agentName?.trim()
     if (!agentName) {
-      throw new Error('协作模式要求在委派时提供具名工作 Agent 标识 agentName（例如 worker-api、worker-ui、verifier）。')
+      throw new Error('协同模式要求在委派时提供具名工作 Agent 标识 agentName（例如 worker-api、worker-ui、verifier）。')
     }
     const boardTaskId = args.boardTaskId?.trim()
     if (!boardTaskId) {
-      throw new Error('协作模式要求在委派时通过 boardTaskId 绑定共享看板中的任务 ID（例如 T-1）。')
+      throw new Error('协同模式要求在委派时通过 boardTaskId 绑定共享协同看板中的任务 ID（例如 T-1）。')
     }
     if (!board.tasks.some((task) => task.id === boardTaskId)) {
-      throw new Error(`共享看板中未找到任务 ${boardTaskId}，请先调用 board_get 确认任务 ID 或用 board_create_tasks 新增任务。`)
+      throw new Error(`共享协同看板中未找到任务 ${boardTaskId}，请先调用 board_get 确认任务 ID 或用 board_create_tasks 新增任务。`)
     }
     return { boardTaskId }
   }
@@ -331,20 +350,21 @@ function buildCollaborationBoardFeedback(parentSessionId: string): Record<string
   }
   let nextStepHint: string
   if (board.tasks.length === 0) {
-    nextStepHint = '共享看板尚无任务，请先调用 board_create_tasks 创建任务。'
+    nextStepHint = '共享协同看板尚无任务，请先调用 board_create_tasks 拆分无冲突任务并指派具名成员。'
   } else if (counts.blocked > 0) {
-    nextStepHint = '看板存在 blocked 任务，请根据 verifier 或工作 Agent 反馈修复/重派后再进入核验。'
+    nextStepHint = '看板存在 blocked 任务，请查看 verifier 审查意见与看板动态，续派或重派对应责任 worker 修复后再次交由 verifier 复验。'
   } else if (counts.in_review > 0) {
-    nextStepHint = '看板存在待核验（in_review）任务，请委派具名 verifier 进行独立核验并将任务状态更新为 done 或 blocked。'
+    nextStepHint = '看板存在待验证（in_review）任务，请委派独立具名 verifier 审查 diff 与运行测试，并将看板任务更新为 done 或 blocked。'
   } else if (counts.todo > 0 || counts.in_progress > 0) {
-    nextStepHint = '看板仍有未完成（todo / in_progress）任务，请继续委派或推进，直至全部任务通过核验达到 done。'
+    nextStepHint = '看板仍有未完成（todo / in_progress）任务，请继续委派或推进，直至全部任务经 verifier 验收达到 done。'
   } else {
-    nextStepHint = '共享看板所有任务已全部完成（done），可以汇总结果交付给用户。'
+    nextStepHint = '共享协同看板所有任务已全部完成（done），可以汇总结果与验证结论交付给用户。'
   }
   return {
     total: board.tasks.length,
     counts,
     tasks: board.tasks,
+    recentMessages: (board.messages ?? []).slice(-6),
     nextStepHint,
   }
 }
@@ -850,32 +870,40 @@ function startDelegation(
   // 会话委派策略（inherit/specified）会在此强制目标并忽略 Agent 传参。
   // 默认模式（无策略 / 策略降级）与改动前完全一致：直接走 resolveDelegationTarget( 解析；
   // inherit / specified 才引入策略解析（resolveDelegationTargetWithPolicy 内部同参复用该函数）。
-  const resolution: DelegationPolicyResolution = ctx.delegationPolicy
-    && ctx.delegationPolicy.effectiveMode !== 'default'
-    ? resolveDelegationTargetWithPolicy(
-        {
-          parentChannelId: ctx.channelId,
-          parentModelId: ctx.modelId,
-          argsChannelId: args.channelId,
-          argsModelId: args.modelId,
-          snapshot: ctx.delegationPolicy,
-        },
-        listChannels(),
-      )
-    : {
-        ...resolveDelegationTarget(
+  const allChannels = listChannels()
+  const verifierOverride = boardEnabled && isVerifierAgentName(agentName)
+    ? resolveVerifierDelegationTarget(ctx.delegationPolicy?.policy, ctx.channelId, allChannels)
+    : {}
+  const resolution: DelegationPolicyResolution = verifierOverride.target
+    ? {
+        ...verifierOverride.target,
+        policyMode: 'specified',
+      }
+    : ctx.delegationPolicy && ctx.delegationPolicy.effectiveMode !== 'default'
+      ? resolveDelegationTargetWithPolicy(
           {
             parentChannelId: ctx.channelId,
             parentModelId: ctx.modelId,
-            channelId: args.channelId,
-            modelId: args.modelId,
+            argsChannelId: args.channelId,
+            argsModelId: args.modelId,
+            snapshot: ctx.delegationPolicy,
           },
-          listChannels(),
-        ),
-        policyMode: 'default',
-        // specified 快照降级为默认模式时，保留降级信息供结果体说明。
-        ...(ctx.delegationPolicy?.fallback ? { fallback: ctx.delegationPolicy.fallback } : {}),
-      }
+          allChannels,
+        )
+      : {
+          ...resolveDelegationTarget(
+            {
+              parentChannelId: ctx.channelId,
+              parentModelId: ctx.modelId,
+              channelId: args.channelId,
+              modelId: args.modelId,
+            },
+            allChannels,
+          ),
+          policyMode: 'default',
+          // specified 快照降级为默认模式时，保留降级信息供结果体说明。
+          ...(ctx.delegationPolicy?.fallback ? { fallback: ctx.delegationPolicy.fallback } : {}),
+        }
   const target = resolution
   const effectiveChannelId = target.channelId
   const effectiveModelId = target.modelId
@@ -887,6 +915,8 @@ function startDelegation(
   // 结果体向 Agent 说明策略实际生效情况，避免它误以为传参生效。
   const delegationPolicyInfo: Record<string, unknown> = {
     mode: resolution.policyMode,
+    ...(verifierOverride.target ? { verifierModelOverride: true } : {}),
+    ...(verifierOverride.fallback ? { verifierFallback: verifierOverride.fallback } : {}),
     ...(resolution.policyMode !== 'default'
       ? { channelId: effectiveChannelId, modelId: effectiveModelId ?? null }
       : {}),
@@ -938,6 +968,8 @@ function startDelegation(
   pruneFinishedDelegations()
 
   let boardSnapshotText: string | undefined
+  let boardMessagesText: string | undefined
+  let boardOwnedScope: string | undefined
   if (boardEnabled && modeCheck.boardTaskId) {
     const updatedBoard = updateCollaborationBoardTask(
       ctx.sessionId,
@@ -949,7 +981,9 @@ function startDelegation(
       },
       'coordinator',
     )
+    boardOwnedScope = updatedBoard.task.ownedScope
     boardSnapshotText = formatBoardSnapshotForPrompt(updatedBoard.board)
+    boardMessagesText = formatBoardMessagesForPrompt(updatedBoard.board)
   }
 
   const prompt = buildDelegationPrompt({
@@ -961,7 +995,9 @@ function startDelegation(
     agentName,
     boardEnabled,
     boardTaskId: modeCheck.boardTaskId,
+    boardOwnedScope,
     boardSnapshotText,
+    boardMessagesText,
     pipelineStage: modeCheck.stage,
   })
 
@@ -1109,10 +1145,13 @@ export function buildPiCollaborationTools(
   // 委派策略固定模型时，工具文案开头改为策略说明；非标准执行模式同步声明分工协议。
   // 本会话并发上限：每轮重建 schema，从第一次委派就对 Agent 可见，避免先超额再报错。
   const concurrencyCap = resolveDelegationConcurrencyCap(specifiedTarget, MAX_RUNNING_DELEGATIONS_PER_PARENT)
+  const verifierLead = executionMode === 'collaboration' && ctx.delegationPolicy?.verifierTarget
+    ? `独立验证者（agentName 含 verifier）已固定路由至验证模型 ${ctx.delegationPolicy.verifierTarget.channelName} · ${ctx.delegationPolicy.verifierTarget.modelId}，实现跨模型交叉验收。`
+    : ''
   const collaborationLead = executionMode === 'delegation'
     ? '本会话已开启委派模式（主模型负责规划、协调和审核，委派子会话负责具体实施）。'
     : executionMode === 'collaboration'
-      ? '本会话已开启协作模式（多 Agent 围着共享实时看板对齐工作：协调器将工作拆分为看板任务分配给具名工作 Agent 与 verifier，全员同步维护看板状态）。'
+      ? `本会话已开启协同模式（Swarm 多 Agent 协同：协调器按无冲突归属边界拆分看板任务分配给具名工作 Agent 与独立 verifier，全员通过共享看板与公共动态流对齐进展）。${verifierLead}`
       : executionMode === 'deep_research'
         ? '本会话已开启深研模式（多 Agent 流水线：工作 Agent 依次执行「实现 → 质疑 → 修复 → 重新验证」，每阶段独立收敛与校验）。'
         : ''
@@ -1577,8 +1616,8 @@ export function buildPiCollaborationBoardTools(
   const tools: unknown[] = [
     sdk.defineTool({
       name: 'mcp__collaboration__board_get',
-      label: '读取共享协作看板',
-      description: '读取当前协作模式的共享实时看板状态，查看所有任务、具名负责人（工作 Agent / verifier）与最新备注。',
+      label: '读取共享协同看板',
+      description: '读取当前协同模式的共享实时看板状态，查看所有任务、归属范围、具名负责人（工作 Agent / verifier）与公共动态消息流。',
       parameters: Type.Object({}),
       async execute() {
         return toResult({ board: getCollaborationBoard(options.boardSessionId) })
@@ -1586,12 +1625,13 @@ export function buildPiCollaborationBoardTools(
     }),
     sdk.defineTool({
       name: 'mcp__collaboration__board_update_task',
-      label: '更新共享协作看板任务',
-      description: '更新共享实时看板中指定任务的状态、负责人、关联委派 ID 或核验/进展备注。工作 Agent 开工置为 in_progress，完成置为 in_review；verifier 核验通过置为 done，发现问题置为 blocked 并写清原因。',
+      label: '更新共享协同看板任务',
+      description: '更新共享实时协同看板中指定任务的状态、负责人、归属范围、关联委派 ID 或核验/进展备注。工作 Agent 完成置为 in_review；verifier 核验通过置为 done，发现问题置为 blocked 并写清原因。',
       parameters: Type.Object({
         taskId: Type.String({ description: '看板任务 ID（例如 T-1）' }),
         status: Type.Optional(boardStatusType),
         assignee: Type.Optional(Type.String({ description: '新的具名负责人（如 worker-api / verifier）' })),
+        ownedScope: Type.Optional(Type.String({ description: '该任务归属的文件或模块边界' })),
         delegationId: Type.Optional(Type.String({ description: '关联的子会话委派 ID' })),
         notes: Type.Optional(Type.String({ description: '进展摘要、产物路径或 verifier 核验意见' })),
         title: Type.Optional(Type.String({ description: '更新后的任务标题' })),
@@ -1602,6 +1642,7 @@ export function buildPiCollaborationBoardTools(
           taskId: string
           status?: CollaborationBoardTaskStatus
           assignee?: string
+          ownedScope?: string
           delegationId?: string
           notes?: string
           title?: string
@@ -1613,6 +1654,7 @@ export function buildPiCollaborationBoardTools(
           {
             status: args.status,
             assignee: args.assignee,
+            ownedScope: args.ownedScope,
             delegationId: args.delegationId,
             notes: args.notes,
             title: args.title,
@@ -1623,19 +1665,40 @@ export function buildPiCollaborationBoardTools(
         return toResult(updated)
       },
     }),
+    sdk.defineTool({
+      name: 'mcp__collaboration__board_post_message',
+      label: '发布协同看板动态',
+      description: '在共享实时协同看板的公共动态流中发布消息（任务简报、接口约定、diff 摘要、问题求助或 verifier 审查意见），支持通过 mentions 提及 @worker / @verifier / @all，让全员在同一看板按序对齐。',
+      parameters: Type.Object({
+        content: Type.String({ description: '要发布的动态正文' }),
+        mentions: Type.Optional(Type.Array(Type.String(), { description: '提及的成员名列表（如 ["worker-api", "verifier"] 或 ["all"]）' })),
+        taskId: Type.Optional(Type.String({ description: '可选关联的看板任务 ID（例如 T-1）' })),
+      }),
+      async execute(_toolCallId: string, params: unknown) {
+        const args = params as { content: string; mentions?: string[]; taskId?: string }
+        const posted = postCollaborationBoardMessage(options.boardSessionId, {
+          author: options.actorName,
+          content: args.content,
+          mentions: args.mentions,
+          taskId: args.taskId,
+        })
+        return toResult(posted)
+      },
+    }),
   ]
 
   if (options.allowCreate) {
     tools.push(
       sdk.defineTool({
         name: 'mcp__collaboration__board_create_tasks',
-        label: '创建共享协作看板任务',
-        description: '协调器在共享实时看板上批量创建拆分后的任务项，为每项任务指派具名工作 Agent（如 worker-core / worker-ui）或 verifier。',
+        label: '创建共享协同看板任务',
+        description: '协调器在共享实时协同看板上批量创建拆分后的无冲突任务项，为每项任务指派具名工作 Agent（如 worker-core / worker-ui）或 verifier，并写明归属文件/模块边界（ownedScope）与验收标准。',
         parameters: Type.Object({
           tasks: Type.Array(
             Type.Object({
               title: Type.String({ description: '简洁清晰的任务标题' }),
-              description: Type.Optional(Type.String({ description: '任务范围与验收标准' })),
+              description: Type.Optional(Type.String({ description: '公开任务简报：范围、禁止触碰边界与验收标准' })),
+              ownedScope: Type.Optional(Type.String({ description: '该成员独占负责的文件路径或模块边界（避免多 Worker 写冲突）' })),
               assignee: Type.String({ description: '具名工作 Agent 或 verifier（如 worker-1 / worker-ui / verifier）' }),
               status: Type.Optional(boardStatusType),
               delegationId: Type.Optional(Type.String({ description: '可选已关联的子会话委派 ID' })),
@@ -1649,6 +1712,7 @@ export function buildPiCollaborationBoardTools(
             tasks: Array<{
               title: string
               description?: string
+              ownedScope?: string
               assignee: string
               status?: CollaborationBoardTaskStatus
               delegationId?: string

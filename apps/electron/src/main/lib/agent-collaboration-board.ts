@@ -1,13 +1,14 @@
 /**
- * 协作模式共享实时看板状态管理
+ * 协同模式共享实时看板状态管理
  *
- * 为协作模式（collaboration）的父会话及其具名工作 Agent / verifier 提供统一的实时任务看板。
- * - 内存按 rootSessionId 维护最新看板状态，确保高并发读写零冲突；
+ * 为协同模式（collaboration，参考 Swarm 共享看板与公共动态流）的父会话及其具名工作 Agent / verifier 提供统一的实时任务看板与公共动态。
+ * - 内存按 rootSessionId 维护最新看板状态与动态消息流，确保高并发读写零冲突；
  * - 每次变更通过 AgentEventBus 实时广播 `collaboration_board_updated` 事件到前端；
  * - 同步提供只读查询供前端切会话时拉取初始快照。
  */
 
 import type {
+  CollaborationBoardMessage,
   CollaborationBoardState,
   CollaborationBoardTask,
   CollaborationBoardTaskStatus,
@@ -21,8 +22,11 @@ const VALID_BOARD_STATUSES: ReadonlySet<CollaborationBoardTaskStatus> = new Set(
   'blocked',
 ])
 
+const MAX_BOARD_MESSAGES = 100
+
 const boards = new Map<string, CollaborationBoardState>()
 const taskCounters = new Map<string, number>()
+const messageCounters = new Map<string, number>()
 
 let boardEventBus: import('./agent-event-bus').AgentEventBus | null = null
 
@@ -37,6 +41,10 @@ function cloneBoard(board: CollaborationBoardState): CollaborationBoardState {
     sessionId: board.sessionId,
     updatedAt: board.updatedAt,
     tasks: board.tasks.map((task) => ({ ...task })),
+    messages: (board.messages ?? []).map((msg) => ({
+      ...msg,
+      ...(msg.mentions ? { mentions: [...msg.mentions] } : {}),
+    })),
   }
 }
 
@@ -58,6 +66,7 @@ function getOrCreateBoard(sessionId: string): CollaborationBoardState {
     sessionId,
     updatedAt: Date.now(),
     tasks: [],
+    messages: [],
   }
   boards.set(sessionId, created)
   return created
@@ -69,6 +78,32 @@ function nextTaskId(sessionId: string): string {
   return `T-${current}`
 }
 
+function nextMessageId(sessionId: string): string {
+  const current = (messageCounters.get(sessionId) ?? 0) + 1
+  messageCounters.set(sessionId, current)
+  return `M-${current}`
+}
+
+function appendBoardMessage(
+  board: CollaborationBoardState,
+  input: { author: string; content: string; mentions?: string[]; taskId?: string; createdAt?: number },
+): CollaborationBoardMessage {
+  const message: CollaborationBoardMessage = {
+    id: nextMessageId(board.sessionId),
+    author: input.author.trim() || 'coordinator',
+    content: input.content.trim(),
+    ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
+    ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
+    createdAt: input.createdAt ?? Date.now(),
+  }
+  if (!board.messages) board.messages = []
+  board.messages.push(message)
+  if (board.messages.length > MAX_BOARD_MESSAGES) {
+    board.messages.splice(0, board.messages.length - MAX_BOARD_MESSAGES)
+  }
+  return message
+}
+
 /** 获取指定会话的共享实时看板快照；尚无任务时返回空看板。 */
 export function getCollaborationBoard(sessionId: string): CollaborationBoardState {
   const existing = boards.get(sessionId)
@@ -77,6 +112,7 @@ export function getCollaborationBoard(sessionId: string): CollaborationBoardStat
       sessionId,
       updatedAt: 0,
       tasks: [],
+      messages: [],
     }
   }
   return cloneBoard(existing)
@@ -85,6 +121,7 @@ export function getCollaborationBoard(sessionId: string): CollaborationBoardStat
 export interface CreateCollaborationBoardTaskInput {
   title: string
   description?: string
+  ownedScope?: string
   assignee: string
   status?: CollaborationBoardTaskStatus
   delegationId?: string
@@ -116,6 +153,7 @@ export function createCollaborationBoardTasks(
       id: nextTaskId(sessionId),
       title,
       ...(item.description?.trim() ? { description: item.description.trim() } : {}),
+      ...(item.ownedScope?.trim() ? { ownedScope: item.ownedScope.trim() } : {}),
       status,
       assignee,
       ...(item.delegationId?.trim() ? { delegationId: item.delegationId.trim() } : {}),
@@ -127,6 +165,17 @@ export function createCollaborationBoardTasks(
     created.push({ ...task })
   }
 
+  const summary = created
+    .map((task) => `${task.id} → @${task.assignee.replace(/^@+/, '')}（${task.title}${task.ownedScope ? ` · ${task.ownedScope}` : ''}）`)
+    .join('；')
+  const mentions = [...new Set(created.map((task) => task.assignee.replace(/^@+/, '')))]
+  appendBoardMessage(board, {
+    author: actor,
+    mentions,
+    content: `发布任务简报（${created.length} 项）：${summary}`,
+    createdAt: now,
+  })
+
   board.updatedAt = now
   emitBoardUpdated(board)
   return { board: cloneBoard(board), created }
@@ -135,10 +184,19 @@ export function createCollaborationBoardTasks(
 export interface UpdateCollaborationBoardTaskPatch {
   status?: CollaborationBoardTaskStatus
   assignee?: string
+  ownedScope?: string
   notes?: string
   delegationId?: string
   title?: string
   description?: string
+}
+
+const STATUS_CHANGE_LABELS: Record<CollaborationBoardTaskStatus, string> = {
+  todo: '待办',
+  in_progress: '进行中',
+  in_review: '待验证',
+  done: '已完成',
+  blocked: '阻塞',
 }
 
 /** 更新共享实时看板中的单个任务，并返回最新看板快照与更新后的任务。 */
@@ -150,7 +208,7 @@ export function updateCollaborationBoardTask(
 ): { board: CollaborationBoardState; task: CollaborationBoardTask } {
   const board = boards.get(sessionId)
   if (!board) {
-    throw new Error(`当前会话尚未初始化协作看板（未找到任务 ${taskId}）`)
+    throw new Error(`当前会话尚未初始化协同看板（未找到任务 ${taskId}）`)
   }
   const normalizedId = taskId.trim()
   const target = board.tasks.find((item) => item.id === normalizedId)
@@ -161,9 +219,11 @@ export function updateCollaborationBoardTask(
     throw new Error(`无效的看板任务状态: ${String(patch.status)}`)
   }
 
+  const prevStatus = target.status
   const now = Date.now()
   if (patch.status !== undefined) target.status = patch.status
   if (patch.assignee !== undefined && patch.assignee.trim()) target.assignee = patch.assignee.trim()
+  if (patch.ownedScope !== undefined) target.ownedScope = patch.ownedScope.trim() || undefined
   if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim()
   if (patch.description !== undefined) target.description = patch.description.trim() || undefined
   if (patch.delegationId !== undefined) target.delegationId = patch.delegationId.trim() || undefined
@@ -171,13 +231,59 @@ export function updateCollaborationBoardTask(
   target.updatedAt = now
   target.updatedBy = actor
 
+  if (
+    patch.status !== undefined
+    && patch.status !== prevStatus
+    && (patch.status === 'in_review' || patch.status === 'done' || patch.status === 'blocked')
+  ) {
+    const noteSuffix = target.notes ? `：${target.notes}` : ''
+    appendBoardMessage(board, {
+      author: actor,
+      taskId: target.id,
+      mentions: patch.status === 'in_review'
+        ? ['verifier']
+        : patch.status === 'blocked'
+          ? [target.assignee.replace(/^@+/, ''), 'coordinator']
+          : ['coordinator'],
+      content: `将 ${target.id}（${target.title}）标记为「${STATUS_CHANGE_LABELS[patch.status]}」${noteSuffix}`,
+      createdAt: now,
+    })
+  }
+
   board.updatedAt = now
   emitBoardUpdated(board)
   return { board: cloneBoard(board), task: { ...target } }
+}
+
+/** 在共享实时协同看板上发布一条公共动态消息（支持 @name / @all 提及）。 */
+export function postCollaborationBoardMessage(
+  sessionId: string,
+  input: { author: string; content: string; mentions?: string[]; taskId?: string },
+): { board: CollaborationBoardState; message: CollaborationBoardMessage } {
+  const content = input.content?.trim()
+  if (!content) {
+    throw new Error('看板动态内容不能为空')
+  }
+  const board = getOrCreateBoard(sessionId)
+  const now = Date.now()
+  const normalizedMentions = (input.mentions ?? [])
+    .map((m) => m.trim().replace(/^@+/, ''))
+    .filter(Boolean)
+  const message = appendBoardMessage(board, {
+    author: input.author,
+    content,
+    mentions: normalizedMentions.length > 0 ? [...new Set(normalizedMentions)] : undefined,
+    taskId: input.taskId,
+    createdAt: now,
+  })
+  board.updatedAt = now
+  emitBoardUpdated(board)
+  return { board: cloneBoard(board), message: { ...message } }
 }
 
 /** 清理会话看板（测试或重置用）。 */
 export function clearCollaborationBoard(sessionId: string): void {
   boards.delete(sessionId)
   taskCounters.delete(sessionId)
+  messageCounters.delete(sessionId)
 }

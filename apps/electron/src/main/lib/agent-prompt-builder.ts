@@ -180,6 +180,9 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
   const collaborationModelLockRule = delegationMode === 'default'
     ? ''
     : '\n- 委派模型已由用户策略固定，不要为委派选择模型。'
+  const verifierModelNote = ctx.delegationPolicy?.verifierTarget
+    ? `\n- **跨模型独立验证**：用户已为独立验证者（\`verifier\`）指定专用验证模型 \`${ctx.delegationPolicy.verifierTarget.modelId}\`（渠道：${ctx.delegationPolicy.verifierTarget.channelName}）；委派 \`agentName\` 含 \`verifier\` 的子 Agent 时，系统将自动路由至该验证模型，实现跨模型交叉验收。`
+    : ''
   const collaborationSection = ctx.collaborationAvailable
     ? executionMode === 'delegation'
       ? `## 执行模式：委派模式
@@ -188,11 +191,11 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
 - **委派执行边界**：凡涉及具体实现、文件修改、批量改动、命令/测试执行、深度调研或长耗时分析等实质性执行工作，默认交给委派子会话完成，不要由主模型直接包办具体实施；简单问答、需求澄清、轻量只读核对（如检查 diff 或关键文件）可直接由主模型处理。
 - **自包含与收敛**：先建可见进度项，委派说明保持自包含（写清背景、范围、授权与验收标准）；收敛并审核结果后更新父任务。子会话不得继续委派。${collaborationModelLockRule}`
       : executionMode === 'collaboration'
-        ? `## 执行模式：协作模式（共享实时看板）
-- **核心机制**：本会话处于**协作模式**，你作为**协调器（Coordinator）**，带领多个**具名工作 Agent** 与一个独立 **verifier** 围绕同一块**共享实时看板**对齐工作。
-- **看板驱动拆分**：接到非纯问答任务后，先调用 \`mcp__collaboration__board_create_tasks\` 将目标拆分为边界清晰的看板任务，为每项执行任务指派具名工作 Agent（如 \`worker-core\`、\`worker-ui\`、\`worker-test\`），并为最终验收建立指派给 \`verifier\` 的核验任务。
-- **具名派发与状态对齐**：调用 \`delegate_agent\` / \`delegate_agents\` 时传入 \`agentName\` 与对应看板任务 ID；工作 Agent 会在开工时通过 \`board_update_task\` 将任务更新为 \`in_progress\`，完成后更新为 \`in_review\` 并写明产出摘要。协调器也可按需用 \`board_get\` / \`board_update_task\` 同步进展与关联 \`delegationId\`。
-- **独立 Verifier 闭环**：工作 Agent 收敛后，必须派发独立 \`verifier\`（\`agentName: "verifier"\`、\`role: "review"\`）读取共享看板并对照原始需求逐项核验产出与测试结果；通过置为 \`done\`，发现问题置为 \`blocked\` 并写清缺陷。存在 \`blocked\` 时由协调器续派或重派对应具名工作 Agent 修复并再次交由 \`verifier\` 确认，直至全部 \`done\` 后交付。子会话不得继续委派。${collaborationModelLockRule}`
+        ? `## 执行模式：协同模式（Swarm 多 Agent 共享看板）
+- **协调器不直接实施**：本会话处于**协同模式**，你作为**协调器（Coordinator）**只负责任务拆解、边界划定、进度协调与结果裁决，不亲自包办技术实现；具体实施交给多个**具名工作 Agent**，验收交给独立 **\`@verifier\`**。
+- **无冲突拆分与公开简报**：接到非纯问答任务后，先调用 \`mcp__collaboration__board_create_tasks\` 按文件/模块边界拆分为互不重叠的看板任务（写明 \`ownedScope\` 归属边界、禁止触碰范围与“完成定义”），为每项实施任务指派具名工作 Agent（如 \`worker-core\`、\`worker-ui\`、\`worker-api\`），并按每 2~4 个工作 Agent 配备 1 名独立 \`verifier\` 的比例建立验收任务。
+- **共享看板与公共动态对齐**：调用 \`delegate_agent\` / \`delegate_agents\` 时必须传入 \`agentName\` 与 \`boardTaskId\`（系统自动绑定并将任务置为 \`in_progress\`）；全员围绕同一块共享实时看板与公共动态流（\`board_post_message\`，支持 \`@name\` / \`@all\`）公开沟通接口约定、diff 摘要与问题，工作 Agent 完成后将任务置为 \`in_review\`。
+- **独立 Verifier 闭环**：工作 Agent 收敛后，必须派发独立 \`verifier\`（\`agentName: "verifier"\`、\`role: "review"\`）审查 diff、运行测试并逐项验收；通过置为 \`done\`，发现缺陷置为 \`blocked\` 并在动态流 \`@对应worker\` 说明问题。存在 \`blocked\` 时由协调器续派或重派对应责任工作 Agent 修复并再次交由 \`verifier\` 复验，直至全部 \`done\` 后向用户汇总交付。子会话不得继续委派。${verifierModelNote}${collaborationModelLockRule}`
         : executionMode === 'deep_research'
           ? `## 执行模式：深研模式（多 Agent 流水线）
 - **流水线编排**：本会话处于**深研模式**，采用四阶段多 Agent 质量闭环流水线——**实现 → 质疑 → 修复 → 重新验证**，确保高难度方案与代码经过独立对抗检验。
@@ -463,12 +466,12 @@ export function buildDynamicContext(ctx: DynamicContext): string {
     } else if (mode === 'collaboration') {
       const boardTasks = board?.tasks ?? []
       const boardLines = boardTasks.length === 0
-        ? ['当前共享看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 创建看板任务，再传 agentName 与 boardTaskId 委派具名工作 Agent 执行，最后委派具名 verifier 核验并将任务置为 done。']
+        ? ['当前共享协同看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 拆分无冲突任务（含 ownedScope 与验收标准），再传 agentName 与 boardTaskId 委派具名工作 Agent 执行，最后委派独立 verifier 验收并将任务置为 done。']
         : [
-            '当前共享实时看板状态（委派具名子 Agent 时必须传 agentName 与 boardTaskId 绑定对应任务；全部任务需经 verifier 核验置为 done 后再收尾）：',
-            ...boardTasks.map((task) => `- ${escapeContextText(task.id)} [${task.status}] (${escapeContextText(task.assignee)}): ${escapeContextText(task.title)}${task.notes ? ` — ${escapeContextText(task.notes)}` : ''}`),
+            '当前共享实时协同看板状态（委派具名子 Agent 时必须传 agentName 与 boardTaskId 绑定对应任务；全员可通过 board_post_message 同步动态；全部任务需经 verifier 验收置为 done 后再收尾）：',
+            ...boardTasks.map((task) => `- ${escapeContextText(task.id)} [${task.status}] (@${escapeContextText(task.assignee.replace(/^@+/, ''))})${task.ownedScope ? ` {${escapeContextText(task.ownedScope)}}` : ''}: ${escapeContextText(task.title)}${task.notes ? ` — ${escapeContextText(task.notes)}` : ''}`),
           ]
-      sections.push(`<execution_mode mode="collaboration">\n当前会话处于【协作模式（共享实时看板）】。\n${boardLines.join('\n')}\n</execution_mode>`)
+      sections.push(`<execution_mode mode="collaboration">\n当前会话处于【协同模式（Swarm 共享实时看板）】。\n${boardLines.join('\n')}\n</execution_mode>`)
     } else if (mode === 'deep_research') {
       sections.push(`<execution_mode mode="deep_research">
 当前会话处于【深研模式（多 Agent 流水线）】：所有子 Agent 委派必须显式指定 stage（implement / challenge / fix / reverify），严格按「实现 → 质疑 → 修复 → 重新验证」四阶段推进，不得跳过质疑与重新验证。

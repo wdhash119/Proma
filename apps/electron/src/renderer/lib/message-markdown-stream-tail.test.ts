@@ -14,9 +14,23 @@ describe('流式尾块降级', () => {
     expect(streamTypes('先把结论**讲清楚**，还带了 `代码`').tailType).toBe('paragraph')
   })
 
-  test('Given 列表尾块未冻结 When 稳定化 Then 先按纯文本渲染', () => {
-    expect(streamTypes('- 第一条：70px 近底窗口').tailType).toBe('text')
-    expect(streamTypes('- 第一条\n- 第二条').tailType).toBe('text')
+  test('Given 列表尾块已有内容 When 稳定化 Then 实时渲染为 list', () => {
+    expect(streamTypes('- 第一条：70px 近底窗口').tailType).toBe('list')
+    expect(streamTypes('- 第一条\n- 第二条').tailType).toBe('list')
+  })
+
+  test('Given 只有空 marker 的列表 When 稳定化 Then 降级为纯文本并保留 list 几何预览', () => {
+    for (const source of ['-', '- ', '1.']) {
+      const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks(source))
+      expect(blocks[0]?.type).toBe('text')
+      expect(blocks[0]?.previewType).toBe('list')
+    }
+  })
+
+  test('Given 逐字输入分隔线 When 稳定化 Then 不出现实时 list 闪跳', () => {
+    expect(streamTypes('-').tailType).toBe('text')
+    expect(streamTypes('--').tailType).toBe('paragraph')
+    expect(streamTypes('---').tailType).toBe('thematicBreak')
   })
 
   test('Given 列表已被后续块冻结 When 稳定化 Then 列表保持原类型', () => {
@@ -64,13 +78,28 @@ describe('流式尾块降级', () => {
     expect(isMessageMarkdownTailSettled('$$ x\ny', 'math')).toBe(false)
   })
 
-  test('Given 表格尾块 When 稳定化 Then 先按纯文本渲染', () => {
+  test('Given 表格尾块结构成立 When 稳定化 Then 实时渲染为 table', () => {
     const { types } = streamTypes('结论如下\n\n| 指标 | 实测 |\n| --- | --- |\n| 块签名变化 | 26/32 帧 |')
-    expect(types).toEqual(['paragraph', 'text'])
+    expect(types).toEqual(['paragraph', 'table'])
   })
 
-  test('Given 引用尾块 When 稳定化 Then 先按纯文本渲染', () => {
-    expect(streamTypes('> 需要应用层显式管状态').tailType).toBe('text')
+  test('Given 表格带不完整尾行 When 稳定化 Then 仍为实时 table', () => {
+    const { types } = streamTypes('| a | b |\n| --- | --- |\n| 半行')
+    expect(types).toEqual(['table'])
+  })
+
+  test('Given 只有表头无分隔行 When 稳定化 Then 仍为 paragraph', () => {
+    const { types } = streamTypes('| a | b |')
+    expect(types).toEqual(['paragraph'])
+  })
+
+  test('Given 分隔行列数与表头不匹配 When 稳定化 Then 不构成表格，仍为 paragraph', () => {
+    const { types } = streamTypes('| a | b |\n| --- |')
+    expect(types).toEqual(['paragraph'])
+  })
+
+  test('Given 引用尾块 When 稳定化 Then 实时渲染为 blockquote', () => {
+    expect(streamTypes('> 需要应用层显式管状态').tailType).toBe('blockquote')
   })
 
   test('Given 整篇文档兜底 When 稳定化 Then 不降级，保留引用式链接语义', () => {
@@ -87,8 +116,8 @@ describe('流式尾块降级', () => {
 })
 
 describe('尾块降级预览的几何对齐', () => {
-  test('Given 列表尾块 When 稳定化 Then 携带 list 几何族与列表缩进预览', () => {
-    const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('- 第一条：70px 近底窗口'))
+  test('Given 空 marker 列表尾块 When 稳定化 Then 携带 list 几何族与列表缩进预览', () => {
+    const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('- '))
     expect(blocks[0]?.type).toBe('text')
     expect(blocks[0]?.previewType).toBe('list')
     expect(demotedPreviewClassName(blocks[0]?.previewType)).toContain('pl-[1.625em]')
@@ -100,17 +129,14 @@ describe('尾块降级预览的几何对齐', () => {
     expect(demotedPreviewClassName('heading-2')).toContain('text-[1.5em]')
   })
 
-  test('Given 引用尾块 When 稳定化 Then 几何族为 blockquote', () => {
+  test('Given 引用尾块 When 稳定化 Then 实时渲染为 blockquote，不再降级', () => {
     const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('> 需要应用层显式管状态'))
-    expect(blocks[0]?.previewType).toBe('blockquote')
-    expect(demotedPreviewClassName('blockquote')).toContain('pl-[1em]')
+    expect(blocks[0]?.type).toBe('blockquote')
   })
 
-  test('Given 表格尾块 When 稳定化 Then 无几何族也不生成预览类名', () => {
+  test('Given 表格尾块 When 稳定化 Then 实时渲染为 table', () => {
     const blocks = stabilizeMessageMarkdownStreamTail(parseMessageMarkdownBlocks('| a | b |\n| --- | --- |'))
-    expect(blocks[0]?.type).toBe('text')
-    expect(blocks[0]?.previewType).toBeUndefined()
-    expect(demotedPreviewClassName(blocks[0]?.previewType)).toBeUndefined()
+    expect(blocks[0]?.type).toBe('table')
   })
 
   test('Given 未降级块 When 取预览类名 Then 不影响真实元素渲染', () => {
@@ -128,7 +154,8 @@ describe('流式尾块稳定化的边界', () => {
   })
 
   test('Given 多个块 When 稳定化 Then 只改最后一个块，前面块引用不变', () => {
-    const parsed = parseMessageMarkdownBlocks('第一段\n\n- 列表项')
+    // 尾块必须是真正会降级的形态（空 marker 列表），已有内容的列表现已实时渲染。
+    const parsed = parseMessageMarkdownBlocks('第一段\n\n- ')
     const stabilized = stabilizeMessageMarkdownStreamTail(parsed)
     expect(stabilized[0]).toBe(parsed[0])
     expect(stabilized[1]).not.toBe(parsed[1])
@@ -146,8 +173,8 @@ describe('流式尾块稳定化的边界', () => {
     for (let i = 1; i < tailTypes.length; i++) {
       if (tailTypes[i] !== tailTypes[i - 1]) transitions.push(`${tailTypes[i - 1]}→${tailTypes[i]}`)
     }
-    // 段落（行内语义实时）→ 列表降级为纯文本→ 列表被冻结后尾块换成新段落。
-    // 全程 list 不作为尾块渲染，因此不会出现「已上屏行先段落再列表」的结构跃迁。
-    expect(transitions).toEqual(['paragraph→text', 'text→paragraph'])
+    // 段落（行内语义实时）→ 空 marker 降级为纯文本 → 列表有内容后实时渲染 list →
+    // 空行后列表被冻结，尾块换成新段落。
+    expect(transitions).toEqual(['paragraph→text', 'text→list', 'list→paragraph'])
   })
 })

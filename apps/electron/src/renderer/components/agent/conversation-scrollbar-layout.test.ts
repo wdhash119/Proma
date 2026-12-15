@@ -5,10 +5,10 @@ import { join } from 'node:path'
 const agentDirectory = import.meta.dir
 
 describe('信息流内层滚动容器的滚动条', () => {
-  test('Given 信息流根容器 When 检查 Then 用 hover 显现的 4px 纤细滚动条', () => {
+  test('Given 会话信息流根容器 When 检查 Then 隐藏原生滚动条并交由浮动 ScrollMinimap 承担滚动导航', () => {
     const source = readFileSync(join(agentDirectory, '..', 'ai-elements', 'conversation.tsx'), 'utf8')
-    expect(source).toContain('conversation-scroll-root relative min-h-0 flex-1 overflow-y-hidden scrollbar-hover-thin')
-    expect(source).not.toContain('overflow-y-hidden scrollbar-none')
+    expect(source).toContain('conversation-scroll-root relative min-h-0 flex-1 overflow-y-hidden scrollbar-none')
+    expect(source).not.toContain('scrollbar-hover-thin')
   })
 
   test('Given 过程组内层视口 When 检查 Then 流式期间用 hover 显现的纤细滚动条', () => {

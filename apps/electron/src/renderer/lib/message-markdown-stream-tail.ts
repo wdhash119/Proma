@@ -4,14 +4,17 @@ import type { MessageMarkdownBlock } from './message-markdown-blocks'
  * 流式尾块稳定化。
  *
  * 问题：流式输出时最后一个块还没写完，react-markdown 却已经按「完整块」解析它。
- * 于是 `-`、`#`、`|`、`$$` 刚出现时，整块会从 `<p>` 立刻换成
- * `<ul>`/`<h1>`/`<table>`/math，字号、行高、缩进和可用宽度同时改变，
- * 用户已经读过的那几行当场重新断行；块高还会跳上百 px，叠上 StickToBottom 追底
- * 就成了「文字在闪、断句在变」。
+ * 于是 `#`、`$$` 刚出现时，整块会从 `<p>` 立刻换成 `<h1>`/math，字号、行高、
+ * 缩进和可用宽度同时改变，用户已经读过的那几行当场重新断行；块高还会跳上百 px，
+ * 叠上 StickToBottom 追底就成了「文字在闪、断句在变」。
  *
- * 做法：结构尚未定型的尾块先按纯文本渲染（`type: 'text'`，不解析 markdown），
- * 等它被空行或后续块冻结、或自身已经闭合（闭合 `$$`、单行 ATX 标题）后，
- * 才换成真实 markdown 元素。每块因此只切换一次渲染形态，且切换时它已不再增长。
+ * 做法：只有真正会来回跃迁的结构才降级——标题在输入期层级会跳、数学块要等闭合、
+ * HTML 要等闭合，它们的尾块先按纯文本渲染（`type: 'text'`，不解析 markdown），
+ * 等被空行冻结或自身闭合后才换成真实 markdown 元素。
+ * 表格（表头与分隔行被 GFM 认可后列结构即固定，追加行不改已上屏行）、引用
+ * （`>` 前缀结构稳定）与已有内容的列表结构一旦成立就实时渲染；空 marker 列表
+ * （`-`、`- `、`1.`）仍降级并保留几何预览，避免输入分隔线 `-`→`--`→`---` 时
+ * 闪出空列表盒。
  *
  * 段落与纯文本尾块不受影响：它们本来就不是结构化盒子，仍走 react-markdown，
  * 所以 `**粗体**`、`` `代码` ``、链接这些行内语义依旧实时生效。
@@ -21,11 +24,13 @@ import type { MessageMarkdownBlock } from './message-markdown-blocks'
 const STRUCTURAL_BLOCK_TYPES = new Set([
   'heading',
   'list',
-  'table',
-  'blockquote',
   'math',
   'html',
   'thematicBreak',
+  // 故意不含 'table'：GFM 认可表头+分隔行后列数与对齐已固定（解析出 table 尾块
+  // 即说明这一点），后续只是追加行、不改已上屏行的结构，应实时渲染。
+  // 故意不含 'blockquote'：`>` 前缀结构稳定，不会在 paragraph 与 blockquote 间
+  // 来回跃迁，实时渲染更顺滑。
   // 故意不含 'code'：围栏一旦出现就固定为 code，不会来回翻转（实测 paragraph → code
   // 只跃迁一次，之后整段增长形态不变），所以降级只能把跃迁推后，
   // 代价却是代码在闭合前没有语法高亮与等宽展示。代码块即时渲染收益更大。
@@ -33,6 +38,11 @@ const STRUCTURAL_BLOCK_TYPES = new Set([
   // 降级会把整条消息变成裸文本。它命中后整条消息本来就只有一块，
   // 宽度与字号不变，重新解析不会移动断点，只会重建 DOM。
 ])
+
+/** 列表 source 中是否已有带内容的列表项（marker + 空白 + 非空内容） */
+function hasListContentItem(source: string): boolean {
+  return /^\s*(?:[-*+]|\d{1,9}[.)])[ \t]+\S/m.test(source)
+}
 
 /** 围栏代码块是否已经出现闭合围栏 */
 function hasClosedFence(source: string): boolean {
@@ -94,10 +104,19 @@ export function isMessageMarkdownTailSettled(source: string, type: string): bool
     // `---` 一旦被判成分隔线就是终态。
     case 'thematicBreak':
       return true
-    // 列表、表格、引用、整篇文档兜底都会继续吸收后面的行。
-    case 'list':
+    // 表格：尾块被解析为 table 即说明 GFM 已认可完整表头+分隔行，列数与对齐固定；
+    // 之后只追加行，不完整尾行也按 GFM 部分行实时渲染，不改已上屏行的结构。
     case 'table':
+      return true
+    // 引用：`>` 前缀结构稳定、无来回跃迁，结构一旦成立即实时渲染。
     case 'blockquote':
+      return true
+    // 列表：出现带内容的列表项即定型实时渲染；空 marker（`-`、`- `、`1.`）
+    // 仍降级纯文本并保留 previewType:'list' 几何预览，避免输入分隔线
+    // `-`→`--`→`---` 过程闪出空列表盒。
+    case 'list':
+      return hasListContentItem(source)
+    // HTML 块需等闭合标签，整篇文档兜底保持降级。
     case 'html':
       return false
     default:

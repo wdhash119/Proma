@@ -27,6 +27,7 @@ import {
 } from './agent-session-manager'
 import {
   runRegisteredHeadlessAgent,
+  steerRegisteredAgent,
   stopRegisteredAgent,
 } from './agent-headless-runner-registry'
 import {
@@ -60,6 +61,8 @@ import {
 import {
   resolveAgentExecutionMode,
   resolveDelegationConcurrencyCap,
+  resolveVerifierConcurrencyCap,
+  type CollaborationBoardMessageKind,
   type CollaborationBoardState,
   type CollaborationBoardTaskStatus,
 } from '@proma/shared'
@@ -68,7 +71,9 @@ import {
   getCollaborationBoard,
   postCollaborationBoardMessage,
   registerCollaborationBoardEventBus,
+  subscribeCollaborationBoardEvents,
   updateCollaborationBoardTask,
+  type CollaborationBoardWakeEvent,
 } from './agent-collaboration-board'
 import { serializePiToolResultPayload } from './adapters/pi-tool-result-json'
 
@@ -359,26 +364,39 @@ function buildCollaborationBoardFeedback(parentSessionId: string): Record<string
     done: 0,
     blocked: 0,
   }
+  const readyForVerificationTaskIds: string[] = []
+  const blockedTaskIds: string[] = []
   for (const task of board.tasks) {
     counts[task.status] = (counts[task.status] ?? 0) + 1
+    if (task.status === 'in_review') readyForVerificationTaskIds.push(task.id)
+    if (task.status === 'blocked') blockedTaskIds.push(task.id)
   }
+  const runningWorkers = getRunningDelegationCount(parentSessionId, { excludeVerifiers: true })
+  const runningVerifiers = getRunningDelegationCount(parentSessionId, { onlyVerifiers: true })
+  const hasRunningOrPending = counts.todo > 0 || counts.in_progress > 0
   let nextStepHint: string
   if (board.tasks.length === 0) {
     nextStepHint = '共享协同看板尚无任务，请先调用 board_create_tasks 拆分无冲突任务并指派具名成员。'
   } else if (counts.blocked > 0) {
-    nextStepHint = '看板存在 blocked 任务，请查看 verifier 审查意见与看板动态，续派或重派对应责任 worker 修复后再次交由 verifier 复验。'
+    nextStepHint = `看板存在需处理/阻塞任务（${blockedTaskIds.join(', ')}），请立即查看 verifier 结论与动态；若责任 worker 仍在运行可直接用 steer_delegation 实时纠偏，否则视情况立即派出空闲 worker（通过 continue_delegation 续派原 worker，或在并发额度内 delegate_agent 新派空闲 worker）马上修复并交由 verifier 复验，不必等待其余任务结束。`
+  } else if (counts.in_review > 0 && hasRunningOrPending) {
+    nextStepHint = `任务 ${readyForVerificationTaskIds.join(', ')} 已率先进入待验证（in_review），而其他任务仍在推进中。请优先判断这些已完成任务是否可独立验证——若可独立验收，不必干等所有 worker 完工，可立即并行派出一个或多个具名 verifier（如 verifier-1 / verifier-api / verifier-ui，受独立验证并发上限约束）验证，同时继续用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 监听其余成员。`
   } else if (counts.in_review > 0) {
-    nextStepHint = '看板存在待验证（in_review）任务，请委派独立具名 verifier 审查 diff 与运行测试，并将看板任务更新为 done 或 blocked。'
-  } else if (counts.todo > 0 || counts.in_progress > 0) {
-    nextStepHint = '看板仍有未完成（todo / in_progress）任务，请继续委派或推进，直至全部任务经 verifier 验收达到 done。'
+    nextStepHint = `看板存在待验证（in_review）任务（${readyForVerificationTaskIds.join(', ')}），可由协调器按任务独立性并行派出一个或多个具名 verifier（如 verifier-1 / verifier-2）审查 diff 与运行测试，并将看板任务更新为 done 或 blocked。`
+  } else if (hasRunningOrPending) {
+    nextStepHint = '看板仍有推进中（todo / in_progress）任务，请用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 持续监听早完工成员与重要汇报，必要时用 steer_delegation 实时纠偏。'
   } else {
     nextStepHint = '共享协同看板所有任务已全部完成（done），可以汇总结果与验证结论交付给用户。'
   }
   return {
     total: board.tasks.length,
     counts,
+    runningWorkers,
+    runningVerifiers,
+    readyForVerificationTaskIds,
+    blockedTaskIds,
     tasks: board.tasks,
-    recentMessages: (board.messages ?? []).slice(-6),
+    recentMessages: (board.messages ?? []).slice(-8),
     nextStepHint,
   }
 }
@@ -471,9 +489,18 @@ function getThinkingLevelSummary(level: AgentThinkingLevel | undefined): Record<
   }
 }
 
-function getRunningDelegationCount(parentSessionId: string): number {
+function getRunningDelegationCount(
+  parentSessionId: string,
+  options?: { excludeVerifiers?: boolean; onlyVerifiers?: boolean },
+): number {
   return Array.from(delegations.values())
-    .filter((item) => item.parentSessionId === parentSessionId && item.status === 'running')
+    .filter((item) => {
+      if (item.parentSessionId !== parentSessionId || item.status !== 'running') return false
+      const isVerifier = isVerifierAgentName(item.agentName)
+      if (options?.excludeVerifiers && isVerifier) return false
+      if (options?.onlyVerifiers && !isVerifier) return false
+      return true
+    })
     .length
 }
 
@@ -488,6 +515,7 @@ function createDelegationCompletion(): Pick<DelegationRecord, 'completion' | 're
 function assertCanCreateDelegation(
   ctx: CollaborationToolContext,
   requestedCount = 1,
+  options?: { isVerifier?: boolean; workerRequestedCount?: number; verifierRequestedCount?: number },
 ): AgentSessionMeta | undefined {
   const parent = getAgentSessionMeta(ctx.sessionId)
   const delegationDepth = parent?.delegationDepth ?? 0
@@ -496,10 +524,36 @@ function assertCanCreateDelegation(
     throw new Error('协作子会话不能继续创建新的子会话')
   }
 
-  const runningCount = getRunningDelegationCount(ctx.sessionId)
+  const executionMode = resolveAgentExecutionMode(ctx.delegationPolicy?.policy)
   const cap = resolveDelegationConcurrencyCap(ctx.delegationPolicy?.policy, MAX_RUNNING_DELEGATIONS_PER_PARENT)
-  if (runningCount + requestedCount > cap) {
-    throw new Error(`当前父会话已有 ${runningCount} 个运行中的协作子会话，本会话上限 ${cap} 个（可在模型选择弹窗的「协作」设置中调整）`)
+
+  if (executionMode === 'collaboration') {
+    // 协同模式下工作子 Agent 与独立验证者（verifier）分别受各自的并发上限约束，
+    // 避免两者互相挤占名额，同时保留全局安全顶限 MAX_RUNNING_DELEGATIONS_PER_PARENT 防止无限派生。
+    const totalRunning = getRunningDelegationCount(ctx.sessionId)
+    if (totalRunning + requestedCount > MAX_RUNNING_DELEGATIONS_PER_PARENT) {
+      throw new Error(`当前父会话已有 ${totalRunning} 个运行中的协作子会话，超出系统安全上限 ${MAX_RUNNING_DELEGATIONS_PER_PARENT} 个`)
+    }
+    const workerRequested = options?.workerRequestedCount ?? (options?.isVerifier ? 0 : requestedCount)
+    const verifierRequested = options?.verifierRequestedCount ?? (options?.isVerifier ? requestedCount : 0)
+    if (workerRequested > 0) {
+      const runningWorkers = getRunningDelegationCount(ctx.sessionId, { excludeVerifiers: true })
+      if (runningWorkers + workerRequested > cap) {
+        throw new Error(`当前父会话已有 ${runningWorkers} 个运行中的工作子 Agent，本会话子 Agent 并发上限 ${cap} 个（不含独立验证者，可在模型选择弹窗的「执行模式」设置中调整）`)
+      }
+    }
+    if (verifierRequested > 0) {
+      const verifierCap = resolveVerifierConcurrencyCap(ctx.delegationPolicy?.policy, MAX_RUNNING_DELEGATIONS_PER_PARENT)
+      const runningVerifiers = getRunningDelegationCount(ctx.sessionId, { onlyVerifiers: true })
+      if (runningVerifiers + verifierRequested > verifierCap) {
+        throw new Error(`当前父会话已有 ${runningVerifiers} 个运行中的独立验证者（verifier），本会话验证并发上限 ${verifierCap} 个（可在模型选择弹窗的「执行模式」设置中调整）`)
+      }
+    }
+  } else {
+    const runningCount = getRunningDelegationCount(ctx.sessionId)
+    if (runningCount + requestedCount > cap) {
+      throw new Error(`当前父会话已有 ${runningCount} 个运行中的子 Agent，本会话子 Agent 并发上限 ${cap} 个（可在模型选择弹窗的「执行模式」设置中调整）`)
+    }
   }
 
   if (!ctx.channelId) {
@@ -793,18 +847,22 @@ async function waitForLiveRecords(
   records: DelegationRecord[],
   timeoutSeconds: number,
   liveTarget: number,
-): Promise<'completed' | 'timeout'> {
+  options?: { boardWakeSessionId?: string },
+): Promise<{ outcome: 'completed' | 'board_event' | 'timeout'; wakeEvent?: CollaborationBoardWakeEvent }> {
   if (getFinishedDelegationCount(records) >= liveTarget) {
-    return 'completed'
+    return { outcome: 'completed' }
   }
 
   let timeout: ReturnType<typeof setTimeout> | undefined
+  let unsubscribeBoard: (() => void) | undefined
   try {
-    return await Promise.race([
-      new Promise<'completed'>((resolve) => {
+    const racers: Array<
+      Promise<{ outcome: 'completed' | 'board_event' | 'timeout'; wakeEvent?: CollaborationBoardWakeEvent }>
+    > = [
+      new Promise((resolve) => {
         const check = () => {
           if (getFinishedDelegationCount(records) >= liveTarget) {
-            resolve('completed')
+            resolve({ outcome: 'completed' })
           }
         }
         for (const record of records) {
@@ -813,12 +871,86 @@ async function waitForLiveRecords(
           }
         }
       }),
-      new Promise<'timeout'>((resolve) => {
-        timeout = setTimeout(() => resolve('timeout'), timeoutSeconds * 1000)
+      new Promise((resolve) => {
+        timeout = setTimeout(() => resolve({ outcome: 'timeout' }), timeoutSeconds * 1000)
       }),
-    ])
+    ]
+
+    if (options?.boardWakeSessionId) {
+      racers.push(
+        new Promise((resolve) => {
+          unsubscribeBoard = subscribeCollaborationBoardEvents(
+            options.boardWakeSessionId!,
+            (wakeEvent) => {
+              resolve({ outcome: 'board_event', wakeEvent })
+            },
+          )
+        }),
+      )
+    }
+
+    return await Promise.race(racers)
   } finally {
     if (timeout) clearTimeout(timeout)
+    unsubscribeBoard?.()
+  }
+}
+
+async function steerDelegation(
+  ctx: CollaborationToolContext,
+  delegationId: string,
+  instruction: string,
+  interrupt = false,
+): Promise<Record<string, unknown>> {
+  const normalizedInstruction = assertNonBlank(instruction, 'instruction')
+  const record = delegations.get(delegationId)
+  if (!record) {
+    throw new Error(`未找到运行中的协作委派: ${delegationId}（若子会话已结束，请改用 continue_delegation）`)
+  }
+  if (record.parentSessionId !== ctx.sessionId) {
+    throw new Error(`委派不属于当前父会话: ${delegationId}`)
+  }
+  if (record.status !== 'running') {
+    return {
+      delegationId,
+      agentName: record.agentName,
+      status: record.status,
+      steered: false,
+      note: '该子会话当前已非运行中状态，无法运行中注入指令；如需让其继续处理，请改用 continue_delegation。',
+    }
+  }
+
+  const formattedDirective = [
+    `[来自协调器的实时指令${interrupt ? '（紧急中断转向）' : ''}]`,
+    normalizedInstruction,
+    '请立即据此调整当前工作方向，避免继续无效工作；如影响其他成员或任务边界，请同步更新共享协同看板与动态。',
+  ].join('\n')
+
+  await steerRegisteredAgent(record.childSessionId, formattedDirective, { interrupt })
+
+  const executionMode = resolveAgentExecutionMode(ctx.delegationPolicy?.policy)
+  if (executionMode === 'collaboration') {
+    const targetName = record.agentName?.trim() || record.delegationId.slice(0, 8)
+    postCollaborationBoardMessage(ctx.sessionId, {
+      author: 'coordinator',
+      kind: 'directive',
+      mentions: [targetName],
+      taskId: record.boardTaskId,
+      content: `${interrupt ? '【紧急转向】' : ''}${normalizedInstruction}`,
+    })
+  }
+
+  return {
+    delegationId,
+    childSessionId: record.childSessionId,
+    agentName: record.agentName,
+    boardTaskId: record.boardTaskId,
+    status: record.status,
+    steered: true,
+    interrupt,
+    note: interrupt
+      ? '已中断子会话当前输出并立即注入转向指令。'
+      : '已向运行中的子会话注入实时指令，将在当前工具步骤间隙立即生效。',
   }
 }
 
@@ -959,8 +1091,11 @@ function startDelegation(
   const { completion, resolveCompletion } = createDelegationCompletion()
 
   const child = createAgentSession(title, effectiveChannelId, ctx.workspaceId, effectiveModelId)
-  // 用户设定的策略思考强度硬覆盖 Agent 传参；未设定时沿用历史优先级。
-  const effectiveThinkingLevel = ctx.delegationPolicy?.policy?.thinkingLevel ?? thinkingLevel
+  // 用户设定的策略思考强度硬覆盖 Agent 传参；协同模式下独立 verifier 优先使用 verifierThinkingLevel。
+  const isVerifierChild = boardEnabled && isVerifierAgentName(agentName)
+  const effectiveThinkingLevel = isVerifierChild
+    ? (ctx.delegationPolicy?.policy?.verifierThinkingLevel ?? ctx.delegationPolicy?.policy?.thinkingLevel ?? thinkingLevel)
+    : (ctx.delegationPolicy?.policy?.thinkingLevel ?? thinkingLevel)
   const childThinkingLevel: AgentThinkingLevel =
     effectiveThinkingLevel ?? child.reasoningLevel ?? 'high'
   const rootSessionId = parent?.rootSessionId ?? parent?.id ?? ctx.sessionId
@@ -1192,8 +1327,18 @@ export function buildPiCollaborationTools(
   // 委派策略固定模型时，工具文案开头改为策略说明；非标准执行模式同步声明分工协议。
   // 本会话并发上限：每轮重建 schema，从第一次委派就对 Agent 可见，避免先超额再报错。
   const concurrencyCap = resolveDelegationConcurrencyCap(specifiedTarget, MAX_RUNNING_DELEGATIONS_PER_PARENT)
-  const verifierLead = executionMode === 'collaboration' && ctx.delegationPolicy?.verifierTarget
-    ? `独立验证者（agentName 含 verifier）已固定路由至验证模型 ${ctx.delegationPolicy.verifierTarget.channelName} · ${ctx.delegationPolicy.verifierTarget.modelId}，实现跨模型交叉验收。`
+  const verifierConcurrencyCap = resolveVerifierConcurrencyCap(specifiedTarget, MAX_RUNNING_DELEGATIONS_PER_PARENT)
+  const policyVerifierThinkingLevel = executionMode === 'collaboration' ? specifiedTarget?.verifierThinkingLevel : undefined
+  const verifierThinkingSuffix = policyVerifierThinkingLevel
+    ? `，验证思考强度固定为 ${policyVerifierThinkingLevel}`
+    : ''
+  const verifierCapSuffix = executionMode === 'collaboration' && specifiedTarget?.verifierMaxConcurrent !== undefined
+    ? `，验证并发上限 ${verifierConcurrencyCap} 个`
+    : ''
+  const verifierLead = executionMode === 'collaboration' && (ctx.delegationPolicy?.verifierTarget || policyVerifierThinkingLevel || specifiedTarget?.verifierMaxConcurrent !== undefined)
+    ? ctx.delegationPolicy?.verifierTarget
+      ? `独立验证者（agentName 含 verifier，支持并行派发多个具名 verifier 如 verifier-1/verifier-api）已固定路由至验证模型 ${ctx.delegationPolicy.verifierTarget.channelName} · ${ctx.delegationPolicy.verifierTarget.modelId}${verifierThinkingSuffix}${verifierCapSuffix}，实现跨模型交叉验收。`
+      : `独立验证者（agentName 含 verifier，支持并行派发多个具名 verifier）${policyVerifierThinkingLevel ? `思考强度已固定为 ${policyVerifierThinkingLevel}` : ''}${verifierCapSuffix}。`
     : ''
   const collaborationLead = executionMode === 'delegation'
     ? '本会话已开启委派模式（主模型负责规划、协调和审核，委派子会话负责具体实施）。'
@@ -1244,7 +1389,9 @@ export function buildPiCollaborationTools(
       async execute(toolCallId: string, params: unknown) {
         const args = params as DelegateAgentArgs
         const result = piDelegateAgentCalls.getOrCreate(ctx.sessionId, toolCallId, () => {
-          const parent = assertCanCreateDelegation(ctx)
+          const parent = assertCanCreateDelegation(ctx, 1, {
+            isVerifier: executionMode === 'collaboration' && isVerifierAgentName(args.agentName),
+          })
           const created = startDelegation(ctx, parent, args)
           return {
             delegationId: created.record.delegationId,
@@ -1277,7 +1424,16 @@ export function buildPiCollaborationTools(
       async execute(toolCallId: string, params: unknown) {
         const args = params as { sharedContext?: string; items: DelegateAgentArgs[] }
         const batch = piDelegateAgentsCalls.getOrCreate(ctx.sessionId, toolCallId, () => {
-          const parent = assertCanCreateDelegation(ctx, args.items.length)
+          const workerRequestedCount = executionMode === 'collaboration'
+            ? args.items.filter((item) => !isVerifierAgentName(item.agentName)).length
+            : args.items.length
+          const verifierRequestedCount = executionMode === 'collaboration'
+            ? args.items.length - workerRequestedCount
+            : 0
+          const parent = assertCanCreateDelegation(ctx, args.items.length, {
+            workerRequestedCount,
+            verifierRequestedCount,
+          })
           // thinkingLevel 与执行模式必填字段均是整批的结构性输入；必须先完整校验，避免后续非法项导致前置子会话已创建。
           args.items.forEach((item) => {
             assertThinkingLevel(item.thinkingLevel)
@@ -1342,16 +1498,23 @@ export function buildPiCollaborationTools(
     }),
     sdk.defineTool({
       name: 'mcp__collaboration__wait_for_delegations',
-      label: '等待子会话完成',
-      description: '父会话用于收敛子会话结果的等待屏障：等待指定的 Proma 协作子会话完成，并返回结构化结果摘要。只要本轮回复、决策或交付依赖已委派任务，主会话必须在回复前调用本工具，不能只因 delegate_agent/delegate_agents 已返回就宣称完成；需要全部结果时传入所有 delegationIds 并使用 mode=all，需要部分早期结果时才使用 mode=any。若返回 timeout 或仍有 running 委派，必须如实说明未收敛状态，不能把未完成任务当作已有结果。返回结果仅在本次等待目标中有子会话异常结束（failed/cancelled/interrupted）时标记为 isError；等待超时返回正常的 timeout 结果。',
+      label: '等待子会话完成或动态唤醒',
+      description: '父会话用于收敛子会话结果与实时监控看板动态的等待屏障：等待指定的 Proma 协作子会话完成，或在协同模式下当任意子 Agent 发布重要发现/决策请求、或有任务率先进入 in_review/blocked 时立即唤醒返回（status="board_event"）。协同模式下默认 mode=any 且 wakeOnBoardEvent=true，以便协调器持续监控、实时调用 steer_delegation 纠偏，并在单个 worker 率先完成时立即派出 verifier 并行验证，而非干等所有 worker 完工。需要等待全部结果时可显式传入 mode=all。返回结果仅在本次等待目标中有子会话异常结束（failed/cancelled/interrupted）时标记为 isError；board_event 与 timeout 均为正常返回。',
       parameters: Type.Object({
-        delegationIds: Type.Optional(Type.Array(Type.String(), { description: '要等待的委派 ID' })),
-        mode: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('any')])),
+        delegationIds: Type.Optional(Type.Array(Type.String(), { description: '要等待的委派 ID；省略时监听当前会话全部运行中委派' })),
+        mode: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('any')], { description: '等待模式：协同模式默认 any（任一成员完工即唤醒以便流式验证/协调），其他模式默认 all' })),
         minCompleted: Type.Optional(Type.Number({ description: 'mode=any 时至少等待完成的数量，默认 1' })),
+        wakeOnBoardEvent: Type.Optional(Type.Boolean({ description: '协同模式下是否在收到重要看板动态（finding/decision_needed/@coordinator）或任务进入 in_review/blocked 时立即唤醒，默认协同模式为 true' })),
         timeoutSeconds: Type.Optional(Type.Number({ description: '最长等待秒数，默认 3600；最大 7200' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
-        const args = params as { delegationIds?: string[]; mode?: 'all' | 'any'; minCompleted?: number; timeoutSeconds?: number }
+        const args = params as {
+          delegationIds?: string[]
+          mode?: 'all' | 'any'
+          minCompleted?: number
+          wakeOnBoardEvent?: boolean
+          timeoutSeconds?: number
+        }
         const ids = args.delegationIds?.length
           ? args.delegationIds
           : Array.from(delegations.values())
@@ -1362,7 +1525,7 @@ export function buildPiCollaborationTools(
         if (totalTargets === 0) {
           return piJsonResult({ delegations: [], note: '没有找到可等待的协作委派' })
         }
-        const mode = args.mode ?? 'all'
+        const mode = args.mode ?? (executionMode === 'collaboration' ? 'any' : 'all')
         const minCompleted = args.minCompleted ?? 1
         const timeoutSeconds = Math.min(
           args.timeoutSeconds ?? DEFAULT_DELEGATION_WAIT_SECONDS,
@@ -1370,12 +1533,15 @@ export function buildPiCollaborationTools(
         )
         const targetCompleted = mode === 'all' ? totalTargets : Math.max(1, Math.min(minCompleted, totalTargets))
         const liveTarget = Math.max(0, targetCompleted - settled.length)
-        const waitResult = liveRecords.length > 0
-          ? await waitForLiveRecords(liveRecords, timeoutSeconds, liveTarget)
-          : 'completed'
+        const enableBoardWake = executionMode === 'collaboration' && args.wakeOnBoardEvent !== false
+        const waitOutcome = liveRecords.length > 0
+          ? await waitForLiveRecords(liveRecords, timeoutSeconds, liveTarget, {
+              boardWakeSessionId: enableBoardWake ? ctx.sessionId : undefined,
+            })
+          : { outcome: 'completed' as const }
         const allDelegations = [...liveRecords.map(getDelegationSummary), ...settled]
         // 仅当本次等待目标中存在异常结束的子会话时标记 isError；
-        // 等待超时仍返回正常结果，避免把仍在运行的子会话误报为失败。
+        // 等待超时与 board_event 唤醒均返回正常结果，避免把仍在运行的子会话误报为失败。
         const abnormal = hasAbnormalDelegation(
           [
             ...liveRecords.map((record) => record.status),
@@ -1383,8 +1549,9 @@ export function buildPiCollaborationTools(
           ].flatMap((status) => (status ? [{ status }] : [])),
         )
         const payload = {
-          status: waitResult,
+          status: waitOutcome.outcome,
           mode,
+          ...(waitOutcome.wakeEvent ? { wakeEvent: waitOutcome.wakeEvent } : {}),
           completedCount: allDelegations.filter((item) => item.status !== 'running').length,
           runningCount: allDelegations.filter((item) => item.status === 'running').length,
           delegations: allDelegations,
@@ -1398,6 +1565,21 @@ export function buildPiCollaborationTools(
         return abnormal
           ? { ...piJsonResult(payload), isError: true }
           : piJsonResult(payload)
+      },
+    }),
+    sdk.defineTool({
+      name: 'mcp__collaboration__steer_delegation',
+      label: '向运行中子会话下达实时指令',
+      description: '在不停止子会话的前提下，向正在运行中的 Proma 协作子会话实时注入方向调整或决策指令（比等它完工再返工更快、更省 token）。默认 interrupt=false 在子会话当前工具调用间隙平滑生效；若发现其方向严重偏离或正在做无用功，可传 interrupt=true 立即中断当前输出并转向。协同模式下会自动在共享看板记录一条 directive 动态。',
+      parameters: Type.Object({
+        delegationId: Type.String({ description: '目标运行中子会话的委派 ID' }),
+        instruction: Type.String({ description: '要下达的实时指令、决策结论或方向调整说明' }),
+        interrupt: Type.Optional(Type.Boolean({ description: '是否立即中断子会话当前正在生成的步骤并强制转向；默认 false（在下一个工具间隙平滑注入）' })),
+      }),
+      async execute(_toolCallId: string, params: unknown) {
+        const args = params as { delegationId: string; instruction: string; interrupt?: boolean }
+        const result = await steerDelegation(ctx, args.delegationId, args.instruction, Boolean(args.interrupt))
+        return piJsonResult(result)
       },
     }),
     sdk.defineTool({
@@ -1553,17 +1735,34 @@ export function buildPiCollaborationTools(
         if (record.status === 'running') {
           throw new Error(`委派正在运行中，无法追加指令: ${args.delegationId}`)
         }
-        const runningCount = getRunningDelegationCount(ctx.sessionId)
-        if (runningCount + 1 > concurrencyCap) {
-          throw new Error(`当前父会话已有 ${runningCount} 个运行中的协作子会话，本会话上限 ${concurrencyCap} 个（可在模型选择弹窗的「执行模式」设置中调整）`)
+        const isVerifierContinuation = executionMode === 'collaboration' && isVerifierAgentName(record.agentName)
+        if (isVerifierContinuation) {
+          const totalRunning = getRunningDelegationCount(ctx.sessionId)
+          if (totalRunning + 1 > MAX_RUNNING_DELEGATIONS_PER_PARENT) {
+            throw new Error(`当前父会话已有 ${totalRunning} 个运行中的协作子会话，超出系统安全上限 ${MAX_RUNNING_DELEGATIONS_PER_PARENT} 个`)
+          }
+          const runningVerifiers = getRunningDelegationCount(ctx.sessionId, { onlyVerifiers: true })
+          if (runningVerifiers + 1 > verifierConcurrencyCap) {
+            throw new Error(`当前父会话已有 ${runningVerifiers} 个运行中的独立验证者（verifier），本会话验证并发上限 ${verifierConcurrencyCap} 个（可在模型选择弹窗的「执行模式」设置中调整）`)
+          }
+        } else {
+          const runningCount = getRunningDelegationCount(ctx.sessionId, {
+            excludeVerifiers: executionMode === 'collaboration',
+          })
+          if (runningCount + 1 > concurrencyCap) {
+            throw new Error(`当前父会话已有 ${runningCount} 个运行中的工作子 Agent，本会话子 Agent 并发上限 ${concurrencyCap} 个（可在模型选择弹窗的「执行模式」设置中调整）`)
+          }
         }
 
         record.status = 'running'
         record.error = undefined
         record.resultSummary = undefined
         record.completedAt = undefined
-        if (policyThinkingLevel) {
-          record.thinkingLevel = policyThinkingLevel
+        const effectiveContinueThinking = isVerifierContinuation
+          ? (policyVerifierThinkingLevel ?? policyThinkingLevel)
+          : policyThinkingLevel
+        if (effectiveContinueThinking) {
+          record.thinkingLevel = effectiveContinueThinking
         }
         const completionHandle = createDelegationCompletion()
         record.completion = completionHandle.completion
@@ -1571,7 +1770,7 @@ export function buildPiCollaborationTools(
 
         updateAgentSessionMeta(record.childSessionId, {
           delegationStatus: 'running',
-          ...(policyThinkingLevel ? { reasoningLevel: policyThinkingLevel } : {}),
+          ...(effectiveContinueThinking ? { reasoningLevel: effectiveContinueThinking } : {}),
         })
 
         runRegisteredHeadlessAgent(
@@ -1715,16 +1914,29 @@ export function buildPiCollaborationBoardTools(
     sdk.defineTool({
       name: 'mcp__collaboration__board_post_message',
       label: '发布协同看板动态',
-      description: '在共享实时协同看板的公共动态流中发布消息（任务简报、接口约定、diff 摘要、问题求助或 verifier 审查意见），支持通过 mentions 提及 @worker / @verifier / @all，让全员在同一看板按序对齐。',
+      description: '在共享实时协同看板的公共动态流中发布消息（任务简报、接口约定、重要发现、决策求助、协调器实时指令或 verifier 审查意见）。工作 Agent 在执行中途若有影响其他成员的重要发现或需协调器立即决策，务必传 kind="finding" 或 "decision_needed"（并提及 coordinator），会立即唤醒等待中的协调器做出调整。',
       parameters: Type.Object({
         content: Type.String({ description: '要发布的动态正文' }),
-        mentions: Type.Optional(Type.Array(Type.String(), { description: '提及的成员名列表（如 ["worker-api", "verifier"] 或 ["all"]）' })),
+        kind: Type.Optional(Type.Union([
+          Type.Literal('info'),
+          Type.Literal('finding'),
+          Type.Literal('decision_needed'),
+          Type.Literal('directive'),
+          Type.Literal('status'),
+        ], { description: '动态类型：finding（重要发现，立即唤醒协调器）/ decision_needed（需协调器决策，立即唤醒）/ info（普通同步）' })),
+        mentions: Type.Optional(Type.Array(Type.String(), { description: '提及的成员名列表（如 ["coordinator", "worker-api", "verifier"] 或 ["all"]）' })),
         taskId: Type.Optional(Type.String({ description: '可选关联的看板任务 ID（例如 T-1）' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
-        const args = params as { content: string; mentions?: string[]; taskId?: string }
+        const args = params as {
+          content: string
+          kind?: CollaborationBoardMessageKind
+          mentions?: string[]
+          taskId?: string
+        }
         const posted = postCollaborationBoardMessage(options.boardSessionId, {
           author: options.actorName,
+          kind: args.kind,
           content: args.content,
           mentions: args.mentions,
           taskId: args.taskId,

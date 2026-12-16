@@ -9,10 +9,23 @@
 
 import type {
   CollaborationBoardMessage,
+  CollaborationBoardMessageKind,
   CollaborationBoardState,
   CollaborationBoardTask,
   CollaborationBoardTaskStatus,
 } from '@proma/shared'
+
+/** 看板实时唤醒事件：用于立即唤醒正在 wait_for_delegations 中等待的协调器。 */
+export interface CollaborationBoardWakeEvent {
+  sessionId: string
+  type: 'message' | 'task_status'
+  author: string
+  summary: string
+  taskId?: string
+  taskStatus?: CollaborationBoardTaskStatus
+  message?: CollaborationBoardMessage
+  timestamp: number
+}
 
 const VALID_BOARD_STATUSES: ReadonlySet<CollaborationBoardTaskStatus> = new Set([
   'todo',
@@ -22,11 +35,51 @@ const VALID_BOARD_STATUSES: ReadonlySet<CollaborationBoardTaskStatus> = new Set(
   'blocked',
 ])
 
+const VALID_MESSAGE_KINDS: ReadonlySet<CollaborationBoardMessageKind> = new Set([
+  'info',
+  'finding',
+  'decision_needed',
+  'directive',
+  'status',
+])
+
 const MAX_BOARD_MESSAGES = 100
 
 const boards = new Map<string, CollaborationBoardState>()
 const taskCounters = new Map<string, number>()
 const messageCounters = new Map<string, number>()
+const wakeListeners = new Map<string, Set<(event: CollaborationBoardWakeEvent) => void>>()
+
+/** 订阅指定会话的看板高优唤醒事件（重要发现、决策请求、任务进入 in_review/blocked）。 */
+export function subscribeCollaborationBoardEvents(
+  sessionId: string,
+  listener: (event: CollaborationBoardWakeEvent) => void,
+): () => void {
+  let listeners = wakeListeners.get(sessionId)
+  if (!listeners) {
+    listeners = new Set()
+    wakeListeners.set(sessionId, listeners)
+  }
+  listeners.add(listener)
+  return () => {
+    const current = wakeListeners.get(sessionId)
+    if (!current) return
+    current.delete(listener)
+    if (current.size === 0) wakeListeners.delete(sessionId)
+  }
+}
+
+function emitBoardWakeEvent(event: CollaborationBoardWakeEvent): void {
+  const listeners = wakeListeners.get(event.sessionId)
+  if (!listeners || listeners.size === 0) return
+  for (const listener of [...listeners]) {
+    try {
+      listener(event)
+    } catch (error) {
+      console.warn('[协同看板] 唤醒监听器执行失败:', error)
+    }
+  }
+}
 
 let boardEventBus: import('./agent-event-bus').AgentEventBus | null = null
 
@@ -86,11 +139,20 @@ function nextMessageId(sessionId: string): string {
 
 function appendBoardMessage(
   board: CollaborationBoardState,
-  input: { author: string; content: string; mentions?: string[]; taskId?: string; createdAt?: number },
+  input: {
+    author: string
+    kind?: CollaborationBoardMessageKind
+    content: string
+    mentions?: string[]
+    taskId?: string
+    createdAt?: number
+  },
 ): CollaborationBoardMessage {
+  const normalizedKind = input.kind && VALID_MESSAGE_KINDS.has(input.kind) ? input.kind : undefined
   const message: CollaborationBoardMessage = {
     id: nextMessageId(board.sessionId),
     author: input.author.trim() || 'coordinator',
+    ...(normalizedKind ? { kind: normalizedKind } : {}),
     content: input.content.trim(),
     ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
     ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
@@ -237,8 +299,9 @@ export function updateCollaborationBoardTask(
     && (patch.status === 'in_review' || patch.status === 'done' || patch.status === 'blocked')
   ) {
     const noteSuffix = target.notes ? `：${target.notes}` : ''
-    appendBoardMessage(board, {
+    const statusMsg = appendBoardMessage(board, {
       author: actor,
+      kind: 'status',
       taskId: target.id,
       mentions: patch.status === 'in_review'
         ? ['verifier']
@@ -248,6 +311,20 @@ export function updateCollaborationBoardTask(
       content: `将 ${target.id}（${target.title}）标记为「${STATUS_CHANGE_LABELS[patch.status]}」${noteSuffix}`,
       createdAt: now,
     })
+
+    // 任务进入 in_review（可流式派 verifier 验收）或 blocked（需协调器立刻纠偏/修复）时立即唤醒等待中的协调器
+    if (patch.status === 'in_review' || patch.status === 'blocked') {
+      emitBoardWakeEvent({
+        sessionId,
+        type: 'task_status',
+        author: actor,
+        summary: statusMsg.content,
+        taskId: target.id,
+        taskStatus: patch.status,
+        message: { ...statusMsg },
+        timestamp: now,
+      })
+    }
   }
 
   board.updatedAt = now
@@ -255,10 +332,16 @@ export function updateCollaborationBoardTask(
   return { board: cloneBoard(board), task: { ...target } }
 }
 
-/** 在共享实时协同看板上发布一条公共动态消息（支持 @name / @all 提及）。 */
+/** 在共享实时协同看板上发布一条公共动态消息（支持 kind 分类与 @name / @all 提及）。 */
 export function postCollaborationBoardMessage(
   sessionId: string,
-  input: { author: string; content: string; mentions?: string[]; taskId?: string },
+  input: {
+    author: string
+    kind?: CollaborationBoardMessageKind
+    content: string
+    mentions?: string[]
+    taskId?: string
+  },
 ): { board: CollaborationBoardState; message: CollaborationBoardMessage } {
   const content = input.content?.trim()
   if (!content) {
@@ -269,15 +352,37 @@ export function postCollaborationBoardMessage(
   const normalizedMentions = (input.mentions ?? [])
     .map((m) => m.trim().replace(/^@+/, ''))
     .filter(Boolean)
+  const uniqueMentions = normalizedMentions.length > 0 ? [...new Set(normalizedMentions)] : undefined
   const message = appendBoardMessage(board, {
     author: input.author,
+    kind: input.kind,
     content,
-    mentions: normalizedMentions.length > 0 ? [...new Set(normalizedMentions)] : undefined,
+    mentions: uniqueMentions,
     taskId: input.taskId,
     createdAt: now,
   })
   board.updatedAt = now
   emitBoardUpdated(board)
+
+  // 非协调器成员发布重要发现/决策请求，或显式 @coordinator / @all 时，立即唤醒等待中的协调器
+  const normalizedAuthor = message.author.replace(/^@+/, '').toLowerCase()
+  const mentionsCoordinatorOrAll = (uniqueMentions ?? []).some((m) => {
+    const lower = m.toLowerCase()
+    return lower === 'coordinator' || lower === 'all'
+  })
+  const isUrgentKind = message.kind === 'finding' || message.kind === 'decision_needed'
+  if (normalizedAuthor !== 'coordinator' && (isUrgentKind || mentionsCoordinatorOrAll)) {
+    emitBoardWakeEvent({
+      sessionId,
+      type: 'message',
+      author: message.author,
+      summary: `@${message.author} 发布动态：${message.content}`,
+      taskId: message.taskId,
+      message: { ...message },
+      timestamp: now,
+    })
+  }
+
   return { board: cloneBoard(board), message: { ...message } }
 }
 
@@ -286,4 +391,5 @@ export function clearCollaborationBoard(sessionId: string): void {
   boards.delete(sessionId)
   taskCounters.delete(sessionId)
   messageCounters.delete(sessionId)
+  wakeListeners.delete(sessionId)
 }

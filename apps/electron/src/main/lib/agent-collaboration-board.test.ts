@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { normalizeDelegationPolicy, resolveAgentExecutionMode } from '@proma/shared'
+import { normalizeDelegationPolicy, resolveAgentExecutionMode, resolveVerifierConcurrencyCap } from '@proma/shared'
 import {
   clearCollaborationBoard,
   createCollaborationBoardTasks,
   getCollaborationBoard,
   postCollaborationBoardMessage,
+  subscribeCollaborationBoardEvents,
   updateCollaborationBoardTask,
+  type CollaborationBoardWakeEvent,
 } from './agent-collaboration-board'
 import { buildDelegationPrompt } from './agent-collaboration-utils'
 import {
@@ -50,6 +52,8 @@ describe('执行模式策略规范化与解析', () => {
       maxConcurrent: 6,
       verifierChannelId: 'ch-v',
       verifierModelId: 'gpt-5-codex',
+      verifierThinkingLevel: 'xhigh',
+      verifierMaxConcurrent: 3,
     })
     expect(autoMode).toEqual({
       executionMode: 'collaboration',
@@ -57,8 +61,21 @@ describe('执行模式策略规范化与解析', () => {
       maxConcurrent: 6,
       verifierChannelId: 'ch-v',
       verifierModelId: 'gpt-5-codex',
+      verifierThinkingLevel: 'xhigh',
+      verifierMaxConcurrent: 3,
     })
+    expect(resolveVerifierConcurrencyCap(autoMode, 50)).toBe(3)
+    expect(resolveVerifierConcurrencyCap(undefined, 50)).toBe(50)
     expect(resolveAgentExecutionMode(autoMode)).toBe('collaboration')
+    // 非协同模式丢弃 verifierThinkingLevel 与 verifierMaxConcurrent
+    const nonCollab = normalizeDelegationPolicy({
+      executionMode: 'delegation',
+      mode: 'inherit',
+      verifierThinkingLevel: 'high',
+      verifierMaxConcurrent: 4,
+    })
+    expect(nonCollab?.verifierThinkingLevel).toBeUndefined()
+    expect(nonCollab?.verifierMaxConcurrent).toBeUndefined()
     expect(normalizeDelegationPolicy({ mode: 'default' })).toBeUndefined()
 
     // 独立验证模型解析与 verifier 命名识别
@@ -167,6 +184,75 @@ describe('协作模式共享实时看板', () => {
     expect((latestBoard.messages ?? []).length).toBeGreaterThanOrEqual(4)
   })
 
+  test('看板事件订阅在 worker 汇报 finding/decision_needed/@coordinator 与 in_review/blocked 时触发唤醒，忽略协调器自发消息', () => {
+    const events: CollaborationBoardWakeEvent[] = []
+    const unsub = subscribeCollaborationBoardEvents(SESSION_ID, (ev) => {
+      events.push(ev)
+    })
+
+    createCollaborationBoardTasks(SESSION_ID, [
+      { title: '模块 A', assignee: 'worker-a', ownedScope: 'src/a/*' },
+      { title: '模块 B', assignee: 'worker-b', ownedScope: 'src/b/*' },
+    ])
+    // 协调器建任务与自发 directive 不应唤醒自己
+    postCollaborationBoardMessage(SESSION_ID, {
+      author: 'coordinator',
+      content: '请优先处理接口变更',
+      mentions: ['worker-a'],
+      kind: 'directive',
+      taskId: 'T-1',
+    })
+    // worker 普通 info 且未 @coordinator 不触发唤醒
+    postCollaborationBoardMessage(SESSION_ID, {
+      author: 'worker-a',
+      content: '正在阅读现有实现',
+      kind: 'info',
+      taskId: 'T-1',
+    })
+    expect(events).toHaveLength(0)
+
+    // worker 汇报 finding 立即触发唤醒
+    postCollaborationBoardMessage(SESSION_ID, {
+      author: 'worker-a',
+      content: '发现公共类型定义与预期不一致，将影响 worker-b',
+      kind: 'finding',
+      mentions: ['coordinator', 'worker-b'],
+      taskId: 'T-1',
+    })
+    expect(events).toHaveLength(1)
+    expect(events[0]?.type).toBe('message')
+    expect(events[0]?.message?.kind).toBe('finding')
+
+    // worker 汇报 decision_needed 立即触发唤醒
+    postCollaborationBoardMessage(SESSION_ID, {
+      author: 'worker-b',
+      content: '需要决定是否保留旧字段兼容',
+      kind: 'decision_needed',
+      taskId: 'T-2',
+    })
+    expect(events).toHaveLength(2)
+    expect(events[1]?.message?.kind).toBe('decision_needed')
+
+    // 任务状态进入 in_review / blocked 触发唤醒，供主模型流式派发 verifier 或及时介入
+    updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'in_review', notes: '待核验' }, 'worker-a')
+    updateCollaborationBoardTask(SESSION_ID, 'T-2', { status: 'blocked', notes: '等待决策' }, 'worker-b')
+    expect(events).toHaveLength(4)
+    expect(events[2]?.type).toBe('task_status')
+    expect(events[2]?.taskStatus).toBe('in_review')
+    expect(events[3]?.type).toBe('task_status')
+    expect(events[3]?.taskStatus).toBe('blocked')
+
+    // 取消订阅后不再收到事件
+    unsub()
+    postCollaborationBoardMessage(SESSION_ID, {
+      author: 'worker-a',
+      content: '补充发现',
+      kind: 'finding',
+      taskId: 'T-1',
+    })
+    expect(events).toHaveLength(4)
+  })
+
   test('buildDelegationPrompt 正确注入协同看板归属边界、公共动态与深研阶段指令', () => {
     const collabPrompt = buildDelegationPrompt({
       parentSessionId: SESSION_ID,
@@ -187,6 +273,8 @@ describe('协作模式共享实时看板', () => {
     expect(collabPrompt).toContain('### 当前共享协同看板任务')
     expect(collabPrompt).toContain('### 近期共享看板动态')
     expect(collabPrompt).toContain('- T-1 [in_progress] (@worker-api) {src/api/*}: 实现接口')
+    expect(collabPrompt).toContain('kind: "finding"')
+    expect(collabPrompt).toContain('[来自协调器的实时指令]')
 
     const verifierPrompt = buildDelegationPrompt({
       parentSessionId: SESSION_ID,

@@ -196,19 +196,21 @@ function resolveThinkingBarCount(
   thinkingLevel: AgentThinkingLevel,
   adaptiveThinkingEnabled: boolean,
 ): number {
-  if (!supportsLeveledThinking) return adaptiveThinkingEnabled ? 3 : 0
+  if (!supportsLeveledThinking) return adaptiveThinkingEnabled ? 5 : 0
   switch (thinkingLevel) {
     case 'off':
       return 0
     case 'minimal':
-    case 'low':
       return 1
-    case 'medium':
+    case 'low':
       return 2
+    case 'medium':
+      return 3
     case 'high':
+      return 4
     case 'xhigh':
     case 'max':
-      return 3
+      return 5
   }
 }
 
@@ -238,15 +240,15 @@ export function ModelTriggerMetaPills({
           thinkingActive ? 'text-foreground/85' : 'text-muted-foreground/55',
         )}
       >
-        <span className="inline-flex h-2.5 items-end gap-[1.5px]" aria-hidden="true">
-          {[0, 1, 2].map((index) => {
-            const heights = ['h-1', 'h-[6px]', 'h-2.5']
+        <span className="inline-flex h-[11px] items-end gap-[1.5px]" aria-hidden="true">
+          {[0, 1, 2, 3, 4].map((index) => {
+            const heights = ['h-[3px]', 'h-[5px]', 'h-[7px]', 'h-[9px]', 'h-[11px]']
             const lit = index < activeBars
             return (
               <span
                 key={index}
                 className={cn(
-                  'w-[2px] rounded-full transition-colors',
+                  'w-[1.5px] rounded-full transition-colors',
                   heights[index],
                   lit ? 'bg-current' : 'bg-current/25',
                 )}
@@ -448,6 +450,8 @@ export function ExecutionModePanel({
       if (targetExecutionMode !== 'collaboration') {
         delete next.verifierChannelId
         delete next.verifierModelId
+        delete next.verifierThinkingLevel
+        delete next.verifierMaxConcurrent
       }
       onChange(next)
     } else {
@@ -537,6 +541,42 @@ export function ExecutionModePanel({
     onChange({ ...policy, thinkingLevel: level.value })
   }
 
+  const handleVerifierThinkingLevelChange = (value: string): void => {
+    if (!policy) return
+    if (value === THINKING_LEVEL_UNSET) {
+      const next = { ...policy }
+      delete next.verifierThinkingLevel
+      onChange(next)
+      return
+    }
+    const level = THINKING_LEVEL_OPTIONS.find((option) => option.value === value)
+    if (!level) return
+    onChange({ ...policy, verifierThinkingLevel: level.value })
+  }
+
+  const handleVerifierMaxConcurrentChange = (raw: string): void => {
+    if (!policy) return
+    const trimmed = raw.trim()
+    if (trimmed === '') {
+      const next = { ...policy }
+      delete next.verifierMaxConcurrent
+      onChange(next)
+      return
+    }
+    const parsed = Number.parseInt(trimmed, 10)
+    if (!Number.isFinite(parsed)) return
+    const clamped = Math.min(MAX_CONCURRENT_MAX, Math.max(MAX_CONCURRENT_MIN, parsed))
+    onChange({ ...policy, verifierMaxConcurrent: clamped })
+  }
+
+  const handleVerifierMaxConcurrentStep = (delta: number): void => {
+    if (!policy) return
+    const base = policy.verifierMaxConcurrent ?? MAX_CONCURRENT_MAX
+    const clamped = Math.min(MAX_CONCURRENT_MAX, Math.max(MAX_CONCURRENT_MIN, base + delta))
+    if (clamped === policy.verifierMaxConcurrent) return
+    onChange({ ...policy, verifierMaxConcurrent: clamped })
+  }
+
   const specifiedValue = policy?.channelId && policy?.modelId && !targetMissing
     ? encodeModelValue(policy.channelId, policy.modelId)
     : undefined
@@ -575,8 +615,8 @@ export function ExecutionModePanel({
         </Tooltip>
       </div>
 
-      {/* 主体：可滚动 */}
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto scrollbar-thin px-3.5 py-3">
+      {/* 主体：固定高度内可滚动，紧凑间距确保各模式下尽量无需滚动 */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto scrollbar-thin px-3.5 py-2.5">
         {disabled ? (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -803,94 +843,17 @@ export function ExecutionModePanel({
               </div>
             ) : null}
 
-            {/* 协同模式专属：独立验证模型（Verifier）选择器 */}
-            {isCollaboration ? (
-              <div className="flex flex-col gap-1.5">
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className={cn(SECTION_LABEL_CLASS, 'inline-flex w-fit cursor-default items-center gap-1')}>
-                      <ShieldCheck className="size-3 text-violet-500 dark:text-violet-400" aria-hidden="true" />
-                      <span>验证模型</span>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" className="max-w-[230px]">
-                    协同模式下为独立 verifier 指定专用验证模型，实现跨模型交叉验收；选「跟随工作模型」则与上方子 Agent 保持一致
-                  </TooltipContent>
-                </Tooltip>
-                {verifierTargetMissing ? (
-                  <div className="flex items-start gap-1.5 rounded-md bg-yellow-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-yellow-600 dark:text-yellow-400">
-                    <AlertTriangle className="mt-px size-3 shrink-0" aria-hidden="true" />
-                    <span>指定的验证模型已被禁用或删除，验收时将回落至工作模型</span>
-                  </div>
-                ) : null}
-                {!channelsLoaded ? (
-                  <div className="flex h-8 items-center rounded-md border border-border/60 px-2.5 text-xs text-muted-foreground/70">
-                    加载渠道中…
-                  </div>
-                ) : (
-                  <Select
-                    value={verifierSelectValue}
-                    onValueChange={handleSelectVerifierModel}
-                    disabled={disabled}
-                  >
-                    <SelectTrigger
-                      aria-label="选择验证模型"
-                      className="h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5"
-                    >
-                      <SelectValue placeholder={missingVerifierName ? `${missingVerifierName}（已不可用）` : '跟随工作模型'}>
-                        {verifierSelectValue === VERIFIER_MODEL_FOLLOW ? (
-                          <span className="truncate text-muted-foreground">跟随工作模型</span>
-                        ) : (
-                          <ModelTriggerLabel
-                            channelId={policy.verifierChannelId}
-                            modelId={policy.verifierModelId}
-                            channels={channels}
-                          />
-                        )}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent className="max-h-[280px]">
-                      <SelectItem value={VERIFIER_MODEL_FOLLOW} className="text-xs">
-                        跟随工作模型
-                      </SelectItem>
-                      {selectableChannels.map((channel) => (
-                        <SelectGroup key={`verifier-${channel.id}`}>
-                          <SelectLabel className="text-[11px]">{channel.name}</SelectLabel>
-                          {channel.models.filter((model) => model.enabled).map((model) => (
-                            <SelectItem
-                              key={`verifier-${channel.id}:${model.id}`}
-                              value={encodeModelValue(channel.id, model.id)}
-                              className="text-xs"
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                <img
-                                  src={getModelLogo(model.id, channel.provider)}
-                                  alt=""
-                                  className="size-3.5 shrink-0 rounded object-contain"
-                                />
-                                <span className="min-w-0 truncate">{model.name}</span>
-                              </span>
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              </div>
-            ) : null}
-
-            {/* 并发上限 & 子会话思考强度：紧凑双列排布 */}
+            {/* 子 Agent 并发上限 & 子思考强度：紧挨着子 Agent 模型配置，语义上专属于工作子 Agent */}
             <div className="grid grid-cols-2 gap-2">
               <div className="flex flex-col gap-1.5">
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <label htmlFor="delegation-max-concurrent" className={cn(SECTION_LABEL_CLASS, 'w-fit cursor-default')}>
-                      并发上限
+                      子 Agent 并发
                     </label>
                   </TooltipTrigger>
-                  <TooltipContent side="top" className="max-w-[220px]">
-                    同时运行的最大子会话数，留空默认 50
+                  <TooltipContent side="top" className="max-w-[230px]">
+                    同时运行的最大工作子 Agent 数量上限{isCollaboration ? '（不含独立验证者）' : ''}，留空默认 50
                   </TooltipContent>
                 </Tooltip>
                 <div
@@ -919,7 +882,7 @@ export function ExecutionModePanel({
                   <div className="flex h-full shrink-0 items-center border-l border-border/40">
                     <button
                       type="button"
-                      aria-label="减少同时运行上限"
+                      aria-label="减少子 Agent 并发上限"
                       disabled={disabled || (policy.maxConcurrent ?? MAX_CONCURRENT_MAX) <= MAX_CONCURRENT_MIN}
                       onClick={() => handleMaxConcurrentStep(-1)}
                       className={cn(
@@ -931,7 +894,7 @@ export function ExecutionModePanel({
                     </button>
                     <button
                       type="button"
-                      aria-label="增加同时运行上限"
+                      aria-label="增加子 Agent 并发上限"
                       disabled={disabled || (policy.maxConcurrent ?? MAX_CONCURRENT_MAX) >= MAX_CONCURRENT_MAX}
                       onClick={() => handleMaxConcurrentStep(1)}
                       className={cn(
@@ -953,7 +916,7 @@ export function ExecutionModePanel({
                     </label>
                   </TooltipTrigger>
                   <TooltipContent side="top" className="max-w-[220px]">
-                    固定后子 Agent 无法覆盖，不支持思考的模型建议选「关闭」
+                    固定后工作子 Agent 无法覆盖，不支持思考的模型建议选「关闭」
                   </TooltipContent>
                 </Tooltip>
                 <Select
@@ -975,6 +938,180 @@ export function ExecutionModePanel({
                 </Select>
               </div>
             </div>
+
+            {/* 协同模式专属：独立验证模型、验证并发与验证思考强度（与上方子 Agent 区块对称排布） */}
+            {isCollaboration ? (
+              <div className="flex flex-col gap-2 border-t border-border/50 pt-2">
+                {verifierTargetMissing ? (
+                  <div className="flex items-start gap-1.5 rounded-md bg-yellow-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-yellow-600 dark:text-yellow-400">
+                    <AlertTriangle className="mt-px size-3 shrink-0" aria-hidden="true" />
+                    <span>指定的验证模型已被禁用或删除，验收时将回落至工作模型</span>
+                  </div>
+                ) : null}
+                <div className="flex flex-col gap-1.5">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className={cn(SECTION_LABEL_CLASS, 'inline-flex w-fit cursor-default items-center gap-1')}>
+                        <ShieldCheck className="size-3 text-violet-500 dark:text-violet-400" aria-hidden="true" />
+                        <span>验证模型</span>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent side="top" className="max-w-[230px]">
+                      协同模式下为独立 verifier 指定专用验证模型（支持并行派出多个验证者），选「跟随工作模型」则与上方子 Agent 保持一致
+                    </TooltipContent>
+                  </Tooltip>
+                  {!channelsLoaded ? (
+                    <div className="flex h-8 items-center rounded-md border border-border/60 px-2.5 text-xs text-muted-foreground/70">
+                      加载渠道中…
+                    </div>
+                  ) : (
+                    <Select
+                      value={verifierSelectValue}
+                      onValueChange={handleSelectVerifierModel}
+                      disabled={disabled}
+                    >
+                      <SelectTrigger
+                        aria-label="选择验证模型"
+                        className="h-8 w-full text-xs [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1.5"
+                      >
+                        <SelectValue placeholder={missingVerifierName ? `${missingVerifierName}（已不可用）` : '跟随工作模型'}>
+                          {verifierSelectValue === VERIFIER_MODEL_FOLLOW ? (
+                            <span className="truncate text-muted-foreground">跟随工作模型</span>
+                          ) : (
+                            <ModelTriggerLabel
+                              channelId={policy.verifierChannelId}
+                              modelId={policy.verifierModelId}
+                              channels={channels}
+                            />
+                          )}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent className="max-h-[280px]">
+                        <SelectItem value={VERIFIER_MODEL_FOLLOW} className="text-xs">
+                          跟随工作模型
+                        </SelectItem>
+                        {selectableChannels.map((channel) => (
+                          <SelectGroup key={`verifier-${channel.id}`}>
+                            <SelectLabel className="text-[11px]">{channel.name}</SelectLabel>
+                            {channel.models.filter((model) => model.enabled).map((model) => (
+                              <SelectItem
+                                key={`verifier-${channel.id}:${model.id}`}
+                                value={encodeModelValue(channel.id, model.id)}
+                                className="text-xs"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <img
+                                    src={getModelLogo(model.id, channel.provider)}
+                                    alt=""
+                                    className="size-3.5 shrink-0 rounded object-contain"
+                                  />
+                                  <span className="min-w-0 truncate">{model.name}</span>
+                                </span>
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="flex flex-col gap-1.5">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <label htmlFor="delegation-verifier-max-concurrent" className={cn(SECTION_LABEL_CLASS, 'w-fit cursor-default')}>
+                          验证并发
+                        </label>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="max-w-[230px]">
+                        同时运行的独立验证者（verifier）数量上限，留空默认 50；协调器可按需并行派出多个验证工作
+                      </TooltipContent>
+                    </Tooltip>
+                    <div
+                      className={cn(
+                        'flex h-8 w-full items-center rounded-md border border-border/60 bg-background/40 shadow-xs',
+                        'transition-[border-color,box-shadow,background-color] duration-150 ease-out',
+                        'hover:border-border focus-within:border-ring focus-within:bg-background focus-within:ring-4 focus-within:ring-ring/15',
+                      )}
+                    >
+                      <input
+                        id="delegation-verifier-max-concurrent"
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="50"
+                        disabled={disabled}
+                        value={policy.verifierMaxConcurrent ?? ''}
+                        onChange={(event) => {
+                          const digits = event.target.value.replace(/[^0-9]/g, '')
+                          handleVerifierMaxConcurrentChange(digits)
+                        }}
+                        className={cn(
+                          'h-full min-w-0 flex-1 bg-transparent px-2 text-xs outline-none',
+                          'placeholder:text-muted-foreground/70',
+                        )}
+                      />
+                      <div className="flex h-full shrink-0 items-center border-l border-border/40">
+                        <button
+                          type="button"
+                          aria-label="减少验证并发上限"
+                          disabled={disabled || (policy.verifierMaxConcurrent ?? MAX_CONCURRENT_MAX) <= MAX_CONCURRENT_MIN}
+                          onClick={() => handleVerifierMaxConcurrentStep(-1)}
+                          className={cn(
+                            'flex h-full w-6 items-center justify-center text-muted-foreground/70 transition-colors',
+                            'hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none disabled:opacity-30',
+                          )}
+                        >
+                          <Minus className="size-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="增加验证并发上限"
+                          disabled={disabled || (policy.verifierMaxConcurrent ?? MAX_CONCURRENT_MAX) >= MAX_CONCURRENT_MAX}
+                          onClick={() => handleVerifierMaxConcurrentStep(1)}
+                          className={cn(
+                            'flex h-full w-6 items-center justify-center rounded-r-md text-muted-foreground/70 transition-colors',
+                            'hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none disabled:opacity-30',
+                          )}
+                        >
+                          <Plus className="size-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <label htmlFor="delegation-verifier-thinking-level" className={cn(SECTION_LABEL_CLASS, 'w-fit cursor-default')}>
+                          验证思考
+                        </label>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="max-w-[220px]">
+                        为独立验证者（verifier）单独指定思考强度；选「跟随」则沿用子 Agent 思考强度
+                      </TooltipContent>
+                    </Tooltip>
+                    <Select
+                      disabled={disabled}
+                      value={policy.verifierThinkingLevel ?? THINKING_LEVEL_UNSET}
+                      onValueChange={handleVerifierThinkingLevelChange}
+                    >
+                      <SelectTrigger id="delegation-verifier-thinking-level" className="h-8 text-xs">
+                        <SelectValue placeholder="跟随" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={THINKING_LEVEL_UNSET}>跟随</SelectItem>
+                        {THINKING_LEVEL_OPTIONS.map((option) => (
+                          <SelectItem key={`verifier-thinking-${option.value}`} value={option.value}>
+                            {option.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </div>
+            ) : null}
           </>
         ) : null}
       </div>

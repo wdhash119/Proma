@@ -44,7 +44,7 @@ import { getLocalProjectRootStatus } from './project-root-health'
 import { getAgentSessionMeta, markAgentSessionDeleting, updateAgentSessionMeta } from './agent-session-manager'
 import { resolveLiveCompactEnabled } from './live-compact-settings'
 import { getSettings } from './settings-service'
-import { setAgentStopper, setHeadlessAgentRunner } from './agent-headless-runner-registry'
+import { setAgentSteerer, setAgentStopper, setHeadlessAgentRunner } from './agent-headless-runner-registry'
 import { setActiveSessionIdProvider, setBusySessionIdProvider } from './agent-active-session-registry'
 import { getHeadlessAgentRunTarget } from './agent-headless-run-target'
 import { sendAgentStreamComplete } from './agent-completion-payload'
@@ -660,6 +660,16 @@ export async function stopAgentAndDrain(sessionId: string): Promise<void> {
 
 setHeadlessAgentRunner(runAgentHeadless)
 setAgentStopper(stopAgent)
+setAgentSteerer(async (sessionId, message, opts) => {
+  await orchestrator.queueMessage(
+    sessionId,
+    message,
+    message,
+    'now',
+    undefined,
+    { interrupt: opts?.interrupt },
+  )
+})
 setActiveSessionIdProvider(() => orchestrator.listActiveSessionSnapshots().map((snapshot) => snapshot.sessionId))
 // 忙碌口径统一走本文件的 isAgentSessionBusy（启动中 / 运行中 / 排队中），
 // 供管家等无法直接 import 本模块的主进程服务查询。

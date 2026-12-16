@@ -156,10 +156,39 @@ function TaskCard({
   )
 }
 
+const MESSAGE_KIND_META: Record<
+  NonNullable<CollaborationBoardMessage['kind']>,
+  { label: string; className: string }
+> = {
+  finding: {
+    label: '重要发现',
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  },
+  decision_needed: {
+    label: '需决策',
+    className: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+  },
+  directive: {
+    label: '实时指令',
+    className: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
+  },
+  status: {
+    label: '状态',
+    className: 'bg-muted/80 text-muted-foreground',
+  },
+  info: {
+    label: '同步',
+    className: 'bg-muted/70 text-muted-foreground',
+  },
+}
+
 function BoardMessageItem({ message }: { message: CollaborationBoardMessage }): React.ReactElement {
   const isVerifier = isVerifierAssignee(message.author)
   const isCoord = isCoordinatorActor(message.author)
   const authorLabel = message.author.replace(/^@+/, '')
+  const kindMeta = message.kind && message.kind !== 'info' && message.kind !== 'status'
+    ? MESSAGE_KIND_META[message.kind]
+    : null
   return (
     <div className="flex items-start gap-2 rounded-lg border border-border/45 bg-background/80 px-2.5 py-1.5 text-[11px]">
       <span
@@ -176,6 +205,11 @@ function BoardMessageItem({ message }: { message: CollaborationBoardMessage }): 
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground/75">
+          {kindMeta ? (
+            <span className={cn('rounded px-1 py-px text-[9.5px] font-medium', kindMeta.className)}>
+              {kindMeta.label}
+            </span>
+          ) : null}
           {message.taskId ? (
             <span className="rounded bg-muted px-1 py-px font-mono text-[9.5px] text-foreground/75">
               {message.taskId}

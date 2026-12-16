@@ -118,7 +118,9 @@ describe('系统提示词的委派策略段', () => {
     expect(prompt).toContain('## 执行模式：协同模式（Swarm 多 Agent 共享看板）')
     expect(prompt).toContain('mcp__collaboration__board_create_tasks')
     expect(prompt).toContain('ownedScope')
-    expect(prompt).toContain('board_post_message')
+    expect(prompt).toContain('steer_delegation')
+    expect(prompt).toContain('wakeOnBoardEvent')
+    expect(prompt).toContain('finding')
     expect(prompt).toContain('具名工作 Agent')
     expect(prompt).toContain('verifier')
     expect(prompt).toContain('gpt-5-codex')
@@ -220,6 +222,7 @@ describe('系统提示词的委派策略段', () => {
       },
     })
     expect(activeCollabCtx).toContain('T-1 [in_review] (@worker-api): 实现后端接口 — 待 verifier 核验')
+    expect(activeCollabCtx).toContain('steer_delegation')
 
     const deepCtx = buildDynamicContext({
       executionContext: { mode: 'deep_research' },

@@ -129,11 +129,16 @@ export interface CollaborationBoardTask {
   updatedBy?: string
 }
 
+/** 共享实时看板动态消息类型（finding / decision_needed 会实时唤醒等待中的协调器）。 */
+export type CollaborationBoardMessageKind = 'info' | 'finding' | 'decision_needed' | 'directive' | 'status'
+
 /** 共享实时看板的动态消息（参考 Swarm 公共消息流，全员按时间顺序沟通）。 */
 export interface CollaborationBoardMessage {
   id: string
   /** 发布者（coordinator / worker-xxx / verifier） */
   author: string
+  /** 动态类型：info=普通同步 / finding=重要发现 / decision_needed=需协调器决策 / directive=协调器实时指令 / status=状态变更 */
+  kind?: CollaborationBoardMessageKind
   /** 提及成员（如 @worker-api / @verifier / @all） */
   mentions?: string[]
   /** 动态正文（任务简报、diff 摘要、提问或 verifier 审查意见） */
@@ -165,7 +170,11 @@ export interface AgentDelegationPolicy {
   /** 协同模式下可选的独立验证模型（verifier 专用）；成对出现，未设置时跟随工作模型策略 */
   verifierChannelId?: string
   verifierModelId?: string
-  /** 同时运行的子会话上限；读取时钳制 [1,50]，undefined 表示用系统默认 */
+  /** 协同模式下独立验证模型（verifier）的思考强度；未设置时跟随子 Agent 思考强度或默认档位 */
+  verifierThinkingLevel?: AgentThinkingLevel
+  /** 协同模式下同时运行的独立验证者（verifier）并发上限；读取时钳制 [1,50]，undefined 表示用系统默认 */
+  verifierMaxConcurrent?: number
+  /** 同时运行的工作子 Agent 并发上限（协同模式不含独立验证者）；读取时钳制 [1,50]，undefined 表示用系统默认 */
   maxConcurrent?: number
   /** 委派子会话思考强度；设置后硬覆盖 Agent 传参 */
   thinkingLevel?: AgentThinkingLevel
@@ -246,6 +255,16 @@ export function normalizeDelegationPolicy(raw: unknown): AgentDelegationPolicy |
       policy.verifierChannelId = rawVerifierChannelId
       policy.verifierModelId = rawVerifierModelId
     }
+    if (
+      typeof record.verifierThinkingLevel === 'string'
+      && AGENT_THINKING_LEVELS.includes(record.verifierThinkingLevel)
+    ) {
+      policy.verifierThinkingLevel = record.verifierThinkingLevel as AgentThinkingLevel
+    }
+    if (typeof record.verifierMaxConcurrent === 'number') {
+      const verifierCap = clampDelegationConcurrency(record.verifierMaxConcurrent)
+      if (verifierCap !== undefined) policy.verifierMaxConcurrent = verifierCap
+    }
   }
 
   if (typeof record.maxConcurrent === 'number') {
@@ -270,6 +289,17 @@ export function resolveDelegationConcurrencyCap(
 ): number {
   if (policy?.maxConcurrent === undefined) return fallback
   return clampDelegationConcurrency(policy.maxConcurrent) ?? fallback
+}
+
+/**
+ * 协同模式独立验证者（verifier）并发上限解析：policy.verifierMaxConcurrent（钳制 [1,50]）优先，否则返回 fallback。
+ */
+export function resolveVerifierConcurrencyCap(
+  policy: AgentDelegationPolicy | undefined,
+  fallback: number,
+): number {
+  if (policy?.verifierMaxConcurrent === undefined) return fallback
+  return clampDelegationConcurrency(policy.verifierMaxConcurrent) ?? fallback
 }
 
 // Model-specific reasoning profiles and level normalization live in reasoning-profile.ts.

@@ -222,8 +222,8 @@ export function buildDelegationPrompt(input: {
     ? `\n- **文件/模块归属边界（Ownership）**：你仅负责 \`${boardOwnedScope}\`，严禁修改其他工作 Agent 归属的文件，避免并行写冲突。`
     : ''
   const roleSpecificBoardRule = isVerifier
-    ? '\n- **独立验证者职责**：作为 `@verifier`，请独立审查各工作 Agent 的代码 diff 与测试结果，不得草率背书；逐项验收后通过 `mcp__collaboration__board_update_task` 将对应任务更新为 `done`（通过）或 `blocked`（发现缺陷并写清文件、行号与复现方式），并通过 `mcp__collaboration__board_post_message` 向责任 `@worker` 公开反馈审查意见。'
-    : '\n- **具名工作 Agent 职责**：专注完成你归属范围内的实现与自测；如需与协调器或其他成员对齐接口/依赖，通过 `mcp__collaboration__board_post_message`（可附 `@name` / `@all`）在共享看板公开发布；完成后务必调用 `mcp__collaboration__board_update_task` 将你的任务置为 `in_review` 并写明改动文件与验证结果。'
+    ? '\n- **独立验证者职责**：作为 `@verifier`，请独立审查已进入 `in_review` 任务的代码 diff 与测试结果，不得草率背书；逐项验收后通过 `mcp__collaboration__board_update_task` 将对应任务更新为 `done`（通过）或 `blocked`（发现缺陷并写清文件、行号与复现方式），并通过 `mcp__collaboration__board_post_message` 向责任 `@worker` 与 `@coordinator` 公开反馈审查意见。'
+    : '\n- **具名工作 Agent 职责**：专注完成你归属范围内的实现与自测。\n- **中途实时汇报（关键）**：执行过程中一旦有重要发现（例如接口/数据结构变化影响其他 worker、发现共享底层问题、存在方案分歧或需要协调器拍板），**不要等到全部做完再说**——立即调用 `mcp__collaboration__board_post_message`（`kind: "finding"` 或 `"decision_needed"`，并 `mentions: ["coordinator", ...受影响成员]`）实时唤醒协调器。\n- **响应实时指令**：若运行中途收到 `[来自协调器的实时指令]` 消息，务必第一时间按最新指令调整工作方向，避免在已过时路径上继续浪费时间。\n- **完成后流式交验**：完成自测后立即调用 `mcp__collaboration__board_update_task` 将任务置为 `in_review` 并写明改动文件与验证结果，便于协调器第一时间派出 `@verifier` 并行验收。'
   const boardSnapshotBlock = boardSnapshotText
     ? `\n\n### 当前共享协同看板任务\n\n${boardSnapshotText}`
     : ''

@@ -121,7 +121,7 @@ import { getAgentMessagesRevision, setAgentMessagesRevision } from '@/atoms/agen
 import { registerEmbeddedAgentStreamVisibility } from '@/lib/embedded-agent-stream-visibility'
 import { settingsOpenAtom } from '@/atoms/settings-tab'
 import { longTextPasteAsAttachmentEnabledAtom } from '@/atoms/ui-preferences'
-import { channelsAtom, modelSelectorOpenAtom } from '@/atoms/channel-atoms'
+import { channelsAtom, modelSelectorAdvancedOpenAtom, modelSelectorOpenAtom } from '@/atoms/channel-atoms'
 import { todoPlanningGroupsAtom } from '@/atoms/planning-atoms'
 import { useOpenSession } from '@/hooks/useOpenSession'
 import { draftSessionIdsAtom } from '@/atoms/draft-session-atoms'
@@ -394,7 +394,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const sessionMetaChannelId = sessionMeta?.channelId
   const sessionMetaModelId = sessionMeta?.modelId
   // 委派策略：历史数据可能带脏字段，统一经 normalize 规范化；null = 默认模式。
-  const [advancedModeOpen, setAdvancedModeOpen] = React.useState(false)
+  const [advancedModeOpen, setAdvancedModeOpen] = useAtom(modelSelectorAdvancedOpenAtom)
   const delegationPolicy = React.useMemo(
     () => normalizeDelegationPolicy(sessionMeta?.delegationPolicy) ?? null,
     [sessionMeta?.delegationPolicy],

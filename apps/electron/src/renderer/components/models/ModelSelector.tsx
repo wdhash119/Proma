@@ -276,7 +276,16 @@ export function ModelSelector({
 
   // 模型列表：单栏与双栏布局共用，避免两份拷贝。
   const modelList = (
-    <div className={cn('overflow-y-auto scrollbar-thin', footer ? 'max-h-[min(320px,46vh)] flex-1 min-h-0' : 'max-h-[min(360px,55vh)]')}>
+    <div
+      className={cn(
+        'overflow-y-auto scrollbar-thin',
+        sidePanel
+          ? 'min-h-0 flex-1'
+          : footer
+            ? 'max-h-[min(320px,46vh)] flex-1 min-h-0'
+            : 'max-h-[min(360px,55vh)]',
+      )}
+    >
       {filteredGrouped.size === 0 ? (
         <div className="py-8 text-center text-sm text-muted-foreground">
           未找到模型
@@ -422,15 +431,15 @@ export function ModelSelector({
         aria-label="选择模型"
       >
         {sidePanel ? (
-          <div className="flex items-stretch">
-            {/* 左栏：窄窗口下允许收缩（min-w-0），底部固定承载思考强度栏。 */}
-            <div className="flex min-w-0 w-[388px] max-w-full shrink flex-col">
+          <div className="flex h-[min(452px,72vh)] items-stretch">
+            {/* 左栏：固定双栏高度内伸展，窄窗口下允许收缩（min-w-0），底部固定承载思考强度栏。 */}
+            <div className="flex h-full min-h-0 min-w-0 w-[388px] max-w-full shrink flex-col">
               {searchRow}
               {modelList}
               {footer}
             </div>
-            {/* 右栏：执行模式与子 Agent 配置面板，内部自行滚动。 */}
-            <div className="w-[332px] shrink-0 border-l border-border/60 overflow-hidden max-h-[min(560px,70vh)] min-h-[min(340px,50vh)]">{sidePanel}</div>
+            {/* 右栏：固定与左栏等高，避免切换执行模式或子模型来源时弹窗整体高度跳动。 */}
+            <div className="h-full min-h-0 w-[332px] shrink-0 overflow-hidden border-l border-border/60">{sidePanel}</div>
           </div>
         ) : (
           <div className="flex flex-col">

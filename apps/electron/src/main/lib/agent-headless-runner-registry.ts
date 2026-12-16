@@ -37,8 +37,15 @@ type HeadlessAgentRunner = (
 
 type AgentStopper = (sessionId: string) => void
 
+type AgentSteerer = (
+  sessionId: string,
+  message: string,
+  opts?: { interrupt?: boolean },
+) => Promise<void>
+
 let headlessRunner: HeadlessAgentRunner | null = null
 let agentStopper: AgentStopper | null = null
+let agentSteerer: AgentSteerer | null = null
 
 export function setHeadlessAgentRunner(runner: HeadlessAgentRunner): void {
   headlessRunner = runner
@@ -46,6 +53,10 @@ export function setHeadlessAgentRunner(runner: HeadlessAgentRunner): void {
 
 export function setAgentStopper(stopper: AgentStopper): void {
   agentStopper = stopper
+}
+
+export function setAgentSteerer(steerer: AgentSteerer): void {
+  agentSteerer = steerer
 }
 
 export async function runRegisteredHeadlessAgent(
@@ -63,4 +74,15 @@ export function stopRegisteredAgent(sessionId: string): void {
     throw new Error('Agent stopper 尚未初始化')
   }
   agentStopper(sessionId)
+}
+
+export async function steerRegisteredAgent(
+  sessionId: string,
+  message: string,
+  opts?: { interrupt?: boolean },
+): Promise<void> {
+  if (!agentSteerer) {
+    throw new Error('Agent steerer 尚未初始化')
+  }
+  await agentSteerer(sessionId, message, opts)
 }

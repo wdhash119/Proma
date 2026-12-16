@@ -4,7 +4,7 @@
  */
 
 import type { AgentExecutionMode, CollaborationBoardState, PromaPermissionMode, SessionWorkbenchLayout } from '@proma/shared'
-import { buildPersonaPromptSection, resolveAgentExecutionMode, resolveDelegationConcurrencyCap, type Persona } from '@proma/shared'
+import { buildPersonaPromptSection, resolveAgentExecutionMode, resolveDelegationConcurrencyCap, resolveVerifierConcurrencyCap, type Persona } from '@proma/shared'
 import { MAX_RUNNING_DELEGATIONS_PER_PARENT } from './agent-collaboration-utils'
 import { lstatSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -168,7 +168,9 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
     ? resolveDelegationConcurrencyCap(ctx.delegationPolicy.policy, MAX_RUNNING_DELEGATIONS_PER_PARENT)
     : undefined
   const capRule = delegationCap !== undefined
-    ? `本会话同时运行的委派子会话上限 ${delegationCap} 个，一次批量委派不得超过剩余额度。`
+    ? executionMode === 'collaboration'
+      ? `本会话同时运行的工作子 Agent 并发上限 ${delegationCap} 个（不含独立 verifier），一次批量委派工作子 Agent 不得超过剩余额度。`
+      : `本会话同时运行的委派子会话上限 ${delegationCap} 个，一次批量委派不得超过剩余额度。`
     : ''
   const modelRule = delegationMode === 'inherit'
     ? `委派模型已由用户固定为当前对话模型；不要也不能为委派指定其他模型。${capRule}`
@@ -180,9 +182,18 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
   const collaborationModelLockRule = delegationMode === 'default'
     ? ''
     : '\n- 委派模型已由用户策略固定，不要为委派选择模型。'
+  const verifierThinkingLevel = executionMode === 'collaboration'
+    ? ctx.delegationPolicy?.policy?.verifierThinkingLevel
+    : undefined
+  const verifierCap = executionMode === 'collaboration' && ctx.delegationPolicy?.policy?.verifierMaxConcurrent !== undefined
+    ? resolveVerifierConcurrencyCap(ctx.delegationPolicy.policy, MAX_RUNNING_DELEGATIONS_PER_PARENT)
+    : undefined
+  const verifierCapText = verifierCap !== undefined ? `，验证并发上限 ${verifierCap} 个` : ''
   const verifierModelNote = ctx.delegationPolicy?.verifierTarget
-    ? `\n- **跨模型独立验证**：用户已为独立验证者（\`verifier\`）指定专用验证模型 \`${ctx.delegationPolicy.verifierTarget.modelId}\`（渠道：${ctx.delegationPolicy.verifierTarget.channelName}）；委派 \`agentName\` 含 \`verifier\` 的子 Agent 时，系统将自动路由至该验证模型，实现跨模型交叉验收。`
-    : ''
+    ? `\n- **跨模型独立验证**：用户已为独立验证者（\`verifier\`）指定专用验证模型 \`${ctx.delegationPolicy.verifierTarget.modelId}\`（渠道：${ctx.delegationPolicy.verifierTarget.channelName}${verifierThinkingLevel ? `，思考强度：${verifierThinkingLevel}` : ''}${verifierCapText}）；委派 \`agentName\` 含 \`verifier\` 的子 Agent（支持并行派出多个具名验证者，如 \`verifier-1\` / \`verifier-api\`）时，系统将自动路由至该验证模型，实现跨模型交叉验收。`
+    : (verifierThinkingLevel || verifierCap !== undefined)
+      ? `\n- **独立验证配置**：独立验证者（\`verifier\`，支持并行派出多个具名验证者）${verifierThinkingLevel ? `思考强度已固定为 \`${verifierThinkingLevel}\`` : ''}${verifierCapText}。`
+      : ''
   const collaborationSection = ctx.collaborationAvailable
     ? executionMode === 'delegation'
       ? `## 执行模式：委派模式
@@ -194,8 +205,9 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
         ? `## 执行模式：协同模式（Swarm 多 Agent 共享看板）
 - **协调器不直接实施**：本会话处于**协同模式**，你作为**协调器（Coordinator）**只负责任务拆解、边界划定、进度协调与结果裁决，不亲自包办技术实现；具体实施交给多个**具名工作 Agent**，验收交给独立 **\`@verifier\`**。
 - **无冲突拆分与公开简报**：接到非纯问答任务后，先调用 \`mcp__collaboration__board_create_tasks\` 按文件/模块边界拆分为互不重叠的看板任务（写明 \`ownedScope\` 归属边界、禁止触碰范围与“完成定义”），为每项实施任务指派具名工作 Agent（如 \`worker-core\`、\`worker-ui\`、\`worker-api\`），并按每 2~4 个工作 Agent 配备 1 名独立 \`verifier\` 的比例建立验收任务。
-- **共享看板与公共动态对齐**：调用 \`delegate_agent\` / \`delegate_agents\` 时必须传入 \`agentName\` 与 \`boardTaskId\`（系统自动绑定并将任务置为 \`in_progress\`）；全员围绕同一块共享实时看板与公共动态流（\`board_post_message\`，支持 \`@name\` / \`@all\`）公开沟通接口约定、diff 摘要与问题，工作 Agent 完成后将任务置为 \`in_review\`。
-- **独立 Verifier 闭环**：工作 Agent 收敛后，必须派发独立 \`verifier\`（\`agentName: "verifier"\`、\`role: "review"\`）审查 diff、运行测试并逐项验收；通过置为 \`done\`，发现缺陷置为 \`blocked\` 并在动态流 \`@对应worker\` 说明问题。存在 \`blocked\` 时由协调器续派或重派对应责任工作 Agent 修复并再次交由 \`verifier\` 复验，直至全部 \`done\` 后向用户汇总交付。子会话不得继续委派。${verifierModelNote}${collaborationModelLockRule}`
+- **共享看板与实时监控（不干等）**：调用 \`delegate_agent\` / \`delegate_agents\` 时必须传入 \`agentName\` 与 \`boardTaskId\`（系统自动绑定并将任务置为 \`in_progress\`）。派发多路工作 Agent 后，**不要用 \`mode: "all"\` 死等全部完工**——优先循环调用 \`wait_for_delegations(mode: "any", wakeOnBoardEvent: true)\` 持续监控：一旦某成员发布重要发现（\`finding\`）/ 决策求助（\`decision_needed\`）或率先完工，等待屏障会立即唤醒你。
+- **运行中实时纠偏（Mid-flight Steering）**：被看板动态或早期结果唤醒后，若发现影响其他运行中成员的结论或需要调整方向，**立即调用 \`steer_delegation\`** 直接向对应运行中的工作 Agent 下达指令（平滑调整用 \`interrupt: false\`，方向明显错误/正在做无用功时传 \`interrupt: true\` 立即中断转向），避免浪费时间与 token。
+- **流式增量 Verifier 验收与空闲 Worker 即时接力**：只要有工作 Agent 率先完成并将任务置为 \`in_review\`，立即评估该任务是否可独立验收——若可独立验证，**不必等待其余慢速 worker 完工**，由你视情况并行派出**一个或多个**独立具名 \`verifier\`（如 \`verifier-1\`、\`verifier-api\`、\`verifier-ui\`，\`role: "review"\`，受独立验证并发上限约束）审查 diff 与运行测试，同时继续监控其余运行中成员；一旦某 \`verifier\` 返回需要处理的缺陷/退回结论（或任务变为 \`blocked\`），**立即介入闭环**：若原 worker 仍在运行用 \`steer_delegation\` 纠偏，否则**视情况立即派出空闲 worker**（\`continue_delegation\` 续派原 worker 或在子 Agent 并发额度内 \`delegate_agent\` 调配其他空闲 worker）马上修复并交由 \`verifier\` 复验，形成「实施—纠偏—并行验收—空闲接力修复」重叠流水线，直至全部 \`done\` 后汇总交付。子会话不得继续委派。${verifierModelNote}${collaborationModelLockRule}`
         : executionMode === 'deep_research'
           ? `## 执行模式：深研模式（Boost 深度推理流水线）
 - **定位与隔离**：本会话处于**深研模式**（对齐 Boost 多 Agent 深度推理架构），专为高难度工程与根因难题设计（并发竞态、算法优化、复杂重构、深度根因排查）。所有迭代探索与调试均在隔离的子 Agent 上下文中运行，避免冗长调试日志污染主会话历史。
@@ -469,9 +481,9 @@ export function buildDynamicContext(ctx: DynamicContext): string {
     } else if (mode === 'collaboration') {
       const boardTasks = board?.tasks ?? []
       const boardLines = boardTasks.length === 0
-        ? ['当前共享协同看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 拆分无冲突任务（含 ownedScope 与验收标准），再传 agentName 与 boardTaskId 委派具名工作 Agent 执行，最后委派独立 verifier 验收并将任务置为 done。']
+        ? ['当前共享协同看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 拆分无冲突任务（含 ownedScope 与验收标准），再传 agentName 与 boardTaskId 委派具名工作 Agent 执行；派发后用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 持续监控，遇重要汇报立即用 steer_delegation 实时纠偏，有任务率先 in_review 时可立即先派 verifier 并行验收。']
         : [
-            '当前共享实时协同看板状态（委派具名子 Agent 时必须传 agentName 与 boardTaskId 绑定对应任务；全员可通过 board_post_message 同步动态；全部任务需经 verifier 验收置为 done 后再收尾）：',
+            '当前共享实时协同看板状态（委派具名子 Agent 必传 agentName + boardTaskId；用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 持续监听汇报与早完工成员；遇方向调整用 steer_delegation 实时指令；有任务率先 in_review 且可独立验证时立即先派 verifier 并行验收，直至全部 done）：',
             ...boardTasks.map((task) => `- ${escapeContextText(task.id)} [${task.status}] (@${escapeContextText(task.assignee.replace(/^@+/, ''))})${task.ownedScope ? ` {${escapeContextText(task.ownedScope)}}` : ''}: ${escapeContextText(task.title)}${task.notes ? ` — ${escapeContextText(task.notes)}` : ''}`),
           ]
       sections.push(`<execution_mode mode="collaboration">\n当前会话处于【协同模式（Swarm 共享实时看板）】。\n${boardLines.join('\n')}\n</execution_mode>`)

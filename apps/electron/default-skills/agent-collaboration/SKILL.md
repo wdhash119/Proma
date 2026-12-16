@@ -16,8 +16,9 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 - `collaboration.list_available_agent_models`：查看父会话当前渠道下可用于协作子 Agent 的模型。
 - `collaboration.delegate_agent`：创建单个真实子会话；可选传入 `title`、`agentName`（具名工作 Agent 标识，如 `worker-core`、`verifier`、`critic`）、`role`（explore / research / implement / review / custom）、`expectedOutput`，以及 `thinkingLevel`（`off/minimal/low/medium/high/xhigh/max`）为子会话设置思考强度与产出约束。**返回只代表启动成功，不代表子任务完成**。记下返回的 `delegationId`，后续凡是需要该子任务结果才能回复、决策或交付，都必须调用 `collaboration.wait_for_delegations` 收敛；只有完全独立的主线可以先继续。
 - `collaboration.delegate_agents`：批量创建真实子会话，适合已经明确分片的大型并行任务；每个 `items[]` 可独立指定 `title`、`agentName`、`role`、`expectedOutput` 与 `thinkingLevel`。**批量创建成功也不等于批次完成**。保存返回的全部 `delegationIds`，需要完整批次结果时必须用 `wait_for_delegations(mode=all)`。
-- `collaboration.board_create_tasks` / `collaboration.board_get` / `collaboration.board_update_task` / `collaboration.board_post_message`：协同模式（Swarm 共享实时看板）专用工具。协调器用 `board_create_tasks` 按无冲突文件/模块边界（`ownedScope`）拆分看板任务并分配给具名工作 Agent 与独立 `verifier`；全员用 `board_get` / `board_update_task` / `board_post_message` 实时对齐状态（`todo` / `in_progress` / `in_review` / `done` / `blocked`）与公共动态。
-- `collaboration.wait_for_delegations`：父会话的结果收敛屏障。只要当前回复、下一步判断或交付依赖已委派任务，父会话必须在回复前调用；不能仅凭 delegate 工具返回就结束本轮或声称任务完成。`mode=any` 只用于明确接受部分结果的场景，完整交付使用 `mode=all`。
+- `collaboration.board_create_tasks` / `collaboration.board_get` / `collaboration.board_update_task` / `collaboration.board_post_message`：协同模式（Swarm 共享实时看板）专用工具。协调器用 `board_create_tasks` 按无冲突文件/模块边界（`ownedScope`）拆分看板任务并分配给具名工作 Agent 与独立 `verifier`；工作 Agent 执行中途遇到影响其他成员的重要发现或需协调器拍板时，立即用 `board_post_message(kind: "finding" | "decision_needed", mentions: ["coordinator"])` 实时唤醒协调器。
+- `collaboration.wait_for_delegations`：父会话的结果收敛与动态监控屏障。协同模式下默认 `mode=any` 且 `wakeOnBoardEvent=true`：一旦有成员率先完工、发布重要动态或任务进入 `in_review`/`blocked` 即刻唤醒协调器，便于实时纠偏与流式派发 `verifier` 并行验收，避免干等全部完工。其他模式完整交付使用 `mode=all`。
+- `collaboration.steer_delegation`：向正在运行中的子会话实时注入指令（`interrupt=false` 在工具间隙平滑生效，`interrupt=true` 立即中断当前输出并强制转向），在协同模式下会自动向共享看板写入 `directive` 动态。
 
 - `collaboration.list_delegations`：查看当前父会话创建的子会话状态。
 - `collaboration.get_delegation_results`：按委派 ID 读取一个或多个子会话结果摘要。
@@ -31,7 +32,7 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 > **执行模式优先规则**：系统提示词会声明本会话当前的执行模式（在模型选择弹窗中切换）：
 > - **标准模式**：不额外干预，按下方规则自主判断是否使用子会话。
 > - **委派模式**：主模型负责规划、协调和审核，委派子会话负责具体实施；实质性执行工作默认委派给子会话，不受下方“仅并行探索或对抗审查才委派”的限制。
-> - **协同模式**：参考 Swarm 多 Agent 协同机制，协调器不亲自实施，先用 `board_create_tasks` 按无冲突边界拆分看板任务并指派具名工作 Agent 与独立 `verifier`（支持独立验证模型），全员通过共享看板与 `board_post_message` 公共动态流同步状态直至全部 `done`。
+> - **协同模式**：参考 Swarm 多 Agent 协同机制并升级为事件驱动流式协同——协调器不亲自实施，先按无冲突边界拆分看板任务；派发后用 `wait_for_delegations(mode: "any", wakeOnBoardEvent: true)` 持续监控，worker 中途有重要发现/需决策时立即发 `finding`/`decision_needed` 唤醒协调器，协调器通过 `steer_delegation` 实时纠偏运行中的 worker；当有任务率先进入 `in_review` 时，协调器可自主决定并行派出**一个或多个**具名 `verifier`（如 `verifier-1` / `verifier-api`）同步验收；当 `verifier` 返回需处理的结论或标记 `blocked` 时，协调器立即调配空闲 worker（续派原 worker 或新派空闲 worker）修复并复验，直至全部 `done`。
 > - **深研模式**：对齐 Boost 深度推理流水线——阶段 1 定性选轨（`DeepCoder` 深度实现 / `DeepInvestigator` 只读根因排查），阶段 2 在隔离上下文中多轮执行「首轮执行 → 对抗质疑 → 定向修复 → 独立重验」（支持 `track` 与 `round` 参数），阶段 3 由主控亲自独立抽检 diff/测试/根因证据后交付。
 
 处于标准模式时，优先按下面顺序判断，不要把所有复杂任务都拆成子会话。

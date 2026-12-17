@@ -54,6 +54,7 @@ import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, inse
 import { convertLegacyMessage } from '@proma/session-core'
 import { assertEnabledModelForChannel } from './agent-model-selection'
 import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
+import { clearCollaborationBoard } from './agent-collaboration-board'
 
 /**
  * 会话索引文件格式
@@ -1235,6 +1236,9 @@ export function deleteAgentSession(id: string): void {
 
   // Live Compact 存档随会话一起清：否则 Pi artifact 保留会让 sidecar 永远悬空。
   removeLiveCompactSidecar(removed.piSessionFile)
+
+  // 协同模式共享看板持久化文件随会话一起清理。
+  clearCollaborationBoard(id)
 
   // 清理 session 工作目录
   if (removed.workspaceId) {

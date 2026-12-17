@@ -4,6 +4,7 @@ import {
   clearCollaborationBoard,
   createCollaborationBoardTasks,
   drainPendingCollaborationBoardWakeEvents,
+  evictCollaborationBoardCache,
   getCollaborationBoard,
   hasActiveCollaborationBoardWakeListeners,
   peekPendingCollaborationBoardWakeEvents,
@@ -351,5 +352,52 @@ describe('协作模式共享实时看板', () => {
     expect(challengePrompt).toContain('严禁直接修改业务代码')
     expect(challengePrompt).toContain('用户原样需求')
     expect(challengePrompt).toContain('上下文隔离')
+  })
+
+  test('进程重启后从磁盘自动恢复协同看板任务、动态与自增 ID 计数器，且可直接更新任务', () => {
+    createCollaborationBoardTasks(SESSION_ID, [
+      { title: '实现内核调度', assignee: 'worker-core', ownedScope: 'src/core/*' },
+      { title: '补齐单测', assignee: 'worker-test', ownedScope: 'src/core/*.test.ts' },
+    ])
+    postCollaborationBoardMessage(SESSION_ID, {
+      author: 'worker-core',
+      kind: 'finding',
+      mentions: ['coordinator'],
+      taskId: 'T-1',
+      content: '已完成核心调度器改动',
+    })
+    updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'in_review', notes: '待核验' }, 'worker-core')
+
+    // 模拟 Proma 更新重启：清空所有内存态
+    evictCollaborationBoardCache(SESSION_ID)
+
+    // 1) 重启后直接读取，应完整恢复任务与动态
+    const restored = getCollaborationBoard(SESSION_ID)
+    expect(restored.tasks).toHaveLength(2)
+    expect(restored.tasks[0]?.status).toBe('in_review')
+    expect(restored.tasks[0]?.notes).toBe('待核验')
+    expect(restored.messages?.some((m) => m.content === '已完成核心调度器改动')).toBe(true)
+
+    // 2) 重启后直接更新任务（未先调用 getCollaborationBoard）也应命中磁盘恢复并持久化
+    evictCollaborationBoardCache(SESSION_ID)
+    const updated = updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'done', notes: '验证通过' }, 'verifier')
+    expect(updated.task.status).toBe('done')
+
+    // 3) 再次模拟重启并创建新任务/动态，ID 计数器应顺延而非从 T-1/M-1 冲突
+    evictCollaborationBoardCache(SESSION_ID)
+    const { created } = createCollaborationBoardTasks(SESSION_ID, [
+      { title: '更新文档', assignee: 'worker-docs' },
+    ])
+    expect(created[0]?.id).toBe('T-3')
+    const afterAll = getCollaborationBoard(SESSION_ID)
+    expect(afterAll.tasks.map((t) => t.id)).toEqual(['T-1', 'T-2', 'T-3'])
+    expect(afterAll.tasks[0]?.status).toBe('done')
+    const msgIds = (afterAll.messages ?? []).map((m) => m.id)
+    expect(new Set(msgIds).size).toBe(msgIds.length)
+
+    // 4) 清理会话看板后，重启应为空看板
+    clearCollaborationBoard(SESSION_ID)
+    evictCollaborationBoardCache(SESSION_ID)
+    expect(getCollaborationBoard(SESSION_ID).tasks).toHaveLength(0)
   })
 })

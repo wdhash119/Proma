@@ -3,10 +3,12 @@
  *
  * 为协同模式（collaboration，参考 Swarm 共享看板与公共动态流）的父会话及其具名工作 Agent / verifier 提供统一的实时任务看板与公共动态。
  * - 内存按 rootSessionId 维护最新看板状态与动态消息流，确保高并发读写零冲突；
+ * - 每次变更原子持久化到 `~/.proma/agent-sessions/{sessionId}.collaboration-board.json`，应用更新/重启后自动从磁盘恢复；
  * - 每次变更通过 AgentEventBus 实时广播 `collaboration_board_updated` 事件到前端；
  * - 同步提供只读查询供前端切会话时拉取初始快照。
  */
 
+import { existsSync, unlinkSync } from 'node:fs'
 import type {
   CollaborationBoardMessage,
   CollaborationBoardMessageKind,
@@ -14,6 +16,21 @@ import type {
   CollaborationBoardTask,
   CollaborationBoardTaskStatus,
 } from '@proma/shared'
+import { getAgentSessionCollaborationBoardPath } from './config-paths'
+import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
+
+const PERSISTED_BOARD_VERSION = 1
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/
+
+interface PersistedCollaborationBoard {
+  version: number
+  sessionId: string
+  updatedAt: number
+  taskCounter: number
+  messageCounter: number
+  tasks: CollaborationBoardTask[]
+  messages: CollaborationBoardMessage[]
+}
 
 /** 看板实时唤醒事件：用于立即唤醒正在 wait_for_delegations 中等待的协调器。 */
 export interface CollaborationBoardWakeEvent {
@@ -167,8 +184,106 @@ function emitBoardUpdated(board: CollaborationBoardState): void {
   })
 }
 
+function resolveBoardFilePath(sessionId: string): string | null {
+  if (!SAFE_SESSION_ID_RE.test(sessionId)) return null
+  return getAgentSessionCollaborationBoardPath(sessionId)
+}
+
+function parseNumericIdSuffix(id: string | undefined, prefix: string): number {
+  if (!id || !id.startsWith(prefix)) return 0
+  const parsed = Number.parseInt(id.slice(prefix.length), 10)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+}
+
+function loadBoardFromDisk(sessionId: string): CollaborationBoardState | undefined {
+  const filePath = resolveBoardFilePath(sessionId)
+  if (!filePath) return undefined
+  if (!existsSync(filePath) && !existsSync(`${filePath}.bak`)) return undefined
+
+  const persisted = readJsonFileSafe<PersistedCollaborationBoard>(filePath)
+  if (!persisted || !Array.isArray(persisted.tasks)) return undefined
+
+  const tasks = persisted.tasks.map((task) => ({ ...task }))
+  const rawMessages = Array.isArray(persisted.messages) ? persisted.messages : []
+  const messages = rawMessages
+    .slice(-MAX_BOARD_MESSAGES)
+    .map((msg) => ({
+      ...msg,
+      ...(Array.isArray(msg.mentions) ? { mentions: [...msg.mentions] } : {}),
+    }))
+
+  const board: CollaborationBoardState = {
+    sessionId,
+    updatedAt: typeof persisted.updatedAt === 'number' && Number.isFinite(persisted.updatedAt)
+      ? persisted.updatedAt
+      : Date.now(),
+    tasks,
+    messages,
+  }
+
+  let maxTaskCounter = typeof persisted.taskCounter === 'number' && Number.isSafeInteger(persisted.taskCounter) && persisted.taskCounter > 0
+    ? persisted.taskCounter
+    : 0
+  for (const task of tasks) {
+    maxTaskCounter = Math.max(maxTaskCounter, parseNumericIdSuffix(task.id, 'T-'))
+  }
+
+  let maxMessageCounter = typeof persisted.messageCounter === 'number' && Number.isSafeInteger(persisted.messageCounter) && persisted.messageCounter > 0
+    ? persisted.messageCounter
+    : 0
+  for (const msg of messages) {
+    maxMessageCounter = Math.max(maxMessageCounter, parseNumericIdSuffix(msg.id, 'M-'))
+  }
+
+  boards.set(sessionId, board)
+  if (maxTaskCounter > 0) taskCounters.set(sessionId, maxTaskCounter)
+  if (maxMessageCounter > 0) messageCounters.set(sessionId, maxMessageCounter)
+  return board
+}
+
+function persistBoard(board: CollaborationBoardState): void {
+  const filePath = resolveBoardFilePath(board.sessionId)
+  if (!filePath) return
+
+  const payload: PersistedCollaborationBoard = {
+    version: PERSISTED_BOARD_VERSION,
+    sessionId: board.sessionId,
+    updatedAt: board.updatedAt,
+    taskCounter: taskCounters.get(board.sessionId) ?? board.tasks.length,
+    messageCounter: messageCounters.get(board.sessionId) ?? (board.messages?.length ?? 0),
+    tasks: board.tasks.map((task) => ({ ...task })),
+    messages: (board.messages ?? []).map((msg) => ({
+      ...msg,
+      ...(msg.mentions ? { mentions: [...msg.mentions] } : {}),
+    })),
+  }
+
+  try {
+    writeJsonFileAtomic(filePath, payload)
+  } catch (error) {
+    console.warn(`[协同看板] 持久化看板失败 (${board.sessionId}):`, error)
+  }
+}
+
+function removePersistedBoard(sessionId: string): void {
+  const filePath = resolveBoardFilePath(sessionId)
+  if (!filePath) return
+  for (const candidate of [filePath, `${filePath}.bak`]) {
+    if (!existsSync(candidate)) continue
+    try {
+      unlinkSync(candidate)
+    } catch (error) {
+      console.warn(`[协同看板] 清理持久化看板文件失败 (${candidate}):`, error)
+    }
+  }
+}
+
+function getExistingBoard(sessionId: string): CollaborationBoardState | undefined {
+  return boards.get(sessionId) ?? loadBoardFromDisk(sessionId)
+}
+
 function getOrCreateBoard(sessionId: string): CollaborationBoardState {
-  const existing = boards.get(sessionId)
+  const existing = getExistingBoard(sessionId)
   if (existing) return existing
   const created: CollaborationBoardState = {
     sessionId,
@@ -223,7 +338,7 @@ function appendBoardMessage(
 
 /** 获取指定会话的共享实时看板快照；尚无任务时返回空看板。 */
 export function getCollaborationBoard(sessionId: string): CollaborationBoardState {
-  const existing = boards.get(sessionId)
+  const existing = getExistingBoard(sessionId)
   if (!existing) {
     return {
       sessionId,
@@ -294,6 +409,7 @@ export function createCollaborationBoardTasks(
   })
 
   board.updatedAt = now
+  persistBoard(board)
   emitBoardUpdated(board)
   return { board: cloneBoard(board), created }
 }
@@ -323,7 +439,7 @@ export function updateCollaborationBoardTask(
   patch: UpdateCollaborationBoardTaskPatch,
   actor = 'coordinator',
 ): { board: CollaborationBoardState; task: CollaborationBoardTask } {
-  const board = boards.get(sessionId)
+  const board = getExistingBoard(sessionId)
   if (!board) {
     throw new Error(`当前会话尚未初始化协同看板（未找到任务 ${taskId}）`)
   }
@@ -388,6 +504,7 @@ export function updateCollaborationBoardTask(
   }
 
   board.updatedAt = now
+  persistBoard(board)
   emitBoardUpdated(board)
   return { board: cloneBoard(board), task: { ...target } }
 }
@@ -422,6 +539,7 @@ export function postCollaborationBoardMessage(
     createdAt: now,
   })
   board.updatedAt = now
+  persistBoard(board)
   emitBoardUpdated(board)
 
   // 非协调器成员发布重要发现/决策请求，或显式 @coordinator / @all 时，立即唤醒等待中的协调器
@@ -446,11 +564,17 @@ export function postCollaborationBoardMessage(
   return { board: cloneBoard(board), message: { ...message } }
 }
 
-/** 清理会话看板（测试或重置用）。 */
-export function clearCollaborationBoard(sessionId: string): void {
+/** 仅清理内存缓存（不删磁盘持久化文件，供测试模拟进程重启）。 */
+export function evictCollaborationBoardCache(sessionId: string): void {
   boards.delete(sessionId)
   taskCounters.delete(sessionId)
   messageCounters.delete(sessionId)
   wakeListeners.delete(sessionId)
   pendingWakeEvents.delete(sessionId)
+}
+
+/** 清理会话看板（包含内存与磁盘持久化文件；会话删除或测试重置时调用）。 */
+export function clearCollaborationBoard(sessionId: string): void {
+  evictCollaborationBoardCache(sessionId)
+  removePersistedBoard(sessionId)
 }

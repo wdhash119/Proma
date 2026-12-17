@@ -341,6 +341,16 @@ export function getAgentSessionMessagesPath(id: string): string {
 }
 
 /**
+ * 获取指定 Agent 会话的协同看板持久化文件路径
+ *
+ * @param id 会话 ID
+ * @returns ~/.proma/agent-sessions/{id}.collaboration-board.json
+ */
+export function getAgentSessionCollaborationBoardPath(id: string): string {
+  return join(getAgentSessionsDir(), `${id}.collaboration-board.json`)
+}
+
+/**
  * 获取 Agent 工作区索引文件路径
  *
  * @returns ~/.proma/agent-workspaces.json

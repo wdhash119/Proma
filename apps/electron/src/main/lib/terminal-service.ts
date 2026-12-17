@@ -42,6 +42,8 @@ interface AgentTerminalRecord {
   profile: TerminalProfile
   status: 'running' | 'exited'
   exitCode?: number
+  cols?: number
+  rows?: number
 }
 
 function initialize(): void {
@@ -129,6 +131,11 @@ export async function resizeTerminal(input: TerminalResizeInput): Promise<void> 
   const rows = normalizeDimension(input.rows)
   existing.cols = cols
   existing.rows = rows
+  const agentTerminal = agentTerminals.get(input.terminalId)
+  if (agentTerminal) {
+    agentTerminal.cols = cols
+    agentTerminal.rows = rows
+  }
   await terminalRuntimeClient.resize({
     terminalId: input.terminalId,
     cols,
@@ -169,7 +176,7 @@ export async function openAgentTerminal(input: {
     resolvedProfile = 'default'
     await createTerminal({ terminalId, sessionId: input.sessionId, cwd, profile: resolvedProfile, cols: 80, rows: 24 }, { strictCwd: true })
   }
-  const record: AgentTerminalRecord = { sessionId: input.sessionId, terminalId, title, cwd, profile: resolvedProfile, status: 'running' }
+  const record: AgentTerminalRecord = { sessionId: input.sessionId, terminalId, title, cwd, profile: resolvedProfile, status: 'running', cols: 80, rows: 24 }
   agentTerminals.set(terminalId, record)
   notifyAgentTerminalOpen(record)
   return record
@@ -228,7 +235,10 @@ export function readAgentTerminalOutput(
   const terminal = getOwnedAgentTerminal(sessionId, terminalId)
   const buffer = terminalOutputBuffers.get(terminalId)
   if (!buffer) throw new Error('终端输出已不可用')
-  return { terminal, read: readTerminalOutput(buffer, options) }
+  const activeState = terminals.get(terminalId)
+  const cols = options.cols ?? activeState?.cols ?? terminal.cols
+  const rows = options.rows ?? activeState?.rows ?? terminal.rows
+  return { terminal, read: readTerminalOutput(buffer, { ...options, cols, rows }) }
 }
 
 export async function interruptAgentTerminal(sessionId: string, terminalId: string): Promise<void> {

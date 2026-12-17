@@ -45,35 +45,51 @@ export function isQianwenAutoConsentUrl(url: string): boolean {
   return isQianwenVerificationUri(url)
 }
 
+export interface QianwenAuthWindowOptions {
+  /** 静默模式：隐藏窗口（show: false），不抢焦点；无法自动授权时通知调用方取消。 */
+  silent?: boolean
+  /** 静默模式下跳转到非授权页（如登录页）或未找到授权按钮时回调一次。 */
+  onSilentFailed?: () => void
+}
+
+export interface AutoConsentDeps extends QianwenAuthWindowOptions {
+  sleep?: (ms: number) => Promise<void>
+}
+
+interface ActiveAuthFlow {
+  owner: symbol
+  silent: boolean
+  deps: AutoConsentDeps
+  notifySilentFailed: () => void
+}
+
 let authWindow: BrowserWindow | null = null
 let closedHandler: (() => void) | undefined
 /** 当前窗口的归属流程标识：只允许打开它的流程关闭它。 */
 let windowOwner: symbol | null = null
+let activeFlow: ActiveAuthFlow | null = null
 
 /** 自动点击重试：页面按钮可能晚于 load 事件渲染。 */
 const AUTO_CONSENT_ATTEMPTS = 6
 const AUTO_CONSENT_RETRY_MS = 500
 
-interface AutoConsentDeps {
-  sleep?: (ms: number) => Promise<void>
-}
-
 const defaultSleep = sleep
 
-async function runAutoConsent(win: BrowserWindow, deps: AutoConsentDeps = {}): Promise<void> {
+async function runAutoConsent(win: BrowserWindow, deps: AutoConsentDeps = {}): Promise<boolean> {
   const sleep = deps.sleep ?? defaultSleep
   for (let attempt = 0; attempt < AUTO_CONSENT_ATTEMPTS; attempt++) {
-    if (win.isDestroyed()) return
+    if (win.isDestroyed()) return false
     const url = win.webContents.getURL()
-    if (!isQianwenAutoConsentUrl(url)) return
+    if (!isQianwenAutoConsentUrl(url)) return false
     try {
       const clicked = await win.webContents.executeJavaScript(QIANWEN_AUTO_CONSENT_SCRIPT)
-      if (clicked === true) return
+      if (clicked === true) return true
     } catch {
       // 页面导航中执行失败属正常，下一轮重试。
     }
     if (attempt < AUTO_CONSENT_ATTEMPTS - 1) await sleep(AUTO_CONSENT_RETRY_MS)
   }
+  return false
 }
 
 /**
@@ -91,6 +107,7 @@ export interface QianwenAuthWindowHandle {
 function closeOwnedWindow(owner: symbol): void {
   if (windowOwner !== owner) return
   windowOwner = null
+  activeFlow = null
   closedHandler = undefined
   const win = authWindow
   authWindow = null
@@ -113,12 +130,24 @@ export async function openQianwenAuthWindow(
     throw new Error('千问授权页面地址不可信，已拒绝打开')
   }
   const owner = Symbol('qianwen-auth-window')
+  const silent = deps.silent === true
+  let silentFailedNotified = false
+  const notifySilentFailed = () => {
+    if (silentFailedNotified || windowOwner !== owner) return
+    silentFailedNotified = true
+    deps.onSilentFailed?.()
+  }
+
   closedHandler = onClosed
   windowOwner = owner
+  activeFlow = { owner, silent, deps, notifySilentFailed }
   const handle: QianwenAuthWindowHandle = { close: () => closeOwnedWindow(owner) }
 
   if (authWindow && !authWindow.isDestroyed()) {
-    authWindow.focus()
+    if (!silent) {
+      authWindow.show?.()
+      authWindow.focus()
+    }
     // did-finish-load 会触发自动授权检查，这里不重复发起。
     await authWindow.loadURL(url)
     return handle
@@ -128,6 +157,7 @@ export async function openQianwenAuthWindow(
     width: 520,
     height: 700,
     title: '千问账号授权',
+    show: !silent,
     autoHideMenuBar: true,
     webPreferences: {
       partition: QIANWEN_AUTH_PARTITION,
@@ -140,13 +170,23 @@ export async function openQianwenAuthWindow(
 
   win.webContents.on('did-finish-load', () => {
     if (win.isDestroyed()) return
-    if (!isQianwenAutoConsentUrl(win.webContents.getURL())) return
-    void runAutoConsent(win, deps)
+    const flow = activeFlow
+    if (!flow) return
+    if (!isQianwenAutoConsentUrl(win.webContents.getURL())) {
+      if (flow.silent) flow.notifySilentFailed()
+      return
+    }
+    void runAutoConsent(win, flow.deps).then((clicked) => {
+      if (!clicked && flow.silent && !win.isDestroyed()) {
+        flow.notifySilentFailed()
+      }
+    })
   })
   win.on('closed', () => {
     if (authWindow === win) {
       authWindow = null
       windowOwner = null
+      activeFlow = null
     }
     const handler = closedHandler
     closedHandler = undefined
@@ -166,6 +206,7 @@ export async function openQianwenAuthWindow(
 export function closeQianwenAuthWindow(): void {
   closedHandler = undefined
   windowOwner = null
+  activeFlow = null
   const win = authWindow
   authWindow = null
   if (win && !win.isDestroyed()) win.destroy()

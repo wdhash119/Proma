@@ -603,12 +603,22 @@ describe('千问额度查询：请求链路', () => {
     expect(generateCalls[1]!.authorization).toBe('Bearer qianwen-access-token-2')
   })
 
-  test('Given access token 已过期 When 查询 Then 零请求并提示重新登录', async () => {
+  test('Given 本地 expires 已过期但上游仍接受 When 查询 Then 不短路并正常返回额度', async () => {
     const fake = createQuotaTransport(defaultHandler)
-    const result = await query(fake.transport, { ...CREDENTIALS, expires: NOW - 1_000 }, 'expired-1')
-    expect(fake.calls).toHaveLength(0)
+    const result = await query(fake.transport, { ...CREDENTIALS, expires: NOW - 1_000 }, 'expired-still-accepted')
+    expect(fake.calls.length).toBeGreaterThan(0)
+    expect(result.supported).toBe(true)
+    expect(result.requiresLogin).toBeUndefined()
+    expect(labels(result.windows)).toEqual(['个人版本月', '团队 Max'])
+  })
+
+  test('Given 本地 expires 已过期且上游拒绝鉴权 When 查询 Then 返回 requiresLogin', async () => {
+    const fake = createQuotaTransport(() => jsonResponse({ Code: 'NeedLogin' }, 401))
+    const result = await query(fake.transport, { ...CREDENTIALS, expires: NOW - 1_000 }, 'expired-rejected')
+    expect(fake.calls.length).toBeGreaterThan(0)
     expect(result.supported).toBe(false)
-    expect(result.message).toBe('千问登录已过期，请重新登录')
+    expect(result.requiresLogin).toBe(true)
+    expect(result.message).toBe('千问登录已失效，请重新登录')
   })
 
   test('Given 个人无有效订阅但团队成功 When 查询 Then 只返回团队窗口且不生成空个人窗口', async () => {

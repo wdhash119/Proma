@@ -881,12 +881,18 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
         toast.error(result.message ?? '千问账号登录失败，请重试')
         return
       }
+      // 首次登录且用户未显式关闭过自动续期时，默认开启后台静默续期。
+      const shouldEnableAutoRenew = qianwenAutoRenew === undefined && channel.planQuotaAutoRenew === undefined
       await window.electronAPI.updateChannel(channel.id, {
         provider,
         baseUrl,
         planQuotaCredential: result.credentials,
+        ...(shouldEnableAutoRenew ? { planQuotaAutoRenew: true } : {}),
       })
       setQianwenCredential(result.credentials)
+      if (shouldEnableAutoRenew) {
+        setQianwenAutoRenew(true)
+      }
       toast.success('千问账号登录成功，订阅额度已启用')
     } catch (error) {
       console.error('[模型配置表单] 千问账号登录失败:', error)
@@ -1544,15 +1550,15 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
               {qianwenLoggedIn && (
                 <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
                   <div className="space-y-0.5">
-                    <div className="text-xs font-medium">凭据过期时自动续期</div>
+                    <div className="text-xs font-medium">凭据失效时后台静默续期</div>
                     <div className="text-[11px] text-muted-foreground">
-                      上游没有续期接口，续期需重跑授权；应用内浏览器保留登录态时无感完成，登录态失效时会弹出授权窗口。
+                      上游拒绝旧凭据时，在后台隐藏窗口内自动重跑授权；网页登录态有效时全程无感完成，失效时静默放弃且不弹窗打扰。
                     </div>
                   </div>
                   <Switch
                     checked={qianwenAutoRenew ?? Boolean(channel?.planQuotaAutoRenew)}
                     onCheckedChange={(value) => void handleQianwenAutoRenewChange(value)}
-                    aria-label="凭据过期时自动续期"
+                    aria-label="凭据失效时后台静默续期"
                   />
                 </div>
               )}

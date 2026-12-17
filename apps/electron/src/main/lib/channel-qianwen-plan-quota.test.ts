@@ -56,7 +56,6 @@ function qianwenChannel(overrides: Record<string, unknown> = {}): Record<string,
 }
 
 const VALID_CREDENTIAL = JSON.stringify({ access: 'qianwen-access', expires: Date.now() + 3_600_000 })
-const EXPIRED_CREDENTIAL = JSON.stringify({ access: 'qianwen-access', expires: Date.now() - 3_600_000 })
 
 beforeAll(async () => {
   tempHome = mkdtempSync(join(os.tmpdir(), 'proma-channel-qianwen-plan-quota-'))
@@ -158,15 +157,6 @@ describe('千问渠道额度查询入口', () => {
     expect(result.supported).toBe(false)
     expect(result.provider).toBe('qianwen-token-plan')
     expect(result.message).toBe('请先在编辑渠道中登录千问账号')
-    expect(result.requiresLogin).toBe(true)
-  })
-
-  test('Given access token 已过期 When 查询额度 Then 提示重新登录且不发请求', async () => {
-    writeChannels([qianwenChannel({ planQuotaCredential: EXPIRED_CREDENTIAL })])
-
-    const result = await channelManager.getChannelPlanQuota('qianwen-channel')
-    expect(result.supported).toBe(false)
-    expect(result.message).toBe('千问登录已过期，请重新登录')
     expect(result.requiresLogin).toBe(true)
   })
 

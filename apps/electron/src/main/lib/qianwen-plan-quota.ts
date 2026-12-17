@@ -18,7 +18,6 @@ import type {
   QianwenPlanQuotaCredentials,
   ProviderType,
 } from '@proma/shared'
-import { isQianwenPlanQuotaCredentialExpired } from '@proma/shared'
 import { createManagedProxyFetch } from './proxy-fetch'
 import type { ManagedProxyFetch } from './proxy-fetch'
 import {
@@ -44,7 +43,6 @@ const QIANWEN_GENERATE_TOKEN_ACTION = 'GenerateCLIAccessToken'
 const QIANWEN_GENERATE_TOKEN_PRODUCT = 'ModelStudioRegional'
 
 const MESSAGES = {
-  expiredLogin: '千问登录已过期，请重新登录',
   authFailed: '千问登录已失效，请重新登录',
   rateLimited: '千问额度查询过于频繁，请稍后重试',
   network: '千问额度查询失败，请检查网络或代理后重试',
@@ -824,7 +822,9 @@ function failureMessage(failures: QuotaFailure[]): string {
  * 查询千问 Token Plan 额度。
  *
  * 个人版与团队版独立查询；一个版本失败时仍返回另一个版本的成功窗口，并附加
- * 脱敏的「部分不可用」提示。access token 过期时零请求，直接提示重新登录。
+ * 脱敏的「部分不可用」提示。不按本地 expires 提前短路——上游在名义过期时间
+ * 之后常仍继续接受同一 access token，只有上游实际拒绝鉴权（401/403 或
+ * NotLogined）时才返回 requiresLogin 提示续期。
  */
 export async function queryQianwenPlanQuota(
   channelId: string,
@@ -833,10 +833,6 @@ export async function queryQianwenPlanQuota(
   proxyUrl?: string,
   createTransport: typeof createManagedProxyFetch = createManagedProxyFetch,
 ): Promise<ChannelPlanQuotaResult> {
-  if (isQianwenPlanQuotaCredentialExpired(credentials)) {
-    return unavailable(provider, MESSAGES.expiredLogin, true)
-  }
-
   let transport: ManagedProxyFetch | undefined
   try {
     transport = createTransport(proxyUrl)

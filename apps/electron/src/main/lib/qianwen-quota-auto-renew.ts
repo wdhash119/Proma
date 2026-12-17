@@ -24,11 +24,14 @@ import {
   isQianwenLoginCancelledError,
 } from './qianwen-oauth-service'
 import { openQianwenAuthWindow } from './qianwen-auth-window'
-import type { QianwenAuthWindowHandle } from './qianwen-auth-window'
+import type { QianwenAuthWindowHandle, QianwenAuthWindowOptions } from './qianwen-auth-window'
 import { invalidateQianwenDerivedToken } from './qianwen-plan-quota'
 
-/** 失败后的冷却时长：额度徽标 60s 轮询，冷却防止反复弹出授权窗口。 */
+/** 失败后的冷却时长：额度徽标 60s 轮询，冷却防止后台反复尝试。 */
 export const QIANWEN_AUTO_RENEW_COOLDOWN_MS = 15 * 60_000
+
+/** 静默续期的最大等待时长：超时说明网页登录态失效或页面卡住，静默放弃并进入冷却。 */
+export const QIANWEN_SILENT_RENEW_TIMEOUT_MS = 20_000
 
 /**
  * 任意两次自动续期尝试的最小间隔。
@@ -64,7 +67,13 @@ export interface QianwenAutoRenewDeps {
    * 打开授权窗口。必须接收 onClosed 并转发给窗口服务，否则用户关窗后
    * 登录服务会继续轮询 device token 直到 300s 超时。
    */
-  openWindow?: (url: string, onClosed: () => void) => Promise<QianwenAuthWindowHandle | void>
+  openWindow?: (
+    url: string,
+    onClosed: () => void,
+    options?: QianwenAuthWindowOptions,
+  ) => Promise<QianwenAuthWindowHandle | void>
+  /** 静默续期超时时间（毫秒），默认 20s；供单测覆盖。 */
+  silentTimeoutMs?: number
   /** 取消进行中的续期登录（用户手动关窗时由 onClosed 触发）。 */
   cancelLogin?: () => void
   saveCredential?: (channelId: string, credentialsJson: string) => Promise<unknown>
@@ -136,12 +145,27 @@ export function triggerQianwenAutoRenewIfNeeded(
     const cancelLogin = deps.cancelLogin ?? cancelQianwenOAuthLogin
     const isCancelled = deps.isCancelled ?? isQianwenLoginCancelledError
     const openWindow = deps.openWindow ?? openQianwenAuthWindow
+    const timeoutMs = deps.silentTimeoutMs ?? QIANWEN_SILENT_RENEW_TIMEOUT_MS
     let windowHandle: QianwenAuthWindowHandle | undefined
+    let silentFailed = false
+    let silentTimer: ReturnType<typeof setTimeout> | undefined
+    const failSilently = () => {
+      if (silentFailed) return
+      silentFailed = true
+      cancelLogin()
+    }
     try {
       const credentials = await login({}, {
         openExternal: async (url: string) => {
-          // 用户手动关窗 = 取消本次续期；否则后台会继续轮询到 device code 过期。
-          const handle = await openWindow(url, () => cancelLogin())
+          if (timeoutMs > 0) {
+            silentTimer = setTimeout(() => failSilently(), timeoutMs)
+          }
+          // 后台自动续期全程使用隐藏窗口（silent: true）；若网页登录态失效或
+          // 未找到授权按钮，通过 onSilentFailed 静默取消并进入 15 分钟冷却，不弹窗打扰。
+          const handle = await openWindow(url, () => cancelLogin(), {
+            silent: true,
+            onSilentFailed: failSilently,
+          })
           windowHandle = handle ?? undefined
         },
       })
@@ -156,10 +180,11 @@ export function triggerQianwenAutoRenewIfNeeded(
         // 广播失败只是界面刷新延迟，不影响续期结果，也不能算作一次续期失败。
       }
     } catch (error) {
-      // 用户取消/被新登录 abort 不是失败：写冷却会让后续 15 分钟内无法自动续期。
-      // 错误文案已由登录服务脱敏，这里不回显、不落日志凭据。
-      if (!isCancelled(error)) lastFailedAt.set(channel.id, now())
+      // 静默续期自身失败（网页登录态过期/超时）按失败写入 15 分钟冷却；
+      // 外部用户主动取消/被手动登录 abort 不写冷却。
+      if (silentFailed || !isCancelled(error)) lastFailedAt.set(channel.id, now())
     } finally {
+      if (silentTimer !== undefined) clearTimeout(silentTimer)
       inflight.delete(channel.id)
       // 只关自己打开的窗口：并发的手动登录/其它渠道续期可能正在复用同一窗口。
       windowHandle?.close()

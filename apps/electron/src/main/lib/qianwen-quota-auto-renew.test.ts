@@ -56,6 +56,8 @@ interface Harness {
   cancels: () => number
   /** 自动续期传给授权窗口的关窗回调；调用它模拟用户手动关窗。 */
   openedOnClosed: Array<() => void>
+  /** 自动续期传给授权窗口的选项（验证 silent 与 onSilentFailed）。 */
+  openedOptions: Array<{ silent?: boolean; onSilentFailed?: () => void } | undefined>
   deps: NonNullable<Parameters<typeof triggerQianwenAutoRenewIfNeeded>[2]>
   resolveLogin: (credentials: QianwenPlanQuotaCredentials) => void
   rejectLogin: (error: Error) => void
@@ -69,6 +71,7 @@ function createHarness(options: { autoResolve?: boolean } = {}): Harness {
   const invalidated: string[] = []
   const notified: string[] = []
   const openedOnClosed: Array<() => void> = []
+  const openedOptions: Array<{ silent?: boolean; onSilentFailed?: () => void } | undefined> = []
   let resolveLogin: (credentials: QianwenPlanQuotaCredentials) => void = () => undefined
   let rejectLogin: (error: Error) => void = () => undefined
   let pending: Promise<QianwenPlanQuotaCredentials> | undefined
@@ -86,6 +89,7 @@ function createHarness(options: { autoResolve?: boolean } = {}): Harness {
     closed: () => closed,
     cancels: () => cancels,
     openedOnClosed,
+    openedOptions,
     resolveLogin: (c) => resolveLogin(c),
     rejectLogin: (e) => rejectLogin(e),
     deps: {
@@ -96,8 +100,9 @@ function createHarness(options: { autoResolve?: boolean } = {}): Harness {
         if (pending) return pending
         return CREDENTIALS
       }) as unknown as typeof import('./qianwen-oauth-service').loginQianwenOAuth,
-      openWindow: async (_url, onClosed) => {
+      openWindow: async (_url, onClosed, opts) => {
         openedOnClosed.push(onClosed)
+        openedOptions.push(opts)
         // 句柄只代表本次续期打开的窗口。
         return { close: () => { closed += 1 } }
       },
@@ -168,6 +173,7 @@ describe('triggerQianwenAutoRenewIfNeeded：成功路径', () => {
     // 后台写入新凭据后必须广播，否则渲染层徽标会一直显示「额度不可用」。
     expect(h.notified).toEqual(['ch-1'])
     expect(h.closed()).toBe(1)
+    expect(h.openedOptions[0]?.silent).toBe(true)
   })
 
   test('Given 开关关闭 When 触发 Then 不发起登录', async () => {
@@ -281,5 +287,50 @@ describe('triggerQianwenAutoRenewIfNeeded：去重与冷却', () => {
     await flush()
     expect(h.loginCalls()).toBe(2)
     expect(h.saved.length).toBe(2)
+  })
+
+  test('Given 静默窗口通知网页登录态失效 When onSilentFailed 触发 Then 取消登录、关窗并写入 15 分钟冷却', async () => {
+    let currentNow = NOW
+    const h = createHarness()
+    h.deps.now = () => currentNow
+    h.deps.cancelLogin = () => { h.rejectLogin(new Error(CANCEL_MESSAGE)) }
+
+    triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)
+    await flush()
+    expect(h.openedOptions[0]?.silent).toBe(true)
+
+    h.openedOptions[0]?.onSilentFailed?.()
+    await flush()
+    expect(h.saved.length).toBe(0)
+    expect(h.closed()).toBe(1)
+
+    // 即使跨过 5 分钟最小间隔，仍在 15 分钟失败冷却期内，不应重试。
+    currentNow = NOW + QIANWEN_AUTO_RENEW_MIN_INTERVAL_MS
+    triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)
+    await flush()
+    expect(h.loginCalls()).toBe(1)
+
+    // 15 分钟冷却期满后允许重试。
+    currentNow = NOW + QIANWEN_AUTO_RENEW_COOLDOWN_MS
+    triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)
+    await flush()
+    expect(h.loginCalls()).toBe(2)
+  })
+
+  test('Given 静默续期超时 When 到达 silentTimeoutMs Then 自动取消、关窗并写入 15 分钟冷却', async () => {
+    let currentNow = NOW
+    const h = createHarness()
+    h.deps.now = () => currentNow
+    h.deps.silentTimeoutMs = 20
+    h.deps.cancelLogin = () => { h.rejectLogin(new Error(CANCEL_MESSAGE)) }
+
+    triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)
+    await new Promise<void>((resolve) => { setTimeout(resolve, 60) })
+    expect(h.closed()).toBe(1)
+
+    currentNow = NOW + QIANWEN_AUTO_RENEW_MIN_INTERVAL_MS
+    triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)
+    await flush()
+    expect(h.loginCalls()).toBe(1)
   })
 })

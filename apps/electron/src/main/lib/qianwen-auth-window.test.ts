@@ -47,6 +47,7 @@ class FakeBrowserWindow {
   static instances: FakeBrowserWindow[] = []
   webContents = new FakeWebContents()
   focused = 0
+  shown = 0
   destroyed = false
   opts: Record<string, unknown>
   private handlers = new Map<string, Array<() => void>>()
@@ -68,6 +69,10 @@ class FakeBrowserWindow {
 
   async loadURL(url: string): Promise<void> {
     await this.webContents.loadURL(url)
+  }
+
+  show(): void {
+    this.shown += 1
   }
 
   focus(): void {
@@ -267,5 +272,49 @@ describe('千问授权窗口：归属与并发', () => {
     await openQianwenAuthWindow(TRUSTED_URL, () => { secondClosed += 1 }, immediateDeps)
     FakeBrowserWindow.instances[0]!.destroy()
     expect({ firstClosed, secondClosed }).toEqual({ firstClosed: 0, secondClosed: 1 })
+  })
+})
+
+describe('千问授权窗口：静默模式', () => {
+  test('Given silent=true When 创建或复用窗口 Then 隐藏且不抢焦点；手动打开时重新显示并聚焦', async () => {
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, { ...immediateDeps, silent: true })
+    const win = FakeBrowserWindow.instances[0]!
+    expect(win.opts.show).toBe(false)
+    expect(win.focused).toBe(0)
+    expect(win.shown).toBe(0)
+
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, { ...immediateDeps, silent: true })
+    expect(FakeBrowserWindow.instances.length).toBe(1)
+    expect(win.focused).toBe(0)
+    expect(win.shown).toBe(0)
+
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    expect(win.shown).toBe(1)
+    expect(win.focused).toBe(1)
+  })
+
+  test('Given silent=true When 页面重定向到登录页 Then 触发 onSilentFailed 一次', async () => {
+    let failed = 0
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, {
+      ...immediateDeps,
+      silent: true,
+      onSilentFailed: () => { failed += 1 },
+    })
+    const win = FakeBrowserWindow.instances[0]!
+    await win.loadURL('https://passport.aliyun.com/login')
+    await win.loadURL('https://passport.aliyun.com/login?retry=1')
+    expect(failed).toBe(1)
+  })
+
+  test('Given silent=true 且页面无授权按钮 When 自动点击耗尽重试 Then 触发 onSilentFailed', async () => {
+    pageHasConsentButton = false
+    let failed = 0
+    await openQianwenAuthWindow(TRUSTED_URL, undefined, {
+      ...immediateDeps,
+      silent: true,
+      onSilentFailed: () => { failed += 1 },
+    })
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+    expect(failed).toBe(1)
   })
 })

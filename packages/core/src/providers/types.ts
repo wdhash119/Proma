@@ -226,6 +226,8 @@ export interface StreamRequestInput {
   tools?: ToolDefinition[]
   /** 工具续接消息（tool use 循环中，前一轮的 tool_use + tool_result） */
   continuationMessages?: ContinuationMessage[]
+  /** 可选会话 ID（用于 OpenCode Go 等要求稳定会话头的渠道） */
+  sessionId?: string
 }
 
 /** 标题生成请求的输入参数 */
@@ -238,6 +240,8 @@ export interface TitleRequestInput {
   modelId: string
   /** 标题生成 prompt（已包含用户消息） */
   prompt: string
+  /** 可选会话 ID（用于 OpenCode Go 等要求稳定会话头的渠道） */
+  sessionId?: string
 }
 
 // ===== 适配器接口 =====

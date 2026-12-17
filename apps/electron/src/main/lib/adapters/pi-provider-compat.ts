@@ -12,5 +12,6 @@ export function supportsPiDeveloperRole(provider: ProviderType): boolean {
     && provider !== 'qwen'
     && provider !== 'qianwen'
     && provider !== 'qianwen-token-plan-openai'
+    && provider !== 'opencode-go-openai'
     && provider !== 'custom'
 }

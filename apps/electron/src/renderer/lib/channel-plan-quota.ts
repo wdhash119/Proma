@@ -8,6 +8,7 @@ const PLAN_QUOTA_PROVIDERS = new Set<ProviderType>([
   'google',
   'kimi-api',
   'kimi-coding',
+  'opencode-go-openai',
   'minimax',
   'doubao-api',
   'qwen',

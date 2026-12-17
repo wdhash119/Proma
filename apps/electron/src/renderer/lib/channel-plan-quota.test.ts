@@ -10,6 +10,7 @@ const PAID_PROVIDERS: ProviderType[] = [
   'google',
   'kimi-api',
   'kimi-coding',
+  'opencode-go-openai',
   'zhipu',
   'zhipu-coding',
   'zhipu-coding-team',

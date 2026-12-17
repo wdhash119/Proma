@@ -17,7 +17,7 @@ export type ProviderType =
   | 'google'
   | 'kimi-api'
   | 'kimi-coding'
-  /** 仅用于识别并清理存量渠道；不再支持创建或请求。 */
+  /** OpenCode Go 订阅渠道（默认 OpenAI 兼容端点，Pi 运行时按模型目录自动路由原生协议）。 */
   | 'opencode-go-openai'
   | 'zhipu'
   | 'zhipu-coding'
@@ -60,7 +60,7 @@ export const PROVIDER_DEFAULT_URLS: Record<ProviderType, string> = {
   google: 'https://generativelanguage.googleapis.com',
   'kimi-api': 'https://api.moonshot.cn/anthropic',
   'kimi-coding': 'https://api.kimi.com/coding/v1',
-  'opencode-go-openai': '', // 迁移占位；不再提供默认请求地址。
+  'opencode-go-openai': 'https://opencode.ai/inference/go/openai/v1',
   zhipu: 'https://open.bigmodel.cn/api/paas/v4',
   'zhipu-coding': 'https://open.bigmodel.cn/api/anthropic',
   'zhipu-coding-team': 'https://open.bigmodel.cn/api/anthropic',

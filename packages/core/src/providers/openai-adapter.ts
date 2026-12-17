@@ -22,6 +22,7 @@ import type {
   ContinuationMessage,
 } from './types.ts'
 import { resolveOpenAIChatCompletionsUrl } from './url-utils.ts'
+import { getPromaUserAgent } from './user-agent.ts'
 
 // ===== OpenAI 特有类型 =====
 
@@ -192,6 +193,18 @@ export class OpenAIAdapter implements ProviderAdapter {
     this.providerType = providerType
   }
 
+  private buildHeaders(apiKey: string, sessionId?: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Authorization': `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+    }
+    if (this.providerType === 'opencode-go-openai') {
+      headers['User-Agent'] = getPromaUserAgent()
+      headers['x-opencode-session'] = sessionId?.trim() || 'proma-opencode-session'
+    }
+    return headers
+  }
+
   buildStreamRequest(input: StreamRequestInput): ProviderRequest {
     const url = resolveOpenAIChatCompletionsUrl(input.baseUrl, this.providerType)
     const messages = toOpenAIMessages(input)
@@ -214,10 +227,7 @@ export class OpenAIAdapter implements ProviderAdapter {
 
     return {
       url,
-      headers: {
-        'Authorization': `Bearer ${input.apiKey}`,
-        'content-type': 'application/json',
-      },
+      headers: this.buildHeaders(input.apiKey, input.sessionId),
       body: JSON.stringify(bodyObj),
     }
   }
@@ -278,10 +288,7 @@ export class OpenAIAdapter implements ProviderAdapter {
 
     return {
       url,
-      headers: {
-        'Authorization': `Bearer ${input.apiKey}`,
-        'content-type': 'application/json',
-      },
+      headers: this.buildHeaders(input.apiKey, input.sessionId),
       body: JSON.stringify({
         model: input.modelId,
         messages: [{ role: 'user', content: input.prompt }],

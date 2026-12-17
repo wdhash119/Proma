@@ -49,6 +49,12 @@ import { refreshCodexOAuth } from './codex-oauth-service'
 import { refreshGithubCopilotOAuth } from './github-copilot-oauth-service'
 import { refreshXaiOAuth } from './xai-oauth-service'
 import { parseMiniMaxPlanQuotaResponse, resolveMiniMaxPlanQuotaUrl } from './minimax-plan-quota'
+import {
+  isOfficialOpenCodeGoBaseUrl,
+  parseOpenCodeGoPlanQuotaResponse,
+  resolveOpenCodeGoModelsUrl,
+  resolveOpenCodeGoPlanQuotaUrl,
+} from './opencode-go-plan-quota'
 import { refreshXaiOAuthCredentialsSerial, rememberXaiOAuthCredentials } from './xai-oauth-credentials'
 import { parseCodexPlanQuotaResponse } from './codex-plan-quota'
 import { queryGithubCopilotPlanQuota } from './github-copilot-plan-quota'
@@ -72,12 +78,6 @@ import pkg from '../../../package.json' with { type: 'json' }
 /** 当前配置版本 */
 const CONFIG_VERSION = 7
 const RETIRED_VOLCENGINE_PROVIDERS = new Set<string>(['doubao', 'ark-coding-plan'])
-const RETIRED_OPENCODE_PROVIDER = 'opencode-go-openai'
-const RETIRED_OPENCODE_MESSAGE = 'OpenCode Go 渠道已停止支持，请选择其他供应商或自定义渠道'
-
-function assertSupportedProvider(provider: ProviderType): void {
-  if (provider === RETIRED_OPENCODE_PROVIDER) throw new Error(RETIRED_OPENCODE_MESSAGE)
-}
 
 /** 连接测试 / 模型拉取的统一超时时间 */
 const CHANNEL_TEST_TIMEOUT_MS = 15_000
@@ -331,6 +331,9 @@ function inferProviderFromBaseUrl(provider: ProviderType, baseUrl: string): Prov
     if (hostname === 'api.moonshot.cn' || hostname === 'api.moonshot.ai') {
       return 'kimi-api'
     }
+    if (hostname === 'opencode.ai' && (parsedUrl.pathname.startsWith('/inference/go') || parsedUrl.pathname.startsWith('/zen/go'))) {
+      return 'opencode-go-openai'
+    }
     return provider
   } catch {
     return provider
@@ -351,7 +354,7 @@ function inferProviderFromBaseUrl(provider: ProviderType, baseUrl: string): Prov
  * v4 → v5：将使用默认 DashScope Anthropic 兼容端点的通义千问渠道切换为 OpenAI 兼容端点。
  * 自定义 Anthropic 端点不自动迁移，避免改变用户明确配置的请求协议。
  *
- * v5 → v6：删除存量 OpenCode Go 渠道；即使配置由更高版本写入，也每次读取时清理。
+ * v5 → v6：历史版本曾清理旧版 OpenCode Go 渠道；现已按官方 Console Go 规范重新支持，不再清理。
  *
  * v6 → v7：删除火山方舟 Token Plan 与 Agent Plan 存量渠道；火山引擎 API 保留。
  *
@@ -360,10 +363,6 @@ function inferProviderFromBaseUrl(provider: ProviderType, baseUrl: string): Prov
 function migrateConfig(config: ChannelsConfig): { config: ChannelsConfig; changed: boolean } {
   const version = config.version ?? 1
   const retainedChannels = config.channels.filter((channel) => {
-    if (channel.provider === RETIRED_OPENCODE_PROVIDER) {
-      console.warn(`[渠道管理] 已移除不再支持的 OpenCode Go 渠道: ${channel.name} (${channel.id})`)
-      return false
-    }
     if (RETIRED_VOLCENGINE_PROVIDERS.has(channel.provider)) {
       console.warn(`[渠道管理] 已移除下线的火山方舟套餐渠道: ${channel.name} (${channel.id}, ${channel.provider})`)
       return false
@@ -621,7 +620,6 @@ function sanitizeChannelModels(models: ChannelModel[]): ChannelModel[] {
  * @returns 创建后的渠道（apiKey 为加密态）
  */
 export function createChannel(input: ChannelCreateInput): Channel {
-  assertSupportedProvider(input.provider)
   const config = readConfig()
   const now = Date.now()
 
@@ -660,8 +658,6 @@ export function updateChannel(id: string, input: ChannelUpdateInput): Channel {
   }
 
   const existing = config.channels[index]!
-
-  assertSupportedProvider(input.provider ?? existing.provider)
 
   // 额度查询凭据只属于千问 Token Plan：provider 改为其他类型时自动移除，
   // 非千问渠道显式传入非空凭据则直接拒绝，避免它被秘密写进无关渠道。
@@ -1166,6 +1162,83 @@ async function testOpenAICompatible(
 }
 
 /**
+ * 测试 OpenCode Go 连接。
+ * 官方 /inference/go/v1/models 为公开端点，不校验 Key；连接测试改用 /inference/go/v1/usage
+ * 验证 API Key 与 Go 订阅有效性（401 Key 无效，403 无有效 Go 订阅）。
+ * 第三方代理则回退到标准 OpenAI 兼容 /models 探测。
+ */
+async function testOpenCodeGo(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  if (!isOfficialOpenCodeGoBaseUrl(baseUrl)) {
+    const url = resolveOpenCodeGoModelsUrl(baseUrl)
+    const fetchFn = getFetchFn(proxyUrl)
+    const response = await fetchFn(url, withTimeout({
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'User-Agent': getPromaUserAgent(pkg.version),
+      },
+    }))
+    return normalizeHttpResponse(response)
+  }
+
+  const quota = await queryOpenCodeGoPlanQuota(apiKey, baseUrl, proxyUrl)
+  if (!quota.supported) {
+    return { success: false, message: quota.message || 'OpenCode Go 连接失败' }
+  }
+  return { success: true, message: 'OpenCode Go 连接成功，订阅有效' }
+}
+
+/**
+ * 从 OpenCode Go 模型目录拉取对话模型（排除 decision/embedding 等非对话类型）。
+ */
+async function fetchOpenCodeGoModels(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+): Promise<FetchModelsResult> {
+  const url = resolveOpenCodeGoModelsUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': getPromaUserAgent(pkg.version),
+  }
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`
+  }
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers,
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as {
+    data?: Array<{ id: string; name?: string; type?: string }>
+  }
+  const items = (data.data ?? []).filter((item) => !item.type || item.type === 'chat')
+  const models: ChannelModel[] = items.map((item) => ({
+    id: item.id,
+    name: item.name || item.id,
+    enabled: true,
+  }))
+  models.sort((a, b) => a.id.localeCompare(b.id))
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个 OpenCode Go 模型`,
+    models,
+  }
+}
+
+/**
  * 测试 Google Generative AI API 连接
  */
 async function testGoogle(baseUrl: string, apiKey: string, proxyUrl?: string): Promise<ChannelTestResult> {
@@ -1363,6 +1436,57 @@ async function queryMiniMaxPlanQuota(apiKey: string, baseUrl: string, proxyUrl?:
   }
 
   return parseMiniMaxPlanQuotaResponse(data)
+}
+
+async function queryOpenCodeGoPlanQuota(
+  apiKey: string,
+  baseUrl: string,
+  proxyUrl?: string,
+): Promise<ChannelPlanQuotaResult> {
+  const fetchFn = getFetchFn(proxyUrl)
+  const requestUrl = resolveOpenCodeGoPlanQuotaUrl(baseUrl)
+
+  const response = await fetchFn(requestUrl, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+      'User-Agent': getPromaUserAgent(pkg.version),
+    },
+  }))
+  const responseText = await response.text()
+  let parsed: unknown
+  try {
+    parsed = responseText ? JSON.parse(responseText) : undefined
+  } catch {
+    parsed = undefined
+  }
+
+  if (!response.ok) {
+    const serverMsg = (parsed && typeof parsed === 'object')
+      ? (typeof (parsed as { error?: { message?: unknown } }).error?.message === 'string'
+        ? (parsed as { error: { message: string } }).error.message.trim()
+        : typeof (parsed as { message?: unknown }).message === 'string'
+          ? (parsed as { message: string }).message.trim()
+          : '')
+      : ''
+    if (response.status === 401) {
+      return createUnsupportedPlanQuota('opencode-go-openai', serverMsg || 'OpenCode Go API Key 无效')
+    }
+    if (response.status === 403) {
+      return createUnsupportedPlanQuota('opencode-go-openai', serverMsg || '当前工作区未开通有效的 OpenCode Go 订阅')
+    }
+    return createUnsupportedPlanQuota(
+      'opencode-go-openai',
+      serverMsg || `OpenCode Go 额度查询失败: HTTP ${response.status}`,
+    )
+  }
+
+  if (parsed === undefined) {
+    return createUnsupportedPlanQuota('opencode-go-openai', 'OpenCode Go 额度响应格式错误')
+  }
+
+  return parseOpenCodeGoPlanQuotaResponse(parsed)
 }
 
 function formatDeepSeekBalanceAmount(currency: string | undefined, value: string | number | undefined): string {
@@ -1805,6 +1929,9 @@ export async function getChannelPlanQuota(channelId: string): Promise<ChannelPla
     if (provider === 'minimax') {
       return await queryMiniMaxPlanQuota(apiKey, channel.baseUrl, proxyUrl)
     }
+    if (provider === 'opencode-go-openai') {
+      return await queryOpenCodeGoPlanQuota(apiKey, channel.baseUrl, proxyUrl)
+    }
     if (provider === 'zhipu' || provider === 'zhipu-coding' || provider === 'zhipu-coding-team') {
       return await queryZhipuPlanQuota(apiKey, channel.baseUrl, proxyUrl, provider)
     }
@@ -1826,7 +1953,6 @@ export async function getChannelPlanQuota(channelId: string): Promise<ChannelPla
  * 适用于创建/编辑渠道时用户在保存前先验证连接。
  */
 export async function testChannelDirect(input: ChannelDirectTestInput): Promise<ChannelTestResult> {
-  if (input.provider === RETIRED_OPENCODE_PROVIDER) return { success: false, message: RETIRED_OPENCODE_MESSAGE }
   const proxyUrl = await getEffectiveProxyUrl()
   const provider = inferProviderFromBaseUrl(input.provider, input.baseUrl)
 
@@ -1905,6 +2031,8 @@ export async function testChannelDirect(input: ChannelDirectTestInput): Promise<
           return await testZhipuCodingTeam(input.apiKey, input.baseUrl, proxyUrl)
         }
         return await testAnthropicCompatible(input.baseUrl, input.apiKey, proxyUrl, provider)
+      case 'opencode-go-openai':
+        return await testOpenCodeGo(input.baseUrl, input.apiKey, proxyUrl)
       case 'openai':
       case 'openai-responses':
       case 'zhipu':
@@ -1933,7 +2061,6 @@ export async function testChannelDirect(input: ChannelDirectTestInput): Promise<
  * 针对不同供应商使用不同的 API 端点和响应解析。
  */
 export async function fetchModels(input: FetchModelsInput): Promise<FetchModelsResult> {
-  if (input.provider === RETIRED_OPENCODE_PROVIDER) return { success: false, message: RETIRED_OPENCODE_MESSAGE, models: [] }
   const proxyUrl = await getEffectiveProxyUrl()
   const provider = inferProviderFromBaseUrl(input.provider, input.baseUrl)
 
@@ -2006,6 +2133,8 @@ export async function fetchModels(input: FetchModelsInput): Promise<FetchModelsR
           return createPresetModelsResult('千问AI平台 Token Plan', QIANWEN_TOKEN_PLAN_PRESET_MODELS)
         }
         return await fetchAnthropicCompatibleModels(input.baseUrl, input.apiKey, proxyUrl, provider)
+      case 'opencode-go-openai':
+        return await fetchOpenCodeGoModels(input.baseUrl, input.apiKey, proxyUrl)
       case 'openai':
       case 'openai-responses':
       case 'zhipu':

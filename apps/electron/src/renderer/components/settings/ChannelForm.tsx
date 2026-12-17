@@ -90,7 +90,7 @@ interface ChannelFormProps {
 }
 
 /** 所有可选供应商（'qwen-anthropic' 仅为兼容存量 Anthropic 渠道保留，不再出现在新建下拉） */
-const PROVIDER_OPTIONS: ProviderType[] = ['anthropic', 'anthropic-compatible', 'openai', 'openai-responses', 'openai-codex', 'github-copilot', 'xai', 'deepseek', 'google', 'kimi-api', 'kimi-coding', 'zhipu', 'zhipu-coding', 'zhipu-coding-team', 'doubao-api', 'minimax', 'qwen', 'qwen-token-plan', 'qianwen', 'qianwen-token-plan', 'xiaomi', 'xiaomi-token-plan', 'custom']
+const PROVIDER_OPTIONS: ProviderType[] = ['anthropic', 'anthropic-compatible', 'openai', 'openai-responses', 'openai-codex', 'github-copilot', 'xai', 'deepseek', 'google', 'kimi-api', 'kimi-coding', 'opencode-go-openai', 'zhipu', 'zhipu-coding', 'zhipu-coding-team', 'doubao-api', 'minimax', 'qwen', 'qwen-token-plan', 'qianwen', 'qianwen-token-plan', 'xiaomi', 'xiaomi-token-plan', 'custom']
 
 /**
  * 千问AI平台渠道家族：下拉框合并为「API」与「Token Plan」两项，
@@ -215,6 +215,9 @@ function getApiKeyPlaceholder(provider: ProviderType, isEdit: boolean): string {
   if (isEdit) return '留空则不更新'
   if (provider === 'zhipu-coding-team') {
     return '输入 API Token'
+  }
+  if (provider === 'opencode-go-openai') {
+    return '输入 OpenCode API Key（oc_sk_...）'
   }
   return '输入 API Key'
 }
@@ -519,6 +522,18 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
         setModels([
           { id: 'k3', name: 'Kimi K3', enabled: true },
           { id: 'kimi-for-coding', name: 'Kimi for Coding', enabled: true },
+        ])
+      } else if (p === 'opencode-go-openai') {
+        setModels([
+          { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', enabled: true },
+          { id: 'glm-5.4', name: 'GLM-5.4', enabled: true },
+          { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', enabled: true },
+          { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1214', enabled: true },
+          { id: 'minimax-m4', name: 'MiniMax M4', enabled: true },
+          { id: 'qwen4-max', name: 'Qwen4 Max', enabled: true },
+          { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', enabled: false },
+          { id: 'gpt-6-luna', name: 'GPT-6 Luna', enabled: false },
+          { id: 'grok-4.7', name: 'Grok 4.7', enabled: false },
         ])
       } else if (p === 'zhipu' || p === 'zhipu-coding' || p === 'zhipu-coding-team') {
         setModels([

@@ -37,6 +37,7 @@ import {
 import type { Api, KnownProvider, Model } from '@earendil-works/pi-ai/compat'
 import type { PiAgentQueryOptions } from './pi-agent-adapter'
 import { rememberXaiOAuthCredentials, refreshXaiOAuthCredentialsSerial } from '../xai-oauth-credentials'
+import { isOfficialOpenCodeGoBaseUrl } from '../opencode-go-plan-quota'
 import { supportsPiDeveloperRole } from './pi-provider-compat'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
@@ -48,6 +49,8 @@ type PiCatalogModelPatch = Pick<PiCatalogModel, 'id'> & Partial<PiCatalogModel>
 
 interface PiModelDefaults {
   api: Api
+  /** OpenCode Go 等多协议渠道命中内置目录时的原生端点。 */
+  catalogBaseUrl?: string
   reasoning: boolean
   thinkingLevelMap?: PiCatalogModel['thinkingLevelMap']
   compat?: PiCatalogModel['compat']
@@ -472,6 +475,7 @@ function loadPiAiCompat(): Promise<PiAiCompat> {
 function normalizePiApi(provider: ProviderType): Api {
   switch (provider) {
     case 'openai':
+    case 'opencode-go-openai':
     case 'xai':
     case 'zhipu':
     case 'doubao-api':
@@ -489,7 +493,17 @@ function normalizePiApi(provider: ProviderType): Api {
   }
 }
 
-function resolvePiApi(provider: ProviderType): Api {
+const SUPPORTED_OPENCODE_GO_APIS = new Set<Api>([
+  'anthropic-messages',
+  'openai-completions',
+  'openai-responses',
+  'google-generative-ai',
+])
+
+function resolvePiApi(provider: ProviderType, catalogModel?: PiCatalogModel): Api {
+  if (provider === 'opencode-go-openai' && catalogModel && SUPPORTED_OPENCODE_GO_APIS.has(catalogModel.api)) {
+    return catalogModel.api
+  }
   return normalizePiApi(provider)
 }
 
@@ -510,6 +524,8 @@ function candidatePiProviders(provider: ProviderType): KnownProvider[] {
       return ['moonshotai-cn', 'moonshotai']
     case 'kimi-coding':
       return ['kimi-coding', 'moonshotai-cn', 'moonshotai']
+    case 'opencode-go-openai':
+      return ['opencode-go', 'opencode']
     case 'zhipu':
       return ['zai']
     case 'zhipu-coding':
@@ -636,7 +652,6 @@ export async function resolvePiImageInputCapability(
   modelCapabilities?: ModelCapabilityOverrides,
 ): Promise<'supported' | 'unsupported' | 'unknown'> {
   const resolvedModelId = stripLegacyAgentSdkContextSuffix(modelId)
-  if (provider === 'opencode-go-openai') return 'unsupported'
   if (!resolvedModelId) return 'unknown'
   const overrides = normalizeModelCapabilityOverrides(modelCapabilities)
   // 手动声明优先于目录与实验变体契约。
@@ -670,7 +685,7 @@ export async function resolvePiVisionRelayRoute(
   modelCapabilities?: ModelCapabilityOverrides,
 ): Promise<PiVisionRelayRoute | undefined> {
   const resolvedModelId = stripLegacyAgentSdkContextSuffix(modelId)
-  if (provider === 'opencode-go-openai' || !resolvedModelId) return undefined
+  if (!resolvedModelId) return undefined
   const overrides = normalizeModelCapabilityOverrides(modelCapabilities)
   // 手动声明不支持图片时，即使目录命中也不路由视觉助手。
   if (overrides?.imageInput === false) return undefined
@@ -707,7 +722,7 @@ export async function resolvePiReasoningCapability(
     modelId: resolvedModelId,
     transport: provider === 'openai-codex' || provider === 'xai'
       ? 'openai-responses'
-      : toReasoningTransport(resolvePiApi(provider)),
+      : toReasoningTransport(resolvePiApi(provider, catalogModel)),
   })
   const detected = resolveReasoningCapability({
     profile,
@@ -741,7 +756,12 @@ async function resolvePiModelDefaults(input: {
   const overrides = normalizeModelCapabilityOverrides(input.modelCapabilities)
   const catalogModel = input.model ? await findPiCatalogModel(input.provider, input.model) : undefined
   const codexAlignedCapabilities = getCodexAlignedGPT5Capabilities(input.model)
-  const api = resolvePiApi(input.provider)
+  const api = resolvePiApi(input.provider, catalogModel)
+  const catalogBaseUrl = input.provider === 'opencode-go-openai'
+    && catalogModel
+    && SUPPORTED_OPENCODE_GO_APIS.has(catalogModel.api)
+    ? catalogModel.baseUrl
+    : undefined
   const providerSpecificCapabilities = compilePiReasoningCapabilities(api, input.model)
   const glmModelId = input.model?.toLowerCase()
   const isVolcengineGlm5x = input.provider === 'doubao-api'
@@ -757,6 +777,7 @@ async function resolvePiModelDefaults(input: {
   const shouldForceAdaptiveThinking = shouldForcePiAdaptiveThinking(api, catalogModel, input.model)
   return {
     api,
+    ...(catalogBaseUrl ? { catalogBaseUrl } : {}),
     // 手动覆盖优先于目录与默认值；未覆盖的字段保持原有自动检测链。
     reasoning: overrides?.reasoning ?? catalogModel?.reasoning ?? true,
     thinkingLevelMap: providerSpecificCapabilities?.thinkingLevelMap
@@ -846,14 +867,27 @@ function normalizePiBaseUrl(baseUrl: string | undefined, provider: ProviderType,
 
 function requiresPromaUserAgent(provider: ProviderType): boolean {
   return provider === 'kimi-coding'
+    || provider === 'opencode-go-openai'
     || provider === 'xiaomi-token-plan'
     || provider === 'qwen-token-plan'
     || provider === 'zhipu-coding'
     || provider === 'zhipu-coding-team'
 }
 
-function buildPiRequestHeaders(provider: ProviderType, apiKey: string): PiRequestHeaders | undefined {
-  if (normalizePiApi(provider) !== 'anthropic-messages') return undefined
+function buildPiRequestHeaders(
+  provider: ProviderType,
+  apiKey: string,
+  api: Api,
+  sessionId?: string,
+): PiRequestHeaders | undefined {
+  if (provider === 'opencode-go-openai') {
+    return {
+      Authorization: `Bearer ${apiKey}`,
+      'User-Agent': getPromaUserAgent(),
+      'x-opencode-session': sessionId?.trim() || 'proma-opencode-session',
+    }
+  }
+  if (api !== 'anthropic-messages') return undefined
 
   const headers: PiRequestHeaders = {
     Authorization: `Bearer ${apiKey}`,
@@ -1086,9 +1120,6 @@ export async function listGithubCopilotModels(credentials: GithubCopilotOAuthCre
 }
 
 export async function buildModel(sdk: PiSdk, input: PiAgentQueryOptions) {
-  if (input.provider === 'opencode-go-openai') {
-    throw new Error('OpenCode Go 渠道已停用，请选择其他渠道')
-  }
   // 订阅渠道使用 Pi 内置目录模型，手动覆盖在构建后统一补丁。
   if (input.provider === 'openai-codex') {
     const built = await buildCodexModel(sdk, input)
@@ -1112,12 +1143,17 @@ export async function buildModel(sdk: PiSdk, input: PiAgentQueryOptions) {
     model: resolvedModelId,
     modelCapabilities: input.modelCapabilities,
   })
-  const api = modelDefaults.api
-  const baseUrl = normalizePiBaseUrl(input.baseUrl, input.provider, api)
+  const useOpenCodeGoCatalogRoute = input.provider === 'opencode-go-openai'
+    && isOfficialOpenCodeGoBaseUrl(input.baseUrl)
+    && Boolean(modelDefaults.catalogBaseUrl)
+  const api = useOpenCodeGoCatalogRoute ? modelDefaults.api : normalizePiApi(input.provider)
+  const baseUrl = useOpenCodeGoCatalogRoute
+    ? modelDefaults.catalogBaseUrl!.trim().replace(/\/+$/, '')
+    : normalizePiBaseUrl(input.baseUrl, input.provider, api)
   if (!baseUrl) {
     throw new Error(`渠道 ${input.channelName ?? input.provider} 缺少 Base URL`)
   }
-  const headers = buildPiRequestHeaders(input.provider, resolvedApiKey)
+  const headers = buildPiRequestHeaders(input.provider, resolvedApiKey, api, input.sessionId)
   const compat = {
     ...modelDefaults.compat,
     ...(supportsPiDeveloperRole(input.provider) ? {} : { supportsDeveloperRole: false }),

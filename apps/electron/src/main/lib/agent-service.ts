@@ -10,6 +10,7 @@
  * 所有业务逻辑已委托给 AgentOrchestrator。
  */
 
+import { randomUUID } from 'node:crypto'
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { mkdir as mkdirAsync, writeFile as writeFileAsync } from 'node:fs/promises'
@@ -44,7 +45,13 @@ import { getLocalProjectRootStatus } from './project-root-health'
 import { getAgentSessionMeta, markAgentSessionDeleting, updateAgentSessionMeta } from './agent-session-manager'
 import { resolveLiveCompactEnabled } from './live-compact-settings'
 import { getSettings } from './settings-service'
-import { setAgentSteerer, setAgentStopper, setHeadlessAgentRunner } from './agent-headless-runner-registry'
+import {
+  setAgentSteerer,
+  setAgentStopper,
+  setCoordinatorWaker,
+  setHeadlessAgentRunner,
+  setSessionActivityChecker,
+} from './agent-headless-runner-registry'
 import { setActiveSessionIdProvider, setBusySessionIdProvider } from './agent-active-session-registry'
 import { getHeadlessAgentRunTarget } from './agent-headless-run-target'
 import { sendAgentStreamComplete } from './agent-completion-payload'
@@ -66,9 +73,17 @@ const orchestrator = new AgentOrchestrator(adapter, eventBus)
 /** 导出 EventBus 供飞书 Bridge 等外部服务订阅事件 */
 export { eventBus as agentEventBus }
 
-// 注册协作子会话 EventBus 阻塞事件监听
-import('./agent-collaboration-tools').then(({ registerCollaborationEventBus }) => {
+// 注册协作子会话 EventBus 阻塞事件监听与协调器生命周期通知
+let onCoordinatorRunStarted: ((sessionId: string) => void) | null = null
+let onCoordinatorRunEnded: ((sessionId: string, opts?: { stoppedByUser?: boolean }) => void) | null = null
+import('./agent-collaboration-tools').then(({
+  registerCollaborationEventBus,
+  notifyCoordinatorRunStarted,
+  notifyCoordinatorRunEnded,
+}) => {
   registerCollaborationEventBus(eventBus)
+  onCoordinatorRunStarted = notifyCoordinatorRunStarted
+  onCoordinatorRunEnded = notifyCoordinatorRunEnded
 }).catch(() => { /* collaboration 模块可能未加载 */ })
 
 /**
@@ -400,8 +415,10 @@ export async function runAgent(
           opts?.backgroundTasksPending === true,
           opts?.stoppedByUser === true,
         )
+        onCoordinatorRunEnded?.(input.sessionId, { stoppedByUser: opts?.stoppedByUser === true })
       },
       onRunStarted: ({ startedAt, runGeneration }) => {
+        onCoordinatorRunStarted?.(input.sessionId)
         eventBus.emit(input.sessionId, {
           kind: 'proma_event',
           event: { type: 'run_started', startedAt, runGeneration },
@@ -439,6 +456,7 @@ export async function runAgent(
       })
     }
     agentQueueCoordinator.onRunComplete(input.sessionId, queueMessageId, false, false)
+    onCoordinatorRunEnded?.(input.sessionId, { stoppedByUser: false })
   } finally {
     if (streamRoutes.removeIfOwner(input.sessionId, route.ownerId)) {
       streamForwarder.clear(input.sessionId)
@@ -669,6 +687,22 @@ setAgentSteerer(async (sessionId, message, opts) => {
     undefined,
     { interrupt: opts?.interrupt },
   )
+})
+setSessionActivityChecker((sessionId) => isAgentSessionBusy(sessionId))
+setCoordinatorWaker(({ sessionId, message }) => {
+  if (isAgentSessionBusy(sessionId)) return false
+  const meta = getAgentSessionMeta(sessionId)
+  if (!meta?.channelId) return false
+  const disposition = agentQueueCoordinator.enqueue({
+    sessionId,
+    channelId: meta.channelId,
+    modelId: meta.modelId,
+    workspaceId: meta.workspaceId,
+    userMessage: message,
+    queueMessageId: `collab-wake-${randomUUID()}`,
+    startedAt: Date.now(),
+  })
+  return disposition === 'started' || disposition === 'queued'
 })
 setActiveSessionIdProvider(() => orchestrator.listActiveSessionSnapshots().map((snapshot) => snapshot.sessionId))
 // 忙碌口径统一走本文件的 isAgentSessionBusy（启动中 / 运行中 / 排队中），

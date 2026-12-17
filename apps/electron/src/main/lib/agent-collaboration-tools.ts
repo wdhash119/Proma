@@ -26,9 +26,11 @@ import {
   updateAgentSessionMeta,
 } from './agent-session-manager'
 import {
+  isRegisteredSessionActive,
   runRegisteredHeadlessAgent,
   steerRegisteredAgent,
   stopRegisteredAgent,
+  wakeRegisteredCoordinator,
 } from './agent-headless-runner-registry'
 import {
   DEFAULT_DELEGATION_WAIT_SECONDS,
@@ -68,9 +70,13 @@ import {
 } from '@proma/shared'
 import {
   createCollaborationBoardTasks,
+  drainPendingCollaborationBoardWakeEvents,
   getCollaborationBoard,
+  hasActiveCollaborationBoardWakeListeners,
+  peekPendingCollaborationBoardWakeEvents,
   postCollaborationBoardMessage,
   registerCollaborationBoardEventBus,
+  registerCollaborationBoardIdleWakeObserver,
   subscribeCollaborationBoardEvents,
   updateCollaborationBoardTask,
   type CollaborationBoardWakeEvent,
@@ -109,6 +115,8 @@ interface DelegationRecord {
   completedAt?: number
   error?: string
   resultSummary?: string
+  /** 子会话进入终态后是否已交付给协调器（wait_for_delegations / get_delegation_results / 自动唤醒）。 */
+  deliveredToCoordinator?: boolean
   completion: Promise<void>
   resolveCompletion: () => void
 }
@@ -123,6 +131,152 @@ const delegations = new Map<string, DelegationRecord>()
 // Pi 的 provider/retry 流可能重放同一个 tool call；委派会创建真实会话，必须幂等。
 const piDelegateAgentCalls = createToolCallIdempotencyCache<PiDelegationToolResult>()
 const piDelegateAgentsCalls = createToolCallIdempotencyCache<PiBatchDelegationResult>()
+
+// ===== 协调器中断恢复与自动唤醒 =====
+
+/** 合并短时间内的并发 worker/verifier 回复，避免连续触发多次协调器唤醒。 */
+const COORDINATOR_AUTO_WAKE_DEBOUNCE_MS = 800
+const activeWaiterCountBySession = new Map<string, number>()
+const stoppedByUserSessions = new Set<string>()
+const autoWakeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function isCollaborationWakeEligibleSession(parentSessionId: string): boolean {
+  const parentMeta = getAgentSessionMeta(parentSessionId)
+  if (!parentMeta?.channelId) return false
+  if (resolveAgentExecutionMode(parentMeta.delegationPolicy) === 'collaboration') {
+    return true
+  }
+  const board = getCollaborationBoard(parentSessionId)
+  return board.tasks.length > 0 || (board.messages?.length ?? 0) > 0
+}
+
+function getUnacknowledgedFinishedDelegations(parentSessionId: string): DelegationRecord[] {
+  return Array.from(delegations.values()).filter(
+    (item) => item.parentSessionId === parentSessionId
+      && item.status !== 'running'
+      && item.deliveredToCoordinator !== true,
+  )
+}
+
+function buildCoordinatorAutoWakeMessage(
+  parentSessionId: string,
+  boardEvents: CollaborationBoardWakeEvent[],
+  finishedDelegations: DelegationRecord[],
+): string {
+  const lines: string[] = [
+    '[协同模式自动唤醒] 你在中断或上下文压缩恢复后有新的 worker / verifier 进展，请立即基于以下最新动态继续协同调度：',
+  ]
+
+  if (boardEvents.length > 0) {
+    lines.push('', '### 新看板动态')
+    for (const ev of boardEvents) {
+      const taskPart = ev.taskId ? ` [${ev.taskId}]` : ''
+      lines.push(`- (${ev.type})${taskPart} ${ev.summary}`)
+    }
+  }
+
+  if (finishedDelegations.length > 0) {
+    lines.push('', '### 新完成的子 Agent')
+    for (const record of finishedDelegations) {
+      const name = record.agentName ? `@${record.agentName}` : record.title
+      const taskPart = record.boardTaskId ? ` [${record.boardTaskId}]` : ''
+      const detail = record.error
+        ? `错误: ${truncateText(record.error, 400)}`
+        : record.resultSummary
+          ? `摘要: ${truncateText(record.resultSummary, 600)}`
+          : '无摘要'
+      lines.push(`- ${name}${taskPart} (delegationId=${record.delegationId}, status=${record.status}): ${detail}`)
+    }
+  }
+
+  const running = Array.from(delegations.values()).filter(
+    (item) => item.parentSessionId === parentSessionId && item.status === 'running',
+  )
+  if (running.length > 0) {
+    lines.push('', `### 仍在运行中的子 Agent（${running.length}）`)
+    for (const item of running) {
+      const name = item.agentName ? `@${item.agentName}` : item.title
+      const taskPart = item.boardTaskId ? ` [${item.boardTaskId}]` : ''
+      lines.push(`- ${name}${taskPart} (delegationId=${item.delegationId})`)
+    }
+  }
+
+  const board = getCollaborationBoard(parentSessionId)
+  if (board.tasks.length > 0) {
+    lines.push('', '### 当前协同看板快照', formatBoardSnapshotForPrompt(board))
+  }
+
+  lines.push(
+    '',
+    '请按协同模式规则处理以上反馈（可调用 `steer_delegation`、`delegate_agent`、`continue_delegation`、`board_update_task` 或 `wait_for_delegations` 继续推进）。',
+  )
+  return lines.join('\n')
+}
+
+function flushCoordinatorAutoWake(parentSessionId: string): void {
+  autoWakeTimers.delete(parentSessionId)
+  if (stoppedByUserSessions.has(parentSessionId)) return
+  if ((activeWaiterCountBySession.get(parentSessionId) ?? 0) > 0) return
+  if (hasActiveCollaborationBoardWakeListeners(parentSessionId)) return
+  // 协调器当前仍在运行（例如正在执行 /compact 或生成回复）：保留缓存，等待其调用 wait_for_delegations 或本轮结束时再唤醒
+  if (isRegisteredSessionActive(parentSessionId)) return
+  if (!isCollaborationWakeEligibleSession(parentSessionId)) return
+
+  const pendingBoardEvents = peekPendingCollaborationBoardWakeEvents(parentSessionId)
+  const finishedDelegations = getUnacknowledgedFinishedDelegations(parentSessionId)
+  if (pendingBoardEvents.length === 0 && finishedDelegations.length === 0) return
+
+  const message = buildCoordinatorAutoWakeMessage(parentSessionId, pendingBoardEvents, finishedDelegations)
+  const dispatched = wakeRegisteredCoordinator({ sessionId: parentSessionId, message })
+  if (!dispatched) return
+
+  // 仅在确认成功入队/启动后才清空已消费的唤醒事件，确保任何竞态下都不会丢失消息
+  drainPendingCollaborationBoardWakeEvents(parentSessionId)
+  for (const record of finishedDelegations) {
+    record.deliveredToCoordinator = true
+  }
+}
+
+function scheduleCoordinatorAutoWake(parentSessionId: string, delayMs = COORDINATOR_AUTO_WAKE_DEBOUNCE_MS): void {
+  if (stoppedByUserSessions.has(parentSessionId)) return
+  if ((activeWaiterCountBySession.get(parentSessionId) ?? 0) > 0) return
+  if (hasActiveCollaborationBoardWakeListeners(parentSessionId)) return
+  if (!isCollaborationWakeEligibleSession(parentSessionId)) return
+
+  const existing = autoWakeTimers.get(parentSessionId)
+  if (existing) clearTimeout(existing)
+  const timer = setTimeout(() => flushCoordinatorAutoWake(parentSessionId), delayMs)
+  autoWakeTimers.set(parentSessionId, timer)
+}
+
+/** 协调器开始新一轮执行（含用户手动恢复或 /compact）时调用：清除用户停止标记。 */
+export function notifyCoordinatorRunStarted(sessionId: string): void {
+  stoppedByUserSessions.delete(sessionId)
+}
+
+/** 协调器一轮执行结束（含 /compact 完成或异常中断）时调用：若有积压的 worker/verifier 唤醒事件则自动唤醒。 */
+export function notifyCoordinatorRunEnded(sessionId: string, opts?: { stoppedByUser?: boolean }): void {
+  if (opts?.stoppedByUser) {
+    stoppedByUserSessions.add(sessionId)
+    const timer = autoWakeTimers.get(sessionId)
+    if (timer) {
+      clearTimeout(timer)
+      autoWakeTimers.delete(sessionId)
+    }
+    return
+  }
+
+  stoppedByUserSessions.delete(sessionId)
+  const hasPendingBoard = peekPendingCollaborationBoardWakeEvents(sessionId).length > 0
+  const hasUnackFinished = getUnacknowledgedFinishedDelegations(sessionId).length > 0
+  if (hasPendingBoard || hasUnackFinished) {
+    scheduleCoordinatorAutoWake(sessionId)
+  }
+}
+
+registerCollaborationBoardIdleWakeObserver((event) => {
+  scheduleCoordinatorAutoWake(event.sessionId)
+})
 
 // ===== 阻塞事件追踪（Level 1: Blocked Event Bubbling） =====
 
@@ -614,8 +768,10 @@ function markDelegationFinished(
   record.completedAt = Date.now()
   record.error = fields.error
   record.resultSummary = fields.resultSummary
+  record.deliveredToCoordinator = false
   updateAgentSessionMeta(record.childSessionId, { delegationStatus: status })
   record.resolveCompletion()
+  scheduleCoordinatorAutoWake(record.parentSessionId)
 }
 
 function getDelegationSummary(record: DelegationRecord): Record<string, unknown> {
@@ -676,6 +832,9 @@ function getDelegationResult(parentSessionId: string, delegationId: string): Rec
   if (live) {
     if (live.parentSessionId !== parentSessionId) {
       throw new Error(`委派不属于当前父会话: ${delegationId}`)
+    }
+    if (live.status !== 'running') {
+      live.deliveredToCoordinator = true
     }
     return getDelegationSummary(live)
   }
@@ -847,17 +1006,44 @@ async function waitForLiveRecords(
   records: DelegationRecord[],
   timeoutSeconds: number,
   liveTarget: number,
-  options?: { boardWakeSessionId?: string },
-): Promise<{ outcome: 'completed' | 'board_event' | 'timeout'; wakeEvent?: CollaborationBoardWakeEvent }> {
+  options?: { boardWakeSessionId?: string; signal?: AbortSignal; parentSessionId?: string },
+): Promise<{
+  outcome: 'completed' | 'board_event' | 'timeout' | 'aborted'
+  wakeEvent?: CollaborationBoardWakeEvent
+  pendingWakeEvents?: CollaborationBoardWakeEvent[]
+}> {
+  if (options?.signal?.aborted) {
+    return { outcome: 'aborted' }
+  }
+  if (options?.boardWakeSessionId) {
+    const pending = drainPendingCollaborationBoardWakeEvents(options.boardWakeSessionId)
+    if (pending.length > 0) {
+      return {
+        outcome: 'board_event',
+        wakeEvent: pending[pending.length - 1],
+        ...(pending.length > 1 ? { pendingWakeEvents: pending } : {}),
+      }
+    }
+  }
   if (getFinishedDelegationCount(records) >= liveTarget) {
     return { outcome: 'completed' }
   }
 
+  const trackSessionId = options?.parentSessionId ?? options?.boardWakeSessionId
+  if (trackSessionId) {
+    activeWaiterCountBySession.set(trackSessionId, (activeWaiterCountBySession.get(trackSessionId) ?? 0) + 1)
+  }
+
   let timeout: ReturnType<typeof setTimeout> | undefined
   let unsubscribeBoard: (() => void) | undefined
+  let onAbort: (() => void) | undefined
   try {
     const racers: Array<
-      Promise<{ outcome: 'completed' | 'board_event' | 'timeout'; wakeEvent?: CollaborationBoardWakeEvent }>
+      Promise<{
+        outcome: 'completed' | 'board_event' | 'timeout' | 'aborted'
+        wakeEvent?: CollaborationBoardWakeEvent
+        pendingWakeEvents?: CollaborationBoardWakeEvent[]
+      }>
     > = [
       new Promise((resolve) => {
         const check = () => {
@@ -876,6 +1062,15 @@ async function waitForLiveRecords(
       }),
     ]
 
+    if (options?.signal) {
+      racers.push(
+        new Promise((resolve) => {
+          onAbort = () => resolve({ outcome: 'aborted' })
+          options.signal!.addEventListener('abort', onAbort, { once: true })
+        }),
+      )
+    }
+
     if (options?.boardWakeSessionId) {
       racers.push(
         new Promise((resolve) => {
@@ -893,6 +1088,14 @@ async function waitForLiveRecords(
   } finally {
     if (timeout) clearTimeout(timeout)
     unsubscribeBoard?.()
+    if (onAbort && options?.signal) {
+      options.signal.removeEventListener('abort', onAbort)
+    }
+    if (trackSessionId) {
+      const next = (activeWaiterCountBySession.get(trackSessionId) ?? 1) - 1
+      if (next <= 0) activeWaiterCountBySession.delete(trackSessionId)
+      else activeWaiterCountBySession.set(trackSessionId, next)
+    }
   }
 }
 
@@ -1507,7 +1710,7 @@ export function buildPiCollaborationTools(
         wakeOnBoardEvent: Type.Optional(Type.Boolean({ description: '协同模式下是否在收到重要看板动态（finding/decision_needed/@coordinator）或任务进入 in_review/blocked 时立即唤醒，默认协同模式为 true' })),
         timeoutSeconds: Type.Optional(Type.Number({ description: '最长等待秒数，默认 3600；最大 7200' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(_toolCallId: string, params: unknown, signal?: AbortSignal) {
         const args = params as {
           delegationIds?: string[]
           mode?: 'all' | 'any'
@@ -1515,14 +1718,33 @@ export function buildPiCollaborationTools(
           wakeOnBoardEvent?: boolean
           timeoutSeconds?: number
         }
+        const enableBoardWake = executionMode === 'collaboration' && args.wakeOnBoardEvent !== false
         const ids = args.delegationIds?.length
           ? args.delegationIds
           : Array.from(delegations.values())
-            .filter((item) => item.parentSessionId === ctx.sessionId && item.status === 'running')
+            .filter(
+              (item) => item.parentSessionId === ctx.sessionId
+                && (item.status === 'running' || item.deliveredToCoordinator !== true),
+            )
             .map((item) => item.delegationId)
         const { liveRecords, settled } = resolveWaitTargets(ids, ctx.sessionId)
         const totalTargets = liveRecords.length + settled.length
         if (totalTargets === 0) {
+          if (enableBoardWake) {
+            const pending = drainPendingCollaborationBoardWakeEvents(ctx.sessionId)
+            if (pending.length > 0) {
+              return piJsonResult({
+                status: 'board_event',
+                mode: args.mode ?? 'any',
+                wakeEvent: pending[pending.length - 1],
+                ...(pending.length > 1 ? { pendingWakeEvents: pending } : {}),
+                completedCount: 0,
+                runningCount: 0,
+                delegations: [],
+                collaborationBoard: buildCollaborationBoardFeedback(ctx.sessionId),
+              })
+            }
+          }
           return piJsonResult({ delegations: [], note: '没有找到可等待的协作委派' })
         }
         const mode = args.mode ?? (executionMode === 'collaboration' ? 'any' : 'all')
@@ -1533,15 +1755,23 @@ export function buildPiCollaborationTools(
         )
         const targetCompleted = mode === 'all' ? totalTargets : Math.max(1, Math.min(minCompleted, totalTargets))
         const liveTarget = Math.max(0, targetCompleted - settled.length)
-        const enableBoardWake = executionMode === 'collaboration' && args.wakeOnBoardEvent !== false
         const waitOutcome = liveRecords.length > 0
           ? await waitForLiveRecords(liveRecords, timeoutSeconds, liveTarget, {
               boardWakeSessionId: enableBoardWake ? ctx.sessionId : undefined,
+              parentSessionId: ctx.sessionId,
+              signal,
             })
           : { outcome: 'completed' as const }
+        if (waitOutcome.outcome !== 'aborted') {
+          for (const record of liveRecords) {
+            if (record.status !== 'running') {
+              record.deliveredToCoordinator = true
+            }
+          }
+        }
         const allDelegations = [...liveRecords.map(getDelegationSummary), ...settled]
         // 仅当本次等待目标中存在异常结束的子会话时标记 isError；
-        // 等待超时与 board_event 唤醒均返回正常结果，避免把仍在运行的子会话误报为失败。
+        // 等待超时、aborted 与 board_event 唤醒均返回正常结果，避免把仍在运行的子会话误报为失败。
         const abnormal = hasAbnormalDelegation(
           [
             ...liveRecords.map((record) => record.status),
@@ -1552,6 +1782,7 @@ export function buildPiCollaborationTools(
           status: waitOutcome.outcome,
           mode,
           ...(waitOutcome.wakeEvent ? { wakeEvent: waitOutcome.wakeEvent } : {}),
+          ...(waitOutcome.pendingWakeEvents ? { pendingWakeEvents: waitOutcome.pendingWakeEvents } : {}),
           completedCount: allDelegations.filter((item) => item.status !== 'running').length,
           runningCount: allDelegations.filter((item) => item.status === 'running').length,
           delegations: allDelegations,
@@ -1758,6 +1989,7 @@ export function buildPiCollaborationTools(
         record.error = undefined
         record.resultSummary = undefined
         record.completedAt = undefined
+        record.deliveredToCoordinator = false
         const effectiveContinueThinking = isVerifierContinuation
           ? (policyVerifierThinkingLevel ?? policyThinkingLevel)
           : policyThinkingLevel

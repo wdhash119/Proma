@@ -43,9 +43,19 @@ type AgentSteerer = (
   opts?: { interrupt?: boolean },
 ) => Promise<void>
 
+export interface CoordinatorWakeRequest {
+  sessionId: string
+  message: string
+}
+
+type CoordinatorWaker = (request: CoordinatorWakeRequest) => boolean
+type SessionActivityChecker = (sessionId: string) => boolean
+
 let headlessRunner: HeadlessAgentRunner | null = null
 let agentStopper: AgentStopper | null = null
 let agentSteerer: AgentSteerer | null = null
+let coordinatorWaker: CoordinatorWaker | null = null
+let sessionActivityChecker: SessionActivityChecker | null = null
 
 export function setHeadlessAgentRunner(runner: HeadlessAgentRunner): void {
   headlessRunner = runner
@@ -57,6 +67,24 @@ export function setAgentStopper(stopper: AgentStopper): void {
 
 export function setAgentSteerer(steerer: AgentSteerer): void {
   agentSteerer = steerer
+}
+
+export function setCoordinatorWaker(waker: CoordinatorWaker): void {
+  coordinatorWaker = waker
+}
+
+export function setSessionActivityChecker(checker: SessionActivityChecker): void {
+  sessionActivityChecker = checker
+}
+
+export function wakeRegisteredCoordinator(request: CoordinatorWakeRequest): boolean {
+  if (!coordinatorWaker) return false
+  return coordinatorWaker(request)
+}
+
+export function isRegisteredSessionActive(sessionId: string): boolean {
+  if (!sessionActivityChecker) return false
+  return sessionActivityChecker(sessionId)
 }
 
 export async function runRegisteredHeadlessAgent(

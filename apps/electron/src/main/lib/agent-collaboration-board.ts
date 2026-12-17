@@ -44,13 +44,46 @@ const VALID_MESSAGE_KINDS: ReadonlySet<CollaborationBoardMessageKind> = new Set(
 ])
 
 const MAX_BOARD_MESSAGES = 100
+const MAX_PENDING_WAKE_EVENTS = 50
 
 const boards = new Map<string, CollaborationBoardState>()
 const taskCounters = new Map<string, number>()
 const messageCounters = new Map<string, number>()
 const wakeListeners = new Map<string, Set<(event: CollaborationBoardWakeEvent) => void>>()
+/** 协调器未处于 wait_for_delegations 监听期间（如上下文压缩、中断恢复、执行其他工具或空闲）缓存的高优唤醒事件。 */
+const pendingWakeEvents = new Map<string, CollaborationBoardWakeEvent[]>()
+/** 当没有活跃等待监听器时通知外部（用于自动唤醒空闲/中断恢复后的协调器会话）。 */
+const idleWakeObservers = new Set<(event: CollaborationBoardWakeEvent) => void>()
 
-/** 订阅指定会话的看板高优唤醒事件（重要发现、决策请求、任务进入 in_review/blocked）。 */
+/** 查询指定会话当前是否有活跃的 wait_for_delegations 看板唤醒监听器。 */
+export function hasActiveCollaborationBoardWakeListeners(sessionId: string): boolean {
+  return (wakeListeners.get(sessionId)?.size ?? 0) > 0
+}
+
+/** 注册空闲唤醒观察者：仅在事件发出且无活跃等待监听器时触发。 */
+export function registerCollaborationBoardIdleWakeObserver(
+  observer: (event: CollaborationBoardWakeEvent) => void,
+): () => void {
+  idleWakeObservers.add(observer)
+  return () => {
+    idleWakeObservers.delete(observer)
+  }
+}
+
+/** 查看（不清空）指定会话积压的未消费看板唤醒事件。 */
+export function peekPendingCollaborationBoardWakeEvents(sessionId: string): CollaborationBoardWakeEvent[] {
+  return [...(pendingWakeEvents.get(sessionId) ?? [])]
+}
+
+/** 取出并清空指定会话积压的未消费看板唤醒事件。 */
+export function drainPendingCollaborationBoardWakeEvents(sessionId: string): CollaborationBoardWakeEvent[] {
+  const queued = pendingWakeEvents.get(sessionId)
+  if (!queued || queued.length === 0) return []
+  pendingWakeEvents.delete(sessionId)
+  return queued
+}
+
+/** 订阅指定会话的看板高优唤醒事件（重要发现、决策请求、任务进入 in_review/blocked/verifier done）。 */
 export function subscribeCollaborationBoardEvents(
   sessionId: string,
   listener: (event: CollaborationBoardWakeEvent) => void,
@@ -71,12 +104,34 @@ export function subscribeCollaborationBoardEvents(
 
 function emitBoardWakeEvent(event: CollaborationBoardWakeEvent): void {
   const listeners = wakeListeners.get(event.sessionId)
-  if (!listeners || listeners.size === 0) return
-  for (const listener of [...listeners]) {
+  if (listeners && listeners.size > 0) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(event)
+      } catch (error) {
+        console.warn('[协同看板] 唤醒监听器执行失败:', error)
+      }
+    }
+    return
+  }
+
+  // 当前没有等待中的协调器监听器（例如协调器正在上下文压缩、中断或已空闲）：
+  // 先落入待消费队列，避免恢复后调用 wait_for_delegations 错过消息；同时通知空闲唤醒观察者。
+  let queued = pendingWakeEvents.get(event.sessionId)
+  if (!queued) {
+    queued = []
+    pendingWakeEvents.set(event.sessionId, queued)
+  }
+  queued.push(event)
+  if (queued.length > MAX_PENDING_WAKE_EVENTS) {
+    queued.splice(0, queued.length - MAX_PENDING_WAKE_EVENTS)
+  }
+
+  for (const observer of [...idleWakeObservers]) {
     try {
-      listener(event)
+      observer(event)
     } catch (error) {
-      console.warn('[协同看板] 唤醒监听器执行失败:', error)
+      console.warn('[协同看板] 空闲唤醒观察者执行失败:', error)
     }
   }
 }
@@ -312,8 +367,13 @@ export function updateCollaborationBoardTask(
       createdAt: now,
     })
 
-    // 任务进入 in_review（可流式派 verifier 验收）或 blocked（需协调器立刻纠偏/修复）时立即唤醒等待中的协调器
-    if (patch.status === 'in_review' || patch.status === 'blocked') {
+    // 任务进入 in_review（可流式派 verifier 验收）、blocked（需协调器立刻纠偏/修复），
+    // 或由非协调器成员（如 verifier）标记为 done 时，立即唤醒协调器
+    const normalizedActor = actor.replace(/^@+/, '').toLowerCase()
+    const shouldWakeCoordinator = patch.status === 'in_review'
+      || patch.status === 'blocked'
+      || (patch.status === 'done' && normalizedActor !== 'coordinator')
+    if (shouldWakeCoordinator) {
       emitBoardWakeEvent({
         sessionId,
         type: 'task_status',
@@ -392,4 +452,5 @@ export function clearCollaborationBoard(sessionId: string): void {
   taskCounters.delete(sessionId)
   messageCounters.delete(sessionId)
   wakeListeners.delete(sessionId)
+  pendingWakeEvents.delete(sessionId)
 }

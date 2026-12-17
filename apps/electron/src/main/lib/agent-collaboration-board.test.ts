@@ -3,8 +3,12 @@ import { normalizeDelegationPolicy, resolveAgentExecutionMode, resolveVerifierCo
 import {
   clearCollaborationBoard,
   createCollaborationBoardTasks,
+  drainPendingCollaborationBoardWakeEvents,
   getCollaborationBoard,
+  hasActiveCollaborationBoardWakeListeners,
+  peekPendingCollaborationBoardWakeEvents,
   postCollaborationBoardMessage,
+  registerCollaborationBoardIdleWakeObserver,
   subscribeCollaborationBoardEvents,
   updateCollaborationBoardTask,
   type CollaborationBoardWakeEvent,
@@ -242,8 +246,9 @@ describe('协作模式共享实时看板', () => {
     expect(events[3]?.type).toBe('task_status')
     expect(events[3]?.taskStatus).toBe('blocked')
 
-    // 取消订阅后不再收到事件
+    // 取消订阅后不再收到实时回调，但事件会落入待消费队列供中断恢复后消费
     unsub()
+    expect(hasActiveCollaborationBoardWakeListeners(SESSION_ID)).toBe(false)
     postCollaborationBoardMessage(SESSION_ID, {
       author: 'worker-a',
       content: '补充发现',
@@ -251,6 +256,49 @@ describe('协作模式共享实时看板', () => {
       taskId: 'T-1',
     })
     expect(events).toHaveLength(4)
+    expect(peekPendingCollaborationBoardWakeEvents(SESSION_ID)).toHaveLength(1)
+    expect(drainPendingCollaborationBoardWakeEvents(SESSION_ID)[0]?.message?.content).toBe('补充发现')
+    expect(peekPendingCollaborationBoardWakeEvents(SESSION_ID)).toHaveLength(0)
+  })
+
+  test('协调器中断期间（无活跃监听器）worker/verifier 汇报会缓存并通知空闲唤醒观察者，verifier 标记 done 也触发唤醒', () => {
+    const idleObserved: CollaborationBoardWakeEvent[] = []
+    const unsubIdle = registerCollaborationBoardIdleWakeObserver((ev) => {
+      if (ev.sessionId === SESSION_ID) idleObserved.push(ev)
+    })
+
+    try {
+      createCollaborationBoardTasks(SESSION_ID, [
+        { title: '接口重构', assignee: 'worker-api', ownedScope: 'src/api/*' },
+      ])
+
+      // 协调器此时未监听（模拟上下文压缩或中断期间），worker 发布 finding、verifier 标记 done
+      postCollaborationBoardMessage(SESSION_ID, {
+        author: 'worker-api',
+        content: '发现旧接口存在并发竞态，已同步修复',
+        kind: 'finding',
+        mentions: ['coordinator'],
+        taskId: 'T-1',
+      })
+      updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'done', notes: '测试全部通过' }, 'verifier')
+      // 协调器自己标记 done 不应产生自唤醒
+      updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'in_progress' }, 'coordinator')
+      updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'done' }, 'coordinator')
+
+      expect(idleObserved).toHaveLength(2)
+      expect(idleObserved[0]?.type).toBe('message')
+      expect(idleObserved[1]?.type).toBe('task_status')
+      expect(idleObserved[1]?.taskStatus).toBe('done')
+      expect(idleObserved[1]?.author).toBe('verifier')
+
+      const drained = drainPendingCollaborationBoardWakeEvents(SESSION_ID)
+      expect(drained).toHaveLength(2)
+      expect(drained[0]?.author).toBe('worker-api')
+      expect(drained[1]?.author).toBe('verifier')
+      expect(drainPendingCollaborationBoardWakeEvents(SESSION_ID)).toHaveLength(0)
+    } finally {
+      unsubIdle()
+    }
   })
 
   test('buildDelegationPrompt 正确注入协同看板归属边界、公共动态与深研阶段指令', () => {

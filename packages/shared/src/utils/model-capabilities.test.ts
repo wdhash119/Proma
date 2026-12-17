@@ -61,4 +61,20 @@ describe('模型能力手动覆盖规范化', () => {
     expect(hasModelCapabilityOverrides({ contextWindow: 0 })).toBe(false)
     expect(hasModelCapabilityOverrides(undefined)).toBe(false)
   })
+
+  test('Given 模型类型与输入输出模态覆盖 When 规范化 Then 去重并过滤非法值', () => {
+    expect(normalizeModelCapabilityOverrides({
+      category: 'video',
+      inputModalities: ['text', 'image', 'image', 'invalid'],
+      outputModalities: ['video'],
+    })).toEqual({
+      category: 'video',
+      inputModalities: ['text', 'image'],
+      outputModalities: ['video'],
+    })
+    expect(normalizeModelCapabilityOverrides({
+      category: 'unknown',
+      inputModalities: ['bad'],
+    })).toBeUndefined()
+  })
 })

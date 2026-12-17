@@ -2399,9 +2399,11 @@ async function fetchGoogleModels(baseUrl: string, apiKey: string, proxyUrl?: str
   const data = await response.json() as { models?: GoogleModelItem[] }
   const items = data.models ?? []
 
-  // 过滤出支持 generateContent 的模型（排除纯 embedding 模型）
+  // 保留对话生成、图像（predict）、视频（predictLongRunning）与实时音频（bidiGenerateContent）模型，
+  // 排除纯 embedding / aqa 模型。
+  const supportedMethods = new Set(['generateContent', 'predict', 'predictLongRunning', 'bidiGenerateContent'])
   const chatModels = items.filter((item) =>
-    item.supportedGenerationMethods?.includes('generateContent')
+    item.supportedGenerationMethods?.some((method) => supportedMethods.has(method))
   )
 
   const models: ChannelModel[] = chatModels.map((item) => {

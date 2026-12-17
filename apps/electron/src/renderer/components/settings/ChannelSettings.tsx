@@ -6,11 +6,21 @@
 
 import * as React from 'react'
 import { useAtom, useSetAtom } from 'jotai'
-import { CheckCircle2, ExternalLink, Pencil, Plus, Trash2, X } from 'lucide-react'
+import {
+  AudioLines,
+  CheckCircle2,
+  ExternalLink,
+  Image as ImageIcon,
+  Pencil,
+  Plus,
+  Trash2,
+  Video,
+  X,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { PROVIDER_LABELS } from '@proma/shared'
-import type { Channel } from '@proma/shared'
+import { PROVIDER_LABELS, inferModelCategory } from '@proma/shared'
+import type { Channel, ModelCategory } from '@proma/shared'
 import { getChannelLogo, PromaLogo } from '@/lib/model-logo'
 import { agentChannelIdAtom, agentModelIdAtom } from '@/atoms/agent-atoms'
 import { channelsAtom } from '@/atoms/channel-atoms'
@@ -270,47 +280,93 @@ interface ChannelRowProps {
 }
 
 function ChannelRow({ channel, onEdit, onDelete, onToggle }: ChannelRowProps): React.ReactElement {
-  const enabledCount = channel.models.filter((m) => m.enabled).length
-  const description = [
-    PROVIDER_LABELS[channel.provider],
-    enabledCount > 0 ? `${enabledCount} 个模型已启用` : undefined,
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  const enabledModels = channel.models.filter((m) => m.enabled)
+  const categoryCounts = React.useMemo(() => {
+    const counts: Record<ModelCategory, number> = { chat: 0, image: 0, video: 0, audio: 0 }
+    for (const model of enabledModels) {
+      const cat = model.capabilities?.category ?? inferModelCategory(model.id)
+      counts[cat] += 1
+    }
+    return counts
+  }, [enabledModels])
 
   return (
-    <SettingsRow
-      label={channel.name}
-      icon={<img src={getChannelLogo(channel)} alt="" className="w-8 h-8 rounded" />}
-      description={
-        <span>{description}</span>
-      }
-      className="group"
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onEdit}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onEdit() } }}
+      className="group flex items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/35 cursor-pointer"
     >
-      <div className="flex items-center gap-2">
-        {/* 操作按钮 */}
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background/80 p-1.5 shadow-2xs">
+          <img src={getChannelLogo(channel)} alt="" className="h-6 w-6 rounded-sm object-contain" />
+          <span
+            className={channel.enabled
+              ? 'absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-background bg-emerald-500'
+              : 'absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-background bg-muted-foreground/40'}
+          />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-sm font-medium text-foreground">{channel.name}</span>
+            <span className="shrink-0 rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+              {PROVIDER_LABELS[channel.provider]}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="tabular-nums">
+              {enabledModels.length > 0 ? `${enabledModels.length} 个模型已启用` : '暂未启用模型'}
+            </span>
+            {categoryCounts.image > 0 && (
+              <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
+                <ImageIcon size={10} />
+                图像 {categoryCounts.image}
+              </span>
+            )}
+            {categoryCounts.video > 0 && (
+              <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
+                <Video size={10} />
+                视频 {categoryCounts.video}
+              </span>
+            )}
+            {categoryCounts.audio > 0 && (
+              <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                <AudioLines size={10} />
+                音频 {categoryCounts.audio}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div
+        className="flex shrink-0 items-center gap-1.5"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+      >
         <button
+          type="button"
           onClick={onEdit}
-          className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors opacity-0 group-hover:opacity-100"
-          title="编辑"
+          className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground opacity-60 group-hover:opacity-100"
+          title="编辑渠道"
         >
           <Pencil size={14} />
         </button>
         <button
+          type="button"
           onClick={onDelete}
-          className="p-1.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors opacity-0 group-hover:opacity-100"
-          title="删除"
+          className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive opacity-0 group-hover:opacity-100 focus:opacity-100"
+          title="删除渠道"
         >
           <Trash2 size={14} />
         </button>
-
-        {/* 启用/关闭开关 */}
         <Switch
           checked={channel.enabled}
           onCheckedChange={onToggle}
         />
       </div>
-    </SettingsRow>
+    </div>
   )
 }
 

@@ -96,8 +96,34 @@ describe('模型能力手动覆盖：自动检测摘要', () => {
     // gpt-6-astra 由仓库内 CODEX_MODEL_PATCHES 完整定义，不随外部目录变化。
     const summary = await resolveModelCapabilitySummary('openai-codex', 'gpt-6-astra')
     expect(summary.detected).toBe(true)
+    expect(summary.detectionSource).toBe('catalog')
+    expect(summary.category).toBe('chat')
     expect(summary.contextWindow).toBeGreaterThan(0)
     expect(summary.maxOutputTokens).toBeGreaterThan(0)
+  })
+
+  test('Given 图像/视频/音频模型与家族模型 When 解析摘要 Then 自动推断类型、模态与窗口', async () => {
+    const img = await resolveModelCapabilitySummary('openai', 'gpt-image-1')
+    expect(img.detected).toBe(true)
+    expect(img.category).toBe('image')
+    expect(img.outputModalities).toEqual(['image'])
+
+    const vid = await resolveModelCapabilitySummary('openai', 'sora-2')
+    expect(vid.detected).toBe(true)
+    expect(vid.category).toBe('video')
+    expect(vid.outputModalities).toEqual(['video'])
+
+    const aud = await resolveModelCapabilitySummary('openai', 'whisper-1')
+    expect(aud.detected).toBe(true)
+    expect(aud.category).toBe('audio')
+    expect(aud.inputModalities).toEqual(['audio'])
+    expect(aud.outputModalities).toEqual(['text'])
+
+    const qwen = await resolveModelCapabilitySummary('custom', 'qwen/qwen3.5-plus')
+    expect(qwen.detected).toBe(true)
+    expect(qwen.contextWindow).toBe(1_000_000)
+    expect(qwen.maxOutputTokens).toBe(65_536)
+    expect(qwen.reasoning).toBe(true)
   })
 })
 

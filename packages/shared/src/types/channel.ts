@@ -405,18 +405,34 @@ export function isQianwenPlanQuotaCredentialExpired(
 }
 
 /**
+ * 模型类型分类：对话文本/多模态、图像生成、视频生成、音频处理。
+ */
+export type ModelCategory = 'chat' | 'image' | 'video' | 'audio'
+
+/**
+ * 模型支持的输入或输出模态。
+ */
+export type ModelModality = 'text' | 'image' | 'video' | 'audio'
+
+/**
  * 模型能力手动覆盖。
  *
  * 模型未被内置目录收录、也无法按名称可靠推断时，运行时会回落保守默认值；
  * 用户可在模型设置中按供应商文档手动修正。未设置的字段继续跟随自动检测。
  */
 export interface ModelCapabilityOverrides {
+  /** 模型类型（对话 / 图像 / 视频 / 音频） */
+  category?: ModelCategory
   /** 上下文窗口（token 数） */
   contextWindow?: number
   /** 最大输出（token 数） */
   maxOutputTokens?: number
-  /** 图片输入能力 */
+  /** 图片输入能力（与 inputModalities 中的 image 保持兼容） */
   imageInput?: boolean
+  /** 输入模态列表 */
+  inputModalities?: ModelModality[]
+  /** 输出模态列表 */
+  outputModalities?: ModelModality[]
   /** 推理（思考）能力 */
   reasoning?: boolean
 }
@@ -585,16 +601,24 @@ export interface ChannelDirectTestInput {
  * 由渠道配置中的 ChannelModel.capabilities 单独保存。
  */
 export interface ModelCapabilitySummary {
+  /** 自动检测的模型类型 */
+  category: ModelCategory
   /** 自动检测（含回落默认）的上下文窗口 */
   contextWindow: number
   /** 自动检测（含回落默认）的最大输出 */
   maxOutputTokens: number
   /** 图片输入；undefined 表示无法确认 */
   imageInput: boolean | undefined
+  /** 自动检测的输入模态；undefined 表示无法确认 */
+  inputModalities?: ModelModality[]
+  /** 自动检测的输出模态；undefined 表示无法确认 */
+  outputModalities?: ModelModality[]
   /** 推理（思考）能力；undefined 表示无法确认 */
   reasoning: boolean | undefined
-  /** 是否命中内置模型目录；false 表示使用回落默认值，建议手动核对 */
+  /** 是否识别成功（命中内置目录或家族推断规则）；false 表示使用回落默认值，建议手动核对 */
   detected: boolean
+  /** 识别来源：内置模型目录 / 规则自动推断 / 保守回落 */
+  detectionSource?: 'catalog' | 'inferred' | 'fallback'
 }
 
 /**

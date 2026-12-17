@@ -87,6 +87,13 @@ export {
   normalizeModelCapabilityOverrides,
   hasModelCapabilityOverrides,
 } from './model-capabilities'
+export {
+  inferModelCapabilities,
+  inferModelCategory,
+  normalizeModelIdForInference,
+  formatCompactTokenCount,
+  type InferredModelCapabilities,
+} from './model-capability-inference'
 export { normalizeProjectInstructionSessionState } from './project-instruction-state'
 export {
   TOOL_ACCESS_SUMMARIES,

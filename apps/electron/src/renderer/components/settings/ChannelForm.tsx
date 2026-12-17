@@ -12,8 +12,12 @@
 import * as React from 'react'
 import {
   ArrowLeft,
+  AudioLines,
+  Brain,
   Eye,
   EyeOff,
+  Image as ImageIcon,
+  MessageSquare,
   Plus,
   X,
   Loader2,
@@ -23,6 +27,8 @@ import {
   Download,
   Search,
   SlidersHorizontal,
+  Video,
+  type LucideIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useSetAtom } from 'jotai'
@@ -34,7 +40,9 @@ import { Switch } from '@/components/ui/switch'
 import {
   PROVIDER_DEFAULT_URLS,
   PROVIDER_LABELS,
+  formatCompactTokenCount,
   hasModelCapabilityOverrides,
+  inferModelCategory,
   parseZhipuTeamCredentials,
   parseCodexCredentials,
   parseGithubCopilotCredentials,
@@ -51,6 +59,8 @@ import type {
   FetchModelsResult,
   ModelCapabilityOverrides,
   ModelCapabilitySummary,
+  ModelCategory,
+  ModelModality,
   ProviderType,
   QianwenOAuthDeviceCode,
   XaiOAuthDeviceCode,
@@ -255,6 +265,148 @@ function buildZhipuTeamSecret(secret: ZhipuTeamSecretForm): string {
 /** auto-save 防抖延迟 */
 const AUTO_SAVE_DELAY = 600
 
+type CategoryFilter = 'all' | ModelCategory
+
+const MODEL_CATEGORY_META: Record<ModelCategory, {
+  label: string
+  icon: LucideIcon
+  badgeClass: string
+}> = {
+  chat: {
+    label: '对话',
+    icon: MessageSquare,
+    badgeClass: 'bg-muted/70 text-muted-foreground',
+  },
+  image: {
+    label: '图像',
+    icon: ImageIcon,
+    badgeClass: 'bg-violet-500/12 text-violet-600 dark:text-violet-400',
+  },
+  video: {
+    label: '视频',
+    icon: Video,
+    badgeClass: 'bg-sky-500/12 text-sky-600 dark:text-sky-400',
+  },
+  audio: {
+    label: '音频',
+    icon: AudioLines,
+    badgeClass: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+  },
+}
+
+const CATEGORY_FILTER_ORDER: readonly CategoryFilter[] = ['all', 'chat', 'image', 'video', 'audio']
+
+function getEffectiveModelCategory(
+  model: ChannelModel,
+  summary?: ModelCapabilitySummary,
+): ModelCategory {
+  return model.capabilities?.category ?? summary?.category ?? inferModelCategory(model.id)
+}
+
+function ModelCapabilityBadges({
+  model,
+  summary,
+  onOpenCapabilities,
+}: {
+  model: ChannelModel
+  summary?: ModelCapabilitySummary
+  onOpenCapabilities: () => void
+}): React.ReactElement {
+  const overrides = model.capabilities
+  const hasOverrides = hasModelCapabilityOverrides(overrides)
+  const category = getEffectiveModelCategory(model, summary)
+  const categoryMeta = MODEL_CATEGORY_META[category]
+  const CategoryIcon = categoryMeta.icon
+
+  const contextWindow = overrides?.contextWindow ?? summary?.contextWindow
+  const maxOutput = overrides?.maxOutputTokens ?? summary?.maxOutputTokens
+  const reasoning = overrides?.reasoning ?? summary?.reasoning
+
+  const inputModalities: ModelModality[] = overrides?.inputModalities
+    ?? summary?.inputModalities
+    ?? (overrides?.imageInput === true || summary?.imageInput === true ? ['text', 'image'] : ['text'])
+  const outputModalities: ModelModality[] = overrides?.outputModalities
+    ?? summary?.outputModalities
+    ?? ['text']
+  const allModalities = new Set<ModelModality>([...inputModalities, ...outputModalities])
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => { e.stopPropagation(); onOpenCapabilities() }}
+      className="flex shrink-0 items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-muted/60"
+      title="点击调整模型能力设置"
+    >
+      {category !== 'chat' && (
+        <span className={cn(
+          'inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium',
+          categoryMeta.badgeClass,
+        )}>
+          <CategoryIcon size={10} />
+          {categoryMeta.label}
+        </span>
+      )}
+
+      {category === 'chat' && contextWindow !== undefined && (
+        <span
+          className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
+          title={`上下文 ${contextWindow.toLocaleString('en-US')}${maxOutput ? ` · 输出 ${maxOutput.toLocaleString('en-US')}` : ''}`}
+        >
+          {formatCompactTokenCount(contextWindow)}
+          {maxOutput !== undefined ? `/${formatCompactTokenCount(maxOutput)}` : ''}
+        </span>
+      )}
+
+      {allModalities.has('image') && category !== 'image' && (
+        <span
+          className="inline-flex h-5 w-5 items-center justify-center rounded bg-violet-500/10 text-violet-600 dark:text-violet-400"
+          title="支持图像模态"
+        >
+          <ImageIcon size={11} />
+        </span>
+      )}
+      {allModalities.has('video') && category !== 'video' && (
+        <span
+          className="inline-flex h-5 w-5 items-center justify-center rounded bg-sky-500/10 text-sky-600 dark:text-sky-400"
+          title="支持视频模态"
+        >
+          <Video size={11} />
+        </span>
+      )}
+      {allModalities.has('audio') && category !== 'audio' && (
+        <span
+          className="inline-flex h-5 w-5 items-center justify-center rounded bg-amber-500/10 text-amber-600 dark:text-amber-400"
+          title="支持音频模态"
+        >
+          <AudioLines size={11} />
+        </span>
+      )}
+      {reasoning === true && (
+        <span
+          className="inline-flex h-5 w-5 items-center justify-center rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+          title="支持推理（思考）"
+        >
+          <Brain size={11} />
+        </span>
+      )}
+
+      {hasOverrides && (
+        <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+          手动
+        </span>
+      )}
+      {!hasOverrides && summary && !summary.detected && (
+        <span
+          className="rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+          title="未收录于内置模型目录，点击按供应商文档手动核对"
+        >
+          未识别
+        </span>
+      )}
+    </button>
+  )
+}
+
 export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): React.ReactElement {
   const isEdit = channel !== null
 
@@ -275,8 +427,10 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
   const [newModelId, setNewModelId] = React.useState('')
   const [newModelName, setNewModelName] = React.useState('')
 
-  // 模型搜索过滤
+  // 模型搜索与分类过滤
   const [modelFilter, setModelFilter] = React.useState('')
+  const [enabledCategoryFilter, setEnabledCategoryFilter] = React.useState<CategoryFilter>('all')
+  const [availableCategoryFilter, setAvailableCategoryFilter] = React.useState<CategoryFilter>('all')
 
   // 模型能力手动设置
   const [capabilitiesModelId, setCapabilitiesModelId] = React.useState<string | null>(null)
@@ -1165,14 +1319,49 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
 
   // ===== 模型分区 =====
   const enabledModels = models.filter((m) => m.enabled)
+  const disabledModels = React.useMemo(() => models.filter((m) => !m.enabled), [models])
+
+  const enabledCategoryCounts = React.useMemo(() => {
+    const counts: Record<ModelCategory, number> = { chat: 0, image: 0, video: 0, audio: 0 }
+    for (const m of enabledModels) {
+      counts[getEffectiveModelCategory(m, capabilitySummaries[m.id])] += 1
+    }
+    return counts
+  }, [enabledModels, capabilitySummaries])
+
+  const availableCategoryCounts = React.useMemo(() => {
+    const counts: Record<ModelCategory, number> = { chat: 0, image: 0, video: 0, audio: 0 }
+    for (const m of disabledModels) {
+      counts[getEffectiveModelCategory(m, capabilitySummaries[m.id])] += 1
+    }
+    return counts
+  }, [disabledModels, capabilitySummaries])
+
+  const hasMultipleEnabledCategories = Object.values(enabledCategoryCounts).filter((c) => c > 0).length > 1
+  const hasMultipleAvailableCategories = Object.values(availableCategoryCounts).filter((c) => c > 0).length > 1
+
+  const filteredEnabledModels = React.useMemo(() => {
+    if (enabledCategoryFilter === 'all') return enabledModels
+    return enabledModels.filter(
+      (m) => getEffectiveModelCategory(m, capabilitySummaries[m.id]) === enabledCategoryFilter
+    )
+  }, [enabledModels, enabledCategoryFilter, capabilitySummaries])
+
   const availableModels = React.useMemo(() => {
-    const disabled = models.filter((m) => !m.enabled)
-    if (!modelFilter.trim()) return disabled
+    let list = disabledModels
+    if (availableCategoryFilter !== 'all') {
+      list = list.filter(
+        (m) => getEffectiveModelCategory(m, capabilitySummaries[m.id]) === availableCategoryFilter
+      )
+    }
+    if (!modelFilter.trim()) return list
     const keyword = modelFilter.trim().toLowerCase()
-    return disabled.filter(
+    return list.filter(
       (m) => m.id.toLowerCase().includes(keyword) || m.name.toLowerCase().includes(keyword)
     )
-  }, [models, modelFilter])
+  }, [disabledModels, availableCategoryFilter, modelFilter, capabilitySummaries])
+
+  const newModelPreviewCategory = newModelId.trim() ? inferModelCategory(newModelId.trim()) : null
 
   // 已启用模型的自动检测状态（供「能力未识别」徽标）；防抖避免输入时频繁查询。
   const enabledModelIdsKey = enabledModels.map((m) => m.id).join('|')
@@ -1205,18 +1394,31 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
   return (
     <div className="space-y-6">
       {/* 标题栏 */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-3 pb-1 border-b border-border/50">
         <Button
           variant="ghost"
           size="icon"
-          className="h-8 w-8"
+          className="h-8 w-8 shrink-0"
           onClick={handleBack}
         >
           <ArrowLeft size={18} />
         </Button>
-        <h3 className="text-lg font-medium text-foreground flex-1">
-          {isEdit ? '编辑模型配置' : '添加模型配置'}
-        </h3>
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background/80 p-1.5 shadow-2xs">
+          <img src={getProviderLogo(provider)} alt="" className="h-6 w-6 rounded-sm object-contain" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h3 className="truncate text-base font-semibold text-foreground">
+              {isEdit ? (name.trim() || '编辑模型配置') : '添加模型配置'}
+            </h3>
+            <span className="shrink-0 rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+              {PROVIDER_LABELS[provider]}
+            </span>
+          </div>
+          {isEdit && (
+            <p className="text-[11px] text-muted-foreground">修改将自动保存</p>
+          )}
+        </div>
         {/* 新建模式：创建按钮 */}
         {!isEdit && (
           <Button
@@ -1600,55 +1802,77 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
       {/* 已启用模型 */}
       <SettingsSection
         title="已启用模型"
-        description={enabledModels.length > 0 ? `${enabledModels.length} 个模型` : undefined}
+        description={enabledModels.length > 0 ? `${enabledModels.length} 个模型 · 点击能力标签可调整上下文、模态与思考` : undefined}
       >
         <SettingsCard divided={false}>
+          {hasMultipleEnabledCategories && (
+            <div className="flex flex-wrap items-center gap-1 border-b border-border/50 px-3.5 py-2">
+              {CATEGORY_FILTER_ORDER.map((cat) => {
+                const count = cat === 'all' ? enabledModels.length : enabledCategoryCounts[cat]
+                if (cat !== 'all' && count === 0) return null
+                const active = enabledCategoryFilter === cat
+                return (
+                  <button
+                    key={`en-${cat}`}
+                    type="button"
+                    onClick={() => setEnabledCategoryFilter(cat)}
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
+                      active
+                        ? 'bg-primary/12 text-primary'
+                        : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                    )}
+                  >
+                    <span>{cat === 'all' ? '全部' : MODEL_CATEGORY_META[cat].label}</span>
+                    <span className="tabular-nums opacity-75">{count}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
           {enabledModels.length === 0 ? (
             <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-              还没有启用任何模型，从下方可用模型中选择
+              还没有启用任何模型，从下方可用模型中选择或手动添加
             </div>
           ) : (
             <div className="divide-y divide-border/50">
-              {enabledModels.map((model) => (
+              {filteredEnabledModels.map((model) => (
                 <div
                   key={model.id}
-                  className="flex items-center gap-2 px-4 py-2.5 group"
+                  className="flex items-center gap-2.5 px-4 py-2.5 group hover:bg-muted/25 transition-colors"
                 >
-                  <CheckCircle2 size={14} className="text-emerald-500 flex-shrink-0" />
-                  <span className="text-sm text-foreground flex-1">
-                    {model.name}
+                  <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium text-foreground">
+                      {model.name}
+                    </div>
                     {model.name !== model.id && (
-                      <span className="text-muted-foreground ml-1">({model.id})</span>
+                      <div className="truncate font-mono text-[11px] text-muted-foreground">
+                        {model.id}
+                      </div>
                     )}
-                  </span>
-                  {hasModelCapabilityOverrides(model.capabilities) && (
-                    <span className="flex-shrink-0 rounded-md bg-foreground/[0.05] px-1.5 py-0.5 text-[11px] text-foreground/60">
-                      手动能力
-                    </span>
-                  )}
-                  {!hasModelCapabilityOverrides(model.capabilities) && capabilitySummaries[model.id] && !capabilitySummaries[model.id]!.detected && (
-                    <span
-                      className="flex-shrink-0 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-600 dark:text-amber-400"
-                      title="未收录于内置模型目录，点击右侧能力设置按供应商文档手动核对"
-                    >
-                      能力未识别
-                    </span>
-                  )}
+                  </div>
+                  <ModelCapabilityBadges
+                    model={model}
+                    summary={capabilitySummaries[model.id]}
+                    onOpenCapabilities={() => setCapabilitiesModelId(model.id)}
+                  />
                   <button
                     type="button"
                     onClick={() => setCapabilitiesModelId(model.id)}
-                    className="p-0.5 text-muted-foreground/70 hover:text-foreground transition-colors"
+                    className="rounded-md p-1 text-muted-foreground/70 hover:bg-muted/60 hover:text-foreground transition-colors"
                     title="模型能力设置"
                   >
-                    <SlidersHorizontal size={14} />
+                    <SlidersHorizontal size={13} />
                   </button>
                   <button
                     type="button"
                     onClick={() => handleToggleModel(model.id)}
-                    className="p-0.5 text-muted-foreground hover:text-destructive transition-colors opacity-0 group-hover:opacity-100"
+                    className="rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100"
                     title="取消启用"
                   >
-                    <X size={14} />
+                    <X size={13} />
                   </button>
                 </div>
               ))}
@@ -1660,6 +1884,7 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
       {/* 可用模型 */}
       <SettingsSection
         title="可用模型"
+        description="支持对话、图像、视频与音频模型，点击即可启用"
         action={
           <Button
             variant="outline"
@@ -1667,7 +1892,7 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
             type="button"
             onClick={handleFetchModels}
             disabled={fetchingModels || !hasRequiredSecret || (!isSubscriptionProvider && !baseUrl.trim())}
-            className="h-7 text-xs"
+            className="h-7 text-xs gap-1.5"
           >
             {fetchingModels ? (
               <Loader2 size={12} className="animate-spin" />
@@ -1682,7 +1907,7 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
         {fetchResult && (
           <div className={cn(
             'flex items-center gap-1.5 text-xs px-1',
-            fetchResult.success ? 'text-emerald-600' : 'text-destructive'
+            fetchResult.success ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'
           )}>
             {fetchResult.success ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
             <span>{fetchResult.message}</span>
@@ -1690,73 +1915,118 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
         )}
 
         <SettingsCard divided={false}>
-          {/* 模型搜索过滤 */}
-          {models.filter((m) => !m.enabled).length > 5 && (
-            <div className="px-4 pt-3 pb-1">
-              <div className="relative">
-                <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={modelFilter}
-                  onChange={(e) => setModelFilter(e.target.value)}
-                  placeholder="搜索可用模型..."
-                  className="h-8 text-sm pl-8"
-                />
-              </div>
+          {/* 分类筛选与搜索栏 */}
+          {(hasMultipleAvailableCategories || disabledModels.length > 5) && (
+            <div className="space-y-2 border-b border-border/50 px-3.5 py-2.5">
+              {hasMultipleAvailableCategories && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {CATEGORY_FILTER_ORDER.map((cat) => {
+                    const count = cat === 'all' ? disabledModels.length : availableCategoryCounts[cat]
+                    if (cat !== 'all' && count === 0) return null
+                    const active = availableCategoryFilter === cat
+                    return (
+                      <button
+                        key={`av-${cat}`}
+                        type="button"
+                        onClick={() => setAvailableCategoryFilter(cat)}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
+                          active
+                            ? 'bg-primary/12 text-primary'
+                            : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                        )}
+                      >
+                        <span>{cat === 'all' ? '全部' : MODEL_CATEGORY_META[cat].label}</span>
+                        <span className="tabular-nums opacity-75">{count}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {disabledModels.length > 5 && (
+                <div className="relative">
+                  <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={modelFilter}
+                    onChange={(e) => setModelFilter(e.target.value)}
+                    placeholder="搜索可用模型 ID 或名称..."
+                    className="h-8 text-sm pl-8"
+                  />
+                </div>
+              )}
             </div>
           )}
 
           {/* 可用模型计数 */}
-          {models.filter((m) => !m.enabled).length > 0 && (
-            <div className="px-4 pt-2 pb-1 text-xs text-muted-foreground">
-              {modelFilter.trim()
-                ? `${availableModels.length} / ${models.filter((m) => !m.enabled).length} 个可用模型`
-                : `${models.filter((m) => !m.enabled).length} 个可用模型`}
+          {disabledModels.length > 0 && (
+            <div className="px-4 pt-2 pb-1 text-[11px] text-muted-foreground tabular-nums">
+              {modelFilter.trim() || availableCategoryFilter !== 'all'
+                ? `${availableModels.length} / ${disabledModels.length} 个可用模型`
+                : `${disabledModels.length} 个可用模型`}
             </div>
           )}
 
           <ScrollArea className={availableModels.length > 8 ? 'h-[280px]' : undefined}>
             <div className="divide-y divide-border/50">
-              {availableModels.map((model) => (
-                <div
-                  key={model.id}
-                  className="flex items-center gap-2 px-4 py-2.5 group cursor-pointer hover:bg-muted/30 transition-colors"
-                  onClick={() => handleToggleModel(model.id)}
-                >
-                  <Plus size={14} className="text-muted-foreground flex-shrink-0" />
-                  <span className="text-sm text-foreground flex-1">
-                    {model.name}
-                    {model.name !== model.id && (
-                      <span className="text-muted-foreground ml-1">({model.id})</span>
+              {availableModels.map((model) => {
+                const category = getEffectiveModelCategory(model, capabilitySummaries[model.id])
+                const catMeta = MODEL_CATEGORY_META[category]
+                const CatIcon = catMeta.icon
+                return (
+                  <div
+                    key={model.id}
+                    className="flex items-center gap-2.5 px-4 py-2.5 group cursor-pointer hover:bg-muted/30 transition-colors"
+                    onClick={() => handleToggleModel(model.id)}
+                  >
+                    <Plus size={14} className="text-muted-foreground group-hover:text-primary shrink-0 transition-colors" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm text-foreground">
+                        {model.name}
+                      </div>
+                      {model.name !== model.id && (
+                        <div className="truncate font-mono text-[11px] text-muted-foreground">
+                          {model.id}
+                        </div>
+                      )}
+                    </div>
+                    {category !== 'chat' && (
+                      <span className={cn(
+                        'inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                        catMeta.badgeClass,
+                      )}>
+                        <CatIcon size={10} />
+                        {catMeta.label}
+                      </span>
                     )}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => { e.stopPropagation(); setCapabilitiesModelId(model.id) }}
-                    className="p-0.5 text-muted-foreground/70 hover:text-foreground transition-colors opacity-0 group-hover:opacity-100"
-                    title="模型能力设置"
-                  >
-                    <SlidersHorizontal size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => { e.stopPropagation(); handleRemoveModel(model.id) }}
-                    className="p-0.5 text-muted-foreground hover:text-destructive transition-colors opacity-0 group-hover:opacity-100"
-                    title="删除"
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setCapabilitiesModelId(model.id) }}
+                      className="rounded-md p-1 text-muted-foreground/70 hover:bg-muted/60 hover:text-foreground transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100"
+                      title="模型能力设置"
+                    >
+                      <SlidersHorizontal size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); handleRemoveModel(model.id) }}
+                      className="rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100"
+                      title="删除"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                )
+              })}
 
               {/* 搜索无结果提示 */}
-              {modelFilter.trim() && availableModels.length === 0 && (
+              {(modelFilter.trim() || availableCategoryFilter !== 'all') && availableModels.length === 0 && (
                 <div className="px-4 py-6 text-center text-sm text-muted-foreground">
                   未找到匹配的模型
                 </div>
               )}
 
               {/* 无可用模型提示 */}
-              {!modelFilter.trim() && models.filter((m) => !m.enabled).length === 0 && models.length > 0 && (
+              {!modelFilter.trim() && availableCategoryFilter === 'all' && disabledModels.length === 0 && models.length > 0 && (
                 <div className="px-4 py-6 text-center text-sm text-muted-foreground">
                   所有模型已启用
                 </div>
@@ -1765,24 +2035,34 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
           </ScrollArea>
 
           {/* 手动添加模型 */}
-          <div className="flex items-center gap-2 px-4 py-2.5 border-t border-border/50">
-            <Input
-              value={newModelId}
-              onChange={(e) => setNewModelId(e.target.value)}
-              placeholder="模型 ID（如 claude-opus-4-6）"
-              className="flex-1 h-8 text-sm"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  handleAddModel()
-                }
-              }}
-            />
+          <div className="flex items-center gap-2 border-t border-border/50 bg-muted/15 px-3.5 py-2.5">
+            <div className="relative flex-1">
+              <Input
+                value={newModelId}
+                onChange={(e) => setNewModelId(e.target.value)}
+                placeholder="模型 ID（如 claude-opus-4-6 / gpt-image-1 / sora-2 / whisper-1）"
+                className="h-8 pr-16 font-mono text-xs"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleAddModel()
+                  }
+                }}
+              />
+              {newModelPreviewCategory && (
+                <span className={cn(
+                  'pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                  MODEL_CATEGORY_META[newModelPreviewCategory].badgeClass,
+                )}>
+                  {MODEL_CATEGORY_META[newModelPreviewCategory].label}
+                </span>
+              )}
+            </div>
             <Input
               value={newModelName}
               onChange={(e) => setNewModelName(e.target.value)}
               placeholder="显示名称（可选）"
-              className="flex-1 h-8 text-sm"
+              className="w-40 h-8 text-xs"
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()
@@ -1791,14 +2071,15 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
               }}
             />
             <Button
-              variant="ghost"
-              size="icon"
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={handleAddModel}
               disabled={!newModelId.trim()}
-              className="h-8 w-8 flex-shrink-0"
+              className="h-8 shrink-0 gap-1 px-2.5 text-xs"
             >
-              <Plus size={18} />
+              <Plus size={14} />
+              <span>添加</span>
             </Button>
           </div>
         </SettingsCard>

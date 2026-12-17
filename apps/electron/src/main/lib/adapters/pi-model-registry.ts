@@ -13,14 +13,17 @@ import {
   extractZhipuCodingTeamApiToken,
   inferContextWindow,
   inferCodexAlignedGPT5ContextWindow,
+  inferModelCapabilities,
   getGeminiModelCapability,
   isGpt6AstraFamily,
   isMimoV26Model,
   normalizeModelCapabilityOverrides,
+  normalizeModelIdForInference,
   resolveReasoningCapability,
   resolveReasoningProfile,
   type ModelCapabilityOverrides,
   type ModelCapabilitySummary,
+  type ModelModality,
   type CodexOAuthCredentials,
   type GithubCopilotOAuthCredentials,
   type XaiOAuthCredentials,
@@ -632,6 +635,15 @@ async function findPiCatalogModel(provider: ProviderType, modelId: string): Prom
     if (model) return model
   }
 
+  // Strip gateway namespace prefixes (e.g. `openai/gpt-4o`, `anthropic/claude-opus-4-6`) and retry catalog lookup.
+  const strippedId = normalizeModelIdForInference(modelId)
+  if (strippedId && strippedId !== modelId.trim().toLowerCase()) {
+    for (const candidate of [...preferredProviders, ...fallbackProviders]) {
+      const model = findCatalogModelById(await getCatalogModels(candidate), strippedId)
+      if (model) return model
+    }
+  }
+
   // Only relax aliases after every exact lookup has failed.
   if (claudeFamilyKey) {
     for (const candidate of fallbackProviders) {
@@ -646,6 +658,14 @@ async function findPiCatalogModel(provider: ProviderType, modelId: string): Prom
  * 解析模型图片输入能力。未知模型保持 unknown，由调用方决定是否保守拒绝。
  * 视觉助手等会产生数据外发的功能必须仅接受 confirmed supported。
  */
+/** 从手动覆盖解析最终图片输入布尔覆盖（兼容 imageInput 与 inputModalities）。 */
+function resolveImageInputOverride(overrides: ModelCapabilityOverrides | undefined): boolean | undefined {
+  if (!overrides) return undefined
+  if (overrides.imageInput !== undefined) return overrides.imageInput
+  if (overrides.inputModalities !== undefined) return overrides.inputModalities.includes('image')
+  return undefined
+}
+
 export async function resolvePiImageInputCapability(
   provider: ProviderType,
   modelId: string | undefined,
@@ -655,12 +675,15 @@ export async function resolvePiImageInputCapability(
   if (!resolvedModelId) return 'unknown'
   const overrides = normalizeModelCapabilityOverrides(modelCapabilities)
   // 手动声明优先于目录与实验变体契约。
-  if (overrides?.imageInput !== undefined) return overrides.imageInput ? 'supported' : 'unsupported'
+  const imageOverride = resolveImageInputOverride(overrides)
+  if (imageOverride !== undefined) return imageOverride ? 'supported' : 'unsupported'
   // 实验变体尚未进入 Pi catalog，不能因目录缺失退回 unknown。
   if (supportsPiNativeImageInput(resolvedModelId)) return 'supported'
   const catalogModel = await findPiCatalogModel(provider, resolvedModelId)
-  if (!catalogModel) return 'unknown'
-  return catalogModel.input.includes('image') ? 'supported' : 'unsupported'
+  if (catalogModel) return catalogModel.input.includes('image') ? 'supported' : 'unsupported'
+  const inferred = inferModelCapabilities(resolvedModelId)
+  if (inferred) return inferred.inputModalities.includes('image') ? 'supported' : 'unsupported'
+  return 'unknown'
 }
 
 /** Vision Relay 的实际请求路由。 */
@@ -687,10 +710,11 @@ export async function resolvePiVisionRelayRoute(
   const resolvedModelId = stripLegacyAgentSdkContextSuffix(modelId)
   if (!resolvedModelId) return undefined
   const overrides = normalizeModelCapabilityOverrides(modelCapabilities)
+  const imageOverride = resolveImageInputOverride(overrides)
   // 手动声明不支持图片时，即使目录命中也不路由视觉助手。
-  if (overrides?.imageInput === false) return undefined
+  if (imageOverride === false) return undefined
   // DeepSeek Flash 的实验视觉模型尚未进入 Pi catalog；其渠道协议无需 catalog 分流。
-  if (supportsPiNativeImageInput(resolvedModelId) || overrides?.imageInput === true) {
+  if (supportsPiNativeImageInput(resolvedModelId) || imageOverride === true) {
     return { adapterProvider: provider }
   }
 
@@ -755,6 +779,7 @@ async function resolvePiModelDefaults(input: {
 }): Promise<PiModelDefaults> {
   const overrides = normalizeModelCapabilityOverrides(input.modelCapabilities)
   const catalogModel = input.model ? await findPiCatalogModel(input.provider, input.model) : undefined
+  const inferred = inferModelCapabilities(input.model)
   const codexAlignedCapabilities = getCodexAlignedGPT5Capabilities(input.model)
   const api = resolvePiApi(input.provider, catalogModel)
   const catalogBaseUrl = input.provider === 'opencode-go-openai'
@@ -774,24 +799,33 @@ async function resolvePiModelDefaults(input: {
   const isCatalogMissingMiniMaxM4Family = !catalogModel && Boolean(glmModelId?.includes('minimax-m4'))
   const catalogContextWindow = catalogModel?.contextWindow ?? DEFAULT_CONTEXT_WINDOW
   const inferredContextWindow = inferContextWindow(input.model) ?? DEFAULT_CONTEXT_WINDOW
+  const isMediaOnlyModel = !catalogModel && inferred !== undefined && inferred.category !== 'chat'
+  const resolvedContextWindow = isMediaOnlyModel
+    ? (inferred.contextWindow ?? DEFAULT_CONTEXT_WINDOW)
+    : Math.max(catalogContextWindow, inferredContextWindow, inferred?.contextWindow ?? 0)
   const shouldForceAdaptiveThinking = shouldForcePiAdaptiveThinking(api, catalogModel, input.model)
+  const baseInput: PiCatalogModel['input'] = catalogModel
+    ? [...catalogModel.input]
+    : inferred
+      ? (inferred.inputModalities.includes('image') ? ['text', 'image'] : ['text'])
+      : ['text', 'image']
   return {
     api,
     ...(catalogBaseUrl ? { catalogBaseUrl } : {}),
     // 手动覆盖优先于目录与默认值；未覆盖的字段保持原有自动检测链。
-    reasoning: overrides?.reasoning ?? catalogModel?.reasoning ?? true,
+    reasoning: overrides?.reasoning ?? catalogModel?.reasoning ?? inferred?.reasoning ?? true,
     thinkingLevelMap: providerSpecificCapabilities?.thinkingLevelMap
       ?? catalogModel?.thinkingLevelMap,
     compat: shouldForceAdaptiveThinking
       ? { ...providerSpecificCapabilities?.compat, forceAdaptiveThinking: true }
       : providerSpecificCapabilities?.compat,
-    input: applyImageInputOverride(catalogModel ? [...catalogModel.input] : ['text', 'image'], overrides?.imageInput),
+    input: applyImageInputOverride(baseInput, resolveImageInputOverride(overrides)),
     cost: catalogModel ? { ...catalogModel.cost } : { ...ZERO_MODEL_COST },
     // Codex 对齐策略优先；其他模型仍保留 catalog 与 shared inference 中更大的已验证能力。
     contextWindow: overrides?.contextWindow
       ?? codexAlignedCapabilities?.contextWindow
-      ?? Math.max(catalogContextWindow, inferredContextWindow),
-    // Pi catalog 缺少时，GLM-5.3 系列仍按官方 128K 输出上限注册。
+      ?? resolvedContextWindow,
+    // Pi catalog 缺少时，优先采用家族规则推断的输出上限，最后回落到 64K 默认值。
     maxTokens: overrides?.maxOutputTokens
       ?? (isVolcengineGlm5x
         ? VOLCENGINE_GLM_MAX_TOKENS
@@ -802,8 +836,15 @@ async function resolvePiModelDefaults(input: {
               ? MIMO_V26_FAMILY_MAX_TOKENS
               : isCatalogMissingMiniMaxM4Family
                 ? MINIMAX_M4_FAMILY_MAX_TOKENS
-                : DEFAULT_MAX_TOKENS))),
+                : inferred?.maxOutputTokens ?? DEFAULT_MAX_TOKENS))),
   }
+}
+
+const MODALITY_ORDER: readonly ModelModality[] = ['text', 'image', 'video', 'audio']
+
+function mergeModalities(base: readonly ModelModality[], extra: readonly ModelModality[]): ModelModality[] {
+  const set = new Set<ModelModality>([...base, ...extra])
+  return MODALITY_ORDER.filter((m) => set.has(m))
 }
 
 /**
@@ -816,14 +857,38 @@ export async function resolveModelCapabilitySummary(
   const resolvedModelId = stripLegacyAgentSdkContextSuffix(modelId)
   const defaults = await resolvePiModelDefaults({ provider, model: resolvedModelId })
   const catalogModel = resolvedModelId ? await findPiCatalogModel(provider, resolvedModelId) : undefined
+  const inferred = inferModelCapabilities(resolvedModelId)
   const imageCapability = await resolvePiImageInputCapability(provider, resolvedModelId)
   const reasoningCapability = await resolvePiReasoningCapability(provider, resolvedModelId)
+
+  const catalogInputModalities: ModelModality[] | undefined = catalogModel
+    ? (catalogModel.input.includes('image') ? ['text', 'image'] : ['text'])
+    : undefined
+  const inputModalities: ModelModality[] | undefined = inferred
+    ? mergeModalities(inferred.inputModalities, catalogInputModalities ?? [])
+    : catalogInputModalities
+  const outputModalities: ModelModality[] | undefined = inferred
+    ? [...inferred.outputModalities]
+    : catalogModel
+      ? ['text']
+      : undefined
+
+  const detectionSource: ModelCapabilitySummary['detectionSource'] = catalogModel
+    ? 'catalog'
+    : inferred
+      ? 'inferred'
+      : 'fallback'
+
   return {
+    category: inferred?.category ?? 'chat',
     contextWindow: defaults.contextWindow,
     maxOutputTokens: defaults.maxTokens,
     imageInput: imageCapability === 'unknown' ? undefined : imageCapability === 'supported',
-    reasoning: reasoningCapability ? true : catalogModel?.reasoning,
-    detected: Boolean(catalogModel),
+    ...(inputModalities ? { inputModalities } : {}),
+    ...(outputModalities ? { outputModalities } : {}),
+    reasoning: reasoningCapability ? true : (catalogModel?.reasoning ?? inferred?.reasoning),
+    detected: detectionSource !== 'fallback',
+    detectionSource,
   }
 }
 

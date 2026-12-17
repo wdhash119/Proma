@@ -61,8 +61,8 @@ const BINARY: Asset = {
   remoteUrl: `${RELEASE_BASE_URL}/flash-sh-windows-x64.exe`,
   localPath: join('target', 'release', 'flash-sh.exe'),
   fileName: 'flash-sh.exe',
-  sha256: 'c2a74b3e2d4aefe6679c563a0e7ba19714012a2b5ef14b258cb102a4fbfb24fc',
-  sizeBytes: 2_527_744,
+  sha256: 'ed7f36a787547230077d371754110cf121e42a8a1aa7ef15c98dcd651a7a1d3c',
+  sizeBytes: 2_674_176,
 }
 
 /** PATH shim 文件名：同一份二进制以这两个名字出现在 flash-sh 模式的前置目录。 */
@@ -83,22 +83,22 @@ const LICENSES: Asset[] = [
     remoteUrl: `${RAW_BASE_URL}/NOTICE`,
     localPath: 'NOTICE',
     fileName: 'NOTICE',
-    sha256: 'e2641cd3751cc41114b8342d02e9b1f8c319d384661e31f598608fb4cc6ca200',
+    sha256: 'c5a5fe74b0142e9672c713cc2783693e8d488822a6231a5eec772bd7b0f346ce',
     sizeBytes: 880,
   },
   {
     remoteUrl: `${RAW_BASE_URL}/THIRD_PARTY_LICENSES.md`,
     localPath: 'THIRD_PARTY_LICENSES.md',
     fileName: 'THIRD_PARTY_LICENSES.md',
-    sha256: 'dc5f98a848bf8c083201a13ef6b61d31f2f7925840b1b386d6d2a67053706ca1',
-    sizeBytes: 2_316,
+    sha256: '3e1587a961c06f140d72613b804a0579612330392cc6603a7e56fe9c94afe47a',
+    sizeBytes: 2_233,
   },
   {
     remoteUrl: `${RAW_BASE_URL}/THIRD_PARTY_LICENSE_TEXTS.txt`,
     localPath: 'THIRD_PARTY_LICENSE_TEXTS.txt',
     fileName: 'THIRD_PARTY_LICENSE_TEXTS.txt',
-    sha256: 'df1d9a964990869eef93528bf0725f5127db217773ff70e7fdb90b3b877c207b',
-    sizeBytes: 17_001,
+    sha256: 'f891a1f6bf51b24682cf2e67b4f65f9b592a81169234c713a3a2e07bdffa6af3',
+    sizeBytes: 16_983,
   },
 ]
 

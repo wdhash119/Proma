@@ -123,7 +123,16 @@ interface DelegationRecord {
 
 
 const RESULT_SUMMARY_CHAR_LIMIT = 50_000
+const WAIT_RESULT_PREVIEW_CHAR_LIMIT = 1_200
+const GET_RESULT_DEFAULT_CHAR_LIMIT = 10_000
+const BOARD_NOTES_COMPACT_CHAR_LIMIT = 300
+const BOARD_GET_DEFAULT_MESSAGE_LIMIT = 15
 const DELEGATION_GOAL_CHAR_LIMIT = 1_000
+const coordinatorBoardMessageCursors = new Map<string, string>()
+
+export function resetCoordinatorBoardMessageCursor(parentSessionId: string): void {
+  coordinatorBoardMessageCursors.delete(parentSessionId)
+}
 /** live Map 中保留的已结束委派上限，超出时按完成时间清理最老的（持久化仍可回查） */
 const MAX_RETAINED_FINISHED_DELEGATIONS = 200
 
@@ -509,48 +518,66 @@ function assertExecutionModeDelegationArgs(
   return {}
 }
 
-function buildCollaborationBoardFeedback(parentSessionId: string): Record<string, unknown> {
-  const board = getCollaborationBoard(parentSessionId)
+function summarizeBoardTaskCounts(board: CollaborationBoardState): Record<CollaborationBoardTaskStatus, number> {
   const counts: Record<CollaborationBoardTaskStatus, number> = {
-    todo: 0,
-    in_progress: 0,
-    in_review: 0,
-    done: 0,
-    blocked: 0,
+    todo: 0, in_progress: 0, in_review: 0, done: 0, blocked: 0,
   }
-  const readyForVerificationTaskIds: string[] = []
-  const blockedTaskIds: string[] = []
-  for (const task of board.tasks) {
-    counts[task.status] = (counts[task.status] ?? 0) + 1
-    if (task.status === 'in_review') readyForVerificationTaskIds.push(task.id)
-    if (task.status === 'blocked') blockedTaskIds.push(task.id)
+  for (const task of board.tasks) counts[task.status] = (counts[task.status] ?? 0) + 1
+  return counts
+}
+
+function compactBoardTask(
+  task: CollaborationBoardState['tasks'][number],
+  options: { includeDescription?: boolean } = {},
+): Record<string, unknown> {
+  return {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    assignee: task.assignee,
+    ...(task.ownedScope ? { ownedScope: task.ownedScope } : {}),
+    ...(task.delegationId ? { delegationId: task.delegationId } : {}),
+    ...(options.includeDescription && task.description ? { description: task.description } : {}),
+    ...(task.notes ? { notes: truncateText(task.notes, BOARD_NOTES_COMPACT_CHAR_LIMIT) } : {}),
   }
+}
+
+export function buildCollaborationBoardFeedback(parentSessionId: string): Record<string, unknown> {
+  const board = getCollaborationBoard(parentSessionId)
+  const counts = summarizeBoardTaskCounts(board)
+  const readyForVerificationTaskIds = board.tasks.filter((t) => t.status === 'in_review').map((t) => t.id)
+  const blockedTaskIds = board.tasks.filter((t) => t.status === 'blocked').map((t) => t.id)
   const runningWorkers = getRunningDelegationCount(parentSessionId, { excludeVerifiers: true })
   const runningVerifiers = getRunningDelegationCount(parentSessionId, { onlyVerifiers: true })
-  const hasRunningOrPending = counts.todo > 0 || counts.in_progress > 0
-  let nextStepHint: string
-  if (board.tasks.length === 0) {
-    nextStepHint = '共享协同看板尚无任务，请先调用 board_create_tasks 拆分无冲突任务并指派具名成员。'
-  } else if (counts.blocked > 0) {
-    nextStepHint = `看板存在需处理/阻塞任务（${blockedTaskIds.join(', ')}），请立即查看 verifier 结论与动态；若责任 worker 仍在运行可直接用 steer_delegation 实时纠偏，否则视情况立即派出空闲 worker（通过 continue_delegation 续派原 worker，或在并发额度内 delegate_agent 新派空闲 worker）马上修复并交由 verifier 复验，不必等待其余任务结束。`
-  } else if (counts.in_review > 0 && hasRunningOrPending) {
-    nextStepHint = `任务 ${readyForVerificationTaskIds.join(', ')} 已率先进入待验证（in_review），而其他任务仍在推进中。请优先判断这些已完成任务是否可独立验证——若可独立验收，不必干等所有 worker 完工，可立即并行派出一个或多个具名 verifier（如 verifier-1 / verifier-api / verifier-ui，受独立验证并发上限约束）验证，同时继续用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 监听其余成员。`
-  } else if (counts.in_review > 0) {
-    nextStepHint = `看板存在待验证（in_review）任务（${readyForVerificationTaskIds.join(', ')}），可由协调器按任务独立性并行派出一个或多个具名 verifier（如 verifier-1 / verifier-2）审查 diff 与运行测试，并将看板任务更新为 done 或 blocked。`
-  } else if (hasRunningOrPending) {
-    nextStepHint = '看板仍有推进中（todo / in_progress）任务，请用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 持续监听早完工成员与重要汇报，必要时用 steer_delegation 实时纠偏。'
-  } else {
-    nextStepHint = '共享协同看板所有任务已全部完成（done），可以汇总结果与验证结论交付给用户。'
-  }
+  const hasActive = counts.todo > 0 || counts.in_progress > 0
+  const nextStepHint = board.tasks.length === 0
+    ? '看板尚无任务，先调用 board_create_tasks 拆分无冲突任务。'
+    : counts.blocked > 0
+      ? `阻塞任务 ${blockedTaskIds.join(', ')}：用 steer_delegation 纠偏或派空闲 worker 修复后复验。`
+      : counts.in_review > 0 && hasActive
+        ? `待验任务 ${readyForVerificationTaskIds.join(', ')} 可立即并行派 verifier，同时继续 wait_for_delegations(mode:"any")。`
+        : counts.in_review > 0
+          ? `待验任务 ${readyForVerificationTaskIds.join(', ')}：并行派 verifier 审查并更新为 done/blocked。`
+          : hasActive
+            ? '仍有推进中任务，继续 wait_for_delegations(mode:"any", wakeOnBoardEvent:true) 监听。'
+            : '全部任务已 done，可汇总交付。'
+
+  const allMessages = board.messages ?? []
+  const lastSeenId = coordinatorBoardMessageCursors.get(parentSessionId)
+  const idx = lastSeenId ? allMessages.findIndex((m) => m.id === lastSeenId) : -1
+  const newMessages = (idx >= 0 ? allMessages.slice(idx + 1) : allMessages.slice(-8)).slice(-8)
+  const latest = allMessages[allMessages.length - 1]
+  if (latest) coordinatorBoardMessageCursors.set(parentSessionId, latest.id)
+
   return {
     total: board.tasks.length,
     counts,
     runningWorkers,
     runningVerifiers,
-    readyForVerificationTaskIds,
-    blockedTaskIds,
-    tasks: board.tasks,
-    recentMessages: (board.messages ?? []).slice(-8),
+    ...(readyForVerificationTaskIds.length > 0 ? { readyForVerificationTaskIds } : {}),
+    ...(blockedTaskIds.length > 0 ? { blockedTaskIds } : {}),
+    tasks: board.tasks.map((task) => compactBoardTask(task, { includeDescription: false })),
+    ...(newMessages.length > 0 ? { newMessages } : {}),
     nextStepHint,
   }
 }
@@ -800,49 +827,114 @@ function getDelegationSummary(record: DelegationRecord): Record<string, unknown>
   }
 }
 
+export function buildCompactDelegationView(
+  input: {
+    delegationId: string
+    title?: string
+    agentName?: string
+    boardTaskId?: string
+    pipelineStage?: DeepResearchStage
+    pipelineTrack?: DeepResearchTrack
+    pipelineRound?: number
+    role?: AgentDelegationRole
+    status?: AgentDelegationStatus
+    error?: string
+    resultSummary?: string
+    pendingBlockedEvents?: BlockedEvent[]
+    alreadyDelivered?: boolean
+  },
+  options: { includePreview?: boolean; previewLimit?: number } = {},
+): Record<string, unknown> {
+  const includePreview = options.includePreview ?? false
+  const previewLimit = options.previewLimit ?? WAIT_RESULT_PREVIEW_CHAR_LIMIT
+  const summaryText = input.resultSummary
+  const hasSummary = typeof summaryText === 'string' && summaryText.length > 0
+  return {
+    delegationId: input.delegationId,
+    ...(input.title ? { title: input.title } : {}),
+    ...(input.agentName ? { agentName: input.agentName } : {}),
+    ...(input.boardTaskId ? { boardTaskId: input.boardTaskId } : {}),
+    ...(input.pipelineStage ? { pipelineStage: input.pipelineStage } : {}),
+    ...(input.pipelineTrack ? { pipelineTrack: input.pipelineTrack } : {}),
+    ...(input.pipelineRound ? { pipelineRound: input.pipelineRound } : {}),
+    ...(input.role ? { role: input.role } : {}),
+    status: input.status,
+    ...(input.error ? { error: input.error } : {}),
+    ...(hasSummary ? { resultChars: summaryText.length } : {}),
+    ...(includePreview && hasSummary ? { resultPreview: truncateText(summaryText, previewLimit), ...(summaryText.length > previewLimit ? { resultTruncated: true } : {}) } : {}),
+    ...(!includePreview && input.alreadyDelivered ? { alreadyDelivered: true } : {}),
+    ...(input.pendingBlockedEvents?.length ? { pendingBlockedEvents: input.pendingBlockedEvents } : {}),
+  }
+}
+
+function getDelegationCompactSummary(record: DelegationRecord, options: { includePreview?: boolean; previewLimit?: number } = {}): Record<string, unknown> {
+  return buildCompactDelegationView({
+    delegationId: record.delegationId,
+    title: record.title,
+    agentName: record.agentName,
+    boardTaskId: record.boardTaskId,
+    pipelineStage: record.pipelineStage,
+    pipelineTrack: record.pipelineTrack,
+    pipelineRound: record.pipelineRound,
+    role: record.role,
+    status: record.status,
+    error: record.error,
+    resultSummary: record.resultSummary,
+    pendingBlockedEvents: getPendingBlockedEvents(record.delegationId),
+    alreadyDelivered: record.status !== 'running' && record.deliveredToCoordinator === true,
+  }, options)
+}
+
 function listKnownDelegations(parentSessionId: string): Array<Record<string, unknown>> {
   const live = Array.from(delegations.values())
     .filter((item) => item.parentSessionId === parentSessionId)
-    .map(getDelegationSummary)
-
+    .map((item) => getDelegationCompactSummary(item, { includePreview: false }))
   const liveIds = new Set(live.map((item) => item.delegationId))
   const persisted = listAgentSessions()
     .filter((session) => session.parentSessionId === parentSessionId && session.sourceDelegationId && !liveIds.has(session.sourceDelegationId))
-    .map((session) => ({
-      delegationId: session.sourceDelegationId,
-      parentSessionId,
-      childSessionId: session.id,
-      channelId: session.channelId,
-      modelId: session.modelId,
-      ...getThinkingLevelSummary(session.reasoningLevel),
+    .map((session) => buildCompactDelegationView({
+      delegationId: session.sourceDelegationId!,
       title: session.title,
       role: session.delegationRole,
-      goal: session.delegationGoal,
-      permissionMode: session.permissionMode,
       status: session.delegationStatus,
-      startedAt: session.createdAt,
-      completedAt: session.delegationStatus && session.delegationStatus !== 'running' ? session.updatedAt : undefined,
-    }))
-
+    }, { includePreview: false }))
   return [...live, ...persisted]
 }
 
-function getDelegationResult(parentSessionId: string, delegationId: string): Record<string, unknown> {
+function getDelegationResult(
+  parentSessionId: string,
+  delegationId: string,
+  options: { maxChars?: number } = {},
+): Record<string, unknown> {
+  const effectiveMaxChars = Math.max(
+    200,
+    Math.min(options.maxChars ?? GET_RESULT_DEFAULT_CHAR_LIMIT, RESULT_SUMMARY_CHAR_LIMIT),
+  )
+  const formatResultFields = (summary: string | undefined): Record<string, unknown> => {
+    if (!summary) return {}
+    if (summary.length <= effectiveMaxChars) {
+      return { resultSummary: summary, resultTotalChars: summary.length }
+    }
+    return {
+      resultSummary: truncateText(summary, effectiveMaxChars),
+      resultTotalChars: summary.length,
+      resultTruncated: true,
+    }
+  }
+
   const live = delegations.get(delegationId)
   if (live) {
     if (live.parentSessionId !== parentSessionId) {
       throw new Error(`委派不属于当前父会话: ${delegationId}`)
     }
-    if (live.status !== 'running') {
-      live.deliveredToCoordinator = true
-    }
-    return getDelegationSummary(live)
+    if (live.status !== 'running') live.deliveredToCoordinator = true
+    const base = getDelegationSummary(live)
+    delete base.resultSummary
+    return { ...base, ...formatResultFields(live.resultSummary) }
   }
 
   const session = getPersistedDelegationSession(parentSessionId, delegationId)
-  if (!session) {
-    throw new Error(`未找到当前会话下的委派: ${delegationId}`)
-  }
+  if (!session) throw new Error(`未找到当前会话下的委派: ${delegationId}`)
 
   const resultSummary = session.delegationStatus && session.delegationStatus !== 'running'
     ? summarizeChildResult(session.id)
@@ -862,7 +954,7 @@ function getDelegationResult(parentSessionId: string, delegationId: string): Rec
     status: session.delegationStatus,
     startedAt: session.createdAt,
     completedAt: session.delegationStatus && session.delegationStatus !== 'running' ? session.updatedAt : undefined,
-    resultSummary,
+    ...formatResultFields(resultSummary),
   }
 }
 
@@ -1762,14 +1854,34 @@ export function buildPiCollaborationTools(
               signal,
             })
           : { outcome: 'completed' as const }
-        if (waitOutcome.outcome !== 'aborted') {
-          for (const record of liveRecords) {
-            if (record.status !== 'running') {
-              record.deliveredToCoordinator = true
-            }
+        const newlyFinishedIds = new Set<string>()
+        for (const record of liveRecords) {
+          if (record.status !== 'running' && record.deliveredToCoordinator !== true) {
+            newlyFinishedIds.add(record.delegationId)
           }
         }
-        const allDelegations = [...liveRecords.map(getDelegationSummary), ...settled]
+        if (waitOutcome.outcome !== 'aborted') {
+          for (const record of liveRecords) {
+            if (record.status !== 'running') record.deliveredToCoordinator = true
+          }
+        }
+        const compactSettled = settled.map((item) => buildCompactDelegationView({
+          delegationId: String(item.delegationId ?? ''),
+          title: typeof item.title === 'string' ? item.title : undefined,
+          agentName: typeof item.agentName === 'string' ? item.agentName : undefined,
+          boardTaskId: typeof item.boardTaskId === 'string' ? item.boardTaskId : undefined,
+          role: item.role as AgentDelegationRole | undefined,
+          status: normalizeDelegationStatus(item.status),
+          error: typeof item.error === 'string' ? item.error : undefined,
+          resultSummary: typeof item.resultSummary === 'string' ? item.resultSummary : undefined,
+        }, { includePreview: true, previewLimit: WAIT_RESULT_PREVIEW_CHAR_LIMIT }))
+        const allDelegations = [
+          ...liveRecords.map((record) => getDelegationCompactSummary(record, {
+            includePreview: newlyFinishedIds.has(record.delegationId),
+            previewLimit: WAIT_RESULT_PREVIEW_CHAR_LIMIT,
+          })),
+          ...compactSettled,
+        ]
         // 仅当本次等待目标中存在异常结束的子会话时标记 isError；
         // 等待超时、aborted 与 board_event 唤醒均返回正常结果，避免把仍在运行的子会话误报为失败。
         const abnormal = hasAbnormalDelegation(
@@ -1836,14 +1948,17 @@ export function buildPiCollaborationTools(
     sdk.defineTool({
       name: 'mcp__collaboration__get_delegation_results',
       label: '读取子会话结果',
-      description: '按委派 ID 读取一个或多个 Proma 协作子会话的结果摘要。返回中的 thinkingLevel 表示配置/请求值，不代表模型 capability normalization 后的实际运行档位。',
+      description: '按委派 ID 按需读取子会话详细结果（wait_for_delegations 仅返回精简预览时调用）。默认单条上限 10000 字符，可传 maxChars（最高 50000）。',
       parameters: Type.Object({
         delegationIds: Type.Array(Type.String(), { description: '要读取结果的委派 ID 列表' }),
+        maxChars: Type.Optional(Type.Number({ description: '单条结果最大字符数，默认 10000，上限 50000' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
-        const args = params as { delegationIds: string[] }
+        const args = params as { delegationIds: string[]; maxChars?: number }
         return piJsonResult({
-          delegations: args.delegationIds.map((delegationId) => getDelegationResult(ctx.sessionId, delegationId)),
+          delegations: args.delegationIds.map((delegationId) =>
+            getDelegationResult(ctx.sessionId, delegationId, { maxChars: args.maxChars }),
+          ),
         })
       },
     }),
@@ -2095,10 +2210,25 @@ export function buildPiCollaborationBoardTools(
     sdk.defineTool({
       name: 'mcp__collaboration__board_get',
       label: '读取共享协同看板',
-      description: '读取当前协同模式的共享实时看板状态，查看所有任务、归属范围、具名负责人（工作 Agent / verifier）与公共动态消息流。',
-      parameters: Type.Object({}),
-      async execute() {
-        return toResult({ board: getCollaborationBoard(options.boardSessionId) })
+      description: '读取共享协同看板的任务状态、归属范围与近期公共动态（默认返回最近 15 条动态且省略已 done 任务的冗长描述）。',
+      parameters: Type.Object({
+        messageLimit: Type.Optional(Type.Number({ description: '返回的最近动态条数，默认 15，上限 100' })),
+        includeDoneDescriptions: Type.Optional(Type.Boolean({ description: '是否包含已 done 任务的完整 description，默认 false' })),
+      }),
+      async execute(_toolCallId: string, params: unknown) {
+        const args = (params ?? {}) as { messageLimit?: number; includeDoneDescriptions?: boolean }
+        const board = getCollaborationBoard(options.boardSessionId)
+        const limit = Math.max(0, Math.min(args.messageLimit ?? BOARD_GET_DEFAULT_MESSAGE_LIMIT, 100))
+        const includeDoneDescriptions = Boolean(args.includeDoneDescriptions)
+        const allMessages = board.messages ?? []
+        return toResult({
+          counts: summarizeBoardTaskCounts(board),
+          tasks: board.tasks.map((task) =>
+            compactBoardTask(task, { includeDescription: includeDoneDescriptions || task.status !== 'done' }),
+          ),
+          totalMessages: allMessages.length,
+          messages: limit > 0 ? allMessages.slice(-limit) : [],
+        })
       },
     }),
     sdk.defineTool({
@@ -2140,7 +2270,10 @@ export function buildPiCollaborationBoardTools(
           },
           options.actorName,
         )
-        return toResult(updated)
+        return toResult({
+          task: compactBoardTask(updated.task, { includeDescription: false }),
+          counts: summarizeBoardTaskCounts(updated.board),
+        })
       },
     }),
     sdk.defineTool({
@@ -2173,7 +2306,7 @@ export function buildPiCollaborationBoardTools(
           mentions: args.mentions,
           taskId: args.taskId,
         })
-        return toResult(posted)
+        return toResult({ message: posted.message })
       },
     }),
   ]
@@ -2215,7 +2348,10 @@ export function buildPiCollaborationBoardTools(
             args.tasks,
             options.actorName,
           )
-          return toResult(result)
+          return toResult({
+            created: result.created.map((task) => compactBoardTask(task, { includeDescription: false })),
+            counts: summarizeBoardTaskCounts(result.board),
+          })
         },
       }),
     )

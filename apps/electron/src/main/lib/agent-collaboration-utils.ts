@@ -259,7 +259,7 @@ ${input.task.trim()}
 
 ## 输出要求
 
-${expectedOutput || '最终回复请包含：关键发现、已执行操作、验证结果、剩余风险或建议。'}`
+${expectedOutput || '最终回复请保持精炼结构化（建议控制在 800 字以内），仅包含：1) 结论与关键发现；2) 改动文件路径清单；3) 关键验证命令与结果；4) 剩余风险或阻塞点。不要在最终回复中粘贴大段完整源码或冗长原始日志。'}`
 }
 
 export function buildDelegationTaskWithSharedContext(input: {

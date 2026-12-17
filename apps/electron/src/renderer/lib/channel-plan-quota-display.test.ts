@@ -57,6 +57,34 @@ describe('独立渠道额度徽标显示', () => {
     expect(getPlanQuotaDisplay(result, 'openai-codex', NOW)?.summary).toBe('5H 86% · 1h · 周 93% · 5天')
   })
 
+  test('Given MiniMax M Plan 5 小时与每周额度 When 格式化 Then 同时展示 5H 与周限额', () => {
+    const result = quota({
+      provider: 'minimax',
+      planName: 'MiniMax M Plan',
+      windows: [
+        quotaWindow({ type: '5h', label: '每 5 小时', remainingPercent: 92, usedPercent: 8, resetAt: NOW + 60 * 60 * 1000 }),
+        quotaWindow({ type: 'weekly', label: '每周额度', remainingPercent: 81, usedPercent: 19, resetAt: NOW + 6 * 24 * 60 * 60 * 1000 }),
+      ],
+    })
+    const display = getPlanQuotaDisplay(result, 'minimax', NOW)!
+    expect(display.summary).toBe('5H 92% · 1h · 周 81% · 6天')
+    expect(display.title).toContain('MiniMax M Plan')
+    expect(display.title).toContain('每周额度: 剩余 81%')
+  })
+
+  test('Given MiniMax M Plan Scale 仅含周额度 When 格式化 Then 摘要直接展示周限额', () => {
+    const result = quota({
+      provider: 'minimax',
+      planName: 'MiniMax M Plan',
+      windows: [
+        quotaWindow({ type: 'weekly', label: '每周额度', remainingPercent: 73, usedPercent: 27, resetAt: NOW + 3 * 24 * 60 * 60 * 1000 }),
+      ],
+    })
+    const display = getPlanQuotaDisplay(result, 'minimax', NOW)!
+    expect(display.summary).toBe('周 73% · 3天')
+    expect(display.title).toContain('每周额度: 剩余 73%')
+  })
+
   test('Given DeepSeek 金额余额 When 格式化 Then 只显示金额不附加窗口标签', () => {
     const result = quota({
       planName: 'DeepSeek 账户余额',

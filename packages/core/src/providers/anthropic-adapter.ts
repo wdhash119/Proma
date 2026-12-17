@@ -314,7 +314,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     const manualThinkingBudget = 16384
     let maxTokens: number
     if (this.providerType === 'minimax') {
-      maxTokens = 2048
+      maxTokens = 32000
     } else if (!input.thinkingEnabled) {
       maxTokens = 8192
     } else if (capability.mode === 'manual-only') {

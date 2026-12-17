@@ -243,7 +243,7 @@ export function normalizeAnthropicProviderUrl(baseUrl: string, provider: Provide
  *
  * Anthropic 兼容格式要求用户直接填写完整请求端点。
  * 内置 Anthropic 协议供应商仍允许填写协议根地址，例如：
- * - minimax: "https://api.minimaxi.com/anthropic" → ".../anthropic/v1/messages"
+ * - minimax: "https://api.minimax.cn/anthropic" → ".../anthropic/v1/messages"
  * - anthropic-compatible: "https://gateway.example.com/v1/messages" → 原样使用
  */
 export function resolveAnthropicMessagesUrl(baseUrl: string, provider: ProviderType): string {

@@ -16,6 +16,9 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000
 /** 1M 上下文窗口 */
 export const ONE_MILLION_CONTEXT_WINDOW = 1_000_000
 
+/** MiniMax M4 系列官方上下文窗口（512K）。 */
+export const MINIMAX_M4_CONTEXT_WINDOW = 524_288
+
 /** ChatGPT Codex 已验证的 GPT-5.x 上下文窗口；第三方同名模型沿用此展示基线。 */
 export const CODEX_GPT_54_55_CONTEXT_WINDOW = 272_000
 export const CODEX_GPT_54_MINI_CONTEXT_WINDOW = 400_000
@@ -157,6 +160,7 @@ export function inferContextWindow(model?: string): number | undefined {
   if (codexAlignedWindow !== undefined) return codexAlignedWindow
   const geminiCapability = getGeminiModelCapability(model)
   if (geminiCapability) return geminiCapability.contextWindow
+  if (model.toLowerCase().includes('minimax-m4')) return MINIMAX_M4_CONTEXT_WINDOW
   if (supports1MContext(model)) return ONE_MILLION_CONTEXT_WINDOW
   return DEFAULT_CONTEXT_WINDOW
 }

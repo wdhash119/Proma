@@ -65,6 +65,8 @@ const VOLCENGINE_GLM_MAX_TOKENS = 128_000
 const GLM_53_FAMILY_MAX_TOKENS = 131_072
 /** MiMo-V2.6 系列（pro / flash / pro-ultraspeed）官方最大输出均为 128K。 */
 const MIMO_V26_FAMILY_MAX_TOKENS = 128_000
+/** MiniMax M4 系列官方最大输出为 128K（131072）。 */
+const MINIMAX_M4_FAMILY_MAX_TOKENS = 131_072
 const CODEX_BASE_URL = 'https://chatgpt.com/backend-api'
 const CODEX_MAX_TOKENS = 128_000
 /** 已从 ChatGPT Codex 订阅下线、不得再展示或运行的模型。 */
@@ -749,6 +751,7 @@ async function resolvePiModelDefaults(input: {
   // MiMo-V2.6 刚发布，Pi catalog 未收录时仍按官方规格注册，避免回落到 64K 默认值。
   // 家族判定复用 shared 的精确 ID 列表，避免 startsWith 宽匹配误伤未来 ID（如 mimo-v2.60）。
   const isCatalogMissingMimoV26Family = !catalogModel && isMimoV26Model(glmModelId)
+  const isCatalogMissingMiniMaxM4Family = !catalogModel && Boolean(glmModelId?.includes('minimax-m4'))
   const catalogContextWindow = catalogModel?.contextWindow ?? DEFAULT_CONTEXT_WINDOW
   const inferredContextWindow = inferContextWindow(input.model) ?? DEFAULT_CONTEXT_WINDOW
   const shouldForceAdaptiveThinking = shouldForcePiAdaptiveThinking(api, catalogModel, input.model)
@@ -776,7 +779,9 @@ async function resolvePiModelDefaults(input: {
             ? GLM_53_FAMILY_MAX_TOKENS
             : isCatalogMissingMimoV26Family
               ? MIMO_V26_FAMILY_MAX_TOKENS
-              : DEFAULT_MAX_TOKENS))),
+              : isCatalogMissingMiniMaxM4Family
+                ? MINIMAX_M4_FAMILY_MAX_TOKENS
+                : DEFAULT_MAX_TOKENS))),
   }
 }
 

@@ -48,6 +48,7 @@ import {
 import { refreshCodexOAuth } from './codex-oauth-service'
 import { refreshGithubCopilotOAuth } from './github-copilot-oauth-service'
 import { refreshXaiOAuth } from './xai-oauth-service'
+import { parseMiniMaxPlanQuotaResponse, resolveMiniMaxPlanQuotaUrl } from './minimax-plan-quota'
 import { refreshXaiOAuthCredentialsSerial, rememberXaiOAuthCredentials } from './xai-oauth-credentials'
 import { parseCodexPlanQuotaResponse } from './codex-plan-quota'
 import { queryGithubCopilotPlanQuota } from './github-copilot-plan-quota'
@@ -1339,14 +1340,7 @@ async function queryKimiPlanQuota(apiKey: string, proxyUrl?: string): Promise<Ch
 
 async function queryMiniMaxPlanQuota(apiKey: string, baseUrl: string, proxyUrl?: string): Promise<ChannelPlanQuotaResult> {
   const fetchFn = getFetchFn(proxyUrl)
-  let requestUrl = 'https://www.minimaxi.com/v1/token_plan/remains'
-  try {
-    if (new URL(baseUrl).hostname.includes('minimax.io')) {
-      requestUrl = requestUrl.replace('.minimaxi.com', '.minimax.io')
-    }
-  } catch {
-    // 保持默认查询地址
-  }
+  const requestUrl = resolveMiniMaxPlanQuotaUrl(baseUrl)
 
   const response = await fetchFn(requestUrl, withTimeout({
     method: 'GET',
@@ -1358,64 +1352,17 @@ async function queryMiniMaxPlanQuota(apiKey: string, baseUrl: string, proxyUrl?:
   }))
   const responseText = await response.text()
   if (!response.ok) {
-    return createUnsupportedPlanQuota('minimax', `MiniMax Token Plan 额度查询失败: HTTP ${response.status}`)
+    return createUnsupportedPlanQuota('minimax', `MiniMax M Plan 额度查询失败: HTTP ${response.status}`)
   }
 
-  let data: {
-    model_remains?: Array<{
-      model_name: string
-      current_interval_remaining_percent?: number
-      current_weekly_total_count?: number
-      current_weekly_remaining_percent?: number
-      end_time?: number
-      weekly_end_time?: number
-    }>
-    base_resp?: { status_code: number; status_msg: string }
-  }
+  let data: unknown
   try {
     data = JSON.parse(responseText)
   } catch {
-    return createUnsupportedPlanQuota('minimax', 'MiniMax Token Plan 额度响应格式错误')
+    return createUnsupportedPlanQuota('minimax', 'MiniMax M Plan 额度响应格式错误')
   }
 
-  if (data.base_resp && data.base_resp.status_code !== 0) {
-    return createUnsupportedPlanQuota('minimax', data.base_resp.status_msg || 'MiniMax Token Plan 额度查询失败')
-  }
-
-  const general = (data.model_remains ?? []).filter((item) => item.model_name === 'general')
-  if (general.length === 0) {
-    return createUnsupportedPlanQuota('minimax', 'MiniMax Token Plan 未返回通用额度数据')
-  }
-
-  const windows: ChannelPlanQuotaWindow[] = []
-  for (const item of general) {
-    const intervalRemaining = clampPercent(item.current_interval_remaining_percent ?? 100)
-    windows.push({
-      type: '5h',
-      label: '每 5 小时',
-      remainingPercent: intervalRemaining,
-      usedPercent: clampPercent(100 - intervalRemaining),
-      ...planQuotaResetAt(item.end_time),
-    })
-    if (item.current_weekly_total_count) {
-      const weeklyRemaining = clampPercent(item.current_weekly_remaining_percent ?? 100)
-      windows.push({
-        type: 'weekly',
-        label: '每周额度',
-        remainingPercent: weeklyRemaining,
-        usedPercent: clampPercent(100 - weeklyRemaining),
-        ...planQuotaResetAt(item.weekly_end_time),
-      })
-    }
-  }
-
-  return {
-    supported: true,
-    provider: 'minimax',
-    planName: 'MiniMax Token Plan',
-    windows,
-    updatedAt: Date.now(),
-  }
+  return parseMiniMaxPlanQuotaResponse(data)
 }
 
 function formatDeepSeekBalanceAmount(currency: string | undefined, value: string | number | undefined): string {

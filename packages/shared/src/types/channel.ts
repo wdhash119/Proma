@@ -64,7 +64,7 @@ export const PROVIDER_DEFAULT_URLS: Record<ProviderType, string> = {
   zhipu: 'https://open.bigmodel.cn/api/paas/v4',
   'zhipu-coding': 'https://open.bigmodel.cn/api/anthropic',
   'zhipu-coding-team': 'https://open.bigmodel.cn/api/anthropic',
-  minimax: 'https://api.minimaxi.com/anthropic',
+  minimax: 'https://api.minimax.cn/anthropic',
   // 火山引擎 API 使用官方 OpenAI 兼容协议根地址。
   'doubao-api': 'https://ark.cn-beijing.volces.com/api/v3',
   qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -101,7 +101,7 @@ export const PROVIDER_LABELS: Record<ProviderType, string> = {
   zhipu: '智谱 AI',
   'zhipu-coding': '智谱 Coding Plan',
   'zhipu-coding-team': '智谱 Coding Plan 团队版',
-  minimax: 'MiniMax (API&编程包)',
+  minimax: 'MiniMax (API & M Plan)',
   'doubao-api': '火山引擎 API',
   qwen: '通义千问',
   'qwen-anthropic': '通义千问 (Anthropic 协议·旧版)',

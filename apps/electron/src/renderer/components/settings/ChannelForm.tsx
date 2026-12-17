@@ -529,8 +529,9 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
         ])
       } else if (p === 'minimax') {
         setModels([
+          { id: 'MiniMax-M4', name: 'MiniMax-M4', enabled: true },
+          { id: 'MiniMax-M4-Highspeed', name: 'MiniMax-M4-Highspeed', enabled: true },
           { id: 'MiniMax-M3', name: 'MiniMax-M3', enabled: true },
-          { id: 'MiniMax-M2.7', name: 'MiniMax-M2.7', enabled: true },
         ])
       } else if (p === 'xiaomi' || p === 'xiaomi-token-plan') {
         setModels([

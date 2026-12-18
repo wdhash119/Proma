@@ -1480,6 +1480,7 @@ export class AgentOrchestrator {
           disabledUserSkillSlugs: appSettings.disabledUserSkillSlugs ?? [],
           skillWorkspaceSlug: workspaceSlug,
         } : {}),
+        ...(workspace?.sshTarget ? { sshTarget: workspace.sshTarget } : {}),
         ...(mentionedSkills?.length ? { skillMentions: mentionedSkills } : {}),
         onSkillActivated: recordSkillActivation,
         ...(isCompactCommand ? { compactRequest: true } : {}),

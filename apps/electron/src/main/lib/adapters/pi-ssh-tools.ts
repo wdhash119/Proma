@@ -10,12 +10,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
 import type { SshProjectTarget } from '@proma/shared'
 import { getAgentWorkspace } from '../agent-workspace-manager'
-import {
-  execRemoteCommand,
-  listRemoteDirectory,
-  readRemoteFile,
-  writeRemoteFile,
-} from '../ssh-service'
+import { sshSessionManager } from '../ssh-session-manager'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 
@@ -87,7 +82,7 @@ export function buildSshWorkspaceTools(
         const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs)
           ? Math.min(Math.max(Math.floor(input.timeoutMs), 1_000), 180_000)
           : 30_000
-        const result = await execRemoteCommand(sshTarget, command, {
+        const result = await sshSessionManager.exec(sshTarget, command, {
           cwd: effectiveCwd,
           timeoutMs,
         })
@@ -114,7 +109,7 @@ export function buildSshWorkspaceTools(
       async execute(_toolCallId, params) {
         const input = params as { dirPath?: string }
         const targetDir = resolveRemoteToolPath(remoteRoot, input.dirPath)
-        const result = await listRemoteDirectory(sshTarget, targetDir)
+        const result = await sshSessionManager.listDirectory(sshTarget, targetDir)
         const lines = result.entries.map((entry) => `${entry.isDirectory ? '[DIR] ' : '[FILE]'} ${entry.name}`)
         const text = [
           `[SSH ${hostLabel}] 目录：${result.currentPath}（共 ${result.entries.length} 项）`,
@@ -138,7 +133,7 @@ export function buildSshWorkspaceTools(
           throw new Error('filePath 不能为空')
         }
         const targetPath = resolveRemoteToolPath(remoteRoot, input.filePath)
-        const content = await readRemoteFile(sshTarget, targetPath, input.maxBytes)
+        const content = await sshSessionManager.readFileText(sshTarget, targetPath, input.maxBytes)
         return buildTextResult(content, { host: hostLabel, filePath: targetPath, length: content.length })
       },
     }),
@@ -160,7 +155,7 @@ export function buildSshWorkspaceTools(
           throw new Error('content 必须为字符串')
         }
         const targetPath = resolveRemoteToolPath(remoteRoot, input.filePath)
-        await writeRemoteFile(sshTarget, targetPath, input.content)
+        await sshSessionManager.writeFileText(sshTarget, targetPath, input.content)
         return buildTextResult(`已写入远端文件：${targetPath}（${input.content.length} 字符）`, {
           host: hostLabel,
           filePath: targetPath,

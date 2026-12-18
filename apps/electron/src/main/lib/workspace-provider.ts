@@ -21,12 +21,8 @@ import { getLocalProjectRootStatus } from './project-root-health'
 import { formatSshDisplayLabel } from './ssh-config-parser'
 import {
   checkSshProjectRootStatus,
-  createRemoteDirectory,
-  execRemoteCommand,
-  listRemoteDirectory,
-  readRemoteFile,
-  writeRemoteFile,
 } from './ssh-service'
+import { sshSessionManager } from './ssh-session-manager'
 
 const execAsync = promisify(exec)
 
@@ -137,23 +133,23 @@ export class SshWorkspaceProvider implements WorkspaceProvider {
   }
 
   listDirectory(dirPath?: string): Promise<SshListDirResult> {
-    return listRemoteDirectory(this.target, dirPath ?? this.target.remotePath)
+    return sshSessionManager.listDirectory(this.target, dirPath ?? this.target.remotePath)
   }
 
   readFile(filePath: string, maxBytes?: number): Promise<string> {
-    return readRemoteFile(this.target, filePath, maxBytes)
+    return sshSessionManager.readFileText(this.target, filePath, maxBytes)
   }
 
   writeFile(filePath: string, content: string): Promise<void> {
-    return writeRemoteFile(this.target, filePath, content)
+    return sshSessionManager.writeFileText(this.target, filePath, content)
   }
 
   createDirectory(dirPath: string): Promise<string> {
-    return createRemoteDirectory(this.target, dirPath)
+    return sshSessionManager.mkdir(this.target, dirPath)
   }
 
   exec(command: string, options?: { cwd?: string; timeoutMs?: number }): Promise<SshExecResult> {
-    return execRemoteCommand(this.target, command, options)
+    return sshSessionManager.exec(this.target, command, options)
   }
 }
 

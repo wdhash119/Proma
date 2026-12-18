@@ -27,6 +27,7 @@ import type {
   AgentToolCallDelta,
   SDKUserMessageInput,
   SkillActivation,
+  SshProjectTarget,
 } from '@proma/shared'
 import {
   calculatePiAutoCompactionReserveTokens,
@@ -78,6 +79,7 @@ import { presentArtifacts } from '../session-artifact-service'
 import { ProjectInstructionScopeController } from './pi-project-instruction-scope'
 import type { ProjectInstructionSource } from '../project-instruction-resolver'
 import { createFlashShBashOperations } from './flash-sh-bash-operations'
+import { appendSshWorkspaceInstruction, buildSshBuiltinToolDefinitions } from './pi-ssh-operations'
 import { createCodexFastModeExtension, withCodexFastModeServiceTier } from './pi-codex-request-settings'
 import { createDeepSeekReasoningRequestExtension } from './pi-deepseek-reasoning-request-settings'
 import { createOpenAIReasoningRequestExtension } from './pi-openai-reasoning-request-settings'
@@ -211,6 +213,8 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
   initialUserMessageUuid?: string
   /** Workspace that owns `additionalSkillPaths`, used for relocatable Skill previews. */
   skillWorkspaceSlug?: string
+  /** SSH 远端项目目标；设置时将全部 7 个 Pi 内置开发工具透明路由到远端 SSH 主机。 */
+  sshTarget?: SshProjectTarget
   /** Skill 成功加载并注入 prompt 后回调。 */
   onSkillActivated?: (activations: SkillActivation[], userMessageUuid: string) => void
   proxyUrl?: string
@@ -1355,7 +1359,19 @@ function buildBuiltinToolDefinitions(
   canUseTool: PiAgentQueryOptions['canUseTool'],
   runtimeEnv: AgentRuntimeEnv | undefined,
   visionRelayRead: PiAgentQueryOptions['visionRelayRead'],
+  sshTarget?: SshProjectTarget,
 ): ToolDefinition[] {
+  if (sshTarget) {
+    const sshDefinitions = buildSshBuiltinToolDefinitions(
+      sdk,
+      cwd,
+      sshTarget,
+      (ops) => withDefaultBashTimeout(ops),
+    )
+    return sshDefinitions.map((tool) =>
+      wrapToolWithPermission(tool as unknown as ToolDefinition<TSchema, unknown, unknown>, { canUseTool }) as ToolDefinition)
+  }
+
   const shellTool = selectPiBuiltinShellTool(process.platform, runtimeEnv)
   // 强制档下 Read 的图片结果必须先经视觉模型转成文本，才允许进入 transcript。
   const readTool = visionRelayRead
@@ -1728,6 +1744,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           input.canUseTool,
           input.runtimeEnv,
           input.visionRelayRead,
+          input.sshTarget,
         ),
         ...buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId),
         ...wrapCustomToolDefinitions(
@@ -1856,7 +1873,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         additionalSkillPaths: input.additionalSkillPaths ?? [],
         skillsOverride: createPromaSkillsOverride(input.additionalSkillPaths, input.disabledUserSkillSlugs),
         ...(extensionFactories.length > 0 && { extensionFactories }),
-        systemPromptOverride: () => appendWindowsBaseModeInstruction(input.systemPrompt, input.runtimeEnv),
+        systemPromptOverride: () => input.sshTarget
+          ? appendSshWorkspaceInstruction(input.systemPrompt, input.sshTarget)
+          : appendWindowsBaseModeInstruction(input.systemPrompt, input.runtimeEnv),
       })
       await resourceLoader.reload()
       active.resourceLoader = resourceLoader

@@ -20,6 +20,8 @@ import {
 } from './ssh-config-parser'
 import {
   Fsh2Client,
+  type Fsh2BgJob,
+  type Fsh2BgLogsResult,
   type Fsh2FsStatResult,
   type Fsh2SearchFindResult,
   type Fsh2SearchGrepResult,
@@ -671,6 +673,170 @@ export class SshSessionManager {
       entries,
       truncated: entries.length >= maxResults,
     }
+  }
+
+  // =========================================================================
+  // 远端托管后台任务（优先走 FSH2 BG_*，降级走 POSIX nohup + ~/.proma/jobs）
+  // =========================================================================
+
+  async bgStart(
+    target: SshConnectionTarget,
+    options: {
+      cmd: string
+      cwd?: string
+      jobId?: string
+      logPath?: string
+      env?: Record<string, string>
+    },
+  ): Promise<Fsh2BgJob> {
+    const client = await this.getFsh2Client(target)
+    if (client) {
+      return client.bgStart(options)
+    }
+
+    const jobId = (options.jobId?.trim() || `bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+    const cwd = options.cwd?.trim() || target.remotePath || '~'
+    const logPath = options.logPath?.trim() || `$HOME/.proma/logs/${jobId}.log`
+    const envExports = Object.entries(options.env ?? {})
+      .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+      .map(([k, v]) => `export ${k}=${quotePosixShellArg(v)}`)
+      .join('; ')
+    const wrappedCmd = envExports ? `${envExports}; ${options.cmd}` : options.cmd
+    const startedAtMs = Date.now()
+
+    const script = [
+      `mkdir -p "$HOME/.proma/jobs" "$HOME/.proma/logs"`,
+      `cd ${quoteRemotePathForShell(cwd)}`,
+      `LOG_PATH="${logPath}"`,
+      `nohup sh -c ${quotePosixShellArg(wrappedCmd)} > "$LOG_PATH" 2>&1 < /dev/null &`,
+      `PID=$!`,
+      `printf '%s\n' "$PID"`,
+      `printf '%s\n' "$LOG_PATH"`,
+    ].join('\n')
+
+    const res = await runSshCommand(target, script, { timeoutMs: 15_000 })
+    if (res.exitCode !== 0) {
+      throw new Error(`启动远端后台任务失败: ${res.stderr.trim() || `exitCode=${res.exitCode}`}`)
+    }
+    const lines = res.stdout.trim().split('\n')
+    const pid = Number(lines[0]?.trim() || '0')
+    const resolvedLogPath = lines[1]?.trim() || `~/.proma/logs/${jobId}.log`
+    const meta = {
+      job_id: jobId,
+      pid,
+      cmd: options.cmd,
+      cwd,
+      log_path: resolvedLogPath,
+      started_at_ms: startedAtMs,
+    }
+    await runSshCommand(
+      target,
+      `mkdir -p "$HOME/.proma/jobs" && cat > "$HOME/.proma/jobs/${jobId}.json"`,
+      { stdin: JSON.stringify(meta), timeoutMs: 10_000 },
+    )
+    return {
+      ...meta,
+      running: pid > 0,
+      log_size: 0,
+    }
+  }
+
+  async bgList(target: SshConnectionTarget): Promise<Fsh2BgJob[]> {
+    const client = await this.getFsh2Client(target)
+    if (client) {
+      const res = await client.bgList()
+      return res.jobs
+    }
+
+    const script = `for f in "$HOME/.proma/jobs"/*.json; do [ -f "$f" ] || continue; cat "$f"; printf '\\n---PROMA_JOB_SEP---\\n'; done`
+    const res = await runSshCommand(target, script, { timeoutMs: 15_000 })
+    const rawChunks = res.stdout.split('---PROMA_JOB_SEP---').map((s) => s.trim()).filter(Boolean)
+    const jobs: Fsh2BgJob[] = []
+    for (const chunk of rawChunks) {
+      try {
+        const meta = JSON.parse(chunk) as Partial<Fsh2BgJob>
+        if (!meta.job_id) continue
+        const status = await this.bgStatusFallback(target, meta as Fsh2BgJob)
+        jobs.push(status)
+      } catch {
+        // ignore corrupt record
+      }
+    }
+    return jobs.sort((a, b) => b.started_at_ms - a.started_at_ms)
+  }
+
+  private async bgStatusFallback(target: SshConnectionTarget, meta: Fsh2BgJob): Promise<Fsh2BgJob> {
+    const probe = await runSshCommand(
+      target,
+      `if [ "${meta.pid}" -gt 0 ] 2>/dev/null && kill -0 "${meta.pid}" 2>/dev/null; then printf '1'; else printf '0'; fi; printf ' '; stat -c%s ${quotePosixShellArg(meta.log_path)} 2>/dev/null || wc -c < ${quotePosixShellArg(meta.log_path)} 2>/dev/null || printf '0'`,
+      { timeoutMs: 10_000 },
+    )
+    const [aliveStr, sizeStr] = probe.stdout.trim().split(/\s+/)
+    return {
+      ...meta,
+      running: aliveStr === '1',
+      log_size: Number(sizeStr || '0') || 0,
+    }
+  }
+
+  async bgStatus(target: SshConnectionTarget, jobId: string): Promise<Fsh2BgJob> {
+    const client = await this.getFsh2Client(target)
+    if (client) {
+      return client.bgStatus(jobId)
+    }
+    const safeId = jobId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const res = await runSshCommand(target, `cat "$HOME/.proma/jobs/${safeId}.json"`, { timeoutMs: 10_000 })
+    if (res.exitCode !== 0) {
+      throw new Error(`未找到远端后台任务: ${jobId}`)
+    }
+    const meta = JSON.parse(res.stdout) as Fsh2BgJob
+    return this.bgStatusFallback(target, meta)
+  }
+
+  async bgLogs(
+    target: SshConnectionTarget,
+    jobId: string,
+    options?: { offset?: number; maxBytes?: number; tailLines?: number },
+  ): Promise<Fsh2BgLogsResult> {
+    const client = await this.getFsh2Client(target)
+    if (client) {
+      return client.bgLogs(jobId, options)
+    }
+    const job = await this.bgStatus(target, jobId)
+    const maxBytes = options?.maxBytes ?? 64 * 1024
+    const logArg = quotePosixShellArg(job.log_path)
+    const cmd = options?.tailLines && options.tailLines > 0
+      ? `tail -n ${Math.floor(options.tailLines)} ${logArg} 2>/dev/null | tail -c ${maxBytes}`
+      : options?.offset && options.offset > 0
+        ? `tail -c +${Math.floor(options.offset) + 1} ${logArg} 2>/dev/null | head -c ${maxBytes}`
+        : `tail -c ${maxBytes} ${logArg} 2>/dev/null`
+    const res = await runSshCommand(target, cmd, { timeoutMs: 15_000 })
+    const content = res.stdout
+    const byteLen = Buffer.byteLength(content, 'utf-8')
+    const startOffset = options?.offset ?? Math.max(0, job.log_size - byteLen)
+    return {
+      job_id: job.job_id,
+      running: job.running,
+      content,
+      offset: startOffset,
+      next_offset: startOffset + byteLen,
+      total_size: job.log_size,
+      truncated: byteLen >= maxBytes,
+    }
+  }
+
+  async bgStop(target: SshConnectionTarget, jobId: string, force = false): Promise<Fsh2BgJob> {
+    const client = await this.getFsh2Client(target)
+    if (client) {
+      return client.bgStop(jobId, force)
+    }
+    const job = await this.bgStatus(target, jobId)
+    if (job.pid > 0) {
+      const sig = force ? '-KILL' : '-TERM'
+      await runSshCommand(target, `kill ${sig} -- -${job.pid} 2>/dev/null || kill ${sig} ${job.pid} 2>/dev/null || true`, { timeoutMs: 10_000 })
+    }
+    return this.bgStatus(target, jobId)
   }
 }
 

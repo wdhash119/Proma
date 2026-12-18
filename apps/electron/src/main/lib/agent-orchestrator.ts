@@ -91,6 +91,7 @@ import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-
 import { isEnabledStewardWorkspace } from './adapters/pi-steward-tools'
 import { listStewardProjectDirectorySync } from './steward-service'
 import { getStewardRouterRelaysSnapshot } from './steward-relay-service'
+import { formatSshRemoteContextBlock, probeSshRemoteContext } from './ssh-remote-context'
 
 // ===== 类型定义 =====
 
@@ -1427,6 +1428,10 @@ export class AgentOrchestrator {
         modelCapabilities: selectedChannelModel?.capabilities,
         configDir: getConfigDir(),
       })
+      // SSH 远端项目上下文：探测远端 AGENTS.md / CLAUDE.md 与工具链环境（带 2min 缓存与 4s 超时上限）。
+      const sshRemoteContextBlock = workspace?.sshTarget
+        ? formatSshRemoteContextBlock(await probeSshRemoteContext(workspace.sshTarget))
+        : ''
       // 视觉助手强制档：无人值守来源与未开启挡位都不得接管 Read。
       const visionRelayRead = shouldForceVisionRelayRead({
         settings: appSettings.visionRelay,
@@ -1454,7 +1459,7 @@ export class AgentOrchestrator {
         ...(visionRelayRead && { visionRelayRead }),
         permissionMode: initialPermissionMode,
         canUseTool,
-        systemPrompt: systemPromptAppend + buildPiAdditionalDirectoriesPrompt(allAdditionalDirectories),
+        systemPrompt: systemPromptAppend + buildPiAdditionalDirectoriesPrompt(allAdditionalDirectories) + sshRemoteContextBlock,
         ...(sessionPersona?.primerTurns?.length ? { personaPrimerTurns: sessionPersona.primerTurns } : {}),
         ...(instructionFiles.length > 0 && { projectInstructionFiles: instructionFiles }),
         ...(projectInstructions && {

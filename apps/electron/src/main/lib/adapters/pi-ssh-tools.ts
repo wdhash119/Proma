@@ -163,5 +163,117 @@ export function buildSshWorkspaceTools(
         })
       },
     }),
+
+    // ---- 远端托管后台任务工具（脱离 SSH 会话持久化运行，断线重连后可继续查日志与停止） ----
+    sdk.defineTool({
+      name: 'RemoteBgStart',
+      label: `启动远端后台任务 (${hostLabel})`,
+      description: `在 SSH 远端主机 ${hostLabel} 上启动脱离会话的持久化后台任务（如开发服务器、模型训练、长构建）。任务在 SSH 断线后继续运行，日志自动持久化到 ~/.proma/logs/<jobId>.log。`,
+      parameters: Type.Object({
+        cmd: Type.String({ description: '要在远端后台运行的 Shell 命令' }),
+        cwd: Type.Optional(Type.String({ description: `可选远端工作目录（相对 ${remoteRoot} 或绝对路径）` })),
+        jobId: Type.Optional(Type.String({ description: '可选自定义任务 ID（仅允许字母/数字/短横线/下划线）' })),
+        env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: '可选注入到该后台任务的环境变量' })),
+      }),
+      async execute(_toolCallId, params) {
+        const input = params as { cmd?: string; cwd?: string; jobId?: string; env?: Record<string, string> }
+        const cmd = typeof input.cmd === 'string' ? input.cmd.trim() : ''
+        if (!cmd) throw new Error('cmd 不能为空')
+        const effectiveCwd = resolveRemoteToolPath(remoteRoot, input.cwd)
+        const job = await sshSessionManager.bgStart(sshTarget, {
+          cmd,
+          cwd: effectiveCwd,
+          jobId: input.jobId,
+          env: input.env,
+        })
+        return buildTextResult(
+          `已启动远端后台任务 ${job.job_id}（pid=${job.pid}, cwd=${job.cwd}, log=${job.log_path}）`,
+          job,
+        )
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemoteBgList',
+      label: `列出远端后台任务 (${hostLabel})`,
+      description: `列出 SSH 远端主机 ${hostLabel} 上所有托管后台任务及其存活状态、PID 与日志大小。`,
+      parameters: Type.Object({}),
+      async execute() {
+        const jobs = await sshSessionManager.bgList(sshTarget)
+        if (jobs.length === 0) {
+          return buildTextResult(`[SSH ${hostLabel}] 当前没有托管后台任务`, { host: hostLabel, jobs: [] })
+        }
+        const lines = jobs.map(
+          (j) => `- ${j.job_id} [${j.running ? 'RUNNING' : 'EXITED'}] pid=${j.pid} log=${j.log_size}B cmd=${j.cmd}`,
+        )
+        return buildTextResult(`[SSH ${hostLabel}] 托管后台任务（${jobs.length}）：\n${lines.join('\n')}`, {
+          host: hostLabel,
+          jobs,
+        })
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemoteBgStatus',
+      label: `查看远端后台任务状态 (${hostLabel})`,
+      description: `查询 SSH 远端主机 ${hostLabel} 上指定后台任务 ID 的实时存活状态与日志大小。`,
+      parameters: Type.Object({
+        jobId: Type.String({ description: '后台任务 ID' }),
+      }),
+      async execute(_toolCallId, params) {
+        const input = params as { jobId?: string }
+        const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : ''
+        if (!jobId) throw new Error('jobId 不能为空')
+        const job = await sshSessionManager.bgStatus(sshTarget, jobId)
+        return buildTextResult(
+          `[${job.job_id}] status=${job.running ? 'RUNNING' : 'EXITED'} pid=${job.pid} logSize=${job.log_size}B cwd=${job.cwd}`,
+          job,
+        )
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemoteBgLogs',
+      label: `读取远端后台任务日志 (${hostLabel})`,
+      description: `增量或按尾部行数读取 SSH 远端主机 ${hostLabel} 上指定后台任务的日志输出。`,
+      parameters: Type.Object({
+        jobId: Type.String({ description: '后台任务 ID' }),
+        offset: Type.Optional(Type.Number({ description: '可选字节偏移量（用于增量追日志）' })),
+        tailLines: Type.Optional(Type.Number({ description: '可选读取最后 N 行（默认 100）' })),
+        maxBytes: Type.Optional(Type.Number({ description: '可选单次最大读取字节数（默认 65536）' })),
+      }),
+      async execute(_toolCallId, params) {
+        const input = params as { jobId?: string; offset?: number; tailLines?: number; maxBytes?: number }
+        const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : ''
+        if (!jobId) throw new Error('jobId 不能为空')
+        const res = await sshSessionManager.bgLogs(sshTarget, jobId, {
+          offset: input.offset,
+          tailLines: input.offset === undefined ? (input.tailLines ?? 100) : input.tailLines,
+          maxBytes: input.maxBytes,
+        })
+        const header = `[${res.job_id}] status=${res.running ? 'RUNNING' : 'EXITED'} offset=${res.offset}..${res.next_offset}/${res.total_size}B${res.truncated ? ' (truncated)' : ''}`
+        return buildTextResult(`${header}\n${res.content || '(暂无日志输出)'}`, res)
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemoteBgStop',
+      label: `停止远端后台任务 (${hostLabel})`,
+      description: `向 SSH 远端主机 ${hostLabel} 上指定后台任务的整个进程组发送终止信号（默认 SIGTERM，force=true 发送 SIGKILL）。`,
+      parameters: Type.Object({
+        jobId: Type.String({ description: '后台任务 ID' }),
+        force: Type.Optional(Type.Boolean({ description: '是否强制 SIGKILL（默认 false）' })),
+      }),
+      async execute(_toolCallId, params) {
+        const input = params as { jobId?: string; force?: boolean }
+        const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : ''
+        if (!jobId) throw new Error('jobId 不能为空')
+        const job = await sshSessionManager.bgStop(sshTarget, jobId, Boolean(input.force))
+        return buildTextResult(
+          `已向远端任务 ${job.job_id} 发送${input.force ? ' SIGKILL' : ' SIGTERM'}，当前状态：${job.running ? 'RUNNING' : 'STOPPED'}`,
+          job,
+        )
+      },
+    }),
   ]
 }

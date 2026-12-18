@@ -379,5 +379,7 @@ export function appendSshWorkspaceInstruction(
 当前工作区已直接连接到 SSH 远端主机 \`${hostLabel}\`，项目根目录为 \`${target.remotePath}\`。
 - 你的标准开发工具（\`read\`、\`write\`、\`edit\`、\`bash\`、\`grep\`、\`find\`、\`ls\`）均已透明路由到该远端主机并默认以 \`${target.remotePath}\` 为工作目录。
 - 请直接使用相对路径或远端 POSIX 绝对路径（例如 \`src/main.ts\` 或 \`${target.remotePath}/...\`），无需在命令中手动嵌套 \`ssh\`。
+- 需要启动长驻远端服务、训练或构建任务（需在断线后保持运行）时，请使用 \`RemoteBgStart\` / \`RemoteBgList\` / \`RemoteBgStatus\` / \`RemoteBgLogs\` / \`RemoteBgStop\`。
+- 需要向用户展示交互式远端终端输出时，\`TerminalOpen\` / \`TerminalExecute\` 会直接打开连接到该 SSH 远端主机的可见终端。
 </ssh_remote_workspace>`
 }

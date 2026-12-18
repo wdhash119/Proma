@@ -12,7 +12,9 @@ import {
   type TerminalResizeInput,
   type TerminalSnapshot,
   type TerminalState,
+  type SshProjectTarget,
 } from '@proma/shared'
+import { resolveRemoteToolPath } from './adapters/pi-ssh-tools'
 import { getMainWindow } from './main-window-store'
 import {
   appendTerminalOutput,
@@ -163,18 +165,33 @@ export async function openAgentTerminal(input: {
   fallbackToDefaultProfile?: boolean
   agentCwd?: string
   allowedRoots?: string[]
+  /** 绑定了 SSH 远端项目时，直接在远端主机与远端目录打开可见 SSH 终端。 */
+  sshTarget?: SshProjectTarget
 }): Promise<AgentTerminalRecord> {
-  const cwd = resolveAgentTerminalCwd(input)
+  const sshRemoteCwd = input.sshTarget
+    ? resolveRemoteToolPath(input.sshTarget.remotePath, input.cwd)
+    : undefined
+  const cwd = sshRemoteCwd ?? resolveAgentTerminalCwd(input)
   const profile = assertTerminalProfileSupported(parseTerminalProfile(input.profile), process.platform)
   const terminalId = randomUUID()
-  const title = input.title?.trim().slice(0, 80) || 'Agent 终端'
+  const title = input.title?.trim().slice(0, 80)
+    || (input.sshTarget ? `SSH · ${input.sshTarget.hostAlias?.trim() || input.sshTarget.host}` : 'Agent 终端')
   let resolvedProfile = profile
+  const createPayload: TerminalCreateInput = {
+    terminalId,
+    sessionId: input.sessionId,
+    cwd,
+    profile: resolvedProfile,
+    cols: 80,
+    rows: 24,
+    ...(input.sshTarget ? { sshTarget: input.sshTarget, sshRemoteCwd } : {}),
+  }
   try {
-    await createTerminal({ terminalId, sessionId: input.sessionId, cwd, profile: resolvedProfile, cols: 80, rows: 24 }, { strictCwd: true })
+    await createTerminal(createPayload, { strictCwd: !input.sshTarget })
   } catch (error) {
     if (!input.fallbackToDefaultProfile || profile === 'default') throw error
     resolvedProfile = 'default'
-    await createTerminal({ terminalId, sessionId: input.sessionId, cwd, profile: resolvedProfile, cols: 80, rows: 24 }, { strictCwd: true })
+    await createTerminal({ ...createPayload, profile: resolvedProfile }, { strictCwd: !input.sshTarget })
   }
   const record: AgentTerminalRecord = { sessionId: input.sessionId, terminalId, title, cwd, profile: resolvedProfile, status: 'running', cols: 80, rows: 24 }
   agentTerminals.set(terminalId, record)
@@ -199,6 +216,7 @@ export async function executeAgentTerminal(input: {
   title?: string
   agentCwd?: string
   allowedRoots?: string[]
+  sshTarget?: SshProjectTarget
 }): Promise<AgentTerminalRecord> {
   const command = input.command.trim()
   if (!command || command.length > 64 * 1024) throw new Error('终端命令为空或过长')

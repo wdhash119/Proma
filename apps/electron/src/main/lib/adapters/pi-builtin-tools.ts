@@ -1484,7 +1484,13 @@ function buildAgentTerminalTools(sdk: PiSdk, ctx: PiBuiltinToolsContext): ToolDe
       console.warn('[终端] 清理不可用的最近 Shell 失败:', error)
     }
   }
-  const agentContext = { sessionId: ctx.sessionId, agentCwd: ctx.agentCwd, allowedRoots: ctx.allowedRoots }
+  const sshTarget = ctx.workspaceId ? getAgentWorkspace(ctx.workspaceId)?.sshTarget : undefined
+  const agentContext = {
+    sessionId: ctx.sessionId,
+    agentCwd: ctx.agentCwd,
+    allowedRoots: ctx.allowedRoots,
+    ...(sshTarget ? { sshTarget } : {}),
+  }
 
   return [
     sdk.defineTool({

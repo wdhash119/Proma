@@ -19,17 +19,24 @@ import { register } from '../registry'
 function printApiHelp(): void {
   info('proma api — 通过本地外部 API 实时控制 Proma 会话\n')
   info('用法:')
-  info('  proma api status                                       检查本地 API 服务健康状态')
-  info('  proma api session [sessionId] [--token KEY]            查询会话元信息与忙碌状态')
-  info('  proma api messages [sessionId] [--limit 20]            拉取会话最近消息')
-  info('  proma api ask [sessionId] <message...> [--stream]      向会话提问并输出回复')
-  info('  proma api stop [sessionId]                             中止当前运行中的任务')
+  info('  proma api status                                           检查本地 API 服务健康状态')
+  info('  proma api sessions [--limit 20] [--workspace ID]           列出可访问会话（全局 Key 列全部）')
+  info('  proma api create [--title 标题] [--workspace ID]           新建会话（需全局编排 Key）')
+  info('  proma api delete <sessionId>                               删除会话（需全局编排 Key）')
+  info('  proma api session [sessionId] [--token KEY]                查询会话元信息与忙碌状态')
+  info('  proma api messages [sessionId] [--limit 20]                拉取会话最近消息')
+  info('  proma api ask [sessionId] <message...> [--stream|--async]  向会话提问并输出回复')
+  info('  proma api run-status <runId>                               查询异步运行状态与结果')
+  info('  proma api stop [sessionId]                                 中止当前运行中的任务')
   info('\n通用选项:')
-  info('  --token KEY       会话 API Key（也可通过 PROMA_API_TOKEN 环境变量提供）')
-  info('  --base-url URL    覆盖自动发现的服务地址（也可通过 PROMA_API_URL 提供）')
-  info('  --timeout SEC     单轮运行超时秒数（仅 ask/run）')
-  info('  --stream          流式输出回复文本（仅 ask/run）')
-  info('  --json            输出机器可读 JSON')
+  info('  --token KEY             API Key（也可通过 PROMA_API_TOKEN 环境变量提供）')
+  info('  --base-url URL          覆盖自动发现的服务地址（也可通过 PROMA_API_URL 提供）')
+  info('  --timeout SEC           单轮运行超时秒数（仅 ask/run）')
+  info('  --stream                流式输出回复文本（仅 ask/run）')
+  info('  --async                 异步提交并立即返回 runId（仅 ask/run）')
+  info('  --webhook URL           异步完成后回调的 Webhook 地址（配合 --async）')
+  info('  --webhook-secret SECRET Webhook HMAC-SHA256 签名密钥（可选）')
+  info('  --json                  输出机器可读 JSON')
 }
 
 async function resolveSessionArg(
@@ -77,6 +84,65 @@ register({
     }
 
     const client = new PromaApiClient({ baseUrl, token, pathOpts })
+
+    if (sub === 'sessions') {
+      const limit = numFlag(args.flags, 'limit') ?? 20
+      const workspaceId = strFlag(args.flags, 'workspace', 'workspace-id')
+      const result = await client.listSessions({ limit, workspaceId })
+      if (json) {
+        emitJson(result)
+      } else {
+        for (const s of result.sessions) {
+          emitText(`${s.id}  [${s.busy ? 'busy' : 'idle'}]  ${s.title}`)
+        }
+      }
+      return EXIT_OK
+    }
+
+    if (sub === 'create') {
+      const title = strFlag(args.flags, 'title') ?? args.positionals.slice(1).join(' ').trim()
+      const workspaceId = strFlag(args.flags, 'workspace', 'workspace-id')
+      const channelId = strFlag(args.flags, 'channel-id')
+      const modelId = strFlag(args.flags, 'model-id')
+      const created = await client.createSession({
+        ...(title ? { title } : {}),
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(channelId ? { channelId } : {}),
+        ...(modelId ? { modelId } : {}),
+      })
+      if (json) {
+        emitJson(created)
+      } else {
+        emitText(`${created.id}  ${created.title}`)
+      }
+      return EXIT_OK
+    }
+
+    if (sub === 'delete') {
+      const sessionId = args.positionals[1]?.trim()
+      if (!sessionId) throw new UsageError('请指定要删除的 sessionId：proma api delete <sessionId>')
+      const result = await client.deleteSession(sessionId)
+      if (json) {
+        emitJson(result)
+      } else {
+        emitText(`deleted: ${result.sessionId}`)
+      }
+      return EXIT_OK
+    }
+
+    if (sub === 'run-status') {
+      const runId = args.positionals[1]?.trim()
+      if (!runId) throw new UsageError('请指定 runId：proma api run-status <runId>')
+      const status = await client.getRunStatus(runId)
+      if (json) {
+        emitJson(status)
+      } else {
+        emitText(`${status.runId}  [${status.status}]  session=${status.sessionId}`)
+        if (status.text) emitText(status.text)
+        if (status.error) emitText(`error: ${status.error}`)
+      }
+      return status.status === 'failed' || status.status === 'timeout' ? EXIT_ERROR : EXIT_OK
+    }
 
     if (sub === 'session') {
       const sessionId = await resolveSessionArg(client, args.positionals[1])
@@ -143,7 +209,24 @@ register({
 
       const timeoutSec = numFlag(args.flags, 'timeout')
       const timeoutMs = timeoutSec !== undefined && timeoutSec > 0 ? Math.round(timeoutSec * 1000) : undefined
-      const stream = boolFlag(args.flags, 'stream')
+      const asyncMode = boolFlag(args.flags, 'async')
+      const webhookUrl = strFlag(args.flags, 'webhook', 'webhook-url')
+      const webhookSecret = strFlag(args.flags, 'webhook-secret')
+      const stream = !asyncMode && boolFlag(args.flags, 'stream')
+
+      if (asyncMode) {
+        const accepted = await client.runAsync(sessionId, message, {
+          timeoutMs,
+          webhookUrl,
+          webhookSecret,
+        })
+        if (json) {
+          emitJson(accepted)
+        } else {
+          emitText(`queued: ${accepted.runId} (session=${accepted.sessionId})`)
+        }
+        return EXIT_OK
+      }
 
       if (stream) {
         let sawDelta = false

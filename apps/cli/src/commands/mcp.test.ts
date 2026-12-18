@@ -8,6 +8,14 @@ function createMockBridge(): McpSessionBridge & { calls: string[] } {
     async resolveSessionId() {
       return 'sess-bound'
     },
+    async listSessions(limit, workspaceId) {
+      calls.push(`listSessions:${limit}:${workspaceId ?? ''}`)
+      return { sessions: [{ id: 'sess-bound', title: 'Bound Session' }] }
+    },
+    async createSession(input) {
+      calls.push(`createSession:${input.title ?? ''}:${input.workspaceId ?? ''}`)
+      return { id: 'sess-new', title: input.title ?? 'New Session' }
+    },
     async getSession(sessionId) {
       calls.push(`getSession:${sessionId}`)
       return { id: sessionId, title: 'Bound Session', busy: false }
@@ -58,6 +66,8 @@ describe('proma mcp stdio protocol', () => {
     const list = await handleMcpRequest({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, bridge)
     const tools = (list?.result as { tools: Array<{ name: string }> }).tools
     expect(tools.map((t) => t.name)).toEqual([
+      'proma_list_sessions',
+      'proma_create_session',
       'proma_send_message',
       'proma_get_session',
       'proma_get_messages',
@@ -65,8 +75,24 @@ describe('proma mcp stdio protocol', () => {
     ])
   })
 
-  test('executes all 4 tools and validates empty message', async () => {
+  test('executes all 6 tools, explicit sessionId override, and validates empty message', async () => {
     const bridge = createMockBridge()
+
+    const listRes = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'proma_list_sessions', arguments: { limit: 10, workspaceId: 'ws-1' } },
+    }, bridge)
+    expect((listRes?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain('sess-bound')
+
+    const createRes = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'proma_create_session', arguments: { title: 'Worker 1' } },
+    }, bridge)
+    expect((createRes?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain('sess-new')
 
     const sendRes = await handleMcpRequest({
       jsonrpc: '2.0',
@@ -74,7 +100,7 @@ describe('proma mcp stdio protocol', () => {
       method: 'tools/call',
       params: {
         name: 'proma_send_message',
-        arguments: { message: '检查构建状态', timeoutSeconds: 30 },
+        arguments: { sessionId: 'sess-new', message: '检查构建状态', timeoutSeconds: 30 },
       },
     }, bridge)
     const sendContent = (sendRes?.result as { content: Array<{ text: string }> }).content[0]?.text
@@ -113,7 +139,9 @@ describe('proma mcp stdio protocol', () => {
     expect((stopRes?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain('"ok": true')
 
     expect(bridge.calls).toEqual([
-      'sendMessage:sess-bound:检查构建状态:30000',
+      'listSessions:10:ws-1',
+      'createSession:Worker 1:',
+      'sendMessage:sess-new:检查构建状态:30000',
       'getSession:sess-bound',
       'getMessages:sess-bound:15',
       'stopSession:sess-bound',

@@ -8,11 +8,13 @@
 import * as React from 'react'
 import { Check, Copy, KeyRound, Plus, Power, Trash2, Webhook } from 'lucide-react'
 import { toast } from 'sonner'
-import type {
-  ExternalApiConcurrencyPolicy,
-  ExternalApiPermissionPolicy,
-  ExternalApiServerStatus,
-  SessionApiTokenSummary,
+import {
+  GLOBAL_EXTERNAL_API_SESSION_ID,
+  type ExternalApiConcurrencyPolicy,
+  type ExternalApiPermissionPolicy,
+  type ExternalApiServerStatus,
+  type ExternalApiTokenScope,
+  type SessionApiTokenSummary,
 } from '@proma/shared'
 import {
   Dialog,
@@ -76,6 +78,7 @@ export function SessionApiDialog({
   const [creating, setCreating] = React.useState(false)
   const [togglingServer, setTogglingServer] = React.useState(false)
 
+  const [scopeTab, setScopeTab] = React.useState<ExternalApiTokenScope>('session')
   const [tokenName, setTokenName] = React.useState('')
   const [permissionPolicy, setPermissionPolicy] = React.useState<ExternalApiPermissionPolicy>('bypassPermissions')
   const [concurrencyPolicy, setConcurrencyPolicy] = React.useState<ExternalApiConcurrencyPolicy>('queue')
@@ -84,12 +87,14 @@ export function SessionApiDialog({
   const [snippetTab, setSnippetTab] = React.useState<SnippetTab>('openai-python')
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
 
+  const activeScopeSessionId = scopeTab === 'global' ? GLOBAL_EXTERNAL_API_SESSION_ID : sessionId
+
   const loadData = React.useCallback(async (): Promise<void> => {
     setLoading(true)
     try {
       const [status, list] = await Promise.all([
         window.electronAPI.getExternalApiStatus(),
-        window.electronAPI.listSessionApiTokens(sessionId),
+        window.electronAPI.listSessionApiTokens(activeScopeSessionId),
       ])
       setServerStatus(status)
       setTokens(list)
@@ -99,7 +104,7 @@ export function SessionApiDialog({
     } finally {
       setLoading(false)
     }
-  }, [sessionId])
+  }, [activeScopeSessionId])
 
   React.useEffect(() => {
     if (open) {
@@ -142,8 +147,9 @@ export function SessionApiDialog({
     setCreating(true)
     try {
       const result = await window.electronAPI.createSessionApiToken({
-        sessionId,
-        name: tokenName.trim() || '外部 Agent 调用',
+        scope: scopeTab,
+        sessionId: activeScopeSessionId,
+        name: tokenName.trim() || (scopeTab === 'global' ? '全局编排 Agent' : '外部 Agent 调用'),
         permissionPolicy,
         concurrencyPolicy,
       })
@@ -151,7 +157,9 @@ export function SessionApiDialog({
       setServerStatus(result.serverStatus)
       setTokens((prev) => [result.record, ...prev])
       setTokenName('')
-      toast.success('已生成会话 API Key', { description: '明文仅展示一次，请及时保存' })
+      toast.success(scopeTab === 'global' ? '已生成全局编排 API Key' : '已生成会话 API Key', {
+        description: '明文仅展示一次，请及时保存',
+      })
     } catch (error) {
       toast.error('生成 API Key 失败', {
         description: error instanceof Error ? error.message : '未知错误',
@@ -259,9 +267,50 @@ print(resp.choices[0].message.content)`,
           </div>
         )}
 
+        {/* 作用域切换：当前会话 Key / 全局编排 Key */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="inline-flex rounded-lg border border-border/70 bg-muted/30 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setScopeTab('session')
+                setFreshToken(null)
+              }}
+              className={`rounded-md px-3 py-1 transition-colors ${
+                scopeTab === 'session'
+                  ? 'bg-background text-foreground font-medium shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              当前会话 Key（推荐）
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setScopeTab('global')
+                setFreshToken(null)
+              }}
+              className={`rounded-md px-3 py-1 transition-colors ${
+                scopeTab === 'global'
+                  ? 'bg-background text-foreground font-medium shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              全局编排 Key（跨会话）
+            </button>
+          </div>
+          {scopeTab === 'global' && (
+            <span className="text-[11px] text-amber-600 dark:text-amber-400">
+              可列举、创建、删除并调用全部会话
+            </span>
+          )}
+        </div>
+
         {/* 生成新 Key */}
         <div className="space-y-3 rounded-lg border border-border/70 p-3">
-          <div className="text-xs font-medium text-foreground">生成新的会话 API Key</div>
+          <div className="text-xs font-medium text-foreground">
+            {scopeTab === 'global' ? '生成新的全局编排 API Key' : '生成新的会话 API Key'}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <input
               type="text"
@@ -379,7 +428,9 @@ print(resp.choices[0].message.content)`,
         {/* 已有 Key 列表 */}
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-foreground">本会话已签发的 API Key（{tokens.length}）</span>
+            <span className="font-medium text-foreground">
+              {scopeTab === 'global' ? `全局编排 API Key（${tokens.length}）` : `本会话已签发的 API Key（${tokens.length}）`}
+            </span>
           </div>
           {tokens.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border/70 px-3 py-4 text-center text-xs text-muted-foreground">

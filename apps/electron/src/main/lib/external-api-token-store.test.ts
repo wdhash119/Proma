@@ -9,6 +9,7 @@ import {
   getExternalApiConfig,
   hasAnyExternalApiTokens,
   hashApiToken,
+  listGlobalApiTokens,
   listSessionApiTokens,
   removeTokensForDeletedSession,
   revokeSessionApiToken,
@@ -59,6 +60,7 @@ describe('external-api-token-store', () => {
     }, configDir)
 
     expect(token.startsWith('pm_sess_')).toBe(true)
+    expect(record.scope).toBe('session')
     expect(record.sessionId).toBe('sess-alpha')
     expect(record.name).toBe('CI Agent')
     expect(record.permissionPolicy).toBe('plan')
@@ -89,6 +91,24 @@ describe('external-api-token-store', () => {
 
     // Invalid token
     expect(verifySessionApiToken('pm_sess_invalid_token', 'sess-alpha', configDir)).toBeNull()
+  })
+
+  test('creates global orchestration token that accesses any session', () => {
+    const { token, record } = createSessionApiToken({
+      scope: 'global',
+      name: 'Orchestrator',
+    }, configDir)
+
+    expect(token.startsWith('pm_glob_')).toBe(true)
+    expect(record.scope).toBe('global')
+    expect(record.sessionId).toBe('*')
+    expect(listGlobalApiTokens(configDir)).toHaveLength(1)
+
+    const v1 = verifySessionApiToken(token, 'sess-alpha', configDir)
+    expect(v1?.scopeMismatch).toBe(false)
+    const v2 = verifySessionApiToken(token, 'sess-beta', configDir)
+    expect(v2?.scopeMismatch).toBe(false)
+    expect(v2?.record.requestCount).toBe(2)
   })
 
   test('revokes single token and cleans up tokens for deleted session', () => {

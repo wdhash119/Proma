@@ -63,6 +63,27 @@ export interface ApiRunResult {
   durationMs: number
 }
 
+export interface ApiAsyncRunAccepted {
+  runId: string
+  sessionId: string
+  status: 'queued'
+  createdAt: number
+}
+
+export interface ApiTrackedRunStatus {
+  runId: string
+  sessionId: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'timeout'
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+  durationMs?: number
+  text?: string
+  error?: string
+  webhookUrl?: string
+  webhookDelivered?: boolean
+}
+
 export interface ApiSseEvent {
   event: string
   data: unknown
@@ -189,6 +210,33 @@ export class PromaApiClient {
     throw new Error('无法从当前 Token 推断绑定的会话 ID，请显式指定 sessionId。')
   }
 
+  async listSessions(opts?: { limit?: number; workspaceId?: string }): Promise<{ sessions: ApiSessionInfo[] }> {
+    const params = new URLSearchParams()
+    if (opts?.limit !== undefined) params.set('limit', String(opts.limit))
+    if (opts?.workspaceId) params.set('workspaceId', opts.workspaceId)
+    const qs = params.toString()
+    return this.requestJson<{ sessions: ApiSessionInfo[] }>(`/v1/sessions${qs ? `?${qs}` : ''}`)
+  }
+
+  async createSession(input: {
+    title?: string
+    workspaceId?: string
+    channelId?: string
+    modelId?: string
+  } = {}): Promise<ApiSessionInfo> {
+    return this.requestJson<ApiSessionInfo>('/v1/sessions', {
+      method: 'POST',
+      body: input,
+    })
+  }
+
+  async deleteSession(sessionId: string): Promise<{ ok: boolean; sessionId: string }> {
+    return this.requestJson<{ ok: boolean; sessionId: string }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    )
+  }
+
   async getSession(sessionId: string): Promise<ApiSessionInfo> {
     return this.requestJson<ApiSessionInfo>(`/v1/sessions/${encodeURIComponent(sessionId)}`)
   }
@@ -217,6 +265,30 @@ export class PromaApiClient {
         },
       },
     )
+  }
+
+  async runAsync(
+    sessionId: string,
+    message: string,
+    opts?: { timeoutMs?: number; webhookUrl?: string; webhookSecret?: string },
+  ): Promise<ApiAsyncRunAccepted> {
+    return this.requestJson<ApiAsyncRunAccepted>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/runs`,
+      {
+        method: 'POST',
+        body: {
+          message,
+          mode: 'async',
+          ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...(opts?.webhookUrl ? { webhookUrl: opts.webhookUrl } : {}),
+          ...(opts?.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+        },
+      },
+    )
+  }
+
+  async getRunStatus(runId: string): Promise<ApiTrackedRunStatus> {
+    return this.requestJson<ApiTrackedRunStatus>(`/v1/runs/${encodeURIComponent(runId)}`)
   }
 
   async runStream(

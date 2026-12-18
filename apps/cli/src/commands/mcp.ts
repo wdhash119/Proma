@@ -34,6 +34,8 @@ export interface JsonRpcResponse {
 
 export interface McpSessionBridge {
   resolveSessionId: () => Promise<string>
+  listSessions?: (limit: number, workspaceId?: string) => Promise<unknown>
+  createSession?: (input: { title?: string; workspaceId?: string }) => Promise<unknown>
   getSession: (sessionId: string) => Promise<unknown>
   getMessages: (sessionId: string, limit: number) => Promise<unknown>
   sendMessage: (sessionId: string, message: string, timeoutMs?: number) => Promise<{
@@ -51,11 +53,49 @@ const MCP_PROTOCOL_VERSION = '2024-11-05'
 
 const MCP_TOOLS = [
   {
-    name: 'proma_send_message',
-    description: '向绑定的 Proma 会话发送一条消息或任务指令，等待该会话完成本轮执行并返回回复内容。',
+    name: 'proma_list_sessions',
+    description: '列出当前 Token 有权访问的 Proma 会话（单会话 Key 仅返回绑定会话，全局编排 Key 返回全部会话）。',
     inputSchema: {
       type: 'object',
       properties: {
+        limit: {
+          type: 'number',
+          description: '返回会话数量上限（默认 20，最大 200）',
+        },
+        workspaceId: {
+          type: 'string',
+          description: '可选工作区 ID 过滤',
+        },
+      },
+    },
+  },
+  {
+    name: 'proma_create_session',
+    description: '在 Proma 中创建一个新的 Agent 会话（需使用全局编排 API Key）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: '新会话标题（可选）',
+        },
+        workspaceId: {
+          type: 'string',
+          description: '绑定的工作区 ID（可选）',
+        },
+      },
+    },
+  },
+  {
+    name: 'proma_send_message',
+    description: '向 Proma 会话发送一条消息或任务指令，等待该会话完成本轮执行并返回回复内容。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标会话 ID（可选；单会话 Key 可省略，全局 Key 建议显式指定）',
+        },
         message: {
           type: 'string',
           description: '要发送给 Proma 会话的用户消息或任务描述',
@@ -70,18 +110,27 @@ const MCP_TOOLS = [
   },
   {
     name: 'proma_get_session',
-    description: '获取当前绑定的 Proma 会话元信息（标题、模型、工作区、是否忙碌）。',
+    description: '获取 Proma 会话元信息（标题、模型、工作区、是否忙碌）。',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标会话 ID（可选，未传时默认使用 Token 绑定的会话）',
+        },
+      },
     },
   },
   {
     name: 'proma_get_messages',
-    description: '读取当前绑定的 Proma 会话最近的消息摘要。',
+    description: '读取 Proma 会话最近的消息摘要。',
     inputSchema: {
       type: 'object',
       properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标会话 ID（可选，未传时默认使用 Token 绑定的会话）',
+        },
         limit: {
           type: 'number',
           description: '返回最近的消息条数（默认 20，最大 200）',
@@ -91,10 +140,15 @@ const MCP_TOOLS = [
   },
   {
     name: 'proma_stop_session',
-    description: '中止当前绑定的 Proma 会话中正在运行的任务。',
+    description: '中止 Proma 会话中正在运行的任务。',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标会话 ID（可选，未传时默认使用 Token 绑定的会话）',
+        },
+      },
     },
   },
 ] as const
@@ -152,7 +206,52 @@ export async function handleMcpRequest(
       : {}
 
     try {
-      const sessionId = await bridge.resolveSessionId()
+      if (toolName === 'proma_list_sessions') {
+        if (!bridge.listSessions) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持列出多会话' }] },
+          }
+        }
+        const rawLimit = typeof toolArgs.limit === 'number' && Number.isFinite(toolArgs.limit)
+          ? Math.max(1, Math.min(200, Math.floor(toolArgs.limit)))
+          : 20
+        const workspaceId = typeof toolArgs.workspaceId === 'string' && toolArgs.workspaceId.trim()
+          ? toolArgs.workspaceId.trim()
+          : undefined
+        const data = await bridge.listSessions(rawLimit, workspaceId)
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
+      if (toolName === 'proma_create_session') {
+        if (!bridge.createSession) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持创建会话' }] },
+          }
+        }
+        const title = typeof toolArgs.title === 'string' && toolArgs.title.trim() ? toolArgs.title.trim() : undefined
+        const workspaceId = typeof toolArgs.workspaceId === 'string' && toolArgs.workspaceId.trim()
+          ? toolArgs.workspaceId.trim()
+          : undefined
+        const data = await bridge.createSession({ title, workspaceId })
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
+      const explicitSessionId = typeof toolArgs.sessionId === 'string' && toolArgs.sessionId.trim()
+        ? toolArgs.sessionId.trim()
+        : undefined
+      const sessionId = explicitSessionId ?? await bridge.resolveSessionId()
 
       if (toolName === 'proma_get_session') {
         const info = await bridge.getSession(sessionId)
@@ -274,6 +373,8 @@ register({
         cachedSessionId = await getClient().resolveBoundSessionId()
         return cachedSessionId
       },
+      listSessions: (limit, workspaceId) => getClient().listSessions({ limit, workspaceId }),
+      createSession: (input) => getClient().createSession(input),
       getSession: (sessionId) => getClient().getSession(sessionId),
       getMessages: (sessionId, limit) => getClient().getMessages(sessionId, limit),
       sendMessage: (sessionId, message, timeoutMs) => getClient().runSync(sessionId, message, timeoutMs),

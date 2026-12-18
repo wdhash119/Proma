@@ -2,6 +2,12 @@
  * External API — Proma 外部控制 / 会话级 API 共享类型与 IPC 通道定义
  */
 
+/** 外部 API Token 作用域：单会话绑定 或 全局跨会话编排 */
+export type ExternalApiTokenScope = 'session' | 'global'
+
+/** 全局编排 Token 使用的保留 sessionId 占位符 */
+export const GLOBAL_EXTERNAL_API_SESSION_ID = '*'
+
 /** 外部 API 调用时的工具权限策略 */
 export type ExternalApiPermissionPolicy = 'bypassPermissions' | 'plan' | 'inherit'
 
@@ -29,14 +35,17 @@ export interface ExternalApiServerStatus {
   error?: string
 }
 
-/** 持久化在本地的会话级 Token 记录（不含明文 Token） */
+/** 持久化在本地的 API Token 记录（不含明文 Token） */
 export interface SessionApiTokenRecord {
   id: string
+  /** Token 作用域（默认 session；global 允许跨会话列表/创建/删除/编排） */
+  scope: ExternalApiTokenScope
+  /** 绑定的会话 ID；global Token 固定为 '*' */
   sessionId: string
   name: string
   /** SHA-256 十六进制哈希 */
   tokenHash: string
-  /** 明文前缀预览，如 pm_sess_abc123... */
+  /** 明文前缀预览，如 pm_sess_abc123... 或 pm_glob_abc123... */
   tokenPrefix: string
   permissionPolicy: ExternalApiPermissionPolicy
   concurrencyPolicy: ExternalApiConcurrencyPolicy
@@ -48,9 +57,11 @@ export interface SessionApiTokenRecord {
 /** 暴露给渲染进程的脱敏 Token 摘要 */
 export type SessionApiTokenSummary = Omit<SessionApiTokenRecord, 'tokenHash'>
 
-/** 创建会话级 API Token 的输入 */
+/** 创建 API Token 的输入 */
 export interface CreateSessionApiTokenInput {
-  sessionId: string
+  /** 绑定的会话 ID；当 scope 为 'global' 时可省略或传 '*' */
+  sessionId?: string
+  scope?: ExternalApiTokenScope
   name?: string
   permissionPolicy?: ExternalApiPermissionPolicy
   concurrencyPolicy?: ExternalApiConcurrencyPolicy

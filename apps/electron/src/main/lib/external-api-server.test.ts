@@ -15,6 +15,9 @@ mock.module('./agent-service', () => ({
 }))
 
 mock.module('./agent-session-manager', () => ({
+  listAgentSessions: () => [],
+  createAgentSession: () => ({ id: 'mock', title: 'mock', createdAt: 0, updatedAt: 0 }),
+  deleteAgentSession: () => {},
   getAgentSessionMeta: () => undefined,
   getAgentSessionSDKMessages: () => [],
 }))
@@ -36,30 +39,14 @@ describe('ExternalApiServer', () => {
   let baseUrl: string
   let tokenAlpha: string
   let tokenReject: string
+  let tokenGlobal: string
   let busySessions: Set<string>
   let stoppedSessions: string[]
+  let deletedSessions: string[]
+  let webhookCalls: Array<{ url: string; payload: Record<string, unknown>; secret?: string }>
   let eventHandlers: Set<(sessionId: string, payload: AgentStreamPayload) => void>
   let lastRunInput: Parameters<ExternalApiServerDeps['runHeadless']>[0] | null
-
-  const sessions = new Map<string, AgentSessionMeta>([
-    ['sess-alpha', {
-      id: 'sess-alpha',
-      title: 'Alpha Session',
-      channelId: 'ch-1',
-      modelId: 'claude-sonnet-4',
-      workspaceId: 'ws-1',
-      createdAt: 1700000000000,
-      updatedAt: 1700000001000,
-    }],
-    ['sess-beta', {
-      id: 'sess-beta',
-      title: 'Beta Session',
-      channelId: 'ch-1',
-      modelId: 'claude-sonnet-4',
-      createdAt: 1700000000000,
-      updatedAt: 1700000001000,
-    }],
-  ])
+  let sessions: Map<string, AgentSessionMeta>
 
   const emitEvent = (sessionId: string, payload: AgentStreamPayload): void => {
     for (const handler of eventHandlers) {
@@ -71,8 +58,29 @@ describe('ExternalApiServer', () => {
     configDir = mkdtempSync(join(tmpdir(), 'proma-ext-api-srv-'))
     busySessions = new Set<string>()
     stoppedSessions = []
+    deletedSessions = []
+    webhookCalls = []
     eventHandlers = new Set()
     lastRunInput = null
+    sessions = new Map<string, AgentSessionMeta>([
+      ['sess-alpha', {
+        id: 'sess-alpha',
+        title: 'Alpha Session',
+        channelId: 'ch-1',
+        modelId: 'claude-sonnet-4',
+        workspaceId: 'ws-1',
+        createdAt: 1700000000000,
+        updatedAt: 1700000002000,
+      }],
+      ['sess-beta', {
+        id: 'sess-beta',
+        title: 'Beta Session',
+        channelId: 'ch-1',
+        modelId: 'claude-sonnet-4',
+        createdAt: 1700000000000,
+        updatedAt: 1700000001000,
+      }],
+    ])
 
     tokenAlpha = createSessionApiToken({
       sessionId: 'sess-alpha',
@@ -86,6 +94,13 @@ describe('ExternalApiServer', () => {
       name: 'Reject Key',
       permissionPolicy: 'plan',
       concurrencyPolicy: 'reject',
+    }, configDir).token
+
+    tokenGlobal = createSessionApiToken({
+      scope: 'global',
+      name: 'Global Key',
+      permissionPolicy: 'bypassPermissions',
+      concurrencyPolicy: 'queue',
     }, configDir).token
 
     const mockMessages: SDKMessage[] = [
@@ -108,6 +123,24 @@ describe('ExternalApiServer', () => {
       getConfigDir: () => configDir,
       getConfig: () => ({ enabled: true, host: '127.0.0.1', port: 0 }),
       verifyToken: (raw, expected) => verifySessionApiToken(raw, expected, configDir),
+      listSessions: () => [...sessions.values()],
+      createSession: (input) => {
+        const created: AgentSessionMeta = {
+          id: `sess-new-${sessions.size + 1}`,
+          title: input.title ?? 'New Session',
+          channelId: input.channelId ?? 'ch-1',
+          modelId: input.modelId ?? 'claude-sonnet-4',
+          workspaceId: input.workspaceId,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        }
+        sessions.set(created.id, created)
+        return created
+      },
+      deleteSession: (id) => {
+        deletedSessions.push(id)
+        sessions.delete(id)
+      },
       getSessionMeta: (id) => sessions.get(id),
       getSessionMessages: (id) => (id === 'sess-alpha' ? mockMessages : []),
       isSessionBusy: (id) => busySessions.has(id),
@@ -139,6 +172,9 @@ describe('ExternalApiServer', () => {
         } finally {
           busySessions.delete(input.sessionId)
         }
+      },
+      dispatchWebhook: async (url, payload, secret) => {
+        webhookCalls.push({ url, payload, secret })
       },
     })
 
@@ -317,5 +353,112 @@ describe('ExternalApiServer', () => {
     expect(streamText).toContain('chat.completion.chunk')
     expect(streamText).toContain('stream openai')
     expect(streamText).toContain('data: [DONE]')
+  })
+
+  test('supports global orchestration key (list/create/delete sessions + multi-session OpenAI)', async () => {
+    // Session key cannot create or delete sessions
+    const deniedCreate = await fetch(`${baseUrl}/v1/sessions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Denied' }),
+    })
+    expect(deniedCreate.status).toBe(403)
+
+    const deniedDelete = await fetch(`${baseUrl}/v1/sessions/sess-alpha`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(deniedDelete.status).toBe(403)
+
+    // Global key lists all sessions
+    const listRes = await fetch(`${baseUrl}/v1/sessions`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(listRes.status).toBe(200)
+    const listBody = await listRes.json() as { sessions: Array<{ id: string }> }
+    expect(listBody.sessions.map((s) => s.id)).toEqual(['sess-alpha', 'sess-beta'])
+
+    // Global key creates a new session
+    const createRes = await fetch(`${baseUrl}/v1/sessions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenGlobal}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Orchestrated Worker', workspaceId: 'ws-2' }),
+    })
+    expect(createRes.status).toBe(201)
+    const created = await createRes.json() as { id: string; title: string; workspaceId: string }
+    expect(created.title).toBe('Orchestrated Worker')
+    expect(created.workspaceId).toBe('ws-2')
+
+    // Global key can target any session via /v1/chat/completions
+    const globalChat = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenGlobal}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: `proma-session:${created.id}`,
+        messages: [{ role: 'user', content: 'run worker' }],
+      }),
+    })
+    expect(globalChat.status).toBe(200)
+    const globalChatBody = await globalChat.json() as { choices: Array<{ message: { content: string } }> }
+    expect(globalChatBody.choices[0]?.message.content).toBe('Echo: run worker')
+
+    // Global key deletes the created session
+    const delRes = await fetch(`${baseUrl}/v1/sessions/${created.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(delRes.status).toBe(200)
+    expect(deletedSessions).toContain(created.id)
+  })
+
+  test('supports async run mode, run status polling, and webhook callback', async () => {
+    const asyncRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: 'async job',
+        mode: 'async',
+        webhookUrl: 'http://127.0.0.1:9999/hook',
+        webhookSecret: 'my-secret',
+      }),
+    })
+    expect(asyncRes.status).toBe(202)
+    const accepted = await asyncRes.json() as { runId: string; status: string; sessionId: string }
+    expect(accepted.status).toBe('queued')
+    expect(accepted.sessionId).toBe('sess-alpha')
+
+    // Wait briefly for microtask queue & webhook dispatch to settle
+    await new Promise((r) => setTimeout(r, 30))
+
+    const statusRes = await fetch(`${baseUrl}/v1/runs/${accepted.runId}`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(statusRes.status).toBe(200)
+    const statusBody = await statusRes.json() as {
+      status: string
+      text: string
+      webhookDelivered: boolean
+    }
+    expect(statusBody.status).toBe('completed')
+    expect(statusBody.text).toBe('Echo: async job')
+    expect(statusBody.webhookDelivered).toBe(true)
+
+    expect(webhookCalls).toHaveLength(1)
+    expect(webhookCalls[0]?.url).toBe('http://127.0.0.1:9999/hook')
+    expect(webhookCalls[0]?.secret).toBe('my-secret')
+    expect(webhookCalls[0]?.payload.event).toBe('run.completed')
+    expect(webhookCalls[0]?.payload.text).toBe('Echo: async job')
   })
 })

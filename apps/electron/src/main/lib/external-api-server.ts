@@ -14,7 +14,7 @@
  * 自动实时同步看到外部 Agent 发来的消息与回复过程。
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -31,7 +31,13 @@ import type {
 } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { agentEventBus, isAgentSessionBusy, runAgentHeadless, stopAgent } from './agent-service'
-import { getAgentSessionMeta, getAgentSessionSDKMessages } from './agent-session-manager'
+import {
+  createAgentSession,
+  deleteAgentSession,
+  getAgentSessionMeta,
+  getAgentSessionSDKMessages,
+  listAgentSessions,
+} from './agent-session-manager'
 import { extractFinalAssistantText, isPartialSDKMessage } from './bridge-agent-message-utils'
 import { getSettings } from './settings-service'
 import { getEnabledModels, listSwitchableChannels } from './bridge-model-utils'
@@ -46,11 +52,20 @@ import {
 const MAX_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB
 const DEFAULT_RUN_TIMEOUT_MS = 10 * 60 * 1000 // 10 min
 const MAX_PORT_PROBE_ATTEMPTS = 20
+const MAX_TRACKED_RUNS = 200
 
 export interface ExternalApiServerDeps {
   getConfigDir: () => string
   getConfig: () => ExternalApiServerConfig
   verifyToken: (rawToken: string, expectedSessionId?: string) => VerifyTokenResult | null
+  listSessions: () => AgentSessionMeta[]
+  createSession: (input: {
+    title?: string
+    channelId?: string
+    workspaceId?: string
+    modelId?: string
+  }) => AgentSessionMeta
+  deleteSession: (sessionId: string) => void
   getSessionMeta: (sessionId: string) => AgentSessionMeta | undefined
   getSessionMessages: (sessionId: string) => SDKMessage[]
   isSessionBusy: (sessionId: string) => boolean
@@ -66,6 +81,7 @@ export interface ExternalApiServerDeps {
       source: 'api'
     },
   ) => Promise<void>
+  dispatchWebhook?: (url: string, payload: Record<string, unknown>, secret?: string) => Promise<void>
 }
 
 interface RunExecutionResult {
@@ -75,6 +91,72 @@ interface RunExecutionResult {
   text: string
   error?: string
   durationMs: number
+}
+
+interface TrackedRunRecord {
+  runId: string
+  sessionId: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'timeout'
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+  durationMs?: number
+  text?: string
+  error?: string
+  webhookUrl?: string
+  webhookDelivered?: boolean
+}
+
+function isValidWebhookUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false
+  try {
+    const parsed = new URL(value.trim())
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+async function defaultDispatchWebhook(
+  url: string,
+  payload: Record<string, unknown>,
+  secret?: string,
+): Promise<void> {
+  const body = JSON.stringify(payload)
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Proma-External-API/1.0',
+  }
+  if (secret) {
+    const sig = createHmac('sha256', secret).update(body, 'utf-8').digest('hex')
+    headers['X-Proma-Signature'] = `sha256=${sig}`
+  }
+
+  let lastErr: unknown
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 10_000)
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body,
+          signal: controller.signal,
+        })
+        if (res.ok) return
+        lastErr = new Error(`Webhook HTTP ${res.status}`)
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch (error) {
+      lastErr = error
+    }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
 }
 
 function defaultResolveModelTarget(meta: AgentSessionMeta): { channelId: string; modelId?: string } | null {
@@ -102,6 +184,9 @@ function createDefaultDeps(): ExternalApiServerDeps {
     getConfigDir,
     getConfig: () => getExternalApiConfig(),
     verifyToken: (rawToken, expectedSessionId) => verifySessionApiToken(rawToken, expectedSessionId),
+    listSessions: listAgentSessions,
+    createSession: (input) => createAgentSession(input.title, input.channelId, input.workspaceId, input.modelId),
+    deleteSession: deleteAgentSession,
     getSessionMeta: getAgentSessionMeta,
     getSessionMessages: getAgentSessionSDKMessages,
     isSessionBusy: isAgentSessionBusy,
@@ -109,13 +194,14 @@ function createDefaultDeps(): ExternalApiServerDeps {
     resolveModelTarget: defaultResolveModelTarget,
     subscribeEvents: (handler) => agentEventBus.on(handler),
     runHeadless: (input, callbacks) => runAgentHeadless(input, callbacks),
+    dispatchWebhook: defaultDispatchWebhook,
   }
 }
 
 function setCorsHeaders(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-api-key')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -293,9 +379,19 @@ export class ExternalApiServer {
   private lastError: string | undefined = undefined
   /** 每个 sessionId 的串行排队链，用于 concurrencyPolicy === 'queue' */
   private readonly sessionQueues = new Map<string, Promise<void>>()
+  /** 最近运行状态表（供 GET /v1/runs/:runId 查询，最多保留 MAX_TRACKED_RUNS 条） */
+  private readonly trackedRuns = new Map<string, TrackedRunRecord>()
 
   constructor(deps?: Partial<ExternalApiServerDeps>) {
     this.deps = { ...createDefaultDeps(), ...deps }
+  }
+
+  private trackRun(record: TrackedRunRecord): void {
+    this.trackedRuns.set(record.runId, record)
+    if (this.trackedRuns.size > MAX_TRACKED_RUNS) {
+      const oldestKey = this.trackedRuns.keys().next().value
+      if (oldestKey) this.trackedRuns.delete(oldestKey)
+    }
   }
 
   getStatus(): ExternalApiServerStatus {
@@ -457,6 +553,19 @@ export class ExternalApiServer {
     if (method === 'GET' && pathname === '/v1/models') {
       const token = this.authenticate(req, res)
       if (!token) return
+      if (token.scope === 'global') {
+        const sessions = [...this.deps.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt)
+        sendJson(res, 200, {
+          object: 'list',
+          data: sessions.map((meta) => ({
+            id: `proma-session:${meta.id}`,
+            object: 'model',
+            created: Math.floor(meta.createdAt / 1000),
+            owned_by: 'proma',
+          })),
+        })
+        return
+      }
       const meta = this.deps.getSessionMeta(token.sessionId)
       sendJson(res, 200, {
         object: 'list',
@@ -474,6 +583,89 @@ export class ExternalApiServer {
 
     if (method === 'POST' && pathname === '/v1/chat/completions') {
       await this.handleOpenAiChatCompletions(req, res)
+      return
+    }
+
+    if (pathname === '/v1/sessions' && method === 'GET') {
+      const token = this.authenticate(req, res)
+      if (!token) return
+      const rawLimit = Number(url.searchParams.get('limit') ?? '50')
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50
+      const workspaceIdFilter = url.searchParams.get('workspaceId')?.trim()
+
+      let sessions: AgentSessionMeta[]
+      if (token.scope === 'global') {
+        sessions = [...this.deps.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt)
+      } else {
+        const single = this.deps.getSessionMeta(token.sessionId)
+        sessions = single ? [single] : []
+      }
+      if (workspaceIdFilter) {
+        sessions = sessions.filter((s) => s.workspaceId === workspaceIdFilter)
+      }
+
+      sendJson(res, 200, {
+        sessions: sessions.slice(0, limit).map((meta) => ({
+          id: meta.id,
+          title: meta.title,
+          workspaceId: meta.workspaceId ?? null,
+          modelId: meta.modelId ?? null,
+          busy: this.deps.isSessionBusy(meta.id),
+          createdAt: meta.createdAt,
+          updatedAt: meta.updatedAt,
+        })),
+      })
+      return
+    }
+
+    if (pathname === '/v1/sessions' && method === 'POST') {
+      const token = this.authenticate(req, res)
+      if (!token) return
+      if (token.scope !== 'global') {
+        sendError(res, 403, 'global_scope_required', '创建新会话需要全局编排 API Key')
+        return
+      }
+      let body: Record<string, unknown>
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        const code = error instanceof Error ? error.message : 'INVALID_JSON'
+        sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+        return
+      }
+      const created = this.deps.createSession({
+        title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined,
+        channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : undefined,
+        workspaceId: typeof body.workspaceId === 'string' && body.workspaceId.trim() ? body.workspaceId.trim() : undefined,
+        modelId: typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined,
+      })
+      sendJson(res, 201, {
+        id: created.id,
+        title: created.title,
+        workspaceId: created.workspaceId ?? null,
+        modelId: created.modelId ?? null,
+        busy: false,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+      })
+      return
+    }
+
+    const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)$/)
+    if (runMatch && method === 'GET') {
+      const token = this.authenticate(req, res)
+      if (!token) return
+      const runId = decodeURIComponent(runMatch[1]!)
+      const record = this.trackedRuns.get(runId)
+      if (!record) {
+        sendError(res, 404, 'run_not_found', `未找到运行记录: ${runId}`)
+        return
+      }
+      if (token.scope !== 'global' && record.sessionId !== token.sessionId) {
+        sendError(res, 403, 'token_scope_mismatch', '该 Token 仅限查询其绑定会话的运行状态')
+        return
+      }
+      sendJson(res, 200, record)
       return
     }
 
@@ -500,6 +692,17 @@ export class ExternalApiServer {
           createdAt: meta.createdAt,
           updatedAt: meta.updatedAt,
         })
+        return
+      }
+
+      if (!action && method === 'DELETE') {
+        if (token.scope !== 'global') {
+          sendError(res, 403, 'global_scope_required', '删除会话需要全局编排 API Key')
+          return
+        }
+        this.deps.stopSession(sessionId)
+        this.deps.deleteSession(sessionId)
+        sendJson(res, 200, { ok: true, sessionId })
         return
       }
 
@@ -547,7 +750,16 @@ export class ExternalApiServer {
       return
     }
 
-    const wantSse = body.stream === true || body.mode === 'sse'
+    const wantAsync = body.mode === 'async'
+    const wantSse = !wantAsync && (body.stream === true || body.mode === 'sse')
+    const webhookUrl = body.webhookUrl !== undefined ? body.webhookUrl : undefined
+    const webhookSecret = typeof body.webhookSecret === 'string' && body.webhookSecret.trim()
+      ? body.webhookSecret.trim()
+      : undefined
+    if (webhookUrl !== undefined && !isValidWebhookUrl(webhookUrl)) {
+      sendError(res, 400, 'invalid_webhook_url', 'webhookUrl 必须是合法的 http:// 或 https:// 地址')
+      return
+    }
     const timeoutMs = typeof body.timeoutMs === 'number' && body.timeoutMs > 0
       ? Math.min(body.timeoutMs, 30 * 60 * 1000)
       : DEFAULT_RUN_TIMEOUT_MS
@@ -568,6 +780,61 @@ export class ExternalApiServer {
 
     if (concurrency === 'reject' && (this.deps.isSessionBusy(meta.id) || this.sessionQueues.has(meta.id))) {
       sendError(res, 409, 'session_busy', '该会话当前正在运行中')
+      return
+    }
+
+    if (wantAsync) {
+      const runId = randomUUID()
+      const createdAt = Date.now()
+      const tracked: TrackedRunRecord = {
+        runId,
+        sessionId: meta.id,
+        status: 'queued',
+        createdAt,
+        ...(typeof webhookUrl === 'string' ? { webhookUrl: webhookUrl.trim() } : {}),
+      }
+      this.trackRun(tracked)
+
+      sendJson(res, 202, {
+        runId,
+        sessionId: meta.id,
+        status: 'queued',
+        createdAt,
+      })
+
+      void this.enqueueOrExecuteRun(meta, token, modelTarget, message, timeoutMs, {
+        runId,
+        onStarted: () => {
+          tracked.status = 'running'
+          tracked.startedAt = Date.now()
+        },
+      }).then(async (result) => {
+        tracked.status = result.status
+        tracked.text = result.text
+        if (result.error) tracked.error = result.error
+        tracked.durationMs = result.durationMs
+        tracked.finishedAt = Date.now()
+
+        if (tracked.webhookUrl) {
+          const dispatcher = this.deps.dispatchWebhook ?? defaultDispatchWebhook
+          try {
+            await dispatcher(tracked.webhookUrl, {
+              event: result.status === 'completed' ? 'run.completed' : 'run.failed',
+              runId: result.runId,
+              sessionId: result.sessionId,
+              status: result.status,
+              text: result.text,
+              ...(result.error ? { error: result.error } : {}),
+              durationMs: result.durationMs,
+              finishedAt: tracked.finishedAt,
+            }, webhookSecret)
+            tracked.webhookDelivered = true
+          } catch (error) {
+            tracked.webhookDelivered = false
+            console.warn(`[ExternalAPI] Webhook 回调投递失败 (${tracked.webhookUrl}):`, error)
+          }
+        }
+      })
       return
     }
 
@@ -620,9 +887,21 @@ export class ExternalApiServer {
       return
     }
 
-    // 若调用方显式传了 proma-session:<id>，校验与 Token 绑定的会话一致，防止误以为切换了会话
+    // 解析目标会话 ID：全局 Token 必须通过 model="proma-session:<id>" 指定；单会话 Token 校验一致性
     const requestedModel = typeof body.model === 'string' ? body.model.trim() : ''
-    if (requestedModel.startsWith('proma-session:')) {
+    let targetSessionId = token.sessionId
+    if (token.scope === 'global') {
+      if (!requestedModel.startsWith('proma-session:')) {
+        sendError(res, 400, 'missing_session_id', '使用全局 Key 调用 /v1/chat/completions 时，请在 model 中指定 proma-session:<sessionId>')
+        return
+      }
+      const parsedId = requestedModel.slice('proma-session:'.length).trim()
+      if (!parsedId) {
+        sendError(res, 400, 'missing_session_id', 'model 中的 sessionId 不能为空')
+        return
+      }
+      targetSessionId = parsedId
+    } else if (requestedModel.startsWith('proma-session:')) {
       const targetId = requestedModel.slice('proma-session:'.length).trim()
       if (targetId && targetId !== token.sessionId) {
         sendError(res, 403, 'token_scope_mismatch', 'Token 仅限调用其绑定的会话')
@@ -630,9 +909,9 @@ export class ExternalApiServer {
       }
     }
 
-    const meta = this.deps.getSessionMeta(token.sessionId)
+    const meta = this.deps.getSessionMeta(targetSessionId)
     if (!meta) {
-      sendError(res, 404, 'session_not_found', `会话不存在: ${token.sessionId}`)
+      sendError(res, 404, 'session_not_found', `会话不存在: ${targetSessionId}`)
       return
     }
     if (meta.legacyTranscript?.continuationRequired) {
@@ -751,6 +1030,7 @@ export class ExternalApiServer {
     message: string,
     timeoutMs: number,
     hooks?: {
+      runId?: string
       onStarted?: (runId: string) => void
       onTextDelta?: (runId: string, delta: string) => void
       onThinkingDelta?: (runId: string, delta: string) => void
@@ -782,6 +1062,7 @@ export class ExternalApiServer {
     message: string,
     timeoutMs: number,
     hooks?: {
+      runId?: string
       onStarted?: (runId: string) => void
       onTextDelta?: (runId: string, delta: string) => void
       onThinkingDelta?: (runId: string, delta: string) => void
@@ -789,8 +1070,17 @@ export class ExternalApiServer {
       onToolEnd?: (runId: string, id: string, name: string) => void
     },
   ): Promise<RunExecutionResult> {
-    const runId = randomUUID()
+    const runId = hooks?.runId ?? randomUUID()
     const startedAt = Date.now()
+    if (!this.trackedRuns.has(runId)) {
+      this.trackRun({
+        runId,
+        sessionId: meta.id,
+        status: 'running',
+        createdAt: startedAt,
+        startedAt,
+      })
+    }
     hooks?.onStarted?.(runId)
 
     return new Promise<RunExecutionResult>((resolve) => {
@@ -805,13 +1095,22 @@ export class ExternalApiServer {
         clearTimeout(timer)
         unsubscribe()
         const text = finalMessageText || streamedText
+        const durationMs = Date.now() - startedAt
+        const existing = this.trackedRuns.get(runId)
+        if (existing) {
+          existing.status = status
+          existing.text = text
+          if (error) existing.error = error
+          existing.durationMs = durationMs
+          existing.finishedAt = Date.now()
+        }
         resolve({
           runId,
           sessionId: meta.id,
           status,
           text,
           ...(error ? { error } : {}),
-          durationMs: Date.now() - startedAt,
+          durationMs,
         })
       }
 

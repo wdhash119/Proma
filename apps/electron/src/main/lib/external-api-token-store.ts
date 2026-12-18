@@ -11,14 +11,16 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type {
-  CreateSessionApiTokenInput,
-  ExternalApiConcurrencyPolicy,
-  ExternalApiPermissionPolicy,
-  ExternalApiServerConfig,
-  SessionApiTokenRecord,
-  SessionApiTokenSummary,
-  UpdateExternalApiConfigInput,
+import {
+  GLOBAL_EXTERNAL_API_SESSION_ID,
+  type CreateSessionApiTokenInput,
+  type ExternalApiConcurrencyPolicy,
+  type ExternalApiPermissionPolicy,
+  type ExternalApiServerConfig,
+  type ExternalApiTokenScope,
+  type SessionApiTokenRecord,
+  type SessionApiTokenSummary,
+  type UpdateExternalApiConfigInput,
 } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 
@@ -61,6 +63,11 @@ function normalizePermissionPolicy(value: unknown): ExternalApiPermissionPolicy 
 function normalizeConcurrencyPolicy(value: unknown): ExternalApiConcurrencyPolicy {
   if (value === 'reject' || value === 'queue') return value
   return 'queue'
+}
+
+function normalizeTokenScope(scope: unknown, sessionId?: string): ExternalApiTokenScope {
+  if (scope === 'global' || sessionId === GLOBAL_EXTERNAL_API_SESSION_ID) return 'global'
+  return 'session'
 }
 
 function normalizePort(value: unknown): number {
@@ -111,18 +118,22 @@ function readStore(configDir?: string): ExternalApiStoreFile {
         && typeof item.sessionId === 'string'
         && typeof item.tokenHash === 'string'
         && typeof item.tokenPrefix === 'string'
-      )).map((item) => ({
-        id: item.id,
-        sessionId: item.sessionId,
-        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '外部调用 Key',
-        tokenHash: item.tokenHash,
-        tokenPrefix: item.tokenPrefix,
-        permissionPolicy: normalizePermissionPolicy(item.permissionPolicy),
-        concurrencyPolicy: normalizeConcurrencyPolicy(item.concurrencyPolicy),
-        createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
-        ...(typeof item.lastUsedAt === 'number' ? { lastUsedAt: item.lastUsedAt } : {}),
-        requestCount: typeof item.requestCount === 'number' && Number.isFinite(item.requestCount) ? item.requestCount : 0,
-      })),
+      )).map((item) => {
+        const scope = normalizeTokenScope(item.scope, item.sessionId)
+        return {
+          id: item.id,
+          scope,
+          sessionId: scope === 'global' ? GLOBAL_EXTERNAL_API_SESSION_ID : item.sessionId,
+          name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '外部调用 Key',
+          tokenHash: item.tokenHash,
+          tokenPrefix: item.tokenPrefix,
+          permissionPolicy: normalizePermissionPolicy(item.permissionPolicy),
+          concurrencyPolicy: normalizeConcurrencyPolicy(item.concurrencyPolicy),
+          createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
+          ...(typeof item.lastUsedAt === 'number' ? { lastUsedAt: item.lastUsedAt } : {}),
+          requestCount: typeof item.requestCount === 'number' && Number.isFinite(item.requestCount) ? item.requestCount : 0,
+        }
+      }),
     }
   } catch (error) {
     console.warn('[ExternalAPI] 读取 external-api.json 失败，使用默认配置:', error)
@@ -172,19 +183,28 @@ export function listSessionApiTokens(sessionId: string, configDir?: string): Ses
     .map(toSummary)
 }
 
+export function listGlobalApiTokens(configDir?: string): SessionApiTokenSummary[] {
+  return listSessionApiTokens(GLOBAL_EXTERNAL_API_SESSION_ID, configDir)
+}
+
 export function createSessionApiToken(
   input: CreateSessionApiTokenInput,
   configDir?: string,
 ): { token: string; record: SessionApiTokenSummary } {
-  const sessionId = input.sessionId.trim()
+  const scope = normalizeTokenScope(input.scope, input.sessionId)
+  const sessionId = scope === 'global'
+    ? GLOBAL_EXTERNAL_API_SESSION_ID
+    : (input.sessionId ?? '').trim()
   if (!sessionId) throw new Error('sessionId 不能为空')
 
   const store = readStore(configDir)
-  const rawToken = `pm_sess_${randomBytes(24).toString('base64url')}`
+  const prefix = scope === 'global' ? 'pm_glob_' : 'pm_sess_'
+  const rawToken = `${prefix}${randomBytes(24).toString('base64url')}`
   const record: SessionApiTokenRecord = {
     id: randomUUID(),
+    scope,
     sessionId,
-    name: input.name?.trim() || '外部 Agent 调用',
+    name: input.name?.trim() || (scope === 'global' ? '全局编排 Key' : '外部 Agent 调用'),
     tokenHash: hashApiToken(rawToken),
     tokenPrefix: `${rawToken.slice(0, 14)}...`,
     permissionPolicy: normalizePermissionPolicy(input.permissionPolicy),
@@ -237,7 +257,7 @@ export function verifySessionApiToken(
   const matched = store.tokens.find((item) => constantTimeHexEqual(item.tokenHash, candidateHash))
   if (!matched) return null
 
-  if (expectedSessionId && matched.sessionId !== expectedSessionId) {
+  if (expectedSessionId && matched.scope !== 'global' && matched.sessionId !== expectedSessionId) {
     return { record: matched, scopeMismatch: true }
   }
 

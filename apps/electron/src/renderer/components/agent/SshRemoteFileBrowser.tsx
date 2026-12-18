@@ -8,25 +8,41 @@
 
 import * as React from 'react'
 import {
+  Activity,
   AlertCircle,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileCode2,
+  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
   Loader2,
+  Network,
+  Plus,
   RefreshCw,
   Save,
   Server,
+  Square,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react'
-import type { SshProjectTarget, SshRemoteEntry } from '@proma/shared'
+import type {
+  SshBgJobSummary,
+  SshBgLogsPayload,
+  SshPortForwardRecord,
+  SshProjectTarget,
+  SshRemoteEntry,
+  SshRuntimeStatus,
+} from '@proma/shared'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
+
+type SshPanelTab = 'files' | 'ports' | 'jobs'
 
 interface SshRemoteFileBrowserProps {
   sshTarget: SshProjectTarget
@@ -68,6 +84,12 @@ function joinRemotePath(baseDir: string, childName: string): string {
   return `${baseDir.replace(/\/+$/, '')}/${cleanChild}`
 }
 
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 export function SshRemoteFileBrowser({
   sshTarget,
   onOpenSshTerminal,
@@ -88,6 +110,66 @@ export function SshRemoteFileBrowser({
 
   const [editor, setEditor] = React.useState<RemoteFileEditorState | null>(null)
 
+  const [activeTab, setActiveTab] = React.useState<SshPanelTab>('files')
+  const [runtimeStatus, setRuntimeStatus] = React.useState<SshRuntimeStatus | null>(null)
+
+  // 端口转发状态
+  const [forwards, setForwards] = React.useState<SshPortForwardRecord[]>([])
+  const [forwardsLoading, setForwardsLoading] = React.useState(false)
+  const [localPortInput, setLocalPortInput] = React.useState('')
+  const [remotePortInput, setRemotePortInput] = React.useState('')
+  const [forwardLabelInput, setForwardLabelInput] = React.useState('')
+  const [forwardSubmitting, setForwardSubmitting] = React.useState(false)
+
+  // 远端后台任务状态
+  const [bgJobs, setBgJobs] = React.useState<SshBgJobSummary[]>([])
+  const [bgJobsLoading, setBgJobsLoading] = React.useState(false)
+  const [bgJobsError, setBgJobsError] = React.useState<string | null>(null)
+  const [stoppingJobId, setStoppingJobId] = React.useState<string | null>(null)
+  const [activeJobLogs, setActiveJobLogs] = React.useState<{
+    job: SshBgJobSummary
+    payload: SshBgLogsPayload | null
+    loading: boolean
+    error: string | null
+  } | null>(null)
+
+  const loadRuntimeStatus = React.useCallback(async () => {
+    try {
+      const status = await window.electronAPI.getSshRuntimeStatus(sshTarget)
+      setRuntimeStatus(status)
+    } catch {
+      // 状态探测失败不阻断界面
+    }
+  }, [sshTarget])
+
+  const loadForwards = React.useCallback(async () => {
+    setForwardsLoading(true)
+    try {
+      const list = await window.electronAPI.listSshPortForwards(sshTarget)
+      setForwards(list)
+    } catch (error) {
+      toast.error('获取端口转发列表失败', {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setForwardsLoading(false)
+    }
+  }, [sshTarget])
+
+  const loadBgJobs = React.useCallback(async () => {
+    setBgJobsLoading(true)
+    setBgJobsError(null)
+    try {
+      const jobs = await window.electronAPI.listSshBgJobs(sshTarget)
+      setBgJobs(jobs)
+      void loadRuntimeStatus()
+    } catch (error) {
+      setBgJobsError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBgJobsLoading(false)
+    }
+  }, [loadRuntimeStatus, sshTarget])
+
   const loadDirectory = React.useCallback(async (dirPath: string, isRoot = false) => {
     setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }))
     if (isRoot) setRootError(null)
@@ -103,6 +185,9 @@ export function SshRemoteFileBrowser({
         ...(effectivePath !== dirPath ? { [dirPath]: result.entries } : {}),
       }))
       setExpandedDirs((prev) => ({ ...prev, [effectivePath]: true }))
+      if (isRoot) {
+        void loadRuntimeStatus()
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (isRoot) {
@@ -129,8 +214,114 @@ export function SshRemoteFileBrowser({
     setCreatingInDir(null)
     setNewFolderName('')
     setEditor(null)
+    setActiveTab('files')
+    setRuntimeStatus(null)
+    setForwards([])
+    setBgJobs([])
+    setBgJobsError(null)
+    setActiveJobLogs(null)
     void loadDirectory(rootPath, true)
-  }, [targetKey, rootPath, loadDirectory])
+    void loadForwards()
+  }, [targetKey, rootPath, loadDirectory, loadForwards])
+
+  React.useEffect(() => {
+    if (activeTab === 'ports') {
+      void loadForwards()
+    } else if (activeTab === 'jobs') {
+      void loadBgJobs()
+    }
+  }, [activeTab, loadForwards, loadBgJobs])
+
+  const handleStartForward = React.useCallback(async () => {
+    const localPort = Number.parseInt(localPortInput.trim(), 10)
+    const remotePort = Number.parseInt((remotePortInput.trim() || localPortInput.trim()), 10)
+    if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) {
+      toast.error('请输入有效的本地端口（1–65535）')
+      return
+    }
+    if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+      toast.error('请输入有效的远端端口（1–65535）')
+      return
+    }
+    setForwardSubmitting(true)
+    try {
+      const record = await window.electronAPI.startSshPortForward({
+        target: sshTarget,
+        localPort,
+        remotePort,
+        label: forwardLabelInput.trim() || undefined,
+      })
+      toast.success('端口转发已启动', {
+        description: `127.0.0.1:${record.localPort} → ${record.remoteHost}:${record.remotePort}`,
+      })
+      setLocalPortInput('')
+      setRemotePortInput('')
+      setForwardLabelInput('')
+      await loadForwards()
+      void loadRuntimeStatus()
+    } catch (error) {
+      toast.error('启动端口转发失败', {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setForwardSubmitting(false)
+    }
+  }, [forwardLabelInput, loadForwards, loadRuntimeStatus, localPortInput, remotePortInput, sshTarget])
+
+  const handleStopForward = React.useCallback(async (id: string) => {
+    try {
+      await window.electronAPI.stopSshPortForward(id)
+      toast.success('已停止端口转发')
+      await loadForwards()
+      void loadRuntimeStatus()
+    } catch (error) {
+      toast.error('停止端口转发失败', {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }, [loadForwards, loadRuntimeStatus])
+
+  const handleOpenJobLogs = React.useCallback(async (job: SshBgJobSummary) => {
+    setActiveJobLogs({ job, payload: null, loading: true, error: null })
+    try {
+      const payload = await window.electronAPI.getSshBgLogs({
+        target: sshTarget,
+        jobId: job.jobId,
+        tailLines: 150,
+      })
+      setActiveJobLogs({ job, payload, loading: false, error: null })
+    } catch (error) {
+      setActiveJobLogs({
+        job,
+        payload: null,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }, [sshTarget])
+
+  const handleStopBgJob = React.useCallback(async (jobId: string, force = false) => {
+    setStoppingJobId(jobId)
+    try {
+      await window.electronAPI.stopSshBgJob({ target: sshTarget, jobId, force })
+      toast.success(`已向后台任务 ${jobId} 发送停止信号`)
+      await loadBgJobs()
+      if (activeJobLogs?.job.jobId === jobId) {
+        const refreshed = await window.electronAPI.getSshBgLogs({
+          target: sshTarget,
+          jobId,
+          tailLines: 150,
+        })
+        setActiveJobLogs((prev) => (prev ? { ...prev, payload: refreshed, loading: false } : null))
+      }
+    } catch (error) {
+      toast.error('停止后台任务失败', {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setStoppingJobId(null)
+    }
+  }, [activeJobLogs?.job.jobId, loadBgJobs, sshTarget])
 
   const handleToggleDirectory = React.useCallback((dirPath: string) => {
     setExpandedDirs((prev) => {
@@ -327,34 +518,67 @@ export function SshRemoteFileBrowser({
       <div className="mx-2 mb-1.5 flex items-center gap-1.5 rounded-md border border-sky-500/20 bg-sky-500/5 px-2 py-1.5">
         <Server className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[11px] font-medium text-foreground">
-            {formatSshHeaderHost(sshTarget)}
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[11px] font-medium text-foreground">
+              {formatSshHeaderHost(sshTarget)}
+            </span>
+            {runtimeStatus && (
+              <span
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0 text-[9px] font-mono leading-4',
+                  runtimeStatus.mode === 'fsh2' && runtimeStatus.connected
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-muted text-muted-foreground',
+                )}
+                title={
+                  runtimeStatus.mode === 'fsh2' && runtimeStatus.connected
+                    ? `flash-sh FSH2 常驻多路复用通道${runtimeStatus.version ? ` v${runtimeStatus.version}` : ''}${runtimeStatus.os ? ` (${runtimeStatus.os}/${runtimeStatus.arch ?? ''})` : ''}`
+                    : '标准 OpenSSH CLI 通道'
+                }
+              >
+                {runtimeStatus.mode === 'fsh2' && runtimeStatus.connected && (
+                  <Zap className="h-2.5 w-2.5" />
+                )}
+                {runtimeStatus.mode === 'fsh2' && runtimeStatus.connected ? 'FSH2' : 'SSH'}
+              </span>
+            )}
           </div>
           <div className="truncate font-mono text-[10px] text-muted-foreground" title={resolvedRootPath}>
             {resolvedRootPath}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
+          {activeTab === 'files' && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              title="新建远端文件夹"
+              onClick={() => handleStartCreateFolder(resolvedRootPath)}
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+            </Button>
+          )}
           <Button
             type="button"
             variant="ghost"
             size="icon"
             className="h-6 w-6"
-            title="新建远端文件夹"
-            onClick={() => handleStartCreateFolder(resolvedRootPath)}
+            title={activeTab === 'files' ? '刷新远端文件列表' : activeTab === 'ports' ? '刷新端口转发' : '刷新后台任务'}
+            onClick={() => {
+              if (activeTab === 'files') handleRefreshRoot()
+              else if (activeTab === 'ports') void loadForwards()
+              else void loadBgJobs()
+            }}
+            disabled={activeTab === 'files' ? isRootLoading : activeTab === 'ports' ? forwardsLoading : bgJobsLoading}
           >
-            <FolderPlus className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-6 w-6"
-            title="刷新远端文件列表"
-            onClick={handleRefreshRoot}
-            disabled={isRootLoading}
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', isRootLoading && 'animate-spin')} />
+            <RefreshCw
+              className={cn(
+                'h-3.5 w-3.5',
+                (activeTab === 'files' ? isRootLoading : activeTab === 'ports' ? forwardsLoading : bgJobsLoading) && 'animate-spin',
+              )}
+            />
           </Button>
           <Button
             type="button"
@@ -368,6 +592,304 @@ export function SshRemoteFileBrowser({
           </Button>
         </div>
       </div>
+
+      {/* 子面板切换（文件 / 端口转发 / 后台任务） */}
+      <div className="mx-2 mb-1.5 grid grid-cols-3 gap-1 rounded-md bg-muted/40 p-0.5 text-[11px]">
+        <button
+          type="button"
+          className={cn(
+            'flex items-center justify-center gap-1 rounded py-1 transition-colors',
+            activeTab === 'files'
+              ? 'bg-background font-medium text-foreground shadow-xs'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+          onClick={() => setActiveTab('files')}
+        >
+          <Folder className="h-3 w-3" />
+          文件
+        </button>
+        <button
+          type="button"
+          className={cn(
+            'flex items-center justify-center gap-1 rounded py-1 transition-colors',
+            activeTab === 'ports'
+              ? 'bg-background font-medium text-foreground shadow-xs'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+          onClick={() => setActiveTab('ports')}
+        >
+          <Network className="h-3 w-3" />
+          端口
+          {forwards.filter((f) => f.status === 'active' || f.status === 'starting').length > 0 && (
+            <span className="rounded-full bg-sky-500/15 px-1 text-[9px] font-mono text-sky-600 dark:text-sky-400">
+              {forwards.filter((f) => f.status === 'active' || f.status === 'starting').length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={cn(
+            'flex items-center justify-center gap-1 rounded py-1 transition-colors',
+            activeTab === 'jobs'
+              ? 'bg-background font-medium text-foreground shadow-xs'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+          onClick={() => setActiveTab('jobs')}
+        >
+          <Activity className="h-3 w-3" />
+          后台
+          {bgJobs.filter((j) => j.running).length > 0 && (
+            <span className="rounded-full bg-emerald-500/15 px-1 text-[9px] font-mono text-emerald-600 dark:text-emerald-400">
+              {bgJobs.filter((j) => j.running).length}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {activeTab === 'ports' ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-2 pb-2">
+          <div className="mb-2 rounded-md border border-border/70 bg-muted/20 p-2 space-y-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={localPortInput}
+                onChange={(e) => setLocalPortInput(e.target.value)}
+                placeholder="本地端口 (如 5173)"
+                disabled={forwardSubmitting}
+                className="h-7 rounded border border-input bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+              />
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={remotePortInput}
+                onChange={(e) => setRemotePortInput(e.target.value)}
+                placeholder="远端端口 (默认同左)"
+                disabled={forwardSubmitting}
+                className="h-7 rounded border border-input bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={forwardLabelInput}
+                onChange={(e) => setForwardLabelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleStartForward()
+                  }
+                }}
+                placeholder="备注（可选，如 Vite / TensorBoard）"
+                disabled={forwardSubmitting}
+                className="h-7 min-w-0 flex-1 rounded border border-input bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+              />
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 gap-1 px-2 text-xs shrink-0"
+                disabled={forwardSubmitting || !localPortInput.trim()}
+                onClick={() => void handleStartForward()}
+              >
+                {forwardSubmitting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
+                转发
+              </Button>
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto space-y-1.5 scrollbar-thin">
+            {forwards.length === 0 ? (
+              <div className="py-8 text-center text-xs text-muted-foreground">
+                暂无活动的本地端口转发
+              </div>
+            ) : (
+              forwards.map((fwd) => (
+                <div
+                  key={fwd.id}
+                  className="rounded-md border border-border/60 bg-background/60 px-2 py-1.5 text-xs space-y-1"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={cn(
+                        'h-1.5 w-1.5 shrink-0 rounded-full',
+                        fwd.status === 'active'
+                          ? 'bg-emerald-500'
+                          : fwd.status === 'starting'
+                            ? 'bg-amber-500 animate-pulse'
+                            : 'bg-destructive',
+                      )}
+                    />
+                    <span className="font-mono text-[11px] font-medium text-foreground truncate flex-1">
+                      :{fwd.localPort} → {fwd.remoteHost}:{fwd.remotePort}
+                    </span>
+                    <button
+                      type="button"
+                      className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+                      title={`在浏览器打开 http://${fwd.localHost}:${fwd.localPort}`}
+                      onClick={() => void window.electronAPI.openExternal(`http://${fwd.localHost}:${fwd.localPort}`)}
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      className="p-0.5 rounded text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                      title="停止端口转发"
+                      onClick={() => void handleStopForward(fwd.id)}
+                    >
+                      <Square className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {(fwd.label || fwd.error) && (
+                    <div className="truncate text-[10px] text-muted-foreground">
+                      {fwd.error ? <span className="text-destructive">{fwd.error}</span> : fwd.label}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      ) : activeTab === 'jobs' ? (
+        activeJobLogs ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-2 pb-2">
+            <div className="mb-1.5 flex items-center gap-1.5 border-b border-border/60 pb-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6 shrink-0"
+                title="返回后台任务列表"
+                onClick={() => setActiveJobLogs(null)}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+              </Button>
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-mono text-[11px] font-medium text-foreground">
+                  {activeJobLogs.job.jobId}
+                </div>
+                <div className="truncate text-[10px] text-muted-foreground" title={activeJobLogs.job.cmd}>
+                  {activeJobLogs.job.cmd}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6 shrink-0"
+                title="刷新日志"
+                disabled={activeJobLogs.loading}
+                onClick={() => void handleOpenJobLogs(activeJobLogs.job)}
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', activeJobLogs.loading && 'animate-spin')} />
+              </Button>
+              {(activeJobLogs.payload?.running ?? activeJobLogs.job.running) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-6 w-6 shrink-0 text-destructive hover:text-destructive"
+                  title="停止此后台任务"
+                  disabled={stoppingJobId === activeJobLogs.job.jobId}
+                  onClick={() => void handleStopBgJob(activeJobLogs.job.jobId)}
+                >
+                  {stoppingJobId === activeJobLogs.job.jobId ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Square className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              )}
+            </div>
+            {activeJobLogs.loading ? (
+              <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                正在读取日志...
+              </div>
+            ) : activeJobLogs.error ? (
+              <div className="rounded-md bg-destructive/10 p-2.5 text-xs text-destructive break-all">
+                {activeJobLogs.error}
+              </div>
+            ) : (
+              <pre className="min-h-0 flex-1 overflow-auto rounded-md border border-border/70 bg-muted/20 p-2 font-mono text-[11px] leading-4 text-foreground whitespace-pre-wrap break-all scrollbar-thin">
+                {activeJobLogs.payload?.content || '(暂无日志输出)'}
+              </pre>
+            )}
+          </div>
+        ) : (
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 space-y-1.5 scrollbar-thin">
+            {bgJobsError ? (
+              <div className="rounded-md bg-destructive/10 p-2.5 text-xs text-destructive break-all">
+                {bgJobsError}
+              </div>
+            ) : bgJobsLoading && bgJobs.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                正在查询远端后台任务...
+              </div>
+            ) : bgJobs.length === 0 ? (
+              <div className="py-8 text-center text-xs text-muted-foreground">
+                远端暂无托管后台任务
+              </div>
+            ) : (
+              bgJobs.map((job) => (
+                <div
+                  key={job.jobId}
+                  className="rounded-md border border-border/60 bg-background/60 px-2 py-1.5 text-xs space-y-1"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={cn(
+                        'shrink-0 rounded px-1 text-[9px] font-mono leading-4',
+                        job.running
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-muted text-muted-foreground',
+                      )}
+                    >
+                      {job.running ? 'RUN' : 'EXIT'}
+                    </span>
+                    <span className="truncate font-mono text-[11px] font-medium text-foreground flex-1" title={job.jobId}>
+                      {job.jobId}
+                    </span>
+                    <button
+                      type="button"
+                      className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+                      title="查看任务日志"
+                      onClick={() => void handleOpenJobLogs(job)}
+                    >
+                      <FileText className="h-3 w-3" />
+                    </button>
+                    {job.running && (
+                      <button
+                        type="button"
+                        className="p-0.5 rounded text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                        title="停止任务"
+                        disabled={stoppingJobId === job.jobId}
+                        onClick={() => void handleStopBgJob(job.jobId)}
+                      >
+                        {stoppingJobId === job.jobId ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Square className="h-3 w-3" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                  <div className="truncate font-mono text-[10px] text-muted-foreground" title={job.cmd}>
+                    {job.cmd}
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-muted-foreground/80">
+                    <span>PID {job.pid}</span>
+                    <span>{formatByteSize(job.logSize)}</span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )
+      ) : (
+        <>
 
       {/* 新建远端文件夹内联输入栏 */}
       {creatingInDir && (
@@ -540,6 +1062,8 @@ export function SshRemoteFileBrowser({
             renderTreeNodes(rootEntries, 0)
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   )

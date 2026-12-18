@@ -51,6 +51,11 @@ import type {
   SshTestConnectionInput,
   SshTestConnectionResult,
   SshWriteFileInput,
+  SshBgJobSummary,
+  SshBgLogsPayload,
+  SshPortForwardRecord,
+  SshPortForwardStartInput,
+  SshRuntimeStatus,
   CreateAgentWorkspaceInput,
   CreateAgentProjectResult,
   StewardConfig,
@@ -657,6 +662,13 @@ export interface ElectronAPI {
   readSshRemoteFile: (input: SshReadFileInput) => Promise<string>
   writeSshRemoteFile: (input: SshWriteFileInput) => Promise<void>
   execSshRemote: (input: SshExecInput) => Promise<SshExecResult>
+  getSshRuntimeStatus: (target: SshProjectTarget) => Promise<SshRuntimeStatus>
+  listSshBgJobs: (target: SshProjectTarget) => Promise<SshBgJobSummary[]>
+  getSshBgLogs: (input: { target: SshProjectTarget; jobId: string; offset?: number; tailLines?: number; maxBytes?: number }) => Promise<SshBgLogsPayload>
+  stopSshBgJob: (input: { target: SshProjectTarget; jobId: string; force?: boolean }) => Promise<SshBgJobSummary>
+  listSshPortForwards: (target?: SshProjectTarget) => Promise<SshPortForwardRecord[]>
+  startSshPortForward: (input: SshPortForwardStartInput) => Promise<SshPortForwardRecord>
+  stopSshPortForward: (id: string) => Promise<boolean>
 
   /** 删除 Agent 工作区 */
   deleteAgentWorkspace: (id: string) => Promise<void>
@@ -1926,6 +1938,13 @@ const electronAPI: ElectronAPI = {
   readSshRemoteFile: (input: SshReadFileInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.READ_REMOTE_FILE, input),
   writeSshRemoteFile: (input: SshWriteFileInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.WRITE_REMOTE_FILE, input),
   execSshRemote: (input: SshExecInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.EXEC_REMOTE, input),
+  getSshRuntimeStatus: (target: SshProjectTarget) => ipcRenderer.invoke(SSH_IPC_CHANNELS.GET_RUNTIME_STATUS, target),
+  listSshBgJobs: (target: SshProjectTarget) => ipcRenderer.invoke(SSH_IPC_CHANNELS.BG_LIST, target),
+  getSshBgLogs: (input: { target: SshProjectTarget; jobId: string; offset?: number; tailLines?: number; maxBytes?: number }) => ipcRenderer.invoke(SSH_IPC_CHANNELS.BG_LOGS, input),
+  stopSshBgJob: (input: { target: SshProjectTarget; jobId: string; force?: boolean }) => ipcRenderer.invoke(SSH_IPC_CHANNELS.BG_STOP, input),
+  listSshPortForwards: (target?: SshProjectTarget) => ipcRenderer.invoke(SSH_IPC_CHANNELS.FORWARD_LIST, target),
+  startSshPortForward: (input: SshPortForwardStartInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.FORWARD_START, input),
+  stopSshPortForward: (id: string) => ipcRenderer.invoke(SSH_IPC_CHANNELS.FORWARD_STOP, id),
 
   deleteAgentWorkspace: (id: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.DELETE_WORKSPACE, id)

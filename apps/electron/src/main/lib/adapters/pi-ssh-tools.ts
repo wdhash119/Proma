@@ -10,6 +10,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { AgentToolResult } from '@earendil-works/pi-agent-core'
 import type { SshProjectTarget } from '@proma/shared'
 import { getAgentWorkspace } from '../agent-workspace-manager'
+import { sshPortForwardManager } from '../ssh-port-forward-manager'
 import { sshSessionManager } from '../ssh-session-manager'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
@@ -272,6 +273,82 @@ export function buildSshWorkspaceTools(
         return buildTextResult(
           `已向远端任务 ${job.job_id} 发送${input.force ? ' SIGKILL' : ' SIGTERM'}，当前状态：${job.running ? 'RUNNING' : 'STOPPED'}`,
           job,
+        )
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemotePortForwardStart',
+      label: `启动 SSH 端口转发 (${hostLabel})`,
+      description: `将 SSH 远端主机 ${hostLabel} 上的服务端口转发到本机端口（等价于 ssh -N -L），便于在本地浏览器或客户端访问远端开发服务（如 Vite、FastAPI、vLLM、TensorBoard）。`,
+      parameters: Type.Object({
+        localPort: Type.Number({ description: '本机监听端口（1–65535）' }),
+        remotePort: Type.Number({ description: '远端服务端口（1–65535）' }),
+        remoteHost: Type.Optional(Type.String({ description: '远端目标地址（默认 127.0.0.1）' })),
+        localHost: Type.Optional(Type.String({ description: '本机监听地址（默认 127.0.0.1）' })),
+        label: Type.Optional(Type.String({ description: '可选备注名称（如 Vite / TensorBoard）' })),
+      }),
+      async execute(_toolCallId, params) {
+        const input = params as {
+          localPort?: number
+          remotePort?: number
+          remoteHost?: string
+          localHost?: string
+          label?: string
+        }
+        if (typeof input.localPort !== 'number' || typeof input.remotePort !== 'number') {
+          throw new Error('localPort 与 remotePort 必须为整数')
+        }
+        const record = await sshPortForwardManager.startForward({
+          target: sshTarget,
+          localPort: input.localPort,
+          remotePort: input.remotePort,
+          remoteHost: input.remoteHost,
+          localHost: input.localHost,
+          label: input.label,
+        })
+        return buildTextResult(
+          `[SSH ${hostLabel}] 端口转发已启动：http://${record.localHost}:${record.localPort} -> ${record.remoteHost}:${record.remotePort} (id=${record.id})`,
+          record,
+        )
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemotePortForwardList',
+      label: `列出 SSH 端口转发 (${hostLabel})`,
+      description: `列出当前针对 SSH 远端主机 ${hostLabel} 处于托管状态的本地端口转发列表。`,
+      parameters: Type.Object({}),
+      async execute() {
+        const list = sshPortForwardManager.listForwards(sshTarget)
+        if (list.length === 0) {
+          return buildTextResult(`[SSH ${hostLabel}] 当前没有活动的端口转发`, { host: hostLabel, forwards: [] })
+        }
+        const lines = list.map(
+          (f) => `- ${f.id} [${f.status}] ${f.localHost}:${f.localPort} -> ${f.remoteHost}:${f.remotePort}${f.label ? ` (${f.label})` : ''}`,
+        )
+        return buildTextResult(`[SSH ${hostLabel}] 端口转发列表（${list.length}）：\n${lines.join('\n')}`, {
+          host: hostLabel,
+          forwards: list,
+        })
+      },
+    }),
+
+    sdk.defineTool({
+      name: 'RemotePortForwardStop',
+      label: `停止 SSH 端口转发 (${hostLabel})`,
+      description: `按转发 ID 停止一条由 Proma 托管的 SSH 本地端口转发隧道。`,
+      parameters: Type.Object({
+        id: Type.String({ description: '端口转发 ID（可通过 RemotePortForwardList 获取）' }),
+      }),
+      async execute(_toolCallId, params) {
+        const input = params as { id?: string }
+        const id = typeof input.id === 'string' ? input.id.trim() : ''
+        if (!id) throw new Error('id 不能为空')
+        const stopped = sshPortForwardManager.stopForward(id)
+        return buildTextResult(
+          stopped ? `已停止端口转发 ${id}` : `未找到端口转发 ${id}`,
+          { id, stopped },
         )
       },
     }),

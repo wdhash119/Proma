@@ -7,12 +7,9 @@
 import {
   listSshConfigHosts,
   testSshConnection,
-  listRemoteDirectory,
-  createRemoteDirectory,
-  readRemoteFile,
-  writeRemoteFile,
-  execRemoteCommand,
 } from './lib/ssh-service'
+import { sshSessionManager } from './lib/ssh-session-manager'
+import { sshPortForwardManager } from './lib/ssh-port-forward-manager'
 import { getCollaborationBoard } from './lib/agent-collaboration-board'
 import type { CollaborationBoardState } from '@proma/shared'
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
@@ -71,6 +68,11 @@ import type {
   SshTestConnectionInput,
   SshTestConnectionResult,
   SshWriteFileInput,
+  SshBgJobSummary,
+  SshBgLogsPayload,
+  SshPortForwardRecord,
+  SshPortForwardStartInput,
+  SshRuntimeStatus,
   AgentSaveFilesInput,
   AgentSaveWorkspaceFilesInput,
   AgentSavedFile,
@@ -2870,23 +2872,97 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle(SSH_IPC_CHANNELS.LIST_REMOTE_DIR, async (_, input: SshListDirInput): Promise<SshListDirResult> => {
-    return listRemoteDirectory(input.target, input.dirPath)
+    return sshSessionManager.listDirectory(input.target, input.dirPath ?? input.target.remotePath ?? '~')
   })
 
   ipcMain.handle(SSH_IPC_CHANNELS.CREATE_REMOTE_DIR, async (_, input: SshCreateDirInput): Promise<string> => {
-    return createRemoteDirectory(input.target, input.dirPath)
+    return sshSessionManager.mkdir(input.target, input.dirPath)
   })
 
   ipcMain.handle(SSH_IPC_CHANNELS.READ_REMOTE_FILE, async (_, input: SshReadFileInput): Promise<string> => {
-    return readRemoteFile(input.target, input.filePath, input.maxBytes)
+    return sshSessionManager.readFileText(input.target, input.filePath, input.maxBytes)
   })
 
   ipcMain.handle(SSH_IPC_CHANNELS.WRITE_REMOTE_FILE, async (_, input: SshWriteFileInput): Promise<void> => {
-    return writeRemoteFile(input.target, input.filePath, input.content)
+    return sshSessionManager.writeFileText(input.target, input.filePath, input.content)
   })
 
   ipcMain.handle(SSH_IPC_CHANNELS.EXEC_REMOTE, async (_, input: SshExecInput): Promise<SshExecResult> => {
-    return execRemoteCommand(input.target, input.command, { cwd: input.cwd, timeoutMs: input.timeoutMs })
+    return sshSessionManager.exec(input.target, input.command, { cwd: input.cwd, timeoutMs: input.timeoutMs })
+  })
+
+  ipcMain.handle(SSH_IPC_CHANNELS.GET_RUNTIME_STATUS, async (_, target: SshProjectTarget): Promise<SshRuntimeStatus> => {
+    const runtime = sshSessionManager.getRuntimeStatus(target)
+    return {
+      ...runtime,
+      activeForwards: sshPortForwardManager.countActiveForwards(target),
+    }
+  })
+
+  ipcMain.handle(SSH_IPC_CHANNELS.BG_LIST, async (_, target: SshProjectTarget): Promise<SshBgJobSummary[]> => {
+    const jobs = await sshSessionManager.bgList(target)
+    return jobs.map((j) => ({
+      jobId: j.job_id,
+      pid: j.pid,
+      running: j.running,
+      cmd: j.cmd,
+      cwd: j.cwd,
+      logPath: j.log_path,
+      logSize: j.log_size,
+      startedAtMs: j.started_at_ms,
+    }))
+  })
+
+  ipcMain.handle(
+    SSH_IPC_CHANNELS.BG_LOGS,
+    async (
+      _,
+      input: { target: SshProjectTarget; jobId: string; offset?: number; tailLines?: number; maxBytes?: number },
+    ): Promise<SshBgLogsPayload> => {
+      const res = await sshSessionManager.bgLogs(input.target, input.jobId, {
+        offset: input.offset,
+        tailLines: input.tailLines,
+        maxBytes: input.maxBytes,
+      })
+      return {
+        jobId: res.job_id,
+        running: res.running,
+        content: res.content,
+        offset: res.offset,
+        nextOffset: res.next_offset,
+        totalSize: res.total_size,
+        truncated: res.truncated,
+      }
+    },
+  )
+
+  ipcMain.handle(
+    SSH_IPC_CHANNELS.BG_STOP,
+    async (_, input: { target: SshProjectTarget; jobId: string; force?: boolean }): Promise<SshBgJobSummary> => {
+      const job = await sshSessionManager.bgStop(input.target, input.jobId, Boolean(input.force))
+      return {
+        jobId: job.job_id,
+        pid: job.pid,
+        running: job.running,
+        cmd: job.cmd,
+        cwd: job.cwd,
+        logPath: job.log_path,
+        logSize: job.log_size,
+        startedAtMs: job.started_at_ms,
+      }
+    },
+  )
+
+  ipcMain.handle(SSH_IPC_CHANNELS.FORWARD_LIST, async (_, target?: SshProjectTarget): Promise<SshPortForwardRecord[]> => {
+    return sshPortForwardManager.listForwards(target)
+  })
+
+  ipcMain.handle(SSH_IPC_CHANNELS.FORWARD_START, async (_, input: SshPortForwardStartInput): Promise<SshPortForwardRecord> => {
+    return sshPortForwardManager.startForward(input)
+  })
+
+  ipcMain.handle(SSH_IPC_CHANNELS.FORWARD_STOP, async (_, id: string): Promise<boolean> => {
+    return sshPortForwardManager.stopForward(id)
   })
 
   // 删除 Agent 工作区

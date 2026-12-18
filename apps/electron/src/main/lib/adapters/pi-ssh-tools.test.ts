@@ -31,7 +31,7 @@ describe('buildSshWorkspaceTools', () => {
     expect(tools).toEqual([])
   })
 
-  it('SSH 工作区应注入标准远端工具与 5 个远端后台任务工具', () => {
+  it('SSH 工作区应注入标准远端工具、后台任务工具与端口转发工具', () => {
     const target: SshProjectTarget = {
       host: '10.0.0.88',
       username: 'ubuntu',
@@ -48,6 +48,9 @@ describe('buildSshWorkspaceTools', () => {
       'RemoteBgStatus',
       'RemoteBgLogs',
       'RemoteBgStop',
+      'RemotePortForwardStart',
+      'RemotePortForwardList',
+      'RemotePortForwardStop',
     ])
   })
 })

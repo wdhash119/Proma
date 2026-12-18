@@ -142,6 +142,68 @@ export interface SshExecResult {
   stderr: string
 }
 
+/** SSH 本地端口转发状态 */
+export type SshPortForwardStatus = 'starting' | 'active' | 'error' | 'stopped'
+
+/** SSH 本地端口转发记录 */
+export interface SshPortForwardRecord {
+  id: string
+  targetKey: string
+  hostLabel: string
+  localHost: string
+  localPort: number
+  remoteHost: string
+  remotePort: number
+  label?: string
+  status: SshPortForwardStatus
+  error?: string
+  pid?: number
+  createdAt: number
+}
+
+/** 启动 SSH 本地端口转发参数 */
+export interface SshPortForwardStartInput {
+  target: SshProjectTarget
+  localPort: number
+  remotePort: number
+  remoteHost?: string
+  localHost?: string
+  label?: string
+}
+
+/** 远端托管后台任务摘要 */
+export interface SshBgJobSummary {
+  jobId: string
+  pid: number
+  running: boolean
+  cmd: string
+  cwd: string
+  logPath: string
+  logSize: number
+  startedAtMs: number
+}
+
+/** 远端后台任务日志读取结果 */
+export interface SshBgLogsPayload {
+  jobId: string
+  running: boolean
+  content: string
+  offset: number
+  nextOffset: number
+  totalSize: number
+  truncated: boolean
+}
+
+/** SSH 远端运行时通道状态 */
+export interface SshRuntimeStatus {
+  mode: 'fsh2' | 'openssh'
+  connected: boolean
+  version?: string
+  os?: string
+  arch?: string
+  activeForwards: number
+}
+
 /** SSH 相关 IPC 通道常量 */
 export const SSH_IPC_CHANNELS = {
   /** 读取本地 ~/.ssh/config 主机列表 */
@@ -158,4 +220,18 @@ export const SSH_IPC_CHANNELS = {
   WRITE_REMOTE_FILE: 'ssh:write-remote-file',
   /** 在远端执行命令 */
   EXEC_REMOTE: 'ssh:exec-remote',
+  /** 查询当前目标的 FSH2 / OpenSSH 运行时通道状态 */
+  GET_RUNTIME_STATUS: 'ssh:get-runtime-status',
+  /** 列出远端托管后台任务 */
+  BG_LIST: 'ssh:bg-list',
+  /** 读取远端托管后台任务日志 */
+  BG_LOGS: 'ssh:bg-logs',
+  /** 停止远端托管后台任务 */
+  BG_STOP: 'ssh:bg-stop',
+  /** 列出本地端口转发 */
+  FORWARD_LIST: 'ssh:forward-list',
+  /** 启动本地端口转发 */
+  FORWARD_START: 'ssh:forward-start',
+  /** 停止本地端口转发 */
+  FORWARD_STOP: 'ssh:forward-stop',
 } as const

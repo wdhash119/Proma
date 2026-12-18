@@ -292,6 +292,32 @@ export class SshSessionManager {
     this.unavailableUntil.clear()
   }
 
+  /** 查询指定目标当前的常驻通道状态（不主动触发新连接）。 */
+  getRuntimeStatus(target: SshConnectionTarget): {
+    mode: 'fsh2' | 'openssh'
+    connected: boolean
+    version?: string
+    os?: string
+    arch?: string
+  } {
+    const key = buildSshSessionKey(target)
+    const entry = this.sessions.get(key)
+    if (entry && entry.client.isAlive) {
+      const hello = entry.client.hello
+      return {
+        mode: 'fsh2',
+        connected: true,
+        ...(hello?.version ? { version: hello.version } : {}),
+        ...(hello?.os ? { os: hello.os } : {}),
+        ...(hello?.arch ? { arch: hello.arch } : {}),
+      }
+    }
+    return {
+      mode: 'openssh',
+      connected: false,
+    }
+  }
+
   // =========================================================================
   // 统一高阶操作：优先走 FSH2 常驻通道，不可用时无缝降级到 OpenSSH CLI
   // =========================================================================

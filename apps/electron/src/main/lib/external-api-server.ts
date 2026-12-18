@@ -15,9 +15,13 @@
  */
 
 import { createHmac, randomUUID } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { request as httpsRequest } from 'node:https'
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { dirname, join } from 'node:path'
+import { writeJsonFileAtomic } from './safe-file'
 import type {
   AgentSendInput,
   AgentSessionMeta,
@@ -34,7 +38,6 @@ import { getConfigDir } from './config-paths'
 import { agentEventBus, isAgentSessionBusy, runAgentHeadless, stopAgent } from './agent-service'
 import {
   createAgentSession,
-  deleteAgentSession,
   getAgentSessionMeta,
   getAgentSessionSDKMessages,
   listAgentSessions,
@@ -46,6 +49,7 @@ import { wechatBridge } from './wechat-bridge'
 import {
   getExternalApiConfig,
   hasAnyExternalApiTokens,
+  normalizeExternalApiHost,
   updateExternalApiConfig,
   verifySessionApiToken,
   type VerifyTokenResult,
@@ -53,8 +57,13 @@ import {
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB
 const DEFAULT_RUN_TIMEOUT_MS = 10 * 60 * 1000 // 10 min
+const MAX_RUN_TIMEOUT_MS = 30 * 60 * 1000 // 30 min
 const MAX_PORT_PROBE_ATTEMPTS = 20
 const MAX_TRACKED_RUNS = 200
+const MAX_INFLIGHT_RUNS_TOTAL = 100
+const MAX_INFLIGHT_RUNS_PER_SESSION = 20
+const MAX_WEBHOOK_REDIRECTS = 3
+const MAX_WECHAT_NOTIFY_TEXT_CHARS = 2000
 
 export interface ExternalApiServerDeps {
   getConfigDir: () => string
@@ -67,7 +76,7 @@ export interface ExternalApiServerDeps {
     workspaceId?: string
     modelId?: string
   }) => AgentSessionMeta
-  deleteSession: (sessionId: string) => void
+  deleteSession: (sessionId: string) => Promise<void> | void
   getSessionMeta: (sessionId: string) => AgentSessionMeta | undefined
   getSessionMessages: (sessionId: string) => SDKMessage[]
   isSessionBusy: (sessionId: string) => boolean
@@ -78,7 +87,12 @@ export interface ExternalApiServerDeps {
     input: AgentSendInput,
     callbacks: {
       onError: (error: string) => void
-      onComplete: () => void
+      onComplete: (messages?: unknown, opts?: {
+        stoppedByUser?: boolean
+        resultSubtype?: string
+        resultErrors?: string[]
+        backgroundTasksPending?: boolean
+      }) => void
       onTitleUpdated: (title: string) => void
       source: 'api'
     },
@@ -119,6 +133,16 @@ interface RunExecutionResult {
   durationMs: number
 }
 
+interface ExternalRunHooks {
+  runId?: string
+  signal?: AbortSignal
+  onStarted?: (runId: string) => void
+  onTextDelta?: (runId: string, delta: string) => void
+  onThinkingDelta?: (runId: string, delta: string) => void
+  onToolStart?: (runId: string, id: string, name: string) => void
+  onToolEnd?: (runId: string, id: string, name: string) => void
+}
+
 interface TrackedRunRecord {
   runId: string
   sessionId: string
@@ -131,16 +155,124 @@ interface TrackedRunRecord {
   error?: string
   webhookUrl?: string
   webhookDelivered?: boolean
+  wechatNotified?: boolean
+  wechatError?: string
+}
+
+/** 判断 IP 是否属于回环/私网/链路本地/保留/组播等禁止作为 Webhook 目标的地址段。 */
+function isBlockedIpAddress(rawAddress: string): boolean {
+  let address = rawAddress.trim().toLowerCase()
+  if (address.startsWith('[') && address.endsWith(']')) address = address.slice(1, -1)
+  const mapped = address.match(/^::ffff:(.+)$/)
+  if (mapped && isIP(mapped[1]!) === 4) address = mapped[1]!
+  const family = isIP(address)
+  if (family === 4) {
+    const parts = address.split('.').map(Number)
+    const [a, b, c] = parts
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 100 && b! >= 64 && b! <= 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b! >= 16 && b! <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 192 && b === 0 && c === 0) return true
+    if (a === 198 && (b === 18 || b === 19)) return true
+    if (a! >= 224) return true
+    return false
+  }
+  if (family === 6) {
+    if (address === '::' || address === '::1') return true
+    const firstGroup = Number.parseInt(address.split(':')[0] || '0', 16)
+    if ((firstGroup & 0xfe00) === 0xfc00) return true
+    if ((firstGroup & 0xffc0) === 0xfe80) return true
+    if ((firstGroup & 0xff00) === 0xff00) return true
+    return false
+  }
+  return true
+}
+
+function isBlockedWebhookHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  return !normalized
+    || normalized === 'localhost'
+    || normalized.endsWith('.localhost')
+    || normalized.endsWith('.local')
+}
+
+/** 仅允许 https 公网地址，禁止凭据、localhost/local 域名与内网字面量 IP。 */
+function parseWebhookUrl(value: unknown): URL | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  try {
+    const url = new URL(value.trim())
+    if (url.protocol !== 'https:') return null
+    if (url.username || url.password) return null
+    const hostname = url.hostname
+    if (isBlockedWebhookHostname(hostname)) return null
+    const bareHost = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (isIP(bareHost) !== 0 && isBlockedIpAddress(bareHost)) return null
+    return url
+  } catch {
+    return null
+  }
 }
 
 function isValidWebhookUrl(value: unknown): value is string {
-  if (typeof value !== 'string' || !value.trim()) return false
-  try {
-    const parsed = new URL(value.trim())
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-  } catch {
-    return false
+  return parseWebhookUrl(value) !== null
+}
+
+/** 解析并逐一校验目标 IP，返回固定连接的地址，防止 DNS rebinding 与私网 SSRF。 */
+async function resolveWebhookTarget(url: URL): Promise<{ address: string; family: 4 | 6 }> {
+  const hostname = url.hostname
+  if (isBlockedWebhookHostname(hostname)) throw new Error('Webhook 目标主机不被允许')
+  const bareHost = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const literalFamily = isIP(bareHost)
+  if (literalFamily !== 0) {
+    if (isBlockedIpAddress(bareHost)) throw new Error('Webhook 目标地址不允许指向内网、回环或保留地址')
+    return { address: bareHost, family: literalFamily === 6 ? 6 : 4 }
   }
+  const records = await dnsLookup(bareHost, { all: true, verbatim: true })
+  if (records.length === 0) throw new Error('Webhook 域名无法解析')
+  for (const record of records) {
+    if (isBlockedIpAddress(record.address)) {
+      throw new Error('Webhook 域名解析到禁止的内网、回环或保留地址')
+    }
+  }
+  const picked = records[0]!
+  return { address: picked.address, family: picked.family === 6 ? 6 : 4 }
+}
+
+async function postWebhookOnce(
+  url: URL,
+  body: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; location?: string }> {
+  const { address, family } = await resolveWebhookTarget(url)
+  const servername = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  return await new Promise((resolve, reject) => {
+    const req = httpsRequest({
+      protocol: 'https:',
+      host: address,
+      servername,
+      family,
+      port: url.port ? Number(url.port) : 443,
+      path: `${url.pathname}${url.search}`,
+      method: 'POST',
+      headers: {
+        ...headers,
+        Host: url.host,
+        'Content-Length': Buffer.byteLength(body),
+      },
+      timeout: 10_000,
+    }, (res) => {
+      res.on('error', () => {})
+      const status = res.statusCode ?? 0
+      const location = typeof res.headers.location === 'string' ? res.headers.location : undefined
+      res.destroy()
+      resolve({ status, ...(location ? { location } : {}) })
+    })
+    req.on('timeout', () => req.destroy(new Error('Webhook 请求超时')))
+    req.on('error', reject)
+    req.end(body)
+  })
 }
 
 async function defaultDispatchWebhook(
@@ -161,20 +293,26 @@ async function defaultDispatchWebhook(
   let lastErr: unknown
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 10_000)
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers,
-          body,
-          signal: controller.signal,
-        })
-        if (res.ok) return
-        lastErr = new Error(`Webhook HTTP ${res.status}`)
-      } finally {
-        clearTimeout(timer)
+      let current = parseWebhookUrl(url)
+      if (!current) throw new Error('Webhook URL 仅允许 https:// 公网地址')
+      let delivered = false
+      for (let hop = 0; hop <= MAX_WEBHOOK_REDIRECTS; hop++) {
+        const res = await postWebhookOnce(current, body, headers)
+        if (res.status >= 200 && res.status < 300) {
+          delivered = true
+          break
+        }
+        if (res.status >= 300 && res.status < 400 && res.location) {
+          if (hop === MAX_WEBHOOK_REDIRECTS) throw new Error('Webhook 重定向次数过多')
+          const next = new URL(res.location, current)
+          const validated = parseWebhookUrl(next.toString())
+          if (!validated) throw new Error('Webhook 重定向目标不被允许（仅允许 https 公网地址）')
+          current = validated
+          continue
+        }
+        throw new Error(`Webhook HTTP ${res.status}`)
       }
+      if (delivered) return
     } catch (error) {
       lastErr = error
     }
@@ -212,7 +350,11 @@ function createDefaultDeps(): ExternalApiServerDeps {
     verifyToken: (rawToken, expectedSessionId) => verifySessionApiToken(rawToken, expectedSessionId),
     listSessions: listAgentSessions,
     createSession: (input) => createAgentSession(input.title, input.channelId, input.workspaceId, input.modelId),
-    deleteSession: deleteAgentSession,
+    deleteSession: async (sessionId) => {
+      // 动态加载完整删除流程，避免测试环境仅导入本模块时连带加载 Electron UI 服务。
+      const { deleteAgentSessionCompletely } = await import('./agent-session-delete')
+      await deleteAgentSessionCompletely(sessionId)
+    },
     getSessionMeta: getAgentSessionMeta,
     getSessionMessages: getAgentSessionSDKMessages,
     isSessionBusy: isAgentSessionBusy,
@@ -233,9 +375,30 @@ function createDefaultDeps(): ExternalApiServerDeps {
 }
 
 function setCorsHeaders(res: ServerResponse): void {
-  res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-api-key')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+  // 外部 API 面向 CLI/Node/SDK 客户端，不下发 Access-Control-Allow-Origin: *，
+  // 避免任意网页在用户浏览器中读取本地 API 响应或触发跨域请求。
+  res.setHeader('Cache-Control', 'no-store')
+}
+
+function extractRequestHostname(hostHeader: string): string {
+  const lower = hostHeader.trim().toLowerCase()
+  if (lower.startsWith('[')) {
+    const end = lower.indexOf(']')
+    return end > 1 ? lower.slice(1, end) : ''
+  }
+  return lower.split(':')[0] ?? ''
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1'
+}
+
+function decodePathSegment(value: string): string | null {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return null
+  }
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -259,14 +422,25 @@ function sendError(res: ServerResponse, statusCode: number, code: string, messag
   })
 }
 
+const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024
+
+/** 写入 SSE 数据；慢客户端缓冲超限时主动断开连接，防止主进程内存被无限占用。 */
+function writeSseRaw(res: ServerResponse, chunk: string): boolean {
+  if (res.writableEnded || res.destroyed) return false
+  if (res.writableLength > MAX_SSE_BUFFER_BYTES) {
+    res.destroy()
+    return false
+  }
+  res.write(chunk)
+  return true
+}
+
 function writeSseEvent(res: ServerResponse, eventName: string, data: unknown): void {
-  if (res.writableEnded) return
-  res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
+  writeSseRaw(res, `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
 }
 
 function writeOpenAiSseChunk(res: ServerResponse, chunk: unknown): void {
-  if (res.writableEnded) return
-  res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+  writeSseRaw(res, `data: ${JSON.stringify(chunk)}\n\n`)
 }
 
 function extractBearerToken(req: IncomingMessage): string | null {
@@ -287,17 +461,22 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     const chunks: Buffer[] = []
     let totalBytes = 0
 
+    let tooLarge = false
     req.on('data', (chunk: Buffer) => {
+      if (tooLarge) return
       totalBytes += chunk.length
       if (totalBytes > MAX_BODY_BYTES) {
+        tooLarge = true
+        chunks.length = 0
+        // 不立即销毁连接：继续丢弃读取以便调用方能收到 413 响应，同时不再缓存字节。
         reject(new Error('BODY_TOO_LARGE'))
-        req.destroy()
         return
       }
       chunks.push(chunk)
     })
 
     req.on('end', () => {
+      if (tooLarge) return
       if (chunks.length === 0) {
         resolve({})
         return
@@ -415,9 +594,24 @@ export class ExternalApiServer {
   private readonly sessionQueues = new Map<string, Promise<void>>()
   /** 最近运行状态表（供 GET /v1/runs/:runId 查询，最多保留 MAX_TRACKED_RUNS 条） */
   private readonly trackedRuns = new Map<string, TrackedRunRecord>()
+  /** 活跃 SSE 响应，用于断连取消与停服时主动销毁，避免 srv.close 被长连接卡住。 */
+  private readonly activeSseResponses = new Set<ServerResponse>()
+  /** 活跃 TCP 连接，停服时兜底销毁。 */
+  private readonly activeSockets = new Set<import('node:net').Socket>()
+  /** 进行中/排队中的外部运行计数，防止无限堆叠消耗内存与模型额度。 */
+  private readonly inFlightBySession = new Map<string, number>()
+  private inFlightTotal = 0
+  private startPromise: Promise<ExternalApiServerStatus> | null = null
+  /** 服务生命周期代数：stop() 递增，使已排队但尚未开始的运行快速失败。 */
+  private generation = 0
 
   constructor(deps?: Partial<ExternalApiServerDeps>) {
     this.deps = { ...createDefaultDeps(), ...deps }
+  }
+
+  private hasRunCapacity(sessionId: string): boolean {
+    return this.inFlightTotal < MAX_INFLIGHT_RUNS_TOTAL
+      && (this.inFlightBySession.get(sessionId) ?? 0) < MAX_INFLIGHT_RUNS_PER_SESSION
   }
 
   private trackRun(record: TrackedRunRecord): void {
@@ -451,13 +645,13 @@ export class ExternalApiServer {
     try {
       const filePath = this.getDiscoveryFilePath()
       mkdirSync(dirname(filePath), { recursive: true })
-      writeFileSync(filePath, `${JSON.stringify({
+      writeJsonFileAtomic(filePath, {
         pid: process.pid,
         host,
         port,
         baseUrl: `http://${host}:${port}`,
         startedAt: Date.now(),
-      }, null, 2)}\n`, 'utf-8')
+      })
     } catch (error) {
       console.warn('[ExternalAPI] 写入 api-server.json 失败:', error)
     }
@@ -474,9 +668,20 @@ export class ExternalApiServer {
 
   async start(override?: { host?: string; port?: number }): Promise<ExternalApiServerStatus> {
     if (this.server) return this.getStatus()
+    if (this.startPromise) return this.startPromise
+    const promise = this.startInternal(override).finally(() => {
+      if (this.startPromise === promise) this.startPromise = null
+    })
+    this.startPromise = promise
+    return promise
+  }
+
+  private async startInternal(override?: { host?: string; port?: number }): Promise<ExternalApiServerStatus> {
+    if (this.server) return this.getStatus()
 
     const config = this.deps.getConfig()
-    const host = override?.host ?? config.host
+    // 仅允许监听回环地址；即使配置或调用方传入 0.0.0.0/局域网地址也回落默认回环。
+    const host = normalizeExternalApiHost(override?.host ?? config.host)
     const preferredPort = override?.port ?? config.port
     const probeCount = preferredPort === 0 ? 1 : MAX_PORT_PROBE_ATTEMPTS
 
@@ -520,6 +725,13 @@ export class ExternalApiServer {
         })
       })
 
+      srv.on('connection', (socket) => {
+        this.activeSockets.add(socket)
+        socket.once('close', () => {
+          this.activeSockets.delete(socket)
+        })
+      })
+
       const onError = (error: Error): void => {
         srv.close()
         reject(error)
@@ -535,16 +747,59 @@ export class ExternalApiServer {
     })
   }
 
+  private trackSseResponse(res: ServerResponse, onClose?: () => void): () => void {
+    this.activeSseResponses.add(res)
+    let cleaned = false
+    const cleanup = (): void => {
+      if (cleaned) return
+      cleaned = true
+      this.activeSseResponses.delete(res)
+      res.off('close', handleClose)
+    }
+    const handleClose = (): void => {
+      cleanup()
+      onClose?.()
+    }
+    res.once('close', handleClose)
+    return cleanup
+  }
+
   async stop(): Promise<void> {
     const srv = this.server
     this.server = null
     this.listeningHost = null
     this.listeningPort = null
+    this.generation += 1
     this.removeDiscoveryFile()
+    // 主动结束进行中的 SSE / 排队运行，避免旧 run 继续消耗模型或阻塞关闭。
+    for (const res of [...this.activeSseResponses]) {
+      try { res.destroy() } catch { /* ignore */ }
+    }
+    this.activeSseResponses.clear()
+    const activeSessions = new Set<string>()
+    for (const record of this.trackedRuns.values()) {
+      if (record.status === 'running' || record.status === 'queued') activeSessions.add(record.sessionId)
+    }
+    for (const sessionId of activeSessions) {
+      try { this.deps.stopSession(sessionId) } catch { /* ignore */ }
+    }
+    this.trackedRuns.clear()
+    for (const socket of [...this.activeSockets]) {
+      try { socket.destroy() } catch { /* ignore */ }
+    }
+    this.activeSockets.clear()
     if (!srv) return
 
     await new Promise<void>((resolve) => {
-      srv.close(() => resolve())
+      const timer = setTimeout(() => {
+        try { srv.closeAllConnections?.() } catch { /* ignore */ }
+        resolve()
+      }, 500)
+      timer.unref?.()
+      srv.close(() => {
+        clearTimeout(timer)
+        resolve()
+      })
     })
     console.log('[ExternalAPI] 本地外部 API 服务已停止')
   }
@@ -568,6 +823,11 @@ export class ExternalApiServer {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const requestHostname = extractRequestHostname(req.headers.host ?? '')
+    if (!isLoopbackHostname(requestHostname)) {
+      sendError(res, 403, 'invalid_host', '外部 API 仅允许通过本机回环地址访问')
+      return
+    }
     const method = (req.method ?? 'GET').toUpperCase()
     if (method === 'OPTIONS') {
       setCorsHeaders(res)
@@ -591,6 +851,7 @@ export class ExternalApiServer {
         const sessions = [...this.deps.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt)
         sendJson(res, 200, {
           object: 'list',
+          proma_scope: token.scope,
           data: sessions.map((meta) => ({
             id: `proma-session:${meta.id}`,
             object: 'model',
@@ -603,6 +864,7 @@ export class ExternalApiServer {
       const meta = this.deps.getSessionMeta(token.sessionId)
       sendJson(res, 200, {
         object: 'list',
+        proma_scope: token.scope,
         data: [
           {
             id: `proma-session:${token.sessionId}`,
@@ -689,7 +951,11 @@ export class ExternalApiServer {
     if (runMatch && method === 'GET') {
       const token = this.authenticate(req, res)
       if (!token) return
-      const runId = decodeURIComponent(runMatch[1]!)
+      const runId = decodePathSegment(runMatch[1]!)
+      if (!runId) {
+        sendError(res, 400, 'invalid_request', 'runId 编码无效')
+        return
+      }
       const record = this.trackedRuns.get(runId)
       if (!record) {
         sendError(res, 404, 'run_not_found', `未找到运行记录: ${runId}`)
@@ -710,7 +976,11 @@ export class ExternalApiServer {
 
     const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)(?:\/(messages|runs|stop))?$/)
     if (sessionMatch) {
-      const sessionId = decodeURIComponent(sessionMatch[1]!)
+      const sessionId = decodePathSegment(sessionMatch[1]!)
+      if (!sessionId) {
+        sendError(res, 400, 'invalid_request', 'sessionId 编码无效')
+        return
+      }
       const action = sessionMatch[2]
       const token = this.authenticate(req, res, sessionId)
       if (!token) return
@@ -739,15 +1009,18 @@ export class ExternalApiServer {
           sendError(res, 403, 'global_scope_required', '删除会话需要全局编排 API Key')
           return
         }
-        this.deps.stopSession(sessionId)
-        this.deps.deleteSession(sessionId)
-        sendJson(res, 200, { ok: true, sessionId })
+        try {
+          await this.deps.deleteSession(sessionId)
+          sendJson(res, 200, { ok: true, sessionId })
+        } catch (error) {
+          sendError(res, 500, 'session_delete_failed', error instanceof Error ? error.message : '删除会话失败')
+        }
         return
       }
 
       if (action === 'messages' && method === 'GET') {
         const rawLimit = Number(url.searchParams.get('limit') ?? '50')
-        const limit = Number.isFinite(rawLimit) ? rawLimit : 50
+        const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50
         const messages = summarizeSdkMessages(this.deps.getSessionMessages(sessionId), limit)
         sendJson(res, 200, { sessionId, messages })
         return
@@ -800,15 +1073,37 @@ export class ExternalApiServer {
       ? body.webhookSecret.trim()
       : undefined
     if (webhookUrl !== undefined && !isValidWebhookUrl(webhookUrl)) {
-      sendError(res, 400, 'invalid_webhook_url', 'webhookUrl 必须是合法的 http:// 或 https:// 地址')
+      sendError(res, 400, 'invalid_webhook_url', 'webhookUrl 必须是合法的 https:// 公网地址（禁止内网/回环/本地域名）')
       return
     }
+    if (notifyWeChat && !wantAsync) {
+      sendError(res, 400, 'invalid_request', 'notifyWeChat 仅支持 mode: "async"')
+      return
+    }
+    // 会话级 Key 推送微信必须限制在自己绑定会话的聊天，防止通过 notifyWeChatChatId 越权外发。
+    let effectiveNotifyWeChatChatId = notifyWeChatChatId
+    if (notifyWeChat && token.scope !== 'global') {
+      const bound = this.deps.wechat.listBindings().find((b) => b.sessionId === meta.id)
+      if (!bound) {
+        sendError(res, 404, 'wechat_not_bound', '当前会话未绑定任何微信聊天')
+        return
+      }
+      if (notifyWeChatChatId && notifyWeChatChatId !== bound.chatId) {
+        sendError(res, 403, 'token_scope_mismatch', '该 Token 只能向绑定会话对应的微信聊天推送消息')
+        return
+      }
+      effectiveNotifyWeChatChatId = bound.chatId
+    }
     const timeoutMs = typeof body.timeoutMs === 'number' && body.timeoutMs > 0
-      ? Math.min(body.timeoutMs, 30 * 60 * 1000)
+      ? Math.min(body.timeoutMs, MAX_RUN_TIMEOUT_MS)
       : DEFAULT_RUN_TIMEOUT_MS
-    const concurrency = body.concurrency === 'reject' || body.concurrency === 'queue'
+    // 请求层只能把并发策略收紧（queue → reject），不能把 Token 的 reject 放宽为 queue。
+    const requestedConcurrency = body.concurrency === 'reject' || body.concurrency === 'queue'
       ? body.concurrency
-      : token.concurrencyPolicy
+      : undefined
+    const concurrency = token.concurrencyPolicy === 'reject' || requestedConcurrency === 'reject'
+      ? 'reject'
+      : 'queue'
 
     if (meta.legacyTranscript?.continuationRequired) {
       sendError(res, 409, 'session_readonly', '该会话为只读历史记录，无法继续调用')
@@ -823,6 +1118,10 @@ export class ExternalApiServer {
 
     if (concurrency === 'reject' && (this.deps.isSessionBusy(meta.id) || this.sessionQueues.has(meta.id))) {
       sendError(res, 409, 'session_busy', '该会话当前正在运行中')
+      return
+    }
+    if (!this.hasRunCapacity(meta.id)) {
+      sendError(res, 429, 'queue_full', '该会话排队运行数已达上限，请稍后重试')
       return
     }
 
@@ -879,19 +1178,34 @@ export class ExternalApiServer {
         }
 
         if (notifyWeChat) {
-          const summaryText = result.status === 'completed'
+          const rawSummaryText = result.status === 'completed'
             ? (result.text || '任务已完成（无文本输出）')
             : `❌ 异步任务执行失败 (${result.status}): ${result.error ?? '未知错误'}`
+          const summaryText = rawSummaryText.length > MAX_WECHAT_NOTIFY_TEXT_CHARS
+            ? `${rawSummaryText.slice(0, MAX_WECHAT_NOTIFY_TEXT_CHARS)}…（内容过长已截断）`
+            : rawSummaryText
           try {
             await this.deps.wechat.sendText({
-              chatId: notifyWeChatChatId,
+              chatId: effectiveNotifyWeChatChatId,
               sessionId: result.sessionId,
               text: summaryText,
             })
+            tracked.wechatNotified = true
+            tracked.wechatError = undefined
           } catch (error) {
+            tracked.wechatNotified = false
+            tracked.wechatError = error instanceof Error ? error.message : String(error)
             console.warn(`[ExternalAPI] 异步任务完成后推送微信失败 (${result.sessionId}):`, error)
           }
         }
+      }).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!tracked.error) tracked.error = message
+        if (tracked.status === 'queued' || tracked.status === 'running') {
+          tracked.status = 'failed'
+        }
+        tracked.finishedAt = Date.now()
+        console.warn(`[ExternalAPI] 异步运行处理异常 (${runId}):`, error)
       })
       return
     }
@@ -905,7 +1219,10 @@ export class ExternalApiServer {
       })
       res.flushHeaders?.()
 
+      const abortController = new AbortController()
+      const untrackSse = this.trackSseResponse(res, () => abortController.abort())
       const result = await this.enqueueOrExecuteRun(meta, token, modelTarget, message, timeoutMs, {
+        signal: abortController.signal,
         onStarted: (runId) => writeSseEvent(res, 'run.started', { runId, sessionId: meta.id }),
         onTextDelta: (runId, delta) => writeSseEvent(res, 'text.delta', { runId, delta }),
         onThinkingDelta: (runId, delta) => writeSseEvent(res, 'thinking.delta', { runId, delta }),
@@ -918,6 +1235,7 @@ export class ExternalApiServer {
       } else {
         writeSseEvent(res, 'run.error', result)
       }
+      untrackSse()
       if (!res.writableEnded) res.end()
       return
     }
@@ -1026,7 +1344,10 @@ export class ExternalApiServer {
       }
       const requestedChatId = typeof body.chatId === 'string' && body.chatId.trim() ? body.chatId.trim() : undefined
       const requestedSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined
-      const contextToken = typeof body.contextToken === 'string' && body.contextToken.trim() ? body.contextToken.trim() : undefined
+      // 仅全局 Key 允许显式覆盖 contextToken；会话级 Key 只能使用服务端缓存的本聊天上下文令牌。
+      const contextToken = token.scope === 'global' && typeof body.contextToken === 'string' && body.contextToken.trim()
+        ? body.contextToken.trim()
+        : undefined
 
       let effectiveSessionId = requestedSessionId
       if (token.scope !== 'global') {
@@ -1046,6 +1367,11 @@ export class ExternalApiServer {
         }
       }
 
+      if (this.deps.wechat.getStatus().status !== 'connected') {
+        sendError(res, 503, 'wechat_not_connected', '微信 Bridge 未连接，请先在 Proma 连接微信')
+        return
+      }
+
       try {
         const sent = await this.deps.wechat.sendText({
           chatId: requestedChatId,
@@ -1055,7 +1381,9 @@ export class ExternalApiServer {
         })
         sendJson(res, 200, { ok: true, ...sent })
       } catch (error) {
-        sendError(res, 400, 'wechat_send_failed', error instanceof Error ? error.message : String(error))
+        const message = error instanceof Error ? error.message : String(error)
+        const status = message.includes('不一致') ? 409 : 400
+        sendError(res, status, 'wechat_send_failed', message)
       }
       return
     }
@@ -1124,6 +1452,10 @@ export class ExternalApiServer {
       sendError(res, 409, 'session_busy', '该会话当前正在运行中')
       return
     }
+    if (!this.hasRunCapacity(meta.id)) {
+      sendError(res, 429, 'queue_full', '该会话排队运行数已达上限，请稍后重试')
+      return
+    }
 
     const responseModel = requestedModel || `proma-session:${meta.id}`
     const stream = body.stream === true
@@ -1140,8 +1472,11 @@ export class ExternalApiServer {
 
       let completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 24)}`
       let emittedText = false
+      const abortController = new AbortController()
+      const untrackSse = this.trackSseResponse(res, () => abortController.abort())
 
       const result = await this.enqueueOrExecuteRun(meta, token, modelTarget, prompt, DEFAULT_RUN_TIMEOUT_MS, {
+        signal: abortController.signal,
         onStarted: (runId) => {
           completionId = `chatcmpl-${runId.replace(/-/g, '').slice(0, 24)}`
           writeOpenAiSseChunk(res, {
@@ -1164,6 +1499,20 @@ export class ExternalApiServer {
         },
       })
 
+      untrackSse()
+      if (result.status !== 'completed') {
+        // 流已开始，无法再改 HTTP 状态码；用 OpenAI 兼容 error chunk 明确告知失败。
+        writeOpenAiSseChunk(res, {
+          error: {
+            message: result.error ?? '会话运行失败',
+            type: 'run_error',
+            code: result.status,
+          },
+        })
+        if (!res.writableEnded) res.end()
+        return
+      }
+
       if (!emittedText && result.text) {
         writeOpenAiSseChunk(res, {
           id: completionId,
@@ -1179,12 +1528,10 @@ export class ExternalApiServer {
         object: 'chat.completion.chunk',
         created,
         model: responseModel,
-        choices: [{ index: 0, delta: {}, finish_reason: result.status === 'completed' ? 'stop' : 'length' }],
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
       })
-      if (!res.writableEnded) {
-        res.write('data: [DONE]\n\n')
-        res.end()
-      }
+      writeSseRaw(res, 'data: [DONE]\n\n')
+      if (!res.writableEnded) res.end()
       return
     }
 
@@ -1218,15 +1565,12 @@ export class ExternalApiServer {
     modelTarget: { channelId: string; modelId?: string },
     message: string,
     timeoutMs: number,
-    hooks?: {
-      runId?: string
-      onStarted?: (runId: string) => void
-      onTextDelta?: (runId: string, delta: string) => void
-      onThinkingDelta?: (runId: string, delta: string) => void
-      onToolStart?: (runId: string, id: string, name: string) => void
-      onToolEnd?: (runId: string, id: string, name: string) => void
-    },
+    hooks?: ExternalRunHooks,
   ): Promise<RunExecutionResult> {
+    const generation = this.generation
+    const queuedAt = Date.now()
+    this.inFlightTotal += 1
+    this.inFlightBySession.set(meta.id, (this.inFlightBySession.get(meta.id) ?? 0) + 1)
     const prev = this.sessionQueues.get(meta.id) ?? Promise.resolve()
     let release!: () => void
     const currentGate = new Promise<void>((resolve) => { release = resolve })
@@ -1235,9 +1579,36 @@ export class ExternalApiServer {
 
     return prev
       .catch(() => {})
-      .then(() => this.executeRun(meta, token, modelTarget, message, timeoutMs, hooks))
+      .then(() => {
+        if (generation !== this.generation) {
+          return {
+            runId: hooks?.runId ?? randomUUID(),
+            sessionId: meta.id,
+            status: 'failed' as const,
+            text: '',
+            error: '外部 API 服务已停止',
+            durationMs: 0,
+          }
+        }
+        const waitedMs = Date.now() - queuedAt
+        if (waitedMs >= timeoutMs) {
+          return {
+            runId: hooks?.runId ?? randomUUID(),
+            sessionId: meta.id,
+            status: 'timeout' as const,
+            text: '',
+            error: `排队等待超时（>${Math.round(timeoutMs / 1000)}s）`,
+            durationMs: waitedMs,
+          }
+        }
+        return this.executeRun(meta, token, modelTarget, message, timeoutMs - waitedMs, hooks)
+      })
       .finally(() => {
         release()
+        this.inFlightTotal = Math.max(0, this.inFlightTotal - 1)
+        const sessionCount = Math.max(0, (this.inFlightBySession.get(meta.id) ?? 0) - 1)
+        if (sessionCount === 0) this.inFlightBySession.delete(meta.id)
+        else this.inFlightBySession.set(meta.id, sessionCount)
         if (this.sessionQueues.get(meta.id) === chained) {
           this.sessionQueues.delete(meta.id)
         }
@@ -1250,17 +1621,20 @@ export class ExternalApiServer {
     modelTarget: { channelId: string; modelId?: string },
     message: string,
     timeoutMs: number,
-    hooks?: {
-      runId?: string
-      onStarted?: (runId: string) => void
-      onTextDelta?: (runId: string, delta: string) => void
-      onThinkingDelta?: (runId: string, delta: string) => void
-      onToolStart?: (runId: string, id: string, name: string) => void
-      onToolEnd?: (runId: string, id: string, name: string) => void
-    },
+    hooks?: ExternalRunHooks,
   ): Promise<RunExecutionResult> {
     const runId = hooks?.runId ?? randomUUID()
     const startedAt = Date.now()
+    if (hooks?.signal?.aborted) {
+      return Promise.resolve({
+        runId,
+        sessionId: meta.id,
+        status: 'failed' as const,
+        text: '',
+        error: '客户端已断开',
+        durationMs: 0,
+      })
+    }
     if (!this.trackedRuns.has(runId)) {
       this.trackRun({
         runId,
@@ -1277,12 +1651,15 @@ export class ExternalApiServer {
       let streamedText = ''
       let finalMessageText = ''
       let runError: string | undefined
+      const signal = hooks?.signal
+      let abortListener: (() => void) | undefined
 
       const finish = (status: RunExecutionResult['status'], error?: string): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         unsubscribe()
+        if (signal && abortListener) signal.removeEventListener('abort', abortListener)
         const text = finalMessageText || streamedText
         const durationMs = Date.now() - startedAt
         const existing = this.trackedRuns.get(runId)
@@ -1337,6 +1714,17 @@ export class ExternalApiServer {
         }
       })
 
+      if (signal) {
+        abortListener = () => {
+          try { this.deps.stopSession(meta.id) } catch { /* ignore */ }
+          finish('failed', '客户端已断开')
+        }
+        if (signal.aborted) abortListener()
+        else signal.addEventListener('abort', abortListener, { once: true })
+      }
+
+      if (settled) return
+
       const permissionModeOverride: PromaPermissionMode | undefined = token.permissionPolicy === 'inherit'
         ? undefined
         : token.permissionPolicy
@@ -1353,12 +1741,25 @@ export class ExternalApiServer {
         onError: (err) => {
           runError = err
         },
-        onComplete: () => {
+        onComplete: (_messages, opts) => {
           if (runError) {
             finish('failed', runError)
-          } else {
-            finish('completed')
+            return
           }
+          if (opts?.stoppedByUser) {
+            finish('failed', '运行已被停止')
+            return
+          }
+          const resultErrors = (opts?.resultErrors ?? []).filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          if (resultErrors.length > 0) {
+            finish('failed', resultErrors.join('; '))
+            return
+          }
+          if (opts?.resultSubtype && opts.resultSubtype !== 'success') {
+            finish('failed', `运行未成功完成（${opts.resultSubtype}）`)
+            return
+          }
+          finish('completed')
         },
         onTitleUpdated: () => {},
       }).catch((error) => {
@@ -1391,9 +1792,8 @@ export async function initExternalApiServer(): Promise<ExternalApiServerStatus> 
 /** 确保外部 API 服务已开启并监听（创建新 Token 时自动调用） */
 export async function ensureExternalApiServerRunning(): Promise<ExternalApiServerStatus> {
   const config = getExternalApiConfig()
-  if (!config.enabled) {
-    updateExternalApiConfig({ enabled: true })
-  }
+  // 尊重用户显式关闭的服务开关：创建 Key 不静默把 enabled 改回 true 或偷偷启动监听。
+  if (!config.enabled) return externalApiServer.getStatus()
   return externalApiServer.start()
 }
 

@@ -42,7 +42,8 @@ Proma 内置了一套面向外部 Agent、自动化脚本、命令行工具与�
 - **桌面端实时同步**：外部 API 直接复用主进程 `runAgentHeadless`（标记 `source: 'api'`）与 `agentEventBus`，因此桌面端打开对应会话时，能像本地发送一样实时看到输入消息、思考过程、工具调用与最终回复。
 - **懒启动与零常驻开销**：主进程启动时调用 `initExternalApiServer()`，仅在 `enabled === true` 且本地存在至少一个未吊销的 API Token 时才绑定端口；创建新 Token 时通过 `ensureExternalApiServerRunning()` 自动拉起服务；应用退出（`before-quit`）时自动停服并清理服务发现文件。
 - **自动端口探活与服务发现**：
-  - 默认监听 `127.0.0.1:18765`；若端口被占用（`EADDRINUSE`），自动顺延探测最多 **20** 个端口（`18765..18784`）。
+  - 默认监听 `127.0.0.1:18765`；**仅允许回环地址**（`127.0.0.1` / `localhost` / `::1`），即使配置或 IPC 传入 `0.0.0.0` 等地址也会回落默认回环。若端口被占用（`EADDRINUSE`），自动顺延探测最多 **20** 个端口（`18765..18784`）。
+  - 服务端校验请求 `Host` 必须为回环地址，且不下发 `Access-Control-Allow-Origin: *`（CLI/Node/SDK 客户端无需 CORS）。
   - 服务启动后在本地写入发现文件 `~/.proma/api-server.json`（开发模式为 `~/.proma-dev/api-server.json`），内容格式：
     ```json
     {
@@ -56,7 +57,7 @@ Proma 内置了一套面向外部 Agent、自动化脚本、命令行工具与�
   - `proma api` 与 `proma mcp` 会自动读取该发现文件，无需硬编码端口号。
 - **单次请求与运行限制**：
   - 请求体大小上限：**4 MiB**（`MAX_BODY_BYTES`）。
-  - 单轮运行默认超时：**10 分钟**（`DEFAULT_RUN_TIMEOUT_MS`，可通过请求体 `timeoutMs` 或 CLI `--timeout` 覆盖）。
+  - 单轮运行默认超时：**10 分钟**（`DEFAULT_RUN_TIMEOUT_MS`，可通过请求体 `timeoutMs` 或 CLI `--timeout` 覆盖，服务端上限 **30 分钟**）；排队中的请求从入队时开始计时，排队超时直接返回 `timeout`。
   - 内存异步运行记录上限：最近 **200** 条（`MAX_TRACKED_RUNS`）。
 
 ---
@@ -110,22 +111,26 @@ print(resp.choices[0].message.content)
 | `session`（单会话） | `pm_sess_<base64url>` | 绑定单个会话 ID | 仅可读写、调用、中止绑定的会话；仅可查看/推送该会话已绑定的微信聊天 |
 | `global`（全局编排） | `pm_glob_<base64url>` | `*` | 列出/创建/删除/调用所有会话；启停微信桥接、绑定微信会话、向任意聊天推送消息 |
 
-- **只存哈希**：Token 记录以原子写入方式保存在 `~/.proma/external-api.json`，磁盘仅保存 SHA-256 十六进制哈希（`tokenHash`）与脱敏前缀（`tokenPrefix`），不落盘明文。
-- **常量时间校验**：请求鉴权时使用 `crypto.timingSafeEqual` 比对哈希，防范时序攻击。
+- **只存哈希**：Token 记录通过 `safe-file.ts` 的 `writeJsonFileAtomic` 原子写入并保留 `.bak` 备份（尽量收紧为 0600 权限），保存在 `~/.proma/external-api.json`。磁盘仅保存 SHA-256 十六进制哈希（`tokenHash`）与脱敏前缀（`tokenPrefix`，包含少量随机字符），不落盘明文。
+- **损坏保护**：配置文件无法解析时读取降级为禁用空配置、写入与鉴权失败关闭，绝不用空 Token 列表覆盖原文件。
+- **常量时间校验**：请求鉴权时使用 `crypto.timingSafeEqual` 比对哈希，防范时序攻击；使用统计（`requestCount`/`lastUsedAt`）在内存累计并节流合并写盘。
 - **鉴权请求头**：支持 `Authorization: Bearer <token>` 或 `x-api-key: <token>`。
-- **删会话级联清理**：在桌面端或通过全局 API 删除会话时，`deleteAgentSession(id)` 会自动调用 `removeTokensForDeletedSession(id)` 吊销该会话关联的所有单会话 Token。
+- **删会话级联清理**：在桌面端或通过全局 API 删除会话时走同一完整删除流程（元墓碑 + 等待运行收束、权限/AskUser/ExitPlan/队列/浏览器/终端/预览/文件监听清理），并由 `deleteAgentSession(id)` 调用 `removeTokensForDeletedSession(id)` 吊销该会话关联的所有单会话 Token（清理失败仅告警，属尽力而为）。
+- **创建 Key 不隐式启服**：若用户已把本地 API 服务开关关闭，创建 Token 不会自动把 `enabled` 改回 true 或启动监听；需在弹窗中手动开启服务。
 
 ### 3.2 权限策略与并发策略
 
 每个 Token 在创建时均可独立配置：
 
 - **工具权限策略（`permissionPolicy`）**：
-  - `bypassPermissions`（默认）：外部调用时自动放行工具执行，适合无人值守自动化。
+  - `inherit`（默认）：继承该会话当前在桌面端配置的权限模式。
   - `plan`：只读规划模式，禁止执行会产生副作用的写入/命令工具。
-  - `inherit`：继承该会话当前在桌面端配置的权限模式。
+  - `bypassPermissions`（高风险，需显式选择）：外部调用时自动放行工具执行，仅建议在无人值守自动化且可信调用方场景使用。
 - **并发策略（`concurrencyPolicy`）**：
   - `queue`（默认）：按会话维护 FIFO 串行队列，同一会话收到并发请求时排队顺序执行。
   - `reject`：目标会话正在运行时直接返回 `409 Conflict`（`error.code = "session_busy"`）。
+  - 请求体 `concurrency` 只能把策略收紧（`queue` → `reject`），不能把 Token 的 `reject` 策略放宽为 `queue`。
+  - 全局最多 100 个在途/排队运行、单会话最多 20 个，超限返回 `429 queue_full`。
 
 ---
 
@@ -144,7 +149,7 @@ print(resp.choices[0].message.content)
 | `POST /v1/sessions` | 仅 `global` | 创建新会话（返回 `201`） |
 | `GET /v1/sessions/:sessionId` | 对应会话或 `global` | 获取会话元信息与 `busy` 状态 |
 | `DELETE /v1/sessions/:sessionId` | 仅 `global` | 中止并删除指定会话 |
-| `GET /v1/sessions/:sessionId/messages` | 对应会话或 `global` | 获取会话最近用户/助手消息摘要（`?limit=50`，最大 200） |
+| `GET /v1/sessions/:sessionId/messages` | 对应会话或 `global` | 获取会话最近用户/助手消息摘要（`?limit=50`，服务端钳制到 1–200） |
 | `POST /v1/sessions/:sessionId/runs` | 对应会话或 `global` | 发起一轮运行，支持 `sync` / `sse` / `async` 三种模式 |
 | `GET /v1/runs/:runId` | 对应会话或 `global` | 查询异步运行状态、回复文本与 Webhook 投递结果 |
 | `POST /v1/sessions/:sessionId/stop` | 对应会话或 `global` | 中止该会话当前正在执行的任务 |
@@ -194,8 +199,8 @@ print(resp.choices[0].message.content)
 - `run.started`：运行开始（包含 `runId`、`sessionId`）
 - `text.delta`：助手回复文本增量
 - `thinking.delta`：思考过程增量
-- `tool.start`：工具开始调用（含工具名与参数）
-- `tool.end`：工具调用结束（含输出或错误）
+- `tool.start`：工具开始调用（当前仅包含 `runId`、工具调用 `id`、工具名 `name`，不含参数）
+- `tool.end`：工具调用结束（当前仅包含 `runId`、工具调用 `id`、工具名 `name`，不含输出/错误；完整结果可通过非流式响应或会话消息读取）
 - `run.completed` / `run.error`：本轮运行完成或失败
 
 #### 模式 3：异步模式（`mode: "async"`）
@@ -208,11 +213,17 @@ print(resp.choices[0].message.content)
   "createdAt": 1766000000000
 }
 ```
-随后可通过 `GET /v1/runs/:runId` 轮询状态（`queued` -> `running` -> `completed | failed | timeout`），并查看 `text`、`error`、`durationMs`、`webhookDelivered` 等字段。
+随后可通过 `GET /v1/runs/:runId` 轮询状态（`queued` -> `running` -> `completed | failed | timeout`），并查看 `text`、`error`、`durationMs`、`webhookDelivered`、`wechatNotified`、`wechatError` 等字段。
+
+> 运行状态映射：`onComplete` 的 `stoppedByUser`、非 `success` 的 `resultSubtype`、非空 `resultErrors` 均映射为 `failed`，不再伪装为 `completed`。OpenAI 兼容流式接口失败时会发送 `{"error": {...}}` 数据块而非正常 `stop` + `[DONE]`。
 
 ### 4.4 Webhook 回调与 HMAC-SHA256 验签
 
-在 `async` 模式下提供 `webhookUrl`（仅允许 `http://` 或 `https://`）后，任务终态时 Proma 会向该 URL 发送 `POST` JSON 回调（失败时自动重试 1 次）。
+在 `async` 模式下提供 `webhookUrl` 后，任务终态时 Proma 会向该 URL 发送 `POST` JSON 回调（失败时自动重试 1 次）。Webhook 目标安全限制：
+- 仅允许 `https://` 公网地址，拒绝 `http://`、`localhost`/`*.localhost`/`*.local`；
+- 拒绝 IP 字面量与 DNS 解析结果落在回环、私网（10/8、172.16/12、192.168/16）、CGNAT、链路本地（169.254/16、fe80::/10）、组播/保留段的地址；
+- DNS 解析后固定连接地址（防 rebinding），重定向最多 3 次且逐跳重新校验（仅 https 公网目标），请求超时 10s 且不读取响应体；
+- HMAC 仅对 body 签名，不包含时间戳/nonce；接收方如需要防重放，应校验回调事件 `runId` 唯一性并限制接收时效。
 
 若同时提供 `webhookSecret`，请求头会附带：
 ```
@@ -234,11 +245,12 @@ export function verifyPromaWebhook(rawBody: string, signatureHeader: string, sec
 ### 4.5 微信渠道接口（`/v1/channels/wechat/*`）
 
 - `GET /v1/channels/wechat/status`：返回桥接连接状态、`hasQrCode` 与 `bindings`。单会话 Key 仅能看到绑定到自身 `sessionId` 的记录；全局 Key 可见全部绑定。
-- `POST /v1/channels/wechat/start` / `POST /v1/channels/wechat/stop`：启停微信长轮询（仅全局 Key）。
-- `POST /v1/channels/wechat/bind`：请求体 `{ "chatId": "...", "sessionId": "..." }`，将微信聊天与 Proma 会话建立或切换绑定（仅全局 Key）。
+- `POST /v1/channels/wechat/start` / `POST /v1/channels/wechat/stop`：启停微信长轮询（仅全局 Key）。`start` 在已连接时幂等返回，不会重启连接。
+- `POST /v1/channels/wechat/bind`：请求体 `{ "chatId": "...", "sessionId": "..." }`，将微信聊天与 Proma 会话建立或切换绑定（仅全局 Key）。绑定保持 **chatId ↔ sessionId 一对一**：同一会话重新绑定新聊天时会清理旧聊天绑定。
 - `POST /v1/channels/wechat/send`：请求体 `{ "text": "...", "chatId?": "...", "sessionId?": "...", "contextToken?": "..." }`。
-  - 若省略 `contextToken`，服务端自动复用 `WeChatBridge` 缓存的该聊天最近 `lastContextTokens`。
-  - 单会话 Key 只能推送到自身已绑定的微信聊天，越权或未绑定时返回 `403` / `404`。
+  - `contextToken` 仅全局 Key 可显式覆盖；单会话 Key 传入的 `contextToken` 会被忽略，只使用 `WeChatBridge` 为该聊天缓存的最近令牌（内存 Map，上限 200 条、TTL 24 小时；`stop`/`logout`/重新扫码登录会清空，重启后需先收到该聊天的微信消息才会重新缓存）。
+  - 显式指定 `sessionId` 时必须存在有效绑定，否则返回 `wechat_send_failed`（400），不会回退到其它聊天或账号本人；同时指定 `chatId` 与 `sessionId` 时校验二者绑定一致（不一致返回 409）。
+  - 单会话 Key 只能推送到自身已绑定的微信聊天，越权返回 `403`、未绑定返回 `404`、微信未连接返回 `503 wechat_not_connected`。
 
 ---
 
@@ -252,7 +264,7 @@ export function verifyPromaWebhook(rawBody: string, signatureHeader: string, sec
 | :--- | :--- |
 | `PROMA_API_TOKEN` | API Key（可省去每次传 `--token`） |
 | `PROMA_API_URL` | 覆盖自动发现的服务地址（等价于 `--base-url`） |
-| `PROMA_SESSION_ID` | 默认目标会话 ID（单会话 Key 可省略，会自动通过 `/v1/models` 推断） |
+| `PROMA_SESSION_ID` | 默认目标会话 ID（`proma api` 与 `proma mcp` 在未显式传 `--session` 时都会读取；单会话 Key 仍可省略并由 `/v1/models` 推断，全局 Key 不允许自动推断） |
 | `PROMA_DEV=1` | 读取开发模式配置目录 `~/.proma-dev/api-server.json` |
 
 ### 5.2 子命令速查
@@ -271,7 +283,7 @@ export function verifyPromaWebhook(rawBody: string, signatureHeader: string, sec
 | `proma api wechat status` | 查看微信桥接状态与绑定列表 |
 | `proma api wechat start \| stop` | 启动或停止微信桥接（需全局 Key） |
 | `proma api wechat bind <chatId> <sessionId>` | 绑定微信聊天到指定会话（需全局 Key） |
-| `proma api wechat send <message...> [--chat-id ID] [--session-id ID]` | 向微信推送文本消息 |
+| `proma api wechat send <message...> [--chat-id ID] [--session ID]` | 向微信推送文本消息（`--session` 兼容 `--session-id` 别名） |
 
 所有子命令均支持 `--json` 输出机器可读 JSON。
 
@@ -298,14 +310,14 @@ proma api run-status <runId> --json
 
 ## 6. MCP Server（`proma mcp`）
 
-`proma mcp` 是一个**零外部依赖**的 Stdio MCP Server（JSON-RPC 2.0 over newline-delimited stdin/stdout，`protocolVersion: "2024-11-05"`），可直接接入 Claude Code、Cursor、Codex、Gemini CLI 等外部 Agent。
+`proma mcp` 是一个**零外部依赖**的 Stdio MCP Server（JSON-RPC 2.0 over newline-delimited stdin/stdout；默认协议版本 `2024-11-05`，`initialize` 对客户端传入的 `2024-11-05`/`2025-03-26`/`2025-06-18` 做协商，未知版本回落默认版本），可直接接入 Claude Code、Cursor、Codex、Gemini CLI 等外部 Agent。请求按行并发派发（`send_message` 等长耗时工具不会阻塞 `ping`/`stop_session` 等其它请求）；`tools/list` 对单会话 Key 隐藏全局专属的 `proma_create_session`；未知或畸形 JSON 请求会返回标准 JSON-RPC 错误而不是终止进程。
 
 ### 6.1 启动参数
 
 ```bash
 proma mcp [--session <sessionId>] [--token <apiKey>] [--base-url <url>]
 ```
-也支持直接通过环境变量 `PROMA_API_TOKEN`、`PROMA_SESSION_ID`、`PROMA_API_URL` 注入。使用单会话 Key 且未传 `--session` 时，启动后会自动通过 `/v1/models` 推断绑定的会话 ID。
+也支持直接通过环境变量 `PROMA_API_TOKEN`、`PROMA_SESSION_ID`、`PROMA_API_URL` 注入。使用单会话 Key 且未传 `--session`/`PROMA_SESSION_ID` 时，会通过 `/v1/models` 推断绑定的会话 ID；**全局编排 Key 不会自动推断目标会话，必须显式传 `--session` 或 `PROMA_SESSION_ID`**。`proma api` 的会话推断与读取也遵循同一规则，且 CLI HTTP 请求带超时、禁止自动重定向并限制响应体大小。
 
 ### 6.2 暴露工具列表（共 8 个）
 
@@ -345,7 +357,7 @@ proma mcp [--session <sessionId>] [--token <apiKey>] [--base-url <url>]
 1. **微信 -> Proma**：用户在手机微信发消息，经由 `WeChatBridge` 路由到绑定的 Proma 会话执行，同时桌面端实时同步展示，且桥接会缓存该聊天的 `lastContextTokens`。
 2. **外部 Agent / CLI / MCP -> 微信**：
    - 外部 Agent 可直接调用 `POST /v1/channels/wechat/send`、`proma api wechat send` 或 MCP 工具 `proma_wechat_send` 主动向微信推送汇报或提醒。
-   - 提交耗时较长的异步任务（`mode: "async"` 或 `proma api ask --async`）时，开启 `notifyWeChat: true`（或 `--notify-wechat`），任务完成或失败后会自动把结果推送到该会话绑定的微信聊天（也可通过 `notifyWeChatChatId` / `--wechat-chat-id` 指定目标聊天）。
+   - 提交耗时较长的异步任务（`mode: "async"` 或 `proma api ask --async`）时，开启 `notifyWeChat: true`（或 `--notify-wechat`），任务完成或失败后会自动把结果推送到该会话绑定的微信聊天（也可通过 `notifyWeChatChatId` / `--wechat-chat-id` 指定目标聊天，但单会话 Key 只能指定自身绑定聊天，指定其它 chatId 返回 `403 token_scope_mismatch`）。`notifyWeChat` 仅支持 `async` 模式，sync/SSE 请求携带该字段返回 `400`；推送文本超过 2000 字符会截断，送达结果记录在 `GET /v1/runs/:runId` 的 `wechatNotified`/`wechatError` 字段中。
 
 ---
 
@@ -357,11 +369,14 @@ proma mcp [--session <sessionId>] [--token <apiKey>] [--base-url <url>]
 | 主进程服务 | `apps/electron/src/main/lib/external-api-server.ts` | 本地 HTTP/SSE 控制面、OpenAI 兼容层、异步运行队列、Webhook 签名、微信路由 |
 | Token 存储 | `apps/electron/src/main/lib/external-api-token-store.ts` | Token 生成、SHA-256 哈希持久化、`timingSafeEqual` 校验、删会话级联清理 |
 | 微信桥接 | `apps/electron/src/main/lib/wechat-bridge.ts` | 微信长轮询、`lastContextTokens` 缓存、绑定管理与主动消息推送 |
-| 会话级联 | `apps/electron/src/main/lib/agent-session-manager.ts` | 删除会话时自动清理关联的单会话 API Token |
+| 会话级联 | `apps/electron/src/main/lib/agent-session-delete.ts` | 桌面端与外部 API 共用的完整删除流程（墓碑/排空/权限/队列/浏览器/终端/监听器等），最终由 `deleteAgentSession` 清理关联单会话 Token |
+| 微信目标解析 | `apps/electron/src/main/lib/wechat-external-target.ts` | 外部推送微信目标的一对一绑定与严格解析纯函数 |
 | 桌面端 UI | `apps/electron/src/renderer/components/agent/SessionApiDialog.tsx` | 服务开关、会话 Key / 全局 Key 管理、多语言接入片段一键复制 |
 | 入口菜单 | `apps/electron/src/renderer/components/agent/AgentHeader.tsx` | 会话顶部下拉菜单中的「API 访问」入口 |
 | CLI 客户端 | `apps/cli/src/api-client.ts` | 自动读取 `api-server.json`、封装 HTTP/SSE/WeChat 请求 |
 | CLI 命令 | `apps/cli/src/commands/api.ts` | `proma api` 全量子命令实现 |
 | MCP 服务 | `apps/cli/src/commands/mcp.ts` | `proma mcp` 零依赖 Stdio JSON-RPC 2.0 MCP Server |
-| 单元测试 | `apps/electron/src/main/lib/__tests__/external-api-server.test.ts` | 鉴权、作用域隔离、OpenAI/SSE、异步 Webhook、微信路由测试 |
-| 单元测试 | `apps/cli/src/__tests__/api-mcp.test.ts` | CLI 客户端、服务发现与 MCP 8 工具协议测试 |
+| 单元测试 | `apps/electron/src/main/lib/external-api-server.test.ts` | 鉴权、作用域隔离、OpenAI/SSE、异步 Webhook、微信路由与通知作用域测试 |
+| 单元测试 | `apps/electron/src/main/lib/external-api-token-store.test.ts` | Token 哈希存储、损坏保护、作用域与默认策略测试 |
+| 单元测试 | `apps/electron/src/main/lib/wechat-external-target.test.ts` | 外部微信发送目标严格解析测试 |
+| 单元测试 | `apps/cli/src/api-client.test.ts`、`apps/cli/src/commands/mcp.test.ts` | CLI 客户端、服务发现与 MCP 8 工具协议测试 |

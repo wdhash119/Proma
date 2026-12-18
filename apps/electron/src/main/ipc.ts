@@ -18,6 +18,7 @@ import {
 import {
   createSessionApiToken,
   listSessionApiTokens,
+  normalizeExternalApiHost,
   revokeSessionApiToken,
 } from './lib/external-api-token-store'
 import { getCollaborationBoard } from './lib/agent-collaboration-board'
@@ -343,9 +344,9 @@ import {
   resolveAgentCwd,
   buildWorktreeClearUpdates,
 } from './lib/agent-session-manager'
-import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, clearAgentQueuedMessages, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
+import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
 import { normalizeVisibleEmbeddedSessionIds } from './lib/agent-stream-forwarder'
-import { permissionService } from './lib/agent-permission-service'
+import { deleteAgentSessionCompletely, releaseAttachedFileWatchers, releaseDirectoryWatcherIfUnreferenced } from './lib/agent-session-delete'
 import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
 import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled } from './lib/steward-events'
 import { cancelStewardRelay, getStewardRelayDto, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
@@ -354,7 +355,6 @@ import {
 } from './lib/adapters/pi-steward-tools'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
 import { askUserService } from './lib/agent-ask-user-service'
-import { exitPlanService } from './lib/agent-exit-plan-service'
 import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getConfigDir, getWorkspaceSkillsDir } from './lib/config-paths'
 import { getCachedDefaultAppInfo, saveCachedDefaultAppInfo } from './lib/default-app-cache'
 import { calculateStorageStats, cleanupStorage, cleanupTempFiles, scanOrphanData, cleanupOrphanData } from './lib/storage-service'
@@ -501,7 +501,7 @@ import {
   listReleases as listGitHubReleases,
   getReleaseByTag,
 } from './lib/github-release-service'
-import { watchAttachedDirectory, unwatchAttachedDirectory } from './lib/workspace-watcher'
+import { watchAttachedDirectory } from './lib/workspace-watcher'
 import {
   getFeishuConfig,
   getDecryptedAppSecret,
@@ -1378,25 +1378,6 @@ export function resolveAppIconPath(variantId: string): string | null {
     return join(resourcesDir, 'icon.png')
   }
   return join(resourcesDir, 'proma-logos', `proma-${variantId}.png`)
-}
-
-function releaseDirectoryWatcherIfUnreferenced(dirPath: string): void {
-  const isStillReferenced = listAgentWorkspaces().some((workspace) =>
-    workspace.projectRootPath === dirPath
-    || getWorkspaceAttachedDirectories(workspace.slug).includes(dirPath)
-    || getWorkspaceAttachedFiles(workspace.slug).some((filePath) => dirname(filePath) === dirPath),
-  ) || listAgentSessions().some((session) =>
-    session.attachedDirectories?.includes(dirPath)
-    || session.attachedFiles?.some((filePath) => dirname(filePath) === dirPath),
-  )
-
-  if (!isStillReferenced) unwatchAttachedDirectory(dirPath)
-}
-
-function releaseAttachedFileWatchers(filePaths: readonly string[] | undefined): void {
-  for (const dirPath of new Set((filePaths ?? []).map((filePath) => dirname(filePath)))) {
-    releaseDirectoryWatcherIfUnreferenced(dirPath)
-  }
 }
 
 /**
@@ -2676,26 +2657,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.DELETE_SESSION,
     async (_, id: string): Promise<void> => {
-      const attachedFiles = getAgentSessionMeta(id)?.attachedFiles
-      // Tombstone first so a headless run still in async preflight cannot start
-      // or recreate its transcript after this handler removes session files.
-      await stopAgentAndDrain(id)
-      // 清理权限服务中该会话的白名单
-      permissionService.clearSessionWhitelist(id)
-      permissionService.clearSessionPending(id)
-      // 清理 AskUser 服务中的待处理请求
-      askUserService.clearSessionPending(id)
-      // 清理 ExitPlanMode 服务中的待处理请求
-      exitPlanService.clearSessionPending(id)
-      clearAgentQueuedMessages(id)
-      // 清理自操作的引用与在途指令，避免会话删除后仍持有主窗口 debugger 引用。
-      promaSelfController.disposeSession(id)
-      // 预览会话持有驱动采集会话，删除会话时必须一并回收。
-      computerUsePreview.finishSession(id)
-      await browserController.close(id)
-      closeTerminalsForSession(id)
-      deleteAgentSession(id)
-      releaseAttachedFileWatchers(attachedFiles)
+      await deleteAgentSessionCompletely(id)
     }
   )
 
@@ -6388,20 +6350,75 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(
     EXTERNAL_API_IPC_CHANNELS.UPDATE_CONFIG,
-    async (_, input: UpdateExternalApiConfigInput): Promise<ExternalApiServerStatus> =>
-      applyExternalApiConfigUpdate(input),
+    async (_, input: UpdateExternalApiConfigInput): Promise<ExternalApiServerStatus> => {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw new Error('外部 API 配置参数无效')
+      }
+      const sanitized: UpdateExternalApiConfigInput = {}
+      if (input.enabled !== undefined) {
+        if (typeof input.enabled !== 'boolean') throw new Error('enabled 必须为布尔值')
+        sanitized.enabled = input.enabled
+      }
+      if (input.host !== undefined) {
+        if (typeof input.host !== 'string') throw new Error('外部 API 监听地址参数无效')
+        const rawHost = input.host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+        if (rawHost !== '127.0.0.1' && rawHost !== 'localhost' && rawHost !== '::1') {
+          throw new Error('外部 API 监听地址仅允许 127.0.0.1、localhost 或 ::1')
+        }
+        sanitized.host = normalizeExternalApiHost(input.host)
+      }
+      if (input.port !== undefined) {
+        if (typeof input.port !== 'number' || !Number.isInteger(input.port) || input.port < 1024 || input.port > 65535) {
+          throw new Error('外部 API 端口必须为 1024–65535 的整数')
+        }
+        sanitized.port = input.port
+      }
+      return applyExternalApiConfigUpdate(sanitized)
+    }
   )
 
   ipcMain.handle(
     EXTERNAL_API_IPC_CHANNELS.LIST_SESSION_TOKENS,
-    async (_, sessionId: string): Promise<SessionApiTokenSummary[]> =>
-      listSessionApiTokens(sessionId),
+    async (_, sessionId: string): Promise<SessionApiTokenSummary[]> => {
+      if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200) {
+        throw new Error('sessionId 参数无效')
+      }
+      return listSessionApiTokens(sessionId.trim())
+    },
   )
 
   ipcMain.handle(
     EXTERNAL_API_IPC_CHANNELS.CREATE_SESSION_TOKEN,
     async (_, input: CreateSessionApiTokenInput): Promise<CreateSessionApiTokenResult> => {
-      const created = createSessionApiToken(input)
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw new Error('创建 API Key 参数无效')
+      }
+      const scope = input.scope === 'global' ? 'global' : input.scope === 'session' || input.scope === undefined ? 'session' : null
+      if (!scope) throw new Error('scope 仅支持 session 或 global')
+      const rawSessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+      let sessionId = '*'
+      if (scope === 'session') {
+        // 会话级 Key 必须绑定真实存在的会话，禁止 renderer 用 sessionId='*' 隐式升级为全局 Key。
+        if (!rawSessionId || rawSessionId === '*' || rawSessionId.length > 200) {
+          throw new Error('会话级 API Key 需要有效的 sessionId')
+        }
+        if (!getAgentSessionMeta(rawSessionId)) throw new Error('目标会话不存在')
+        sessionId = rawSessionId
+      }
+      const name = typeof input.name === 'string' ? input.name.trim().slice(0, 100) : ''
+      if (input.permissionPolicy !== undefined && !['plan', 'inherit', 'bypassPermissions'].includes(input.permissionPolicy)) {
+        throw new Error('permissionPolicy 参数无效')
+      }
+      if (input.concurrencyPolicy !== undefined && !['queue', 'reject'].includes(input.concurrencyPolicy)) {
+        throw new Error('concurrencyPolicy 参数无效')
+      }
+      const created = createSessionApiToken({
+        scope,
+        sessionId,
+        name: name || (scope === 'global' ? '全局编排 Key' : '外部调用 Key'),
+        ...(input.permissionPolicy !== undefined ? { permissionPolicy: input.permissionPolicy } : {}),
+        ...(input.concurrencyPolicy !== undefined ? { concurrencyPolicy: input.concurrencyPolicy } : {}),
+      })
       const serverStatus = await ensureExternalApiServerRunning()
       return {
         token: created.token,
@@ -6413,8 +6430,12 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(
     EXTERNAL_API_IPC_CHANNELS.REVOKE_SESSION_TOKEN,
-    async (_, tokenId: string): Promise<boolean> =>
-      revokeSessionApiToken(tokenId),
+    async (_, tokenId: string): Promise<boolean> => {
+      if (typeof tokenId !== 'string' || !tokenId.trim() || tokenId.length > 200) {
+        throw new Error('tokenId 参数无效')
+      }
+      return revokeSessionApiToken(tokenId.trim())
+    },
   )
 
 }

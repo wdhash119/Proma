@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -16,6 +16,36 @@ import {
   updateExternalApiConfig,
   verifySessionApiToken,
 } from './external-api-token-store'
+
+describe('外部 API 存储可靠性', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'proma-token-store-corrupt-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('新 Token 默认权限策略为 inherit，不再默认 bypassPermissions', () => {
+    const { record } = createSessionApiToken({ sessionId: 'sess-default-policy', name: '默认策略' }, dir)
+    expect(record.permissionPolicy).toBe('inherit')
+  })
+
+  test('配置中的非回环监听地址一律回落 127.0.0.1', () => {
+    const saved = updateExternalApiConfig({ host: '0.0.0.0' as never }, dir)
+    expect(saved.host).toBe('127.0.0.1')
+  })
+
+  test('存储文件损坏时：读降级为禁用默认配置、写入拒绝覆盖、鉴权失败关闭', () => {
+    const storePath = join(dir, 'external-api.json')
+    const corrupt = '{not-valid-json'
+    writeFileSync(storePath, corrupt, 'utf-8')
+
+    const config = getExternalApiConfig(dir)
+    expect(config.enabled).toBe(false)
+    expect(() => updateExternalApiConfig({ enabled: true }, dir)).toThrow('损坏')
+    expect(() => createSessionApiToken({ sessionId: 'sess-1', name: 'x' }, dir)).toThrow('损坏')
+    expect(verifySessionApiToken('pm_sess_invalid', undefined, dir)).toBeNull()
+    // 原损坏文件保持不变，未被空配置覆盖
+    expect(readFileSync(storePath, 'utf-8')).toBe(corrupt)
+  })
+})
 
 describe('external-api-token-store', () => {
   let configDir: string

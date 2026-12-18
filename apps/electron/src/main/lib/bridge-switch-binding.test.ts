@@ -178,3 +178,23 @@ describe('/switch 渠道与模型绑定', () => {
     expect(runCalls[0]?.modelId).toBe('channel-first')
   })
 })
+
+describe('微信绑定一对一不变量', () => {
+  test('Given 会话已绑定聊天A When 再将聊天B绑定到同一会话 Then 清理旧绑定且路由指向新聊天', async () => {
+    const workspace = await manager.createAgentWorkspace('项目丁')
+    const target = sessions.createAgentSession('绑定会话', 'channel-bind', workspace.id, 'model-bind')
+    const handler = new handlerModule.BridgeCommandHandler({
+      platformName: '测试',
+      platformId: 'wechat',
+      adapter: { sendText: async () => {} },
+      getDefaultWorkspaceId: () => workspace.id,
+    })
+
+    handler.bindChatToSession('chat-A', target.id)
+    handler.bindChatToSession('chat-B', target.id)
+
+    const bound = handler.listBindings().filter((binding) => binding.sessionId === target.id)
+    expect(bound.map((binding) => binding.chatId)).toEqual(['chat-B'])
+    expect(handler.getBindingBySessionId(target.id)?.chatId).toBe('chat-B')
+  })
+})

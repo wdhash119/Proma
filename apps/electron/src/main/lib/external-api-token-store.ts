@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   GLOBAL_EXTERNAL_API_SESSION_ID,
@@ -23,9 +23,14 @@ import {
   type UpdateExternalApiConfigInput,
 } from '@proma/shared'
 import { getConfigDir } from './config-paths'
+import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 
 export const DEFAULT_EXTERNAL_API_HOST = '127.0.0.1'
 export const DEFAULT_EXTERNAL_API_PORT = 18765
+/** Token 使用统计写盘节流间隔：高频鉴权不逐请求整文件重写，增量在内存累积后合并写回。 */
+const TOKEN_USAGE_PERSIST_INTERVAL_MS = 30_000
+const tokenUsageFlushAt = new Map<string, number>()
+const pendingTokenUsage = new Map<string, { countDelta: number; lastUsedAt: number }>()
 
 interface ExternalApiStoreFile {
   version: 1
@@ -57,7 +62,8 @@ function constantTimeHexEqual(a: string, b: string): boolean {
 
 function normalizePermissionPolicy(value: unknown): ExternalApiPermissionPolicy {
   if (value === 'plan' || value === 'inherit' || value === 'bypassPermissions') return value
-  return 'bypassPermissions'
+  // 默认跟随会话权限，不再默认自动放行工具；显式 bypassPermissions 仍尊重调用方配置。
+  return 'inherit'
 }
 
 function normalizeConcurrencyPolicy(value: unknown): ExternalApiConcurrencyPolicy {
@@ -77,11 +83,19 @@ function normalizePort(value: unknown): number {
   return DEFAULT_EXTERNAL_API_PORT
 }
 
-function normalizeHost(value: unknown): string {
-  if (typeof value === 'string' && value.trim().length > 0) {
-    return value.trim()
+const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1'])
+
+/** 外部 API 仅允许监听本机回环地址；其它值（0.0.0.0/::/局域网 IP）一律回落默认回环。 */
+export function normalizeExternalApiHost(value: unknown): string {
+  if (typeof value === 'string') {
+    const host = value.trim().toLowerCase().replace(/^\[|\]$/g, '')
+    if (ALLOWED_LOOPBACK_HOSTS.has(host)) return host
   }
   return DEFAULT_EXTERNAL_API_HOST
+}
+
+function normalizeHost(value: unknown): string {
+  return normalizeExternalApiHost(value)
 }
 
 function toSummary(record: SessionApiTokenRecord): SessionApiTokenSummary {
@@ -89,9 +103,9 @@ function toSummary(record: SessionApiTokenRecord): SessionApiTokenSummary {
   return summary
 }
 
-function readStore(configDir?: string): ExternalApiStoreFile {
+function readStore(configDir?: string, options: { forWrite?: boolean } = {}): ExternalApiStoreFile {
   const filePath = getStorePath(configDir)
-  if (!existsSync(filePath)) {
+  if (!existsSync(filePath) && !existsSync(`${filePath}.bak`)) {
     return {
       version: 1,
       server: { ...DEFAULT_SERVER_CONFIG },
@@ -99,58 +113,63 @@ function readStore(configDir?: string): ExternalApiStoreFile {
     }
   }
 
-  try {
-    const raw = readFileSync(filePath, 'utf-8')
-    const parsed = JSON.parse(raw) as Partial<ExternalApiStoreFile> | null
-    const server = parsed?.server
-    const tokens = Array.isArray(parsed?.tokens) ? parsed.tokens : []
-
-    return {
-      version: 1,
-      server: {
-        enabled: typeof server?.enabled === 'boolean' ? server.enabled : DEFAULT_SERVER_CONFIG.enabled,
-        host: normalizeHost(server?.host),
-        port: normalizePort(server?.port),
-      },
-      tokens: tokens.filter((item): item is SessionApiTokenRecord => (
-        Boolean(item)
-        && typeof item.id === 'string'
-        && typeof item.sessionId === 'string'
-        && typeof item.tokenHash === 'string'
-        && typeof item.tokenPrefix === 'string'
-      )).map((item) => {
-        const scope = normalizeTokenScope(item.scope, item.sessionId)
-        return {
-          id: item.id,
-          scope,
-          sessionId: scope === 'global' ? GLOBAL_EXTERNAL_API_SESSION_ID : item.sessionId,
-          name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '外部调用 Key',
-          tokenHash: item.tokenHash,
-          tokenPrefix: item.tokenPrefix,
-          permissionPolicy: normalizePermissionPolicy(item.permissionPolicy),
-          concurrencyPolicy: normalizeConcurrencyPolicy(item.concurrencyPolicy),
-          createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
-          ...(typeof item.lastUsedAt === 'number' ? { lastUsedAt: item.lastUsedAt } : {}),
-          requestCount: typeof item.requestCount === 'number' && Number.isFinite(item.requestCount) ? item.requestCount : 0,
-        }
-      }),
+  // readJsonFileSafe 会依次尝试主文件、已清理临时文件与 .bak；全部不可读时返回 null。
+  const parsed = readJsonFileSafe<Partial<ExternalApiStoreFile>>(filePath)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (options.forWrite) {
+      throw new Error('外部 API 存储文件损坏，已拒绝写入以保护现有 Token 与配置')
     }
-  } catch (error) {
-    console.warn('[ExternalAPI] 读取 external-api.json 失败，使用默认配置:', error)
+    console.warn('[ExternalAPI] 读取 external-api.json 失败，只读降级为空配置（保留原文件不覆盖）')
     return {
       version: 1,
-      server: { ...DEFAULT_SERVER_CONFIG },
+      server: { ...DEFAULT_SERVER_CONFIG, enabled: false },
       tokens: [],
     }
+  }
+
+  const server = parsed.server
+  const tokens = Array.isArray(parsed.tokens) ? parsed.tokens : []
+  return {
+    version: 1,
+    server: {
+      enabled: typeof server?.enabled === 'boolean' ? server.enabled : DEFAULT_SERVER_CONFIG.enabled,
+      host: normalizeHost(server?.host),
+      port: normalizePort(server?.port),
+    },
+    tokens: tokens.filter((item): item is SessionApiTokenRecord => (
+      Boolean(item)
+      && typeof item.id === 'string'
+      && typeof item.sessionId === 'string'
+      && typeof item.tokenHash === 'string'
+      && typeof item.tokenPrefix === 'string'
+    )).map((item) => {
+      const scope = normalizeTokenScope(item.scope, item.sessionId)
+      return {
+        id: item.id,
+        scope,
+        sessionId: scope === 'global' ? GLOBAL_EXTERNAL_API_SESSION_ID : item.sessionId,
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '外部调用 Key',
+        tokenHash: item.tokenHash,
+        tokenPrefix: item.tokenPrefix,
+        permissionPolicy: normalizePermissionPolicy(item.permissionPolicy),
+        concurrencyPolicy: normalizeConcurrencyPolicy(item.concurrencyPolicy),
+        createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
+        ...(typeof item.lastUsedAt === 'number' ? { lastUsedAt: item.lastUsedAt } : {}),
+        requestCount: typeof item.requestCount === 'number' && Number.isFinite(item.requestCount) ? item.requestCount : 0,
+      }
+    }),
   }
 }
 
 function writeStore(store: ExternalApiStoreFile, configDir?: string): void {
   const filePath = getStorePath(configDir)
   mkdirSync(dirname(filePath), { recursive: true })
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tempPath, `${JSON.stringify(store, null, 2)}\n`, 'utf-8')
-  renameSync(tempPath, filePath)
+  writeJsonFileAtomic(filePath, store)
+  // 尽量收紧权限：主文件与 .bak 仅当前用户可读写（Windows 上 chmod 可能无效果）。
+  for (const candidate of [filePath, `${filePath}.bak`]) {
+    if (!existsSync(candidate)) continue
+    try { chmodSync(candidate, 0o600) } catch { /* ignore */ }
+  }
 }
 
 export function getExternalApiConfig(configDir?: string): ExternalApiServerConfig {
@@ -161,7 +180,7 @@ export function updateExternalApiConfig(
   updates: UpdateExternalApiConfigInput,
   configDir?: string,
 ): ExternalApiServerConfig {
-  const store = readStore(configDir)
+  const store = readStore(configDir, { forWrite: true })
   const nextServer: ExternalApiServerConfig = {
     enabled: typeof updates.enabled === 'boolean' ? updates.enabled : store.server.enabled,
     host: updates.host !== undefined ? normalizeHost(updates.host) : store.server.host,
@@ -197,7 +216,7 @@ export function createSessionApiToken(
     : (input.sessionId ?? '').trim()
   if (!sessionId) throw new Error('sessionId 不能为空')
 
-  const store = readStore(configDir)
+  const store = readStore(configDir, { forWrite: true })
   const prefix = scope === 'global' ? 'pm_glob_' : 'pm_sess_'
   const rawToken = `${prefix}${randomBytes(24).toString('base64url')}`
   const record: SessionApiTokenRecord = {
@@ -219,7 +238,7 @@ export function createSessionApiToken(
 }
 
 export function revokeSessionApiToken(tokenId: string, configDir?: string): boolean {
-  const store = readStore(configDir)
+  const store = readStore(configDir, { forWrite: true })
   const before = store.tokens.length
   store.tokens = store.tokens.filter((item) => item.id !== tokenId)
   if (store.tokens.length === before) return false
@@ -228,7 +247,7 @@ export function revokeSessionApiToken(tokenId: string, configDir?: string): bool
 }
 
 export function removeTokensForDeletedSession(sessionId: string, configDir?: string): number {
-  const store = readStore(configDir)
+  const store = readStore(configDir, { forWrite: true })
   const before = store.tokens.length
   store.tokens = store.tokens.filter((item) => item.sessionId !== sessionId)
   const removed = before - store.tokens.length
@@ -253,7 +272,13 @@ export function verifySessionApiToken(
   if (!trimmed) return null
 
   const candidateHash = hashApiToken(trimmed)
-  const store = readStore(configDir)
+  let store: ExternalApiStoreFile
+  try {
+    store = readStore(configDir, { forWrite: true })
+  } catch (error) {
+    console.warn('[ExternalAPI] 存储损坏，鉴权失败关闭:', error)
+    return null
+  }
   const matched = store.tokens.find((item) => constantTimeHexEqual(item.tokenHash, candidateHash))
   if (!matched) return null
 
@@ -261,13 +286,28 @@ export function verifySessionApiToken(
     return { record: matched, scopeMismatch: true }
   }
 
-  matched.lastUsedAt = Date.now()
-  matched.requestCount += 1
-  try {
-    writeStore(store, configDir)
-  } catch (error) {
-    console.warn('[ExternalAPI] 更新 Token 使用统计失败:', error)
+  const now = Date.now()
+  const throttleKey = `${configDir ?? getConfigDir()}\u0000${matched.id}`
+  const pending = pendingTokenUsage.get(throttleKey)
+  matched.lastUsedAt = Math.max(now, pending?.lastUsedAt ?? 0)
+  matched.requestCount += (pending?.countDelta ?? 0) + 1
+  pendingTokenUsage.delete(throttleKey)
+
+  const lastFlushAt = tokenUsageFlushAt.get(throttleKey) ?? 0
+  if (now - lastFlushAt >= TOKEN_USAGE_PERSIST_INTERVAL_MS) {
+    try {
+      writeStore(store, configDir)
+      tokenUsageFlushAt.set(throttleKey, now)
+      return { record: matched, scopeMismatch: false }
+    } catch (error) {
+      console.warn('[ExternalAPI] 更新 Token 使用统计失败:', error)
+    }
   }
 
+  // 未到写盘间隔：把本次增量累积到内存，等下一次允许写盘时一次性写回。
+  pendingTokenUsage.set(throttleKey, {
+    countDelta: (pending?.countDelta ?? 0) + 1,
+    lastUsedAt: now,
+  })
   return { record: matched, scopeMismatch: false }
 }

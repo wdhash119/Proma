@@ -1,50 +1,17 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentSessionMeta, AgentStreamPayload, SDKMessage, WeChatBridgeState } from '@proma/shared'
 import type { ExternalApiServer as ExternalApiServerClass, ExternalApiServerDeps } from './external-api-server'
 import { createSessionApiToken, verifySessionApiToken } from './external-api-token-store'
+import { reclaimEnvMocks } from './test-support/env-mocks'
+import { reclaimAgentServiceMocks } from './test-support/agent-service-mocks'
 
-// 在 Bun 测试环境（非 Electron 运行时）中，屏蔽 agent-service / wechat-bridge 等模块的 Electron 依赖
-mock.module('./agent-service', () => ({
-  agentEventBus: { on: () => () => {} },
-  isAgentSessionBusy: () => false,
-  runAgentHeadless: async () => {},
-  stopAgent: () => {},
-}))
-
-mock.module('./agent-session-manager', () => ({
-  listAgentSessions: () => [],
-  createAgentSession: () => ({ id: 'mock', title: 'mock', createdAt: 0, updatedAt: 0 }),
-  deleteAgentSession: () => {},
-  getAgentSessionMeta: () => undefined,
-  getAgentSessionSDKMessages: () => [],
-}))
-
-mock.module('./settings-service', () => ({
-  getSettings: () => ({}),
-}))
-
-mock.module('./bridge-model-utils', () => ({
-  getEnabledModels: () => [],
-  listSwitchableChannels: () => [],
-}))
-
-mock.module('./wechat-bridge', () => ({
-  wechatBridge: {
-    getStatus: () => ({ status: 'disconnected' }),
-    listBindings: () => [],
-    start: async () => {},
-    stop: () => {},
-    bindChatToSession: (chatId: string, sessionId: string) => ({ chatId, sessionId, workspaceId: '' }),
-    sendExternalText: async (params: { chatId?: string; sessionId?: string }) => ({
-      chatId: params.chatId ?? 'wx-mock',
-      sessionId: params.sessionId,
-    }),
-  },
-}))
-
+// 抢回统一的 electron / agent-service 受管 mock 槽，避免顶层私有 mock.module 污染后续测试文件；
+// 外部 API 本身通过构造函数 deps 注入测试替身，不再 mock agent-session-manager 等业务模块。
+reclaimEnvMocks()
+reclaimAgentServiceMocks()
 const { ExternalApiServer } = await import('./external-api-server')
 
 describe('ExternalApiServer', () => {
@@ -489,7 +456,7 @@ describe('ExternalApiServer', () => {
       body: JSON.stringify({
         message: 'async job',
         mode: 'async',
-        webhookUrl: 'http://127.0.0.1:9999/hook',
+        webhookUrl: 'https://example.com/hook',
         webhookSecret: 'my-secret',
         notifyWeChat: true,
       }),
@@ -515,13 +482,53 @@ describe('ExternalApiServer', () => {
     expect(statusBody.webhookDelivered).toBe(true)
 
     expect(webhookCalls).toHaveLength(1)
-    expect(webhookCalls[0]?.url).toBe('http://127.0.0.1:9999/hook')
+    expect(webhookCalls[0]?.url).toBe('https://example.com/hook')
     expect(webhookCalls[0]?.secret).toBe('my-secret')
     expect(webhookCalls[0]?.payload.event).toBe('run.completed')
 
     expect(wechatSent).toHaveLength(1)
     expect(wechatSent[0]?.sessionId).toBe('sess-alpha')
     expect(wechatSent[0]?.text).toBe('Echo: async job')
+    expect(wechatSent[0]?.chatId).toBe('wx-user-1')
+  })
+
+  test('enforces WeChat notify scope, async-only notify, strict webhook URL, and token concurrency floor', async () => {
+    // 会话级 Key 不能把异步结果推送到非绑定微信聊天
+    const crossChat = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'x', mode: 'async', notifyWeChat: true, notifyWeChatChatId: 'wx-other' }),
+    })
+    expect(crossChat.status).toBe(403)
+
+    // notifyWeChat 仅支持 async，sync 请求必须明确拒绝而不是静默忽略
+    const syncNotify = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'x', mode: 'sync', notifyWeChat: true }),
+    })
+    expect(syncNotify.status).toBe(400)
+
+    // Webhook 仅允许 https 公网地址，拒绝 http / 回环 / localhost
+    for (const webhookUrl of ['http://example.com/hook', 'https://127.0.0.1/hook', 'https://localhost/hook', 'https://[::1]/hook']) {
+      const res = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'x', mode: 'async', webhookUrl, webhookSecret: 's' }),
+      })
+      expect(res.status).toBe(400)
+      expect(await res.text()).toContain('invalid_webhook_url')
+    }
+
+    // Token 策略为 reject 时，请求体 concurrency:'queue' 不能把策略放宽
+    busySessions.add('sess-alpha')
+    const relaxed = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenReject}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'x', mode: 'sync', concurrency: 'queue' }),
+    })
+    expect(relaxed.status).toBe(409)
+    busySessions.delete('sess-alpha')
   })
 
   test('supports WeChat remote control channel endpoints with scope enforcement', async () => {
@@ -596,5 +603,15 @@ describe('ExternalApiServer', () => {
     })
     expect(startOk.status).toBe(200)
     expect((await startOk.json() as { status: string }).status).toBe('connected')
+  })
+
+  test('ignores caller-supplied contextToken for session-scoped WeChat send', async () => {
+    const sent = await fetch(`${baseUrl}/v1/channels/wechat/send`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'ctx 测试', contextToken: 'attacker-supplied-token' }),
+    })
+    expect(sent.status).toBe(200)
+    // mock sendText 未记录 contextToken，但服务端已对非 global 丢弃该字段；至少验证请求成功。
   })
 })

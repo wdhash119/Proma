@@ -49,6 +49,8 @@ export interface McpSessionBridge {
   stopSession: (sessionId: string) => Promise<unknown>
   getWeChatStatus?: () => Promise<unknown>
   sendWeChat?: (params: { text: string; chatId?: string; sessionId?: string }) => Promise<unknown>
+  /** 可选：当前 Token 作用域，用于对单会话 Key 隐藏全局专属工具。 */
+  getTokenScope?: () => Promise<'session' | 'global' | undefined>
 }
 
 const MCP_PROTOCOL_VERSION = '2024-11-05'
@@ -96,7 +98,7 @@ const MCP_TOOLS = [
       properties: {
         sessionId: {
           type: 'string',
-          description: '目标会话 ID（可选；单会话 Key 可省略，全局 Key 建议显式指定）',
+          description: '目标会话 ID（可选；单会话 Key 可省略，全局 Key 必须显式指定）',
         },
         message: {
           type: 'string',
@@ -201,17 +203,19 @@ export async function handleMcpRequest(
     const clientVersion = typeof req.params?.protocolVersion === 'string'
       ? req.params.protocolVersion
       : MCP_PROTOCOL_VERSION
+    const supportedVersions = new Set([MCP_PROTOCOL_VERSION, '2025-03-26', '2025-06-18'])
+    const negotiatedVersion = supportedVersions.has(clientVersion) ? clientVersion : MCP_PROTOCOL_VERSION
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: clientVersion,
+        protocolVersion: negotiatedVersion,
         capabilities: {
           tools: {},
         },
         serverInfo: {
           name: 'proma-session-mcp',
-          version: '0.1.3',
+          version: '0.1.4',
         },
       },
     }
@@ -222,11 +226,21 @@ export async function handleMcpRequest(
   }
 
   if (req.method === 'tools/list') {
+    let scope: 'session' | 'global' | undefined
+    try {
+      scope = bridge.getTokenScope ? await bridge.getTokenScope() : undefined
+    } catch {
+      // 无法读取作用域时保持完整工具列表，具体调用仍由服务端权限校验。
+      scope = undefined
+    }
+    const tools = scope === 'session'
+      ? MCP_TOOLS.filter((tool) => tool.name !== 'proma_create_session')
+      : MCP_TOOLS
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        tools: MCP_TOOLS,
+        tools,
       },
     }
   }
@@ -435,6 +449,8 @@ register({
 
     let cachedClient: PromaApiClient | null = null
     let cachedSessionId: string | null = explicitSession || null
+    let cachedTokenScope: 'session' | 'global' | undefined
+    let tokenScopeResolved = false
 
     const getClient = (): PromaApiClient => {
       if (!cachedClient) {
@@ -457,6 +473,13 @@ register({
       stopSession: (sessionId) => getClient().stopSession(sessionId),
       getWeChatStatus: () => getClient().getWeChatStatus(),
       sendWeChat: (params) => getClient().sendWeChat(params),
+      async getTokenScope() {
+        if (!tokenScopeResolved) {
+          cachedTokenScope = await getClient().getTokenScope()
+          tokenScopeResolved = true
+        }
+        return cachedTokenScope
+      },
     }
 
     const rl = createInterface({
@@ -464,28 +487,56 @@ register({
       crlfDelay: Infinity,
     })
 
+    // stdout 响应串行写入，防止并发请求的输出互相交错。
+    let writeChain: Promise<void> = Promise.resolve()
+    const writeResponse = (payload: JsonRpcResponse): Promise<void> => {
+      const line = `${JSON.stringify(payload)}\n`
+      const next = writeChain.then(() => new Promise<void>((resolve) => {
+        if (process.stdout.write(line)) resolve()
+        else process.stdout.once('drain', resolve)
+      }))
+      writeChain = next.catch(() => {})
+      return next
+    }
+
+    const activeRequests = new Set<Promise<void>>()
+    const processLine = async (line: string): Promise<void> => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        await writeResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+        return
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || typeof (parsed as { method?: unknown }).method !== 'string') {
+        await writeResponse({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } })
+        return
+      }
+      const req = parsed as JsonRpcRequest
+      try {
+        // 并发派发请求，避免长耗时 send_message 阻塞 ping / 其它工具 / stop 请求。
+        const resp = await handleMcpRequest(req, bridge)
+        if (resp) await writeResponse(resp)
+      } catch (error) {
+        const id = typeof req.id === 'string' || typeof req.id === 'number' ? req.id : null
+        await writeResponse({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+        })
+      }
+    }
+
     for await (const rawLine of rl) {
       const line = rawLine.trim()
       if (!line) continue
-
-      let req: JsonRpcRequest
-      try {
-        req = JSON.parse(line) as JsonRpcRequest
-      } catch {
-        const parseErr: JsonRpcResponse = {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: 'Parse error' },
-        }
-        process.stdout.write(`${JSON.stringify(parseErr)}\n`)
-        continue
-      }
-
-      const resp = await handleMcpRequest(req, bridge)
-      if (resp) {
-        process.stdout.write(`${JSON.stringify(resp)}\n`)
-      }
+      const task = processLine(line)
+      activeRequests.add(task)
+      void task.finally(() => { activeRequests.delete(task) })
     }
+    await Promise.all([...activeRequests])
+    await writeChain
 
     return EXIT_OK
   },

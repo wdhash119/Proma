@@ -88,7 +88,10 @@ describe('Proma 自操作契约', () => {
 
   test('Given 会话删除 When 检查 Then 清理自操作引用与在途指令', () => {
     const ipc = readAppFile('src/main/ipc.ts')
+    const deleteFlow = readAppFile('src/main/lib/agent-session-delete.ts')
 
-    expect(ipc).toContain('promaSelfController.disposeSession(id)')
+    // 删除流程已抽取为 IPC 与外部 API 共用的完整清理模块。
+    expect(ipc).toContain('deleteAgentSessionCompletely(id)')
+    expect(deleteFlow).toContain('promaSelfController.disposeSession(id)')
   })
 })

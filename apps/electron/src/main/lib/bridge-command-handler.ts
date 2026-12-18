@@ -248,7 +248,19 @@ export class BridgeCommandHandler {
     }
     const existing = this.chatBindings.get(chatId)
     if (existing && existing.sessionId !== sessionId) {
-      this.sessionToChat.delete(existing.sessionId)
+      if (this.sessionToChat.get(existing.sessionId) === chatId) {
+        this.sessionToChat.delete(existing.sessionId)
+      }
+    }
+    // 保持 chatId <-> sessionId 一对一：绑定当前聊天时清理该会话原有的其它聊天绑定，
+    // 避免 listBindings 与 sessionToChat 路由指向不一致。
+    for (const [otherChatId, otherBinding] of [...this.chatBindings.entries()]) {
+      if (otherChatId !== chatId && otherBinding.sessionId === meta.id) {
+        this.chatBindings.delete(otherChatId)
+        if (this.sessionToChat.get(meta.id) === otherChatId) {
+          this.sessionToChat.delete(meta.id)
+        }
+      }
     }
     const settings = getSettings()
     const binding: BridgeChatBinding = {

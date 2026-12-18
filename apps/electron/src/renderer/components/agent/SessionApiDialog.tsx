@@ -24,6 +24,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import {
   Select,
   SelectContent,
@@ -77,45 +78,61 @@ export function SessionApiDialog({
   const [loading, setLoading] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
   const [togglingServer, setTogglingServer] = React.useState(false)
+  const [revokingId, setRevokingId] = React.useState<string | null>(null)
+  const [confirmRevokeId, setConfirmRevokeId] = React.useState<string | null>(null)
 
   const [scopeTab, setScopeTab] = React.useState<ExternalApiTokenScope>('session')
   const [tokenName, setTokenName] = React.useState('')
-  const [permissionPolicy, setPermissionPolicy] = React.useState<ExternalApiPermissionPolicy>('bypassPermissions')
+  const [permissionPolicy, setPermissionPolicy] = React.useState<ExternalApiPermissionPolicy>('inherit')
   const [concurrencyPolicy, setConcurrencyPolicy] = React.useState<ExternalApiConcurrencyPolicy>('queue')
 
   const [freshToken, setFreshToken] = React.useState<string | null>(null)
+  const [revealFreshToken, setRevealFreshToken] = React.useState(false)
   const [snippetTab, setSnippetTab] = React.useState<SnippetTab>('openai-python')
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
 
   const activeScopeSessionId = scopeTab === 'global' ? GLOBAL_EXTERNAL_API_SESSION_ID : sessionId
+  const scopeTabRef = React.useRef(scopeTab)
+  scopeTabRef.current = scopeTab
+  const loadSeqRef = React.useRef(0)
 
   const loadData = React.useCallback(async (): Promise<void> => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     try {
       const [status, list] = await Promise.all([
         window.electronAPI.getExternalApiStatus(),
         window.electronAPI.listSessionApiTokens(activeScopeSessionId),
       ])
+      if (seq !== loadSeqRef.current) return
       setServerStatus(status)
       setTokens(list)
     } catch (error) {
+      if (seq !== loadSeqRef.current) return
       console.error('[SessionApiDialog] 加载 API 状态失败:', error)
       toast.error('加载 API 配置失败')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [activeScopeSessionId])
 
   React.useEffect(() => {
     if (open) {
       setFreshToken(null)
+      setRevealFreshToken(false)
       void loadData()
+    } else {
+      // 关闭弹窗不保留明文 Key
+      setFreshToken(null)
+      setRevealFreshToken(false)
+      setCopiedKey(null)
+      setConfirmRevokeId(null)
     }
   }, [open, loadData])
 
   const copyText = React.useCallback(async (id: string, text: string): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(text)
+      await copyTextToClipboard(text)
       setCopiedKey(id)
       toast.success('已复制到剪贴板')
       setTimeout(() => setCopiedKey((prev) => (prev === id ? null : prev)), 1800)
@@ -144,22 +161,31 @@ export function SessionApiDialog({
 
   const handleCreateToken = async (): Promise<void> => {
     if (creating) return
+    const requestScope = scopeTab
+    const requestSessionId = activeScopeSessionId
     setCreating(true)
     try {
       const result = await window.electronAPI.createSessionApiToken({
-        scope: scopeTab,
-        sessionId: activeScopeSessionId,
-        name: tokenName.trim() || (scopeTab === 'global' ? '全局编排 Agent' : '外部 Agent 调用'),
+        scope: requestScope,
+        sessionId: requestSessionId,
+        name: tokenName.trim() || (requestScope === 'global' ? '全局编排 Agent' : '外部 Agent 调用'),
         permissionPolicy,
         concurrencyPolicy,
       })
-      setFreshToken(result.token)
       setServerStatus(result.serverStatus)
-      setTokens((prev) => [result.record, ...prev])
-      setTokenName('')
-      toast.success(scopeTab === 'global' ? '已生成全局编排 API Key' : '已生成会话 API Key', {
-        description: '明文仅展示一次，请及时保存',
-      })
+      if (scopeTabRef.current === requestScope) {
+        setFreshToken(result.token)
+        setRevealFreshToken(false)
+        setTokens((prev) => [result.record, ...prev])
+        setTokenName('')
+        toast.success(requestScope === 'global' ? '已生成全局编排 API Key' : '已生成会话 API Key', {
+          description: '明文仅展示一次，请及时保存',
+        })
+      } else {
+        // 创建期间切换了作用域：不把旧作用域结果混入当前列表，重新拉取当前列表。
+        toast.success('API Key 已生成', { description: '请切回对应作用域查看与保存' })
+        void loadData()
+      }
     } catch (error) {
       toast.error('生成 API Key 失败', {
         description: error instanceof Error ? error.message : '未知错误',
@@ -170,21 +196,39 @@ export function SessionApiDialog({
   }
 
   const handleRevokeToken = async (tokenId: string): Promise<void> => {
+    if (revokingId) return
+    if (confirmRevokeId !== tokenId) {
+      setConfirmRevokeId(tokenId)
+      return
+    }
+    setRevokingId(tokenId)
     try {
       const removed = await window.electronAPI.revokeSessionApiToken(tokenId)
       if (removed) {
         setTokens((prev) => prev.filter((item) => item.id !== tokenId))
+        if (freshToken && tokens.find((item) => item.id === tokenId)) {
+          setFreshToken(null)
+          setRevealFreshToken(false)
+        }
         toast.success('已吊销该 API Key')
+      } else {
+        toast.error('吊销失败：未找到该 API Key')
       }
     } catch (error) {
       toast.error('吊销失败', {
         description: error instanceof Error ? error.message : '未知错误',
       })
+    } finally {
+      setRevokingId(null)
+      setConfirmRevokeId(null)
     }
   }
 
   const baseUrl = serverStatus?.baseUrl ?? `http://${serverStatus?.host ?? '127.0.0.1'}:${serverStatus?.port ?? 18765}`
-  const displayToken = freshToken ?? '<YOUR_SESSION_API_KEY>'
+  const maskedFreshToken = freshToken
+    ? `${freshToken.slice(0, 8)}${'•'.repeat(16)}`
+    : '<YOUR_SESSION_API_KEY>'
+  const displayToken = freshToken && revealFreshToken ? freshToken : '<YOUR_SESSION_API_KEY>'
 
   const snippets: Record<SnippetTab, string> = {
     'openai-python': `from openai import OpenAI
@@ -269,14 +313,19 @@ print(resp.choices[0].message.content)`,
 
         {/* 作用域切换：当前会话 Key / 全局编排 Key */}
         <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex rounded-lg border border-border/70 bg-muted/30 p-0.5 text-xs">
+          <div role="tablist" aria-label="API Key 作用域" className="inline-flex rounded-lg border border-border/70 bg-muted/30 p-0.5 text-xs">
             <button
               type="button"
+              role="tab"
+              aria-selected={scopeTab === 'session'}
+              disabled={creating}
               onClick={() => {
                 setScopeTab('session')
                 setFreshToken(null)
+                setRevealFreshToken(false)
+                setConfirmRevokeId(null)
               }}
-              className={`rounded-md px-3 py-1 transition-colors ${
+              className={`rounded-md px-3 py-1 transition-colors disabled:opacity-50 ${
                 scopeTab === 'session'
                   ? 'bg-background text-foreground font-medium shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
@@ -286,11 +335,16 @@ print(resp.choices[0].message.content)`,
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={scopeTab === 'global'}
+              disabled={creating}
               onClick={() => {
                 setScopeTab('global')
                 setFreshToken(null)
+                setRevealFreshToken(false)
+                setConfirmRevokeId(null)
               }}
-              className={`rounded-md px-3 py-1 transition-colors ${
+              className={`rounded-md px-3 py-1 transition-colors disabled:opacity-50 ${
                 scopeTab === 'global'
                   ? 'bg-background text-foreground font-medium shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
@@ -317,6 +371,7 @@ print(resp.choices[0].message.content)`,
               value={tokenName}
               onChange={(e) => setTokenName(e.target.value)}
               placeholder="备注名称（如 外部 Agent）"
+              aria-label="API Key 备注名称"
               maxLength={48}
               className="h-8 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus:border-primary"
             />
@@ -324,20 +379,20 @@ print(resp.choices[0].message.content)`,
               value={permissionPolicy}
               onValueChange={(v) => setPermissionPolicy(v as ExternalApiPermissionPolicy)}
             >
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger aria-label="权限策略" className="h-8 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="bypassPermissions">自动放行工具</SelectItem>
-                <SelectItem value="plan">仅规划只读 (plan)</SelectItem>
                 <SelectItem value="inherit">继承会话权限</SelectItem>
+                <SelectItem value="plan">仅规划只读 (plan)</SelectItem>
+                <SelectItem value="bypassPermissions">自动放行工具（高风险）</SelectItem>
               </SelectContent>
             </Select>
             <Select
               value={concurrencyPolicy}
               onValueChange={(v) => setConcurrencyPolicy(v as ExternalApiConcurrencyPolicy)}
             >
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger aria-label="并发策略" className="h-8 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -355,7 +410,7 @@ print(resp.choices[0].message.content)`,
               onClick={() => void handleCreateToken()}
             >
               <Plus className="size-3.5" />
-              {creating ? '生成中...' : '生成会话 API Key'}
+              {creating ? '生成中...' : scopeTab === 'global' ? '生成全局编排 API Key' : '生成会话 API Key'}
             </Button>
           </div>
         </div>
@@ -368,8 +423,17 @@ print(resp.choices[0].message.content)`,
             </div>
             <div className="flex items-center gap-2">
               <code className="flex-1 truncate rounded bg-background px-2 py-1.5 text-xs border border-border select-all">
-                {freshToken}
+                {revealFreshToken ? freshToken : maskedFreshToken}
               </code>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 text-xs shrink-0"
+                onClick={() => setRevealFreshToken((prev) => !prev)}
+              >
+                {revealFreshToken ? '隐藏' : '显示'}
+              </Button>
               <Button
                 type="button"
                 variant="outline"
@@ -387,7 +451,7 @@ print(resp.choices[0].message.content)`,
         {/* 调用示例 */}
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1">
+            <div role="tablist" aria-label="调用示例语言" className="flex flex-wrap items-center gap-1">
               {([
                 ['openai-python', 'OpenAI Python'],
                 ['curl-native', 'REST cURL'],
@@ -398,6 +462,8 @@ print(resp.choices[0].message.content)`,
                 <button
                   key={tab}
                   type="button"
+                  role="tab"
+                  aria-selected={snippetTab === tab}
                   onClick={() => setSnippetTab(tab)}
                   className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
                     snippetTab === tab
@@ -463,10 +529,11 @@ print(resp.choices[0].message.content)`,
                     variant="ghost"
                     size="sm"
                     className="h-7 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10 shrink-0"
+                    disabled={revokingId !== null}
                     onClick={() => void handleRevokeToken(item.id)}
                   >
                     <Trash2 className="size-3.5 mr-1" />
-                    吊销
+                    {revokingId === item.id ? '吊销中...' : confirmRevokeId === item.id ? '确认吊销' : '吊销'}
                   </Button>
                 </div>
               ))}

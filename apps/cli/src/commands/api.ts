@@ -45,7 +45,9 @@ async function resolveSessionArg(
   client: PromaApiClient,
   explicit?: string,
 ): Promise<string> {
-  if (explicit && explicit !== 'auto') return explicit
+  const envSession = process.env.PROMA_SESSION_ID?.trim()
+  const chosen = explicit && explicit !== 'auto' ? explicit : (envSession && envSession !== 'auto' ? envSession : undefined)
+  if (chosen) return chosen
   return client.resolveBoundSessionId()
 }
 
@@ -185,7 +187,7 @@ register({
       }
       if (action === 'send') {
         const chatId = strFlag(args.flags, 'chat-id')
-        const sessionId = strFlag(args.flags, 'session', 's')
+        const sessionId = strFlag(args.flags, 'session', 's') ?? strFlag(args.flags, 'session-id')
         const text = (strFlag(args.flags, 'message', 'm') ?? args.positionals.slice(2).join(' ')).trim()
         if (!text) {
           throw new UsageError('用法：proma api wechat send "消息内容" [--chat-id ID] [--session ID]')
@@ -236,7 +238,7 @@ register({
 
     if (sub === 'ask' || sub === 'run') {
       const explicitMessage = strFlag(args.flags, 'message', 'm')
-      const explicitSession = strFlag(args.flags, 'session', 's')
+      const explicitSession = strFlag(args.flags, 'session', 's') ?? strFlag(args.flags, 'session-id')
       let sessionId: string
       let message: string
 
@@ -315,7 +317,11 @@ register({
           }
         }
 
-        if (finalResult && finalResult.status !== 'completed') {
+        if (!finalResult) {
+          if (!json) emitText('错误：流式响应未包含最终结果（连接可能已中断）')
+          return EXIT_ERROR
+        }
+        if (finalResult.status !== 'completed') {
           return EXIT_ERROR
         }
         return EXIT_OK

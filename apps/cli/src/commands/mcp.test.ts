@@ -175,4 +175,27 @@ describe('proma mcp stdio protocol', () => {
       'sendWeChat::sess-bound:任务已完成',
     ])
   })
+
+  test('negotiates unknown protocol version and hides global-only tool for session-scoped keys', async () => {
+    const bridge = createMockBridge()
+    const initRes = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '9999-01-01' },
+    }, bridge)
+    expect((initRes?.result as { protocolVersion: string }).protocolVersion).toBe('2024-11-05')
+
+    const scopedBridge: McpSessionBridge = { ...bridge, getTokenScope: async () => 'session' }
+    const scopedList = await handleMcpRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, scopedBridge)
+    const scopedTools = (scopedList?.result as { tools: Array<{ name: string }> }).tools
+    expect(scopedTools.map((tool) => tool.name)).not.toContain('proma_create_session')
+    expect(scopedTools).toHaveLength(7)
+
+    const globalList = await handleMcpRequest(
+      { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+      { ...bridge, getTokenScope: async () => 'global' },
+    )
+    expect((globalList?.result as { tools: Array<{ name: string }> }).tools).toHaveLength(8)
+  })
 })

@@ -149,6 +149,36 @@ export function resolveApiBaseUrl(opts: ApiClientOptions = {}): string {
   )
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
+const DEFAULT_RUN_CLIENT_TIMEOUT_MS = 10 * 60 * 1000
+const MAX_RESPONSE_TEXT_BYTES = 10 * 1024 * 1024
+
+async function readResponseTextLimited(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let totalBytes = 0
+  let text = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`响应体超过大小上限（${Math.round(maxBytes / 1024 / 1024)}MB），已拒绝读取`)
+        }
+        text += decoder.decode(value, { stream: true })
+      }
+    }
+    text += decoder.decode()
+    return text
+  } finally {
+    try { reader.releaseLock() } catch { /* ignore */ }
+  }
+}
+
 export function resolveApiToken(explicitToken?: string): string {
   const token = explicitToken?.trim() || process.env.PROMA_API_TOKEN?.trim()
   if (!token) {
@@ -172,7 +202,7 @@ export class PromaApiClient {
 
   private async requestJson<T>(
     path: string,
-    init: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal } = {},
+    init: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {}
     if (init.auth !== false) {
@@ -182,14 +212,16 @@ export class PromaApiClient {
       headers['Content-Type'] = 'application/json'
     }
 
+    const timeoutSignal = AbortSignal.timeout(init.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)
     const res = await fetch(`${this.baseUrl}${path}`, {
       method: init.method ?? 'GET',
       headers,
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: init.signal,
+      signal: init.signal ?? timeoutSignal,
+      redirect: 'error',
     })
 
-    const text = await res.text()
+    const text = await readResponseTextLimited(res, MAX_RESPONSE_TEXT_BYTES)
     let parsed: unknown = null
     if (text) {
       try {
@@ -217,9 +249,18 @@ export class PromaApiClient {
     return this.requestJson<ApiHealthResult>('/health', { auth: false })
   }
 
-  /** 通过 /v1/models 推断当前 Scoped Token 绑定的 sessionId */
+  /** 读取当前 Token 作用域（仅服务端返回 proma_scope 时可用）。 */
+  async getTokenScope(): Promise<'session' | 'global' | undefined> {
+    const res = await this.requestJson<{ proma_scope?: string }>('/v1/models')
+    return res.proma_scope === 'session' || res.proma_scope === 'global' ? res.proma_scope : undefined
+  }
+
+  /** 通过 /v1/models 推断当前 Scoped Token 绑定的 sessionId（全局 Key 必须显式指定会话） */
   async resolveBoundSessionId(): Promise<string> {
-    const res = await this.requestJson<{ data?: Array<{ id?: string }> }>('/v1/models')
+    const res = await this.requestJson<{ data?: Array<{ id?: string }>; proma_scope?: string }>('/v1/models')
+    if (res.proma_scope === 'global') {
+      throw new Error('全局编排 Key 必须显式指定会话 ID（--session 或 PROMA_SESSION_ID），不会自动推断目标会话。')
+    }
     const firstId = res.data?.[0]?.id
     if (firstId && firstId.startsWith('proma-session:')) {
       return firstId.slice('proma-session:'.length)
@@ -280,6 +321,7 @@ export class PromaApiClient {
           mode: 'sync',
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         },
+        timeoutMs: (timeoutMs ?? DEFAULT_RUN_CLIENT_TIMEOUT_MS) + 15_000,
       },
     )
   }
@@ -368,6 +410,8 @@ export class PromaApiClient {
         stream: true,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       }),
+      signal: AbortSignal.timeout((timeoutMs ?? DEFAULT_RUN_CLIENT_TIMEOUT_MS) + 15_000),
+      redirect: 'error',
     })
 
     if (!res.ok) {
@@ -411,7 +455,7 @@ export class PromaApiClient {
         /* keep string */
       }
       onEvent({ event: eventName, data })
-      if ((eventName === 'run.completed' || eventName === 'run.failed') && data && typeof data === 'object') {
+      if ((eventName === 'run.completed' || eventName === 'run.error' || eventName === 'run.failed') && data && typeof data === 'object') {
         finalResult = data as ApiRunResult
       }
     }
@@ -420,6 +464,8 @@ export class PromaApiClient {
       const { value, done } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
+      // SSE 允许 CRLF；先归一化换行，避免服务端或代理返回 \r\n\r\n 时无法切分事件块。
+      buffer = buffer.replace(/\r\n/g, '\n')
 
       let sepIndex = buffer.indexOf('\n\n')
       while (sepIndex !== -1) {

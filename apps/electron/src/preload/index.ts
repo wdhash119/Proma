@@ -6,7 +6,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS, EXTERNAL_API_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS } from '../types'
 import type {
   RuntimeStatus,
@@ -43,6 +43,11 @@ import type {
   SshConfigHostEntry,
   SshCreateDirInput,
   SshExecInput,
+  ExternalApiServerStatus,
+  SessionApiTokenSummary,
+  CreateSessionApiTokenInput,
+  CreateSessionApiTokenResult,
+  UpdateExternalApiConfigInput,
   SshExecResult,
   SshListDirInput,
   SshListDirResult,
@@ -667,6 +672,13 @@ export interface ElectronAPI {
   getSshBgLogs: (input: { target: SshProjectTarget; jobId: string; offset?: number; tailLines?: number; maxBytes?: number }) => Promise<SshBgLogsPayload>
   stopSshBgJob: (input: { target: SshProjectTarget; jobId: string; force?: boolean }) => Promise<SshBgJobSummary>
   listSshPortForwards: (target?: SshProjectTarget) => Promise<SshPortForwardRecord[]>
+
+  // ===== 外部控制 / 会话级 API =====
+  getExternalApiStatus: () => Promise<ExternalApiServerStatus>
+  updateExternalApiConfig: (input: UpdateExternalApiConfigInput) => Promise<ExternalApiServerStatus>
+  listSessionApiTokens: (sessionId: string) => Promise<SessionApiTokenSummary[]>
+  createSessionApiToken: (input: CreateSessionApiTokenInput) => Promise<CreateSessionApiTokenResult>
+  revokeSessionApiToken: (tokenId: string) => Promise<boolean>
   startSshPortForward: (input: SshPortForwardStartInput) => Promise<SshPortForwardRecord>
   stopSshPortForward: (id: string) => Promise<boolean>
 
@@ -3002,6 +3014,18 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.IMPORT_PICK),
   importMemory: (input: MemoryImportApplyInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.IMPORT_APPLY, input),
+
+  // ===== 外部控制 / 会话级 API =====
+  getExternalApiStatus: () =>
+    ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.GET_STATUS),
+  updateExternalApiConfig: (input: UpdateExternalApiConfigInput) =>
+    ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.UPDATE_CONFIG, input),
+  listSessionApiTokens: (sessionId: string) =>
+    ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.LIST_SESSION_TOKENS, sessionId),
+  createSessionApiToken: (input: CreateSessionApiTokenInput) =>
+    ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.CREATE_SESSION_TOKEN, input),
+  revokeSessionApiToken: (tokenId: string) =>
+    ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.REVOKE_SESSION_TOKEN, tokenId),
 }
 
 // 将 API 暴露到渲染进程的 window 对象上

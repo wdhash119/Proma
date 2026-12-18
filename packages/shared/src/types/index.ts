@@ -85,3 +85,6 @@ export * from './computer-use'
 
 // SSH 远端项目相关类型
 export * from './ssh'
+
+// 外部控制 / 会话级 API 相关类型
+export * from './external-api'

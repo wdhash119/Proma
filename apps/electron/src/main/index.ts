@@ -130,6 +130,7 @@ import {
 } from './lib/voice-dictation-window'
 import { registerGlobalShortcut, unregisterAllGlobalShortcuts } from './lib/global-shortcut-service'
 import { disposeChangeRequestService, initChangeRequestService } from './lib/change-request-service'
+import { initExternalApiServer, stopExternalApiServer } from './lib/external-api-server'
 import { setPromaVersion } from '@proma/core'
 import { canRecoverRenderer, RENDERER_RECOVERY_WINDOW_MS } from './lib/renderer-process-recovery'
 import { TRAY_IPC_CHANNELS } from '../types'
@@ -818,6 +819,9 @@ async function bootstrap(): Promise<void> {
   await safeAwait('startAllBridges', () => startAllBridges())
   safeRun('startBridgeSelfHealing', startBridgeSelfHealing)
 
+  // 按需启动本地外部 API 控制面（仅在启用且存在会话 Token 时监听）
+  await safeAwait('initExternalApiServer', () => initExternalApiServer())
+
   // 启动定时任务调度器（恢复持久化的 active 任务）
   safeRun('startScheduler', startScheduler)
   safeRun('startPlanningReminderScheduler', startPlanningReminderScheduler)
@@ -929,6 +933,7 @@ app.on('before-quit', () => {
   // 停止所有 Bridge
   stopBridgeSelfHealing()
   stopAllBridges()
+  void stopExternalApiServer()
   // 停止 Computer Use 更新检查定时器
   stopCuaCdnUpdateChecks?.()
   stopCuaCdnUpdateChecks = undefined

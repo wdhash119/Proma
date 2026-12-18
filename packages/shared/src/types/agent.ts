@@ -834,7 +834,7 @@ export type PromaEvent =
   | { type: 'automation_graduated' }
 
 /** 外部入口触发 Agent 运行的来源 */
-export type AgentExternalRunSource = 'feishu' | 'dingtalk' | 'wechat' | 'slack' | 'bridge' | 'delegation' | 'steward'
+export type AgentExternalRunSource = 'feishu' | 'dingtalk' | 'wechat' | 'slack' | 'bridge' | 'delegation' | 'steward' | 'api'
 
 /** Pi AssistantMessageEvent 的可序列化增量；不携带累计 partial，避免跨进程复制整段输出。 */
 export type AgentAssistantDelta =
@@ -1112,6 +1112,8 @@ export interface AgentSessionMeta {
   sourceDelegationId?: string
   /** 委派角色，用于 UI 和后续统计 */
   delegationRole?: AgentDelegationRole
+  /** 委派时指定的具名工作 Agent 标识（如 worker-api / verifier）；作为看板操作身份的可信来源 */
+  delegationAgentName?: string
   /** 委派任务当前状态 */
   delegationStatus?: AgentDelegationStatus
   /** 委派深度；手动会话为 undefined，首层子会话为 1 */

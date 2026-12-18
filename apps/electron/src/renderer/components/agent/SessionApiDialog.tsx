@@ -1,0 +1,413 @@
+/**
+ * SessionApiDialog — 会话级外部 API 访问管理弹窗
+ *
+ * 允许为当前 Proma 会话生成独立的 Scoped API Key、配置权限与并发策略、
+ * 一键复制 OpenAI SDK / cURL 调用片段，以及吊销已有 Key。
+ */
+
+import * as React from 'react'
+import { Check, Copy, KeyRound, Plus, Power, Trash2, Webhook } from 'lucide-react'
+import { toast } from 'sonner'
+import type {
+  ExternalApiConcurrencyPolicy,
+  ExternalApiPermissionPolicy,
+  ExternalApiServerStatus,
+  SessionApiTokenSummary,
+} from '@proma/shared'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Button } from '@/components/ui/button'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+
+interface SessionApiDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  sessionId: string
+  sessionTitle: string
+}
+
+type SnippetTab = 'openai-python' | 'curl-native' | 'curl-openai'
+
+const PERMISSION_LABELS: Record<ExternalApiPermissionPolicy, string> = {
+  bypassPermissions: '自动放行工具',
+  plan: '仅规划只读',
+  inherit: '继承会话权限',
+}
+
+const CONCURRENCY_LABELS: Record<ExternalApiConcurrencyPolicy, string> = {
+  queue: '忙碌时排队',
+  reject: '忙碌时返回 409',
+}
+
+function formatTime(timestamp?: number): string {
+  if (!timestamp) return '尚未使用'
+  try {
+    return new Date(timestamp).toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  } catch {
+    return ''
+  }
+}
+
+export function SessionApiDialog({
+  open,
+  onOpenChange,
+  sessionId,
+  sessionTitle,
+}: SessionApiDialogProps): React.ReactElement {
+  const [serverStatus, setServerStatus] = React.useState<ExternalApiServerStatus | null>(null)
+  const [tokens, setTokens] = React.useState<SessionApiTokenSummary[]>([])
+  const [loading, setLoading] = React.useState(false)
+  const [creating, setCreating] = React.useState(false)
+  const [togglingServer, setTogglingServer] = React.useState(false)
+
+  const [tokenName, setTokenName] = React.useState('')
+  const [permissionPolicy, setPermissionPolicy] = React.useState<ExternalApiPermissionPolicy>('bypassPermissions')
+  const [concurrencyPolicy, setConcurrencyPolicy] = React.useState<ExternalApiConcurrencyPolicy>('queue')
+
+  const [freshToken, setFreshToken] = React.useState<string | null>(null)
+  const [snippetTab, setSnippetTab] = React.useState<SnippetTab>('openai-python')
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+
+  const loadData = React.useCallback(async (): Promise<void> => {
+    setLoading(true)
+    try {
+      const [status, list] = await Promise.all([
+        window.electronAPI.getExternalApiStatus(),
+        window.electronAPI.listSessionApiTokens(sessionId),
+      ])
+      setServerStatus(status)
+      setTokens(list)
+    } catch (error) {
+      console.error('[SessionApiDialog] 加载 API 状态失败:', error)
+      toast.error('加载 API 配置失败')
+    } finally {
+      setLoading(false)
+    }
+  }, [sessionId])
+
+  React.useEffect(() => {
+    if (open) {
+      setFreshToken(null)
+      void loadData()
+    }
+  }, [open, loadData])
+
+  const copyText = React.useCallback(async (id: string, text: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedKey(id)
+      toast.success('已复制到剪贴板')
+      setTimeout(() => setCopiedKey((prev) => (prev === id ? null : prev)), 1800)
+    } catch {
+      toast.error('复制失败')
+    }
+  }, [])
+
+  const handleToggleServer = async (): Promise<void> => {
+    if (!serverStatus || togglingServer) return
+    setTogglingServer(true)
+    try {
+      const next = await window.electronAPI.updateExternalApiConfig({
+        enabled: !serverStatus.running,
+      })
+      setServerStatus(next)
+      toast.success(next.running ? `本地 API 服务已启动 (${next.baseUrl})` : '本地 API 服务已停止')
+    } catch (error) {
+      toast.error('切换服务状态失败', {
+        description: error instanceof Error ? error.message : '未知错误',
+      })
+    } finally {
+      setTogglingServer(false)
+    }
+  }
+
+  const handleCreateToken = async (): Promise<void> => {
+    if (creating) return
+    setCreating(true)
+    try {
+      const result = await window.electronAPI.createSessionApiToken({
+        sessionId,
+        name: tokenName.trim() || '外部 Agent 调用',
+        permissionPolicy,
+        concurrencyPolicy,
+      })
+      setFreshToken(result.token)
+      setServerStatus(result.serverStatus)
+      setTokens((prev) => [result.record, ...prev])
+      setTokenName('')
+      toast.success('已生成会话 API Key', { description: '明文仅展示一次，请及时保存' })
+    } catch (error) {
+      toast.error('生成 API Key 失败', {
+        description: error instanceof Error ? error.message : '未知错误',
+      })
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const handleRevokeToken = async (tokenId: string): Promise<void> => {
+    try {
+      const removed = await window.electronAPI.revokeSessionApiToken(tokenId)
+      if (removed) {
+        setTokens((prev) => prev.filter((item) => item.id !== tokenId))
+        toast.success('已吊销该 API Key')
+      }
+    } catch (error) {
+      toast.error('吊销失败', {
+        description: error instanceof Error ? error.message : '未知错误',
+      })
+    }
+  }
+
+  const baseUrl = serverStatus?.baseUrl ?? `http://${serverStatus?.host ?? '127.0.0.1'}:${serverStatus?.port ?? 18765}`
+  const displayToken = freshToken ?? '<YOUR_SESSION_API_KEY>'
+
+  const snippets: Record<SnippetTab, string> = {
+    'openai-python': `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${baseUrl}/v1",
+    api_key="${displayToken}",
+)
+
+resp = client.chat.completions.create(
+    model="proma-session:${sessionId}",
+    messages=[{"role": "user", "content": "请汇报当前工作区进展"}],
+)
+print(resp.choices[0].message.content)`,
+    'curl-native': `curl -X POST "${baseUrl}/v1/sessions/${sessionId}/runs" \\
+  -H "Authorization: Bearer ${displayToken}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"message":"请汇报当前工作区进展","mode":"sync"}'`,
+    'curl-openai': `curl -X POST "${baseUrl}/v1/chat/completions" \\
+  -H "Authorization: Bearer ${displayToken}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"proma-session:${sessionId}","stream":true,"messages":[{"role":"user","content":"请汇报当前工作区进展"}]}'`,
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Webhook className="size-4 text-primary" />
+            <span>会话 API 访问</span>
+          </DialogTitle>
+          <DialogDescription>
+            为「{sessionTitle}」签发独立 Scoped Key，供其他 Agent 通过原生 REST/SSE 或 OpenAI 兼容协议直接调用本会话。
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* 本地服务状态栏 */}
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`size-2 shrink-0 rounded-full ${serverStatus?.running ? 'bg-emerald-500' : 'bg-muted-foreground/40'}`}
+            />
+            <span className="font-medium text-foreground">
+              {serverStatus?.running ? '本地服务运行中' : '本地服务未启动'}
+            </span>
+            <code className="truncate rounded bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground border border-border/50">
+              {baseUrl}
+            </code>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs gap-1.5 shrink-0"
+            disabled={togglingServer || loading}
+            onClick={() => void handleToggleServer()}
+          >
+            <Power className="size-3" />
+            {serverStatus?.running ? '停止服务' : '启动服务'}
+          </Button>
+        </div>
+
+        {serverStatus?.error && (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            服务异常：{serverStatus.error}
+          </div>
+        )}
+
+        {/* 生成新 Key */}
+        <div className="space-y-3 rounded-lg border border-border/70 p-3">
+          <div className="text-xs font-medium text-foreground">生成新的会话 API Key</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input
+              type="text"
+              value={tokenName}
+              onChange={(e) => setTokenName(e.target.value)}
+              placeholder="备注名称（如 外部 Agent）"
+              maxLength={48}
+              className="h-8 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus:border-primary"
+            />
+            <Select
+              value={permissionPolicy}
+              onValueChange={(v) => setPermissionPolicy(v as ExternalApiPermissionPolicy)}
+            >
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="bypassPermissions">自动放行工具</SelectItem>
+                <SelectItem value="plan">仅规划只读 (plan)</SelectItem>
+                <SelectItem value="inherit">继承会话权限</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select
+              value={concurrencyPolicy}
+              onValueChange={(v) => setConcurrencyPolicy(v as ExternalApiConcurrencyPolicy)}
+            >
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="queue">忙碌时排队等待</SelectItem>
+                <SelectItem value="reject">忙碌时返回 409</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 text-xs gap-1.5"
+              disabled={creating}
+              onClick={() => void handleCreateToken()}
+            >
+              <Plus className="size-3.5" />
+              {creating ? '生成中...' : '生成会话 API Key'}
+            </Button>
+          </div>
+        </div>
+
+        {/* 刚生成的明文 Key 一次性展示 */}
+        {freshToken && (
+          <div className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3">
+            <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              新 API Key 已生成（明文仅展示这一次，请立即复制保存）
+            </div>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 truncate rounded bg-background px-2 py-1.5 text-xs border border-border select-all">
+                {freshToken}
+              </code>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs gap-1 shrink-0"
+                onClick={() => void copyText('fresh-token', freshToken)}
+              >
+                {copiedKey === 'fresh-token' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                复制 Key
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* 调用示例 */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1">
+              {([
+                ['openai-python', 'OpenAI Python SDK'],
+                ['curl-native', 'REST cURL'],
+                ['curl-openai', 'OpenAI SSE cURL'],
+              ] as const).map(([tab, label]) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setSnippetTab(tab)}
+                  className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
+                    snippetTab === tab
+                      ? 'bg-primary text-primary-foreground font-medium'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs gap-1"
+              onClick={() => void copyText(`snippet-${snippetTab}`, snippets[snippetTab])}
+            >
+              {copiedKey === `snippet-${snippetTab}` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+              复制代码
+            </Button>
+          </div>
+          <pre className="overflow-x-auto rounded-lg border border-border/70 bg-muted/40 p-3 text-[11px] leading-relaxed text-foreground">
+            <code>{snippets[snippetTab]}</code>
+          </pre>
+        </div>
+
+        {/* 已有 Key 列表 */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-foreground">本会话已签发的 API Key（{tokens.length}）</span>
+          </div>
+          {tokens.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border/70 px-3 py-4 text-center text-xs text-muted-foreground">
+              当前会话还没有生成 API Key。点击上方按钮生成后，即可从外部调用此会话。
+            </div>
+          ) : (
+            <div className="divide-y divide-border/60 rounded-lg border border-border/70">
+              {tokens.map((item) => (
+                <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <KeyRound className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="font-medium truncate">{item.name}</span>
+                      <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        {item.tokenPrefix}
+                      </code>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                      <span>{PERMISSION_LABELS[item.permissionPolicy]}</span>
+                      <span>·</span>
+                      <span>{CONCURRENCY_LABELS[item.concurrencyPolicy]}</span>
+                      <span>·</span>
+                      <span>调用 {item.requestCount} 次</span>
+                      <span>·</span>
+                      <span>最近：{formatTime(item.lastUsedAt)}</span>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10 shrink-0"
+                    onClick={() => void handleRevokeToken(item.id)}
+                  >
+                    <Trash2 className="size-3.5 mr-1" />
+                    吊销
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

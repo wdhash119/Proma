@@ -6,7 +6,8 @@
 
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
-import { Check, ChevronDown, PanelRight, Pencil, Split, X } from 'lucide-react'
+import { Check, ChevronDown, PanelRight, Pencil, Split, Webhook, X } from 'lucide-react'
+import { SessionApiDialog } from './SessionApiDialog'
 import { agentSessionsAtom, agentSessionMetaAtomFamily, agentExplorationBranchesAtomFamily, agentSideTemporaryAgentMapAtom, agentDiffPanelTabAtom, currentSessionSidePanelOpenAtom, getExplorationSidePanelTab } from '@/atoms/agent-atoms'
 import { tabsAtom, updateTabTitle } from '@/atoms/tab-atoms'
 import { replaceAgentSessionInFreshnessOrder } from '@/lib/agent-session-list'
@@ -32,6 +33,7 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
   const [isRightPanelOpen, setRightPanelOpen] = useAtom(currentSessionSidePanelOpenAtom)
   const [editing, setEditing] = React.useState(false)
   const [editTitle, setEditTitle] = React.useState('')
+  const [apiDialogOpen, setApiDialogOpen] = React.useState(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
 
   const reopenExploration = React.useCallback((branch: typeof explorationBranches[number]): void => {
@@ -140,6 +142,10 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
               <Pencil className="size-3.5" />
               重命名
             </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setApiDialogOpen(true)}>
+              <Webhook className="size-3.5" />
+              API 访问
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       )}
@@ -182,6 +188,12 @@ export function AgentHeader({ sessionId }: AgentHeaderProps): React.ReactElement
           <PanelRight className="size-4" />
         </button>
       )}
+      <SessionApiDialog
+        open={apiDialogOpen}
+        onOpenChange={setApiDialogOpen}
+        sessionId={session.id}
+        sessionTitle={session.title}
+      />
     </div>
   )
 }

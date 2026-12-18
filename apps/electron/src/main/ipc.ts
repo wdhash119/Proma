@@ -10,6 +10,16 @@ import {
 } from './lib/ssh-service'
 import { sshSessionManager } from './lib/ssh-session-manager'
 import { sshPortForwardManager } from './lib/ssh-port-forward-manager'
+import {
+  applyExternalApiConfigUpdate,
+  ensureExternalApiServerRunning,
+  getExternalApiServerStatus,
+} from './lib/external-api-server'
+import {
+  createSessionApiToken,
+  listSessionApiTokens,
+  revokeSessionApiToken,
+} from './lib/external-api-token-store'
 import { getCollaborationBoard } from './lib/agent-collaboration-board'
 import type { CollaborationBoardState } from '@proma/shared'
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
@@ -18,7 +28,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { release as osRelease, tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS, EXTERNAL_API_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, QUICK_TASK_IPC_CHANNELS, VOICE_DICTATION_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS, DATA_ROOT_IPC_CHANNELS } from '../types'
 import type {
   QuickTaskSubmitInput,
@@ -167,6 +177,11 @@ import type {
   BrowserCreateTabInput,
   ComputerUsePreviewState,
   ComputerUseInstallation,
+  ExternalApiServerStatus,
+  SessionApiTokenSummary,
+  CreateSessionApiTokenInput,
+  CreateSessionApiTokenResult,
+  UpdateExternalApiConfigInput,
   CuaUpdateStatus,
   AgentDelegationPolicy,
 } from '@proma/shared'
@@ -6332,5 +6347,43 @@ export function registerIpcHandlers(): void {
       sequence: value.sequence as number,
     })
   })
+
+  // ===== 外部控制 / 会话级 API =====
+
+  ipcMain.handle(
+    EXTERNAL_API_IPC_CHANNELS.GET_STATUS,
+    async (): Promise<ExternalApiServerStatus> => getExternalApiServerStatus(),
+  )
+
+  ipcMain.handle(
+    EXTERNAL_API_IPC_CHANNELS.UPDATE_CONFIG,
+    async (_, input: UpdateExternalApiConfigInput): Promise<ExternalApiServerStatus> =>
+      applyExternalApiConfigUpdate(input),
+  )
+
+  ipcMain.handle(
+    EXTERNAL_API_IPC_CHANNELS.LIST_SESSION_TOKENS,
+    async (_, sessionId: string): Promise<SessionApiTokenSummary[]> =>
+      listSessionApiTokens(sessionId),
+  )
+
+  ipcMain.handle(
+    EXTERNAL_API_IPC_CHANNELS.CREATE_SESSION_TOKEN,
+    async (_, input: CreateSessionApiTokenInput): Promise<CreateSessionApiTokenResult> => {
+      const created = createSessionApiToken(input)
+      const serverStatus = await ensureExternalApiServerRunning()
+      return {
+        token: created.token,
+        record: created.record,
+        serverStatus,
+      }
+    },
+  )
+
+  ipcMain.handle(
+    EXTERNAL_API_IPC_CHANNELS.REVOKE_SESSION_TOKEN,
+    async (_, tokenId: string): Promise<boolean> =>
+      revokeSessionApiToken(tokenId),
+  )
 
 }

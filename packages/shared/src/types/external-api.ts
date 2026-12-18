@@ -1,0 +1,80 @@
+/**
+ * External API — Proma 外部控制 / 会话级 API 共享类型与 IPC 通道定义
+ */
+
+/** 外部 API 调用时的工具权限策略 */
+export type ExternalApiPermissionPolicy = 'bypassPermissions' | 'plan' | 'inherit'
+
+/** 外部 API 调用遇到会话忙碌时的并发策略 */
+export type ExternalApiConcurrencyPolicy = 'reject' | 'queue'
+
+/** 外部 API 服务持久化配置 */
+export interface ExternalApiServerConfig {
+  /** 是否启用本地外部 API 服务 */
+  enabled: boolean
+  /** 监听主机（默认 127.0.0.1） */
+  host: string
+  /** 首选监听端口（默认 18765，冲突时自动顺延） */
+  port: number
+}
+
+/** 外部 API 服务运行态快照 */
+export interface ExternalApiServerStatus {
+  enabled: boolean
+  running: boolean
+  host: string
+  port: number
+  /** 实际监听地址，如 http://127.0.0.1:18765；未运行时为 null */
+  baseUrl: string | null
+  error?: string
+}
+
+/** 持久化在本地的会话级 Token 记录（不含明文 Token） */
+export interface SessionApiTokenRecord {
+  id: string
+  sessionId: string
+  name: string
+  /** SHA-256 十六进制哈希 */
+  tokenHash: string
+  /** 明文前缀预览，如 pm_sess_abc123... */
+  tokenPrefix: string
+  permissionPolicy: ExternalApiPermissionPolicy
+  concurrencyPolicy: ExternalApiConcurrencyPolicy
+  createdAt: number
+  lastUsedAt?: number
+  requestCount: number
+}
+
+/** 暴露给渲染进程的脱敏 Token 摘要 */
+export type SessionApiTokenSummary = Omit<SessionApiTokenRecord, 'tokenHash'>
+
+/** 创建会话级 API Token 的输入 */
+export interface CreateSessionApiTokenInput {
+  sessionId: string
+  name?: string
+  permissionPolicy?: ExternalApiPermissionPolicy
+  concurrencyPolicy?: ExternalApiConcurrencyPolicy
+}
+
+/** 创建会话级 API Token 的结果（明文 token 仅此一次返回） */
+export interface CreateSessionApiTokenResult {
+  token: string
+  record: SessionApiTokenSummary
+  serverStatus: ExternalApiServerStatus
+}
+
+/** 更新外部 API 服务配置的输入 */
+export interface UpdateExternalApiConfigInput {
+  enabled?: boolean
+  host?: string
+  port?: number
+}
+
+/** 外部 API IPC 通道 */
+export const EXTERNAL_API_IPC_CHANNELS = {
+  GET_STATUS: 'external-api:get-status',
+  UPDATE_CONFIG: 'external-api:update-config',
+  LIST_SESSION_TOKENS: 'external-api:list-session-tokens',
+  CREATE_SESSION_TOKEN: 'external-api:create-session-token',
+  REVOKE_SESSION_TOKEN: 'external-api:revoke-session-token',
+} as const

@@ -1,0 +1,321 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AgentSessionMeta, AgentStreamPayload, SDKMessage } from '@proma/shared'
+import type { ExternalApiServer as ExternalApiServerClass, ExternalApiServerDeps } from './external-api-server'
+import { createSessionApiToken, verifySessionApiToken } from './external-api-token-store'
+
+// 在 Bun 测试环境（非 Electron 运行时）中，屏蔽 agent-service 等模块的 Electron 依赖
+mock.module('./agent-service', () => ({
+  agentEventBus: { on: () => () => {} },
+  isAgentSessionBusy: () => false,
+  runAgentHeadless: async () => {},
+  stopAgent: () => {},
+}))
+
+mock.module('./agent-session-manager', () => ({
+  getAgentSessionMeta: () => undefined,
+  getAgentSessionSDKMessages: () => [],
+}))
+
+mock.module('./settings-service', () => ({
+  getSettings: () => ({}),
+}))
+
+mock.module('./bridge-model-utils', () => ({
+  getEnabledModels: () => [],
+  listSwitchableChannels: () => [],
+}))
+
+const { ExternalApiServer } = await import('./external-api-server')
+
+describe('ExternalApiServer', () => {
+  let configDir: string
+  let server: ExternalApiServerClass
+  let baseUrl: string
+  let tokenAlpha: string
+  let tokenReject: string
+  let busySessions: Set<string>
+  let stoppedSessions: string[]
+  let eventHandlers: Set<(sessionId: string, payload: AgentStreamPayload) => void>
+  let lastRunInput: Parameters<ExternalApiServerDeps['runHeadless']>[0] | null
+
+  const sessions = new Map<string, AgentSessionMeta>([
+    ['sess-alpha', {
+      id: 'sess-alpha',
+      title: 'Alpha Session',
+      channelId: 'ch-1',
+      modelId: 'claude-sonnet-4',
+      workspaceId: 'ws-1',
+      createdAt: 1700000000000,
+      updatedAt: 1700000001000,
+    }],
+    ['sess-beta', {
+      id: 'sess-beta',
+      title: 'Beta Session',
+      channelId: 'ch-1',
+      modelId: 'claude-sonnet-4',
+      createdAt: 1700000000000,
+      updatedAt: 1700000001000,
+    }],
+  ])
+
+  const emitEvent = (sessionId: string, payload: AgentStreamPayload): void => {
+    for (const handler of eventHandlers) {
+      handler(sessionId, payload)
+    }
+  }
+
+  beforeEach(async () => {
+    configDir = mkdtempSync(join(tmpdir(), 'proma-ext-api-srv-'))
+    busySessions = new Set<string>()
+    stoppedSessions = []
+    eventHandlers = new Set()
+    lastRunInput = null
+
+    tokenAlpha = createSessionApiToken({
+      sessionId: 'sess-alpha',
+      name: 'Alpha Key',
+      permissionPolicy: 'bypassPermissions',
+      concurrencyPolicy: 'queue',
+    }, configDir).token
+
+    tokenReject = createSessionApiToken({
+      sessionId: 'sess-alpha',
+      name: 'Reject Key',
+      permissionPolicy: 'plan',
+      concurrencyPolicy: 'reject',
+    }, configDir).token
+
+    const mockMessages: SDKMessage[] = [
+      {
+        type: 'user',
+        uuid: 'u-1',
+        message: { role: 'user', content: 'Hello Proma' },
+      } as unknown as SDKMessage,
+      {
+        type: 'assistant',
+        uuid: 'a-1',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Hi from Proma!' }],
+        },
+      } as unknown as SDKMessage,
+    ]
+
+    server = new ExternalApiServer({
+      getConfigDir: () => configDir,
+      getConfig: () => ({ enabled: true, host: '127.0.0.1', port: 0 }),
+      verifyToken: (raw, expected) => verifySessionApiToken(raw, expected, configDir),
+      getSessionMeta: (id) => sessions.get(id),
+      getSessionMessages: (id) => (id === 'sess-alpha' ? mockMessages : []),
+      isSessionBusy: (id) => busySessions.has(id),
+      stopSession: (id) => {
+        stoppedSessions.push(id)
+        busySessions.delete(id)
+      },
+      resolveModelTarget: (meta) => ({ channelId: meta.channelId ?? 'ch-1', modelId: meta.modelId }),
+      subscribeEvents: (handler) => {
+        eventHandlers.add(handler)
+        return () => {
+          eventHandlers.delete(handler)
+        }
+      },
+      runHeadless: async (input, callbacks) => {
+        lastRunInput = input
+        busySessions.add(input.sessionId)
+        try {
+          emitEvent(input.sessionId, {
+            kind: 'sdk_delta',
+            delta: {
+              deltas: [
+                { type: 'text_delta', delta: 'Echo: ' },
+                { type: 'text_delta', delta: input.userMessage },
+              ],
+            },
+          } as unknown as AgentStreamPayload)
+          callbacks.onComplete()
+        } finally {
+          busySessions.delete(input.sessionId)
+        }
+      },
+    })
+
+    const status = await server.start({ host: '127.0.0.1', port: 0 })
+    expect(status.running).toBe(true)
+    expect(status.baseUrl).not.toBeNull()
+    baseUrl = status.baseUrl!
+  })
+
+  afterEach(async () => {
+    await server.stop()
+    rmSync(configDir, { recursive: true, force: true })
+  })
+
+  test('writes discovery file on start and serves /health without auth', async () => {
+    const discoveryPath = join(configDir, 'api-server.json')
+    expect(existsSync(discoveryPath)).toBe(true)
+    const discovery = JSON.parse(readFileSync(discoveryPath, 'utf-8')) as { baseUrl: string }
+    expect(discovery.baseUrl).toBe(baseUrl)
+
+    const res = await fetch(`${baseUrl}/health`)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { ok: boolean; service: string }
+    expect(body.ok).toBe(true)
+    expect(body.service).toBe('proma-external-api')
+  })
+
+  test('enforces 401 on missing/invalid token and 403 on cross-session access', async () => {
+    const noAuth = await fetch(`${baseUrl}/v1/sessions/sess-alpha`)
+    expect(noAuth.status).toBe(401)
+
+    const badAuth = await fetch(`${baseUrl}/v1/sessions/sess-alpha`, {
+      headers: { Authorization: 'Bearer pm_sess_wrong' },
+    })
+    expect(badAuth.status).toBe(401)
+
+    const crossSession = await fetch(`${baseUrl}/v1/sessions/sess-beta`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(crossSession.status).toBe(403)
+  })
+
+  test('reads session info, messages, and stops session', async () => {
+    const infoRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(infoRes.status).toBe(200)
+    const info = await infoRes.json() as { id: string; title: string; busy: boolean }
+    expect(info.id).toBe('sess-alpha')
+    expect(info.title).toBe('Alpha Session')
+    expect(info.busy).toBe(false)
+
+    const msgRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/messages?limit=10`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(msgRes.status).toBe(200)
+    const msgBody = await msgRes.json() as { messages: Array<{ role: string; text: string }> }
+    expect(msgBody.messages).toHaveLength(2)
+    expect(msgBody.messages[1]?.text).toBe('Hi from Proma!')
+
+    const stopRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/stop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(stopRes.status).toBe(200)
+    expect(stoppedSessions).toEqual(['sess-alpha'])
+  })
+
+  test('runs native sync and SSE requests on /v1/sessions/:id/runs', async () => {
+    const syncRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'ping' }),
+    })
+    expect(syncRes.status).toBe(200)
+    const syncBody = await syncRes.json() as { status: string; text: string; sessionId: string }
+    expect(syncBody.status).toBe('completed')
+    expect(syncBody.sessionId).toBe('sess-alpha')
+    expect(syncBody.text).toBe('Echo: ping')
+    expect(lastRunInput?.permissionModeOverride).toBe('bypassPermissions')
+
+    const sseRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'stream-me', stream: true }),
+    })
+    expect(sseRes.status).toBe(200)
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream')
+    const sseText = await sseRes.text()
+    expect(sseText).toContain('event: run.started')
+    expect(sseText).toContain('event: text.delta')
+    expect(sseText).toContain('stream-me')
+    expect(sseText).toContain('event: run.completed')
+  })
+
+  test('returns 409 session_busy when token concurrencyPolicy is reject', async () => {
+    busySessions.add('sess-alpha')
+    const res = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenReject}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'should reject' }),
+    })
+    expect(res.status).toBe(409)
+    const body = await res.json() as { error: { code: string } }
+    expect(body.error.code).toBe('session_busy')
+  })
+
+  test('supports OpenAI-compatible /v1/models and /v1/chat/completions (sync + stream + scope check)', async () => {
+    const modelsRes = await fetch(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(modelsRes.status).toBe(200)
+    const modelsBody = await modelsRes.json() as { object: string; data: Array<{ id: string }> }
+    expect(modelsBody.object).toBe('list')
+    expect(modelsBody.data[0]?.id).toBe('proma-session:sess-alpha')
+
+    // Cross-session model rejected with 403
+    const forbiddenModel = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'proma-session:sess-beta',
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    })
+    expect(forbiddenModel.status).toBe(403)
+
+    // Non-streaming OpenAI chat completion
+    const chatRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'proma-session:sess-alpha',
+        messages: [{ role: 'user', content: 'hello openai' }],
+      }),
+    })
+    expect(chatRes.status).toBe(200)
+    const chatBody = await chatRes.json() as {
+      object: string
+      choices: Array<{ message: { role: string; content: string }; finish_reason: string }>
+    }
+    expect(chatBody.object).toBe('chat.completion')
+    expect(chatBody.choices[0]?.message.content).toBe('Echo: hello openai')
+    expect(chatBody.choices[0]?.finish_reason).toBe('stop')
+
+    // Streaming OpenAI chat completion
+    const streamRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'proma-session:sess-alpha',
+        stream: true,
+        messages: [{ role: 'user', content: 'stream openai' }],
+      }),
+    })
+    expect(streamRes.status).toBe(200)
+    const streamText = await streamRes.text()
+    expect(streamText).toContain('chat.completion.chunk')
+    expect(streamText).toContain('stream openai')
+    expect(streamText).toContain('data: [DONE]')
+  })
+})

@@ -5,7 +5,7 @@ const viewSource = readFileSync(new URL('../../renderer/components/agent/AgentVi
 const orchestratorSource = readFileSync(new URL('./agent-orchestrator.ts', import.meta.url), 'utf-8')
 const rewindHandler = viewSource.slice(
   viewSource.indexOf('const handleRewindConfirm ='),
-  viewSource.indexOf('}, [rewindTargetUuid, sessionId, store])'),
+  viewSource.indexOf('}, [pendingRewind, sessionId, setInputContent, setInputHtmlContent, setSessionPendingFiles, store])'),
 )
 const rewindMethod = orchestratorSource.slice(
   orchestratorSource.indexOf('  async rewindSession('),

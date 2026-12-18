@@ -766,7 +766,7 @@ interface UserInputMessageProps {
   onAgentHistoryQuoteClick?: (quote: QuotedSelection) => void
   /** 该消息之前最后一条主线 assistant 的 uuid；首条 user 消息没有锚点，为 undefined */
   retryAnchorUuid?: string
-  /** 「从此处重新问」：新建分支会话并预填该问题文本；仅主对话非嵌入场景传入 */
+  /** 「回退到此处」：原地截断该用户消息及之后对话，并将原提问回填到输入框 */
   onRetryInBranch?: (anchorUuid: string | undefined, questionText: string, source: RetryInBranchSource) => void
 }
 
@@ -911,7 +911,7 @@ function UserInputMessage({ message, onAgentHistoryQuoteClick, retryAnchorUuid, 
           <CopyButton content={replaceAgentHistoryQuoteMentionsWithLabels(text)} />
           {onRetryInBranch && (
             <MessageAction
-              tooltip="从此处重新问（新建分支，原对话不变）"
+              tooltip="回退到此处"
               onClick={() => onRetryInBranch(retryAnchorUuid, text, {
                 attachedFiles,
                 hasQuotedSelection: quotes.length > 0,

@@ -1514,15 +1514,43 @@ async function forkPiAgentSession(sourceMeta: AgentSessionMeta, input: ForkSessi
  * Proma JSONL 和 Pi branch artifact 是两个事实源：先完整校验 JSONL，再创建 branch；
  * JSONL 写入成功后才提交 metadata。metadata 写入失败时会恢复原 JSONL，避免两边分叉。
  */
-export async function rewindPiAgentSession(sessionId: string, assistantMessageUuid: string): Promise<number> {
+export async function rewindPiAgentSession(sessionId: string, assistantMessageUuid?: string): Promise<number> {
   const meta = getAgentSessionMeta(sessionId)
   if (!meta) throw new Error('Agent 会话不存在')
   if (meta.legacyTranscript) throw new Error('历史 Claude transcript 为只读，不能回退；请新建 Pi 会话继续')
+
+  const filePath = getAgentSessionMessagesPath(sessionId)
+
+  // 回退到首条用户消息之前（无前置 assistant 锚点）：清空当前会话消息并重置 Pi session 绑定。
+  if (!assistantMessageUuid) {
+    const originalContent = existsSync(filePath) ? readFileSync(filePath, 'utf-8') : null
+    if (originalContent !== null) {
+      writeTextFileAtomic(filePath, '')
+      invalidateSdkMessagesCache(filePath)
+    }
+    try {
+      updateAgentSessionMeta(sessionId, {
+        sdkSessionId: undefined,
+        piSessionFile: undefined,
+        piEntryBindings: {},
+      })
+    } catch (error) {
+      if (originalContent !== null) {
+        try {
+          writeTextFileAtomic(filePath, originalContent)
+          invalidateSdkMessagesCache(filePath)
+        } catch { /* 保留原始 metadata 错误 */ }
+      }
+      throw error
+    }
+    console.log(`[Agent 会话] Pi 会话已回退至初始空状态: sessionId=${sessionId}`)
+    return 0
+  }
+
   const entryId = meta.piEntryBindings?.[assistantMessageUuid]
   if (!entryId) throw new Error('该 Pi 历史消息尚无 entry ID 映射，无法安全回退')
   if (!meta.piSessionFile || !existsSync(meta.piSessionFile)) throw new Error('未找到 Pi session artifact，无法安全回退')
 
-  const filePath = getAgentSessionMessagesPath(sessionId)
   if (!existsSync(filePath)) throw new Error(`[Agent 会话] 截断失败: 会话消息文件不存在, sessionId=${sessionId}`)
   const originalContent = readFileSync(filePath, 'utf-8')
   const originalMessages = parseJsonlStrict<unknown>(originalContent.split('\n').filter((line) => line.trim()), `截断读取 SDKMessage (${sessionId})`).map(normalizePersistedSDKMessage)

@@ -842,6 +842,29 @@ describe('Pi entry binding recovery', () => {
     expect(manager.getAgentSessionSDKMessages('pi-rewind-source').map((message) => (message as { uuid?: string }).uuid))
       .toEqual(['user-1', 'assistant-keep'])
   })
+
+  test('Given rewind before first user message When assistantMessageUuid is omitted Then clears messages and resets Pi session bindings', async () => {
+    const piSessionFile = join(tempHome, '.pi-source-rewind-empty.jsonl')
+    writeFileSync(piSessionFile, '', 'utf-8')
+    writeAgentSessionsIndex([{
+      id: 'pi-rewind-empty', title: 'Pi rewind empty', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
+      agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
+      piEntryBindings: { 'assistant-1': 'entry-1' },
+    }])
+    writeAgentSessionJsonl('pi-rewind-empty', [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { content: [{ type: 'text', text: '首条提问' }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-1', message: { content: [{ type: 'text', text: '首条回复' }] } }),
+    ])
+
+    const retainedCount = await manager.rewindPiAgentSession('pi-rewind-empty', undefined)
+
+    expect(retainedCount).toBe(0)
+    const updatedMeta = manager.getAgentSessionMeta('pi-rewind-empty')
+    expect(updatedMeta?.sdkSessionId).toBeUndefined()
+    expect(updatedMeta?.piSessionFile).toBeUndefined()
+    expect(updatedMeta?.piEntryBindings).toEqual({})
+    expect(manager.getAgentSessionSDKMessages('pi-rewind-empty')).toEqual([])
+  })
 })
 
 describe('Agent 会话引用 prompt', () => {

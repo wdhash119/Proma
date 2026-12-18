@@ -155,7 +155,24 @@ import {
 import type { AgentQueuedAttachment, AgentQueuedMessage, QueueDropPlacement } from '@/lib/agent-message-queue'
 import { resolveLiveCompactButtonState } from './live-compact-button'
 import type { RetryInBranchSource } from './SDKMessageRenderer'
-import { buildRetryInBranchCarriedNote } from '@/lib/retry-in-branch-note'
+
+function buildRewindPrefillCarriedNote(carriedFileCount: number, hasQuotedSelection: boolean): string | undefined {
+  const hasFiles = carriedFileCount > 0
+  if (hasFiles && hasQuotedSelection) return '原提问和附件已回填到输入框，引用片段不会带入'
+  if (hasFiles) return '原提问和附件已回填到输入框'
+  if (hasQuotedSelection) return '原提问已回填到输入框，引用片段不会带入，需要时请重新选择'
+  return '原提问已回填到输入框'
+}
+
+interface PendingRewindTarget {
+  /** 截断锚点 assistant UUID；undefined 表示回退到首条用户消息之前（清空对话） */
+  assistantMessageUuid?: string
+  /** 来自用户消息的回退：回退成功后将原提问及附件回填到输入框 */
+  prefill?: {
+    questionText: string
+    source: RetryInBranchSource
+  }
+}
 
 /** 稳定的空 string 数组引用，避免无附件会话的 memo 链每次渲染失效。 */
 const EMPTY_STRING_ARRAY: string[] = []
@@ -165,24 +182,6 @@ function endOfToday(): number {
   const date = new Date()
   date.setHours(23, 59, 59, 999)
   return date.getTime()
-}
-
-/**
- * 把主进程真实的「从此处重新问」失败原因翻译成可操作提示。
- *
- * Pi 的分叉依赖两件东西：目标 assistant 的 JSONL↔entry ID 映射，以及 Pi session
- * artifact 本身。两者都在主进程报错，renderer 只能按错误文本归类；未命中时保留原文，
- * 避免把未预期的故障描述成已知情况。
- */
-function resolveRetryInBranchError(rawMessage: string): string {
-  // artifact 缺失的错误也包含「无法安全分叉」，因此必须先按 artifact 匹配。
-  if (rawMessage.includes('未找到 Pi session artifact')) {
-    return '该会话的 Pi 对话文件缺失，暂时无法创建分支。请先在这个会话里继续一次对话，或选择其他提问。'
-  }
-  if (rawMessage.includes('entry ID 映射') || rawMessage.includes('无法安全分叉')) {
-    return '该消息所属的那一轮未完成或已被回退，无法作为分支起点。请选择其他提问，或先继续一次对话。'
-  }
-  return rawMessage
 }
 
 interface OptimisticSDKUserMessage extends SDKUserMessage {
@@ -604,9 +603,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
   // pendingFiles ref（供 addFilesAsAttachments 读取最新列表，避免闭包旧值）
   const pendingFilesRef = React.useRef(pendingFiles)
-  // 「从此处重新问」在途标记：分叉/新建未返回前屏蔽重复点击。
-  const retryInFlightRef = React.useRef(false)
-  // 直接写全局待发送附件 Map：回填目标是新会话，不能用绑定当前 sessionId 的 family atom。
+  // 直接写全局待发送附件 Map：用于回退后恢复原消息附件到当前会话输入框。
   const setSessionPendingFiles = useSetAtom(agentSessionPendingFilesAtom)
   // RichTextInput 命令接口 ref（右侧文件面板拖入时插入 @file 引用）
   const richTextInputRef = React.useRef<RichTextInputHandle>(null)
@@ -2537,90 +2534,33 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     }
   }, [sessionId, setAgentSessions, setSidePanelOpen, setSidePanelTabMap, setSideTemporaryAgentMap])
 
-  /**
-   * 从此处重新问：以该 user 消息之前的对话为上下文新建分支会话，原对话保持不变。
-   *
-   * - 有锚点（此前存在成功的主线 assistant）：按锚点 uuid 分叉，继承完整历史；
-   * - 无锚点（首条 user 消息，或之前只有失败/中止回复）：没有可继承的上下文，改为新建空会话，
-   *   但仍沿用源会话的人设、委派策略、cwd 模式与工作台布局，避免同一入口两种会话形态；
-   * - 两种情况都只在输入框预填原问题，不自动发送，由用户确认后再发；
-   * - 源 user 消息本身不会进入分叉后的上下文，因此附件按路径回填到待发送列表。
-   */
-  const handleRetryInBranch = React.useCallback(async (
+  /** 快照回退：同一会话内回退到指定消息点，截断后续对话；若来自用户消息则回填原提问与附件 */
+  const [pendingRewind, setPendingRewind] = React.useState<PendingRewindTarget | null>(null)
+
+  const handleRewindRequest = React.useCallback((assistantMessageUuid: string): void => {
+    setPendingRewind({ assistantMessageUuid })
+  }, [])
+
+  const handleUserRewindRequest = React.useCallback((
     anchorUuid: string | undefined,
     questionText: string,
     source: RetryInBranchSource,
-  ): Promise<void> => {
-    if (!agentChannelId) return
-    // 连点守卫：分叉与新建都是异步 IPC，未加锁会在重复点击时建出多个等价分支。
-    if (retryInFlightRef.current) return
-    retryInFlightRef.current = true
-
-    try {
-      const meta = anchorUuid
-        ? await window.electronAPI.forkAgentSession({
-            sessionId,
-            upToMessageUuid: anchorUuid,
-            forkKind: 'retry',
-          })
-        : await window.electronAPI.createAgentSessionLikeSource(
-            sessionId, undefined, agentChannelId, currentWorkspaceId || undefined, agentModelId || undefined,
-          )
-
-      setAgentSessions((prev) => prev.some((item) => item.id === meta.id) ? prev : [meta, ...prev])
-      // 主对话 tab：重新问走主线继续，不使用右侧探索面板。
-      openSession('agent', meta.id, meta.title)
-      setPendingPrompt({ sessionId: meta.id, message: questionText })
-
-      // 附件只记录路径，发送时再由文件读取准备内容；size 沿用「未知为 0」的口径。
-      const carriedFiles: AgentPendingFile[] = source.attachedFiles.map((file) => ({
-        id: `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        filename: file.filename,
-        mediaType: getMediaTypeFromFilename(file.filename),
-        size: 0,
-        sourcePath: file.path,
-      }))
-      if (carriedFiles.length > 0) {
-        setSessionPendingFiles((prev) => new Map(prev).set(meta.id, carriedFiles))
-      }
-
-      // 引用片段的主体已从文本中剔除、无法安全重建；有引用时必须明确提示不会带入。
-      const carriedNote = buildRetryInBranchCarriedNote(carriedFiles.length, source.hasQuotedSelection)
-      toast.success('已在新会话中打开，原对话保持不变', { description: carriedNote })
-    } catch (error) {
-      console.error('[AgentView] 从此处重新问失败:', error)
-      const rawMsg = error instanceof Error ? error.message : '未知错误'
-      toast.error('创建分支失败', { description: resolveRetryInBranchError(rawMsg) })
-    } finally {
-      retryInFlightRef.current = false
-    }
-  }, [
-    sessionId,
-    agentChannelId,
-    agentModelId,
-    currentWorkspaceId,
-    openSession,
-    setAgentSessions,
-    setPendingPrompt,
-    setSessionPendingFiles,
-  ])
-
-  /** 快照回退：同一会话内回退到指定消息点，恢复文件 + 截断对话 */
-  const [rewindTargetUuid, setRewindTargetUuid] = React.useState<string | null>(null)
-
-  const handleRewindRequest = React.useCallback((assistantMessageUuid: string): void => {
-    setRewindTargetUuid(assistantMessageUuid)
+  ): void => {
+    setPendingRewind({
+      assistantMessageUuid: anchorUuid,
+      prefill: { questionText, source },
+    })
   }, [])
 
   const handleRewindConfirm = React.useCallback(async (): Promise<void> => {
-    if (!rewindTargetUuid) return
-    const targetUuid = rewindTargetUuid
-    setRewindTargetUuid(null)
+    if (!pendingRewind) return
+    const target = pendingRewind
+    setPendingRewind(null)
 
     try {
       const result = await window.electronAPI.rewindSession({
         sessionId,
-        assistantMessageUuid: targetUuid,
+        assistantMessageUuid: target.assistantMessageUuid,
       })
 
       // 刷新消息列表
@@ -2631,6 +2571,26 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         const m = new Map(prev); m.set(sessionId, (prev.get(sessionId) ?? 0) + 1); return m
       })
 
+      let carriedNote: string | undefined
+      if (target.prefill) {
+        setInputContent(target.prefill.questionText)
+        setInputHtmlContent('')
+        const carriedFiles: AgentPendingFile[] = target.prefill.source.attachedFiles.map((file) => ({
+          id: `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          filename: file.filename,
+          mediaType: getMediaTypeFromFilename(file.filename),
+          size: 0,
+          sourcePath: file.path,
+        }))
+        if (carriedFiles.length > 0) {
+          setSessionPendingFiles((prev) => new Map(prev).set(sessionId, carriedFiles))
+        }
+        carriedNote = buildRewindPrefillCarriedNote(carriedFiles.length, target.prefill.source.hasQuotedSelection)
+        requestAnimationFrame(() => {
+          inputContainerRef.current?.querySelector<HTMLElement>('.ProseMirror')?.focus()
+        })
+      }
+
       if (result.fileRewind?.canRewind) {
         const fileCount = result.fileRewind.filesChanged?.length ?? 0
         toast.success('已回退到此处', {
@@ -2640,6 +2600,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         toast.warning('已回退对话', {
           description: `文件恢复不可用：${result.fileRewind.error}`,
         })
+      } else if (carriedNote) {
+        toast.success('已回退到此处', { description: carriedNote })
       } else {
         toast.success('已回退到此处')
       }
@@ -2649,7 +2611,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         description: error instanceof Error ? error.message : '未知错误',
       })
     }
-  }, [rewindTargetUuid, sessionId, store])
+  }, [pendingRewind, sessionId, setInputContent, setInputHtmlContent, setSessionPendingFiles, store])
 
   // 仅处理全局快捷键明确指向本会话的停止事件；父/子会话可同时挂载。
   React.useEffect(() => {
@@ -3096,7 +3058,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           onRelinkProjectRoot={handleRelinkProjectRoot}
           onRestoreProjectRoot={handleOpenRestoreProjectRootDialog}
           onFork={embedded || isLegacyTranscript ? undefined : handleFork}
-          onRetryInBranch={embedded || isLegacyTranscript ? undefined : handleRetryInBranch}
+          onRetryInBranch={isLegacyTranscript ? undefined : handleUserRewindRequest}
           onRewind={isLegacyTranscript ? undefined : handleRewindRequest}
           onCreateTodo={handleOpenReplyTodoDialog}
           onCompact={handleCompact}
@@ -3267,14 +3229,16 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
     {/* 回退确认弹窗 */}
     <AlertDialog
-      open={rewindTargetUuid !== null}
-      onOpenChange={(v) => { if (!v) setRewindTargetUuid(null) }}
+      open={pendingRewind !== null}
+      onOpenChange={(v) => { if (!v) setPendingRewind(null) }}
     >
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>确认回退</AlertDialogTitle>
           <AlertDialogDescription>
-            回退将截断该消息之后的所有对话。此操作不可撤销，确定要回退吗？
+            {pendingRewind?.prefill
+              ? '回退将截断该提问及之后的所有对话，并将原提问回填到输入框。此操作不可撤销，确定要回退吗？'
+              : '回退将截断该消息之后的所有对话。此操作不可撤销，确定要回退吗？'}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

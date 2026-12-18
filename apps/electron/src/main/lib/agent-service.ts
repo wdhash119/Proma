@@ -714,7 +714,7 @@ setBusySessionIdProvider(isAgentSessionBusy)
  */
 export async function rewindAgentSession(
   sessionId: string,
-  assistantMessageUuid: string,
+  assistantMessageUuid?: string,
 ): Promise<import('@proma/shared').RewindSessionResult> {
   return orchestrator.rewindSession(sessionId, assistantMessageUuid)
 }

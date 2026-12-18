@@ -1722,8 +1722,8 @@ export interface ForkSessionInput {
 export interface RewindSessionInput {
   /** Proma 会话 ID */
   sessionId: string
-  /** 回退到哪条 assistant message（inclusive，截断该消息之后的一切） */
-  assistantMessageUuid: string
+  /** 回退到哪条 assistant message（inclusive，截断该消息之后的一切）；不传表示回退到首条用户消息之前（清空对话） */
+  assistantMessageUuid?: string
 }
 
 /** 快照回退结果 */

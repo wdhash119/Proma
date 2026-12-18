@@ -2237,7 +2237,7 @@ export class AgentOrchestrator {
    */
   async rewindSession(
     sessionId: string,
-    assistantMessageUuid: string,
+    assistantMessageUuid?: string,
   ): Promise<RewindSessionResult> {
     if (this.activeSessions.has(sessionId)) {
       throw new Error('会话正在运行中，请停止后再回退')
@@ -2247,7 +2247,7 @@ export class AgentOrchestrator {
     if (sessionMeta?.legacyTranscript?.continuationRequired) {
       throw new Error('这是已退役 Claude runtime 的只读历史会话，不能回退；请以 Pi 新会话继续。')
     }
-    if (!sessionMeta?.sdkSessionId) {
+    if (assistantMessageUuid && !sessionMeta?.sdkSessionId) {
       throw new Error('会话没有 Pi session ID，无法回退')
     }
 

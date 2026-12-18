@@ -1572,6 +1572,14 @@ export interface WorkspaceCapabilities {
 /**
  * Agent 发送消息的输入参数
  */
+/** 主进程内部隐藏回合的元信息；模型可见但不会作为用户消息展示/持久化。 */
+export interface AgentInternalTurnMeta {
+  /** 内部回合类型：协同看板自动唤醒 */
+  kind: 'collaboration_wake'
+  /** 可选：UI 可显示的轻量标签，不进入对话记录 */
+  label?: string
+}
+
 export interface AgentSendInput {
   /** 会话 ID */
   sessionId: string
@@ -1609,6 +1617,11 @@ export interface AgentSendInput {
   triggeredBy?: 'user' | 'automation' | 'delegation' | 'external'
   /** 定时任务执行上下文（注入到系统提示词，用户不可见） */
   automationContext?: string
+  /**
+   * 仅主进程内部投递的隐藏回合标记（如协同看板自动唤醒）。
+   * renderer 可调用的 IPC 入口必须显式剥离该字段，禁止伪造隐藏回合。
+   */
+  internalTurn?: AgentInternalTurnMeta
 }
 
 // ===== Agent 队列消息 =====
@@ -1682,6 +1695,8 @@ export interface AgentQueuedMessageStatus {
   rawUserMessage?: string
   startedAt: number
   runGeneration?: number
+  /** 内部隐藏回合：renderer 只建立流式状态，不追加乐观用户气泡 */
+  internal?: boolean
 }
 
 /** 主进程 deferred queue 的可恢复展示快照。输入保持原样，以便 renderer 重载后继续取消、移动或显示。 */

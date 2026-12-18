@@ -2582,9 +2582,13 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           size: 0,
           sourcePath: file.path,
         }))
-        if (carriedFiles.length > 0) {
-          setSessionPendingFiles((prev) => new Map(prev).set(sessionId, carriedFiles))
-        }
+        // 无论是否带回附件都以本次回填结果为准，避免旧草稿残留的待发送附件跟随原提问发出。
+        setSessionPendingFiles((prev) => {
+          const next = new Map(prev)
+          if (carriedFiles.length > 0) next.set(sessionId, carriedFiles)
+          else next.delete(sessionId)
+          return next
+        })
         carriedNote = buildRewindPrefillCarriedNote(carriedFiles.length, target.prefill.source.hasQuotedSelection)
         requestAnimationFrame(() => {
           inputContainerRef.current?.querySelector<HTMLElement>('.ProseMirror')?.focus()
@@ -3058,7 +3062,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           onRelinkProjectRoot={handleRelinkProjectRoot}
           onRestoreProjectRoot={handleOpenRestoreProjectRootDialog}
           onFork={embedded || isLegacyTranscript ? undefined : handleFork}
-          onRetryInBranch={isLegacyTranscript ? undefined : handleUserRewindRequest}
+          onRetryInBranch={embedded || isLegacyTranscript ? undefined : handleUserRewindRequest}
           onRewind={isLegacyTranscript ? undefined : handleRewindRequest}
           onCreateTodo={handleOpenReplyTodoDialog}
           onCompact={handleCompact}
@@ -3237,7 +3241,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           <AlertDialogTitle>确认回退</AlertDialogTitle>
           <AlertDialogDescription>
             {pendingRewind?.prefill
-              ? '回退将截断该提问及之后的所有对话，并将原提问回填到输入框。此操作不可撤销，确定要回退吗？'
+              ? '回退将截断该提问及之后的所有对话，并将原提问回填到输入框（输入框现有草稿将被替换）。此操作不可撤销，确定要回退吗？'
               : '回退将截断该消息之后的所有对话。此操作不可撤销，确定要回退吗？'}
           </AlertDialogDescription>
         </AlertDialogHeader>

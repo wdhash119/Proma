@@ -11,6 +11,7 @@ import {
   FSH2_MSG,
   Fsh2Client,
   Fsh2Error,
+  resolveFsh2ExecOuterTimeoutMs,
 } from './ssh-fsh2-client'
 
 describe('Fsh2Client (unit / mock stream)', () => {
@@ -101,6 +102,81 @@ describe('Fsh2Client (unit / mock stream)', () => {
 
     await expect(client.fsEdit('/tmp/a.txt', [{ old_text: 'a', new_text: 'b' }], 'deadbeef'))
       .rejects.toThrow(Fsh2Error)
+    client.close()
+  })
+
+  test('exec 外层看门狗时长：显式 timeout_ms 优先，缺省回落默认请求超时', () => {
+    expect(resolveFsh2ExecOuterTimeoutMs(5_000, 30_000)).toBe(20_000)
+    expect(resolveFsh2ExecOuterTimeoutMs(undefined, 30_000)).toBe(45_000)
+    expect(resolveFsh2ExecOuterTimeoutMs(0, 30_000)).toBe(45_000)
+    expect(resolveFsh2ExecOuterTimeoutMs(undefined, 0)).toBe(0)
+  })
+
+  test('AbortSignal 触发后 exec 立即以 ABORTED 拒绝并发送 CANCEL 帧', async () => {
+    const clientToServer = new PassThrough()
+    const serverToClient = new PassThrough()
+    const client = new Fsh2Client(clientToServer, serverToClient, { helloTimeoutMs: 3_000 })
+    serverToClient.write(encodeFsh2Frame(
+      0,
+      FSH2_MSG.HELLO,
+      FSH2_FLAG_END,
+      Buffer.from(JSON.stringify({ protocol: 'FSH2', version: '1.1.0', os: 'linux', arch: 'x86_64', pid: 1, home: '/', capabilities: [] })),
+    ))
+    await client.ready()
+
+    const sentTypes: number[] = []
+    let acc = Buffer.alloc(0)
+    clientToServer.on('data', (chunk: Buffer) => {
+      acc = Buffer.concat([acc, chunk])
+      while (acc.length >= 14) {
+        const len = acc.readUInt32LE(10)
+        if (acc.length < 14 + len) break
+        sentTypes.push(acc.readUInt8(8))
+        acc = acc.subarray(14 + len)
+      }
+    })
+
+    const controller = new AbortController()
+    const execPromise = client.exec({ cmd: 'sleep 60' }, { signal: controller.signal })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    controller.abort()
+    await expect(execPromise).rejects.toMatchObject({ code: 'ABORTED' })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(sentTypes).toContain(FSH2_MSG.EXEC_REQ)
+    expect(sentTypes).toContain(FSH2_MSG.CANCEL)
+    client.close()
+  })
+
+  test('未提供输出回调时累计 stdout 受上限保护，且逐字节分片帧仍可正确解析', async () => {
+    const clientToServer = new PassThrough()
+    const serverToClient = new PassThrough()
+    const client = new Fsh2Client(clientToServer, serverToClient, {
+      helloTimeoutMs: 3_000,
+      maxCollectOutputBytes: 8,
+    })
+    serverToClient.write(encodeFsh2Frame(
+      0,
+      FSH2_MSG.HELLO,
+      FSH2_FLAG_END,
+      Buffer.from(JSON.stringify({ protocol: 'FSH2', version: '1.1.0', os: 'linux', arch: 'x86_64', pid: 1, home: '/', capabilities: [] })),
+    ))
+    await client.ready()
+
+    clientToServer.once('data', (buf: Buffer) => {
+      const reqId = buf.readUInt32LE(4)
+      const frames = [
+        encodeFsh2Frame(reqId, FSH2_MSG.EXEC_STDOUT, FSH2_FLAG_END, Buffer.from('hello ')),
+        encodeFsh2Frame(reqId, FSH2_MSG.EXEC_STDOUT, FSH2_FLAG_END, Buffer.from('world')),
+        encodeFsh2Frame(reqId, FSH2_MSG.EXEC_EXIT, FSH2_FLAG_END, Buffer.from(JSON.stringify({ exit_code: 0 }))),
+      ]
+      for (const frame of frames) {
+        for (let i = 0; i < frame.length; i++) serverToClient.write(frame.subarray(i, i + 1))
+      }
+    })
+
+    const res = await client.exec({ cmd: 'echo hello world' })
+    expect(res.exitCode).toBe(0)
+    expect(res.stdout.toString('utf-8')).toBe('hello wo')
     client.close()
   })
 })

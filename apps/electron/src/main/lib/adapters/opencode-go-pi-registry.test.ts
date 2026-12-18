@@ -89,4 +89,18 @@ describe('OpenCode Go Pi 模型注册与多协议路由', () => {
       adapterProvider: 'opencode-go-openai',
     })
   })
+
+  test('Given 官方端点且模型仅在其它 provider 目录（gemini-2.5-pro）When 构建模型 Then 不借用第三方 baseUrl 防止跨域外发 Key', async () => {
+    const { sdk, registered } = createCapturingSdk()
+    const built = await buildModel(sdk, createInput({
+      model: 'gemini-2.5-pro',
+      sessionId: 'sess-foreign-catalog',
+    }))
+
+    expect(built.model.api).toBe('openai-completions')
+    expect(built.model.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
+    const config = registered[0]?.config as { baseUrl?: string; headers?: Record<string, string> } | undefined
+    expect(config?.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
+    expect(config?.headers?.Authorization).toBe('Bearer oc_sk_test_key')
+  })
 })

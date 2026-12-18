@@ -33,6 +33,15 @@ function validateBindHost(host: string | undefined, fallback: string, label: str
   return value
 }
 
+/** 本地监听地址只允许回环，禁止模型或调用方把本地端口默认暴露到局域网。 */
+function validateLocalBindHost(host: string | undefined): string {
+  const value = validateBindHost(host, '127.0.0.1', '本地监听地址')
+  if (value !== '127.0.0.1' && value.toLowerCase() !== 'localhost') {
+    throw new Error('本地监听地址仅允许 127.0.0.1 或 localhost（避免端口暴露到局域网）')
+  }
+  return value
+}
+
 export function buildPortForwardSshArgs(input: {
   target: SshConnectionTarget
   localHost: string
@@ -59,8 +68,21 @@ export function buildPortForwardSshArgs(input: {
   ]
 }
 
+const MAX_INACTIVE_FORWARD_ENTRIES = 20
+
 export class SshPortForwardManager {
   private readonly entries = new Map<string, ForwardEntry>()
+
+  /** 已失败/停止的转发仅保留最近若干条，防止长时间运行后记录无限累积。 */
+  private pruneInactiveEntries(): void {
+    const inactive = [...this.entries.values()]
+      .filter((entry) => entry.record.status === 'error' || entry.record.status === 'stopped')
+      .sort((a, b) => a.record.createdAt - b.record.createdAt)
+    while (inactive.length > MAX_INACTIVE_FORWARD_ENTRIES) {
+      const oldest = inactive.shift()
+      if (oldest) this.entries.delete(oldest.record.id)
+    }
+  }
 
   listForwards(target?: SshConnectionTarget): SshPortForwardRecord[] {
     const filterKey = target ? buildSshSessionKey(target) : null
@@ -81,7 +103,7 @@ export class SshPortForwardManager {
   async startForward(input: SshPortForwardStartInput): Promise<SshPortForwardRecord> {
     const localPort = validatePort(input.localPort, '本地端口')
     const remotePort = validatePort(input.remotePort, '远端端口')
-    const localHost = validateBindHost(input.localHost, '127.0.0.1', '本地监听地址')
+    const localHost = validateLocalBindHost(input.localHost)
     const remoteHost = validateBindHost(input.remoteHost, '127.0.0.1', '远端目标地址')
 
     // 防止同本地端口重复绑定
@@ -128,6 +150,7 @@ export class SshPortForwardManager {
     }
 
     const entry: ForwardEntry = { record, child }
+    this.pruneInactiveEntries()
     this.entries.set(id, entry)
 
     let stderrBuf = ''
@@ -180,11 +203,21 @@ export class SshPortForwardManager {
     if (!entry) return false
     entry.record.status = 'stopped'
     if (entry.child) {
+      const child = entry.child
       try {
-        entry.child.kill('SIGTERM')
+        child.kill('SIGTERM')
       } catch {
         // ignore
       }
+      // 宽限期后仍未退出则强制结束，避免残留 ssh -N 进程。
+      const killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null) child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }, 1_500)
+      killTimer.unref?.()
       entry.child = null
     }
     this.entries.delete(id)

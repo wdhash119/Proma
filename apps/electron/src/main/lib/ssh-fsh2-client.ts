@@ -15,6 +15,19 @@ import type { Readable, Writable } from 'node:stream'
 export const FSH2_MAGIC = Buffer.from('FSH2', 'ascii')
 export const FSH2_HEADER_LEN = 14
 export const FSH2_MAX_FRAME_LEN = 64 * 1024 * 1024
+/** 单次 exec 未提供回调时累计收集 stdout/stderr 的上限，防止长输出耗尽主进程内存。 */
+export const FSH2_MAX_COLLECT_OUTPUT_BYTES = 16 * 1024 * 1024
+/** exec 外层看门狗相对远端超时的宽限时长（毫秒）。 */
+export const FSH2_EXEC_WATCHDOG_GRACE_MS = 15_000
+
+/**
+ * 计算 exec 外层看门狗时长：显式 timeout_ms 优先，缺省时回落默认请求超时，
+ * 避免未传 timeout_ms 的 exec 在远端挂死时永久滞留 pending 请求。
+ */
+export function resolveFsh2ExecOuterTimeoutMs(timeoutMs: number | undefined, requestTimeoutMs: number): number {
+  const base = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : requestTimeoutMs
+  return base > 0 ? base + FSH2_EXEC_WATCHDOG_GRACE_MS : 0
+}
 
 export const FSH2_FLAG_END = 0x01
 export const FSH2_FLAG_ERROR = 0x02
@@ -198,6 +211,8 @@ interface PendingRequest {
   onStderr?: (chunk: Buffer) => void
   stdoutChunks?: Buffer[]
   stderrChunks?: Buffer[]
+  stdoutBytes?: number
+  stderrBytes?: number
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -206,6 +221,8 @@ export interface Fsh2ClientOptions {
   helloTimeoutMs?: number
   /** 普通 RPC 请求默认超时（毫秒），默认 30000 */
   requestTimeoutMs?: number
+  /** 单次 exec 累计收集输出上限（字节），默认 16MB */
+  maxCollectOutputBytes?: number
   /** 底层连接关闭回调 */
   onClose?: (reason?: Error) => void
 }
@@ -237,9 +254,12 @@ export class Fsh2Client {
   private readonly stdout: Readable
   private readonly pending = new Map<number, PendingRequest>()
   private readonly requestTimeoutMs: number
+  private readonly maxCollectOutputBytes: number
   private readonly onCloseCb?: (reason?: Error) => void
 
-  private recvBuf: Buffer = Buffer.alloc(0)
+  /** 接收分块队列：避免大帧逐 chunk 到达时反复整段 concat 造成 O(n²) 拷贝。 */
+  private recvQueue: Buffer[] = []
+  private recvLength = 0
   private nextReqId = 1
   private closed = false
   private helloInfo: Fsh2Hello | null = null
@@ -251,8 +271,55 @@ export class Fsh2Client {
   private readonly handleData = (chunk: Buffer | string): void => {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     if (buf.length === 0) return
-    this.recvBuf = this.recvBuf.length === 0 ? buf : Buffer.concat([this.recvBuf, buf])
+    this.recvQueue.push(buf)
+    this.recvLength += buf.length
     this.drainFrames()
+  }
+
+  private enqueueRecv(buf: Buffer): void {
+    if (buf.length === 0) return
+    this.recvQueue.push(buf)
+    this.recvLength += buf.length
+  }
+
+  /** 读取队首 n 字节但不消费（n 必须不大于当前可读长度）。 */
+  private peekBytes(n: number): Buffer {
+    const first = this.recvQueue[0]!
+    if (first.length >= n) return first.subarray(0, n)
+    const out = Buffer.allocUnsafe(n)
+    let offset = 0
+    for (const chunk of this.recvQueue) {
+      const take = Math.min(chunk.length, n - offset)
+      chunk.copy(out, offset, 0, take)
+      offset += take
+      if (offset >= n) break
+    }
+    return out
+  }
+
+  /** 消费队首 n 字节并返回（n 必须不大于当前可读长度）。 */
+  private takeBytes(n: number): Buffer {
+    if (n <= 0) return Buffer.alloc(0)
+    const first = this.recvQueue[0]!
+    if (first.length >= n) {
+      const out = first.subarray(0, n)
+      if (first.length === n) this.recvQueue.shift()
+      else this.recvQueue[0] = first.subarray(n)
+      this.recvLength -= n
+      return out
+    }
+    const out = Buffer.allocUnsafe(n)
+    let offset = 0
+    while (offset < n) {
+      const head = this.recvQueue[0]!
+      const take = Math.min(head.length, n - offset)
+      head.copy(out, offset, 0, take)
+      offset += take
+      if (take === head.length) this.recvQueue.shift()
+      else this.recvQueue[0] = head.subarray(take)
+    }
+    this.recvLength -= n
+    return out
   }
 
   private readonly handleEnd = (): void => {
@@ -267,6 +334,7 @@ export class Fsh2Client {
     this.stdin = stdin
     this.stdout = stdout
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+    this.maxCollectOutputBytes = options.maxCollectOutputBytes ?? FSH2_MAX_COLLECT_OUTPUT_BYTES
     this.onCloseCb = options.onClose
 
     const helloTimeoutMs = options.helloTimeoutMs ?? 8_000
@@ -339,42 +407,44 @@ export class Fsh2Client {
   }
 
   private drainFrames(): void {
-    while (this.recvBuf.length >= FSH2_HEADER_LEN) {
+    while (true) {
+      if (this.closed || this.recvLength === 0) return
       // 在首次收到 HELLO 前，允许跳过远端登录脚本偶尔印出的杂散前缀直至匹配 "FSH2"
       if (!this.helloInfo) {
-        const magicIdx = this.recvBuf.indexOf(FSH2_MAGIC)
-        if (magicIdx === -1) {
-          // 保留最后 3 字节以防 "FSH2" 跨 chunk 边界
-          if (this.recvBuf.length > 3) {
-            this.recvBuf = this.recvBuf.subarray(this.recvBuf.length - 3)
+        if (!(this.recvLength >= FSH2_MAGIC.length && this.peekBytes(FSH2_MAGIC.length).equals(FSH2_MAGIC))) {
+          const all = this.takeBytes(this.recvLength)
+          const magicIdx = all.indexOf(FSH2_MAGIC)
+          if (magicIdx === -1) {
+            // 保留最后 3 字节以防 "FSH2" 跨 chunk 边界
+            this.enqueueRecv(all.length > FSH2_MAGIC.length - 1 ? all.subarray(all.length - (FSH2_MAGIC.length - 1)) : all)
+            return
           }
-          return
+          this.enqueueRecv(magicIdx > 0 ? all.subarray(magicIdx) : all)
         }
-        if (magicIdx > 0) {
-          this.recvBuf = this.recvBuf.subarray(magicIdx)
-          if (this.recvBuf.length < FSH2_HEADER_LEN) return
-        }
-      } else if (!this.recvBuf.subarray(0, 4).equals(FSH2_MAGIC)) {
+      }
+      if (this.recvLength < FSH2_HEADER_LEN) return
+
+      const header = this.peekBytes(FSH2_HEADER_LEN)
+      if (!header.subarray(0, FSH2_MAGIC.length).equals(FSH2_MAGIC)) {
         this.failAndClose(new Fsh2Error('PROTOCOL_ERROR', 'Invalid FSH2 frame magic'))
         return
       }
-
-      const reqId = this.recvBuf.readUInt32LE(4)
-      const msgType = this.recvBuf.readUInt8(8)
-      const flags = this.recvBuf.readUInt8(9)
-      const payloadLen = this.recvBuf.readUInt32LE(10)
+      const reqId = header.readUInt32LE(4)
+      const msgType = header.readUInt8(8)
+      const flags = header.readUInt8(9)
+      const payloadLen = header.readUInt32LE(10)
 
       if (payloadLen > FSH2_MAX_FRAME_LEN) {
         this.failAndClose(new Fsh2Error('PROTOCOL_ERROR', `FSH2 frame payload too large: ${payloadLen}`))
         return
       }
       const totalLen = FSH2_HEADER_LEN + payloadLen
-      if (this.recvBuf.length < totalLen) {
+      if (this.recvLength < totalLen) {
         return
       }
 
-      const payload = Buffer.from(this.recvBuf.subarray(FSH2_HEADER_LEN, totalLen))
-      this.recvBuf = this.recvBuf.subarray(totalLen)
+      const frame = this.takeBytes(totalLen)
+      const payload = Buffer.from(frame.subarray(FSH2_HEADER_LEN))
       this.dispatchFrame(reqId, msgType, flags, payload)
     }
   }
@@ -419,16 +489,16 @@ export class Fsh2Client {
       if (msgType === FSH2_MSG.EXEC_STDOUT) {
         if (req.onStdout) {
           req.onStdout(payload)
-        } else {
-          req.stdoutChunks?.push(payload)
+        } else if (req.stdoutChunks) {
+          this.appendExecOutput(req, req.stdoutChunks, 'stdoutBytes', payload)
         }
         return
       }
       if (msgType === FSH2_MSG.EXEC_STDERR) {
         if (req.onStderr) {
           req.onStderr(payload)
-        } else {
-          req.stderrChunks?.push(payload)
+        } else if (req.stderrChunks) {
+          this.appendExecOutput(req, req.stderrChunks, 'stderrBytes', payload)
         }
         return
       }
@@ -472,6 +542,21 @@ export class Fsh2Client {
     }
   }
 
+  /** 仅在未提供流式回调时累计输出；超出上限后丢弃后续字节，避免无界内存占用。 */
+  private appendExecOutput(
+    req: PendingRequest,
+    chunks: Buffer[],
+    key: 'stdoutBytes' | 'stderrBytes',
+    chunk: Buffer,
+  ): void {
+    const used = req[key] ?? 0
+    if (used >= this.maxCollectOutputBytes) return
+    const remain = this.maxCollectOutputBytes - used
+    const part = chunk.length > remain ? chunk.subarray(0, remain) : chunk
+    chunks.push(part)
+    req[key] = used + part.length
+  }
+
   private allocReqId(): number {
     const id = this.nextReqId++
     if (this.nextReqId >= 0x7fff_ffff) {
@@ -502,16 +587,21 @@ export class Fsh2Client {
     const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs
 
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
       const cleanupAbort = () => {
         if (options?.signal) {
           options.signal.removeEventListener('abort', onAbort)
         }
       }
       const onAbort = () => {
+        if (!this.pending.delete(reqId)) return
+        if (timer) clearTimeout(timer)
+        cleanupAbort()
         this.cancel(reqId).catch(() => {})
+        reject(new Fsh2Error('ABORTED', `FSH2 request 0x${msgType.toString(16)} aborted`))
       }
 
-      const timer = timeoutMs > 0
+      timer = timeoutMs > 0
         ? setTimeout(() => {
             if (this.pending.delete(reqId)) {
               cleanupAbort()
@@ -536,10 +626,14 @@ export class Fsh2Client {
 
       if (options?.signal) {
         if (options.signal.aborted) {
-          onAbort()
-        } else {
-          options.signal.addEventListener('abort', onAbort, { once: true })
+          // 已取消的请求不发送到远端，直接拒绝并清理。
+          if (timer) clearTimeout(timer)
+          cleanupAbort()
+          this.pending.delete(reqId)
+          reject(new Fsh2Error('ABORTED', `FSH2 request 0x${msgType.toString(16)} aborted`))
+          return
         }
+        options.signal.addEventListener('abort', onAbort, { once: true })
       }
 
       try {
@@ -575,22 +669,25 @@ export class Fsh2Client {
     }
     const reqId = this.allocReqId()
     const payload = Buffer.from(JSON.stringify(req), 'utf-8')
-    // 外层看门狗比远端 timeout_ms 多 15s，避免正常超时回报前被误杀
-    const outerTimeoutMs = req.timeout_ms && req.timeout_ms > 0
-      ? req.timeout_ms + 15_000
-      : 0
+    // 外层看门狗比远端 timeout_ms 多 15s；未传 timeout_ms 时回落默认请求超时，避免远端挂死后永久滞留。
+    const outerTimeoutMs = resolveFsh2ExecOuterTimeoutMs(req.timeout_ms, this.requestTimeoutMs)
 
     return new Promise<Fsh2ExecResult>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
       const cleanupAbort = () => {
         if (options?.signal) {
           options.signal.removeEventListener('abort', onAbort)
         }
       }
       const onAbort = () => {
+        if (!this.pending.delete(reqId)) return
+        if (timer) clearTimeout(timer)
+        cleanupAbort()
         this.cancel(reqId).catch(() => {})
+        reject(new Fsh2Error('ABORTED', 'FSH2 exec aborted'))
       }
 
-      const timer = outerTimeoutMs > 0
+      timer = outerTimeoutMs > 0
         ? setTimeout(() => {
             if (this.pending.delete(reqId)) {
               cleanupAbort()
@@ -619,10 +716,14 @@ export class Fsh2Client {
 
       if (options?.signal) {
         if (options.signal.aborted) {
-          onAbort()
-        } else {
-          options.signal.addEventListener('abort', onAbort, { once: true })
+          // 已取消的请求不发送到远端，直接拒绝并清理。
+          if (timer) clearTimeout(timer)
+          cleanupAbort()
+          this.pending.delete(reqId)
+          reject(new Fsh2Error('ABORTED', 'FSH2 exec aborted'))
+          return
         }
+        options.signal.addEventListener('abort', onAbort, { once: true })
       }
 
       try {

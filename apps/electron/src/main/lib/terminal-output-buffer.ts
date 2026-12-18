@@ -396,10 +396,15 @@ export function normalizeTerminalText(
           case '@': { // ICH 插入空白字符
             ensureRow(row)
             const line = lines[row]!
-            const count = p0 || 1
+            // 参数量可来自任意 PTY 输出，必须先钳制到当前行剩余列宽，避免无界分配或 RangeError。
+            const count = Math.min(p0 || 1, Math.max(0, cols - col))
             while (line.length < col) line.push(' ')
-            clearWideOverlap(line, col)
-            line.splice(col, 0, ...Array.from({ length: count }, () => ' '))
+            if (count > 0) {
+              clearWideOverlap(line, col)
+              const blanks: string[] = []
+              for (let k = 0; k < count; k++) blanks.push(' ')
+              line.splice(col, 0, ...blanks)
+            }
             if (line.length > cols) line.length = cols
             pendingWrap = false
             break

@@ -216,7 +216,9 @@ export function buildDelegationPrompt(input: {
     ? `你是 Proma 协同子 Agent「${agentName}」。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
     : `你是 Proma 协作子 Agent。你由父 Agent 会话 ${input.parentSessionId} 委派创建，委派 ID 为 ${input.delegationId}。`
   const boardTaskLine = boardTaskId
-    ? `\n- 你当前认领的共享看板任务 ID 为 \`${boardTaskId}\`（系统已自动绑定当前委派并将状态置为 \`in_progress\`）。`
+    ? isVerifier
+      ? `\n- 你当前负责核验的共享看板任务 ID 为 \`${boardTaskId}\`（系统已自动绑定当前委派并保留任务原状态与归属；核验后将任务置为 \`done\` 或 \`blocked\`）。`
+      : `\n- 你当前认领的共享看板任务 ID 为 \`${boardTaskId}\`（系统已自动绑定当前委派并将状态置为 \`in_progress\`）。`
     : ''
   const ownedScopeLine = boardOwnedScope
     ? `\n- **文件/模块归属边界（Ownership）**：你仅负责 \`${boardOwnedScope}\`，严禁修改其他工作 Agent 归属的文件，避免并行写冲突。`

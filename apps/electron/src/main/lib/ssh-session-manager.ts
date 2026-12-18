@@ -40,6 +40,15 @@ const IDLE_EVICT_MS = 10 * 60 * 1000
 const FALLBACK_RETRY_TTL_MS = 60_000
 const REMOTE_BIN_PATH = '$HOME/.proma/bin/flash-sh'
 
+/** 在单引号安全转义的同时保留开头的 $HOME / ~ 展开；用于日志路径等需拼进 shell 脚本的路径。 */
+export function quoteRemotePathPreservingHome(rawPath: string): string {
+  const path = rawPath.trim()
+  if (path === '~' || path === '$HOME') return '"$HOME"'
+  if (path.startsWith('~/')) return `"$HOME"/${quotePosixShellArg(path.slice(2))}`
+  if (path.startsWith('$HOME/')) return `"$HOME"/${quotePosixShellArg(path.slice(6))}`
+  return quotePosixShellArg(path)
+}
+
 interface SessionEntry {
   key: string
   child: ChildProcess
@@ -715,15 +724,28 @@ export class SshSessionManager {
       env?: Record<string, string>
     },
   ): Promise<Fsh2BgJob> {
+    // 参数校验放在通道选择之前：FSH2 与降级路径都必须接收合法 jobId / 日志路径。
+    const explicitJobId = options.jobId?.trim()
+    if (explicitJobId !== undefined && explicitJobId !== '' && !/^[a-zA-Z0-9_-]+$/.test(explicitJobId)) {
+      throw new Error('jobId 仅允许字母、数字、短横线与下划线')
+    }
+    const rawLogPath = options.logPath?.trim()
+    if (rawLogPath && (rawLogPath.includes('\0') || /[\r\n]/.test(rawLogPath))) {
+      throw new Error('后台任务日志路径包含非法字符')
+    }
+    const normalizedOptions = {
+      ...options,
+      ...(explicitJobId ? { jobId: explicitJobId } : {}),
+      ...(rawLogPath ? { logPath: rawLogPath } : {}),
+    }
     const client = await this.getFsh2Client(target)
     if (client) {
-      return client.bgStart(options)
+      return client.bgStart(normalizedOptions)
     }
 
-    const jobId = (options.jobId?.trim() || `bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
-      .replace(/[^a-zA-Z0-9_-]/g, '_')
+    const jobId = explicitJobId || `bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const cwd = options.cwd?.trim() || target.remotePath || '~'
-    const logPath = options.logPath?.trim() || `$HOME/.proma/logs/${jobId}.log`
+    const logPath = rawLogPath || `$HOME/.proma/logs/${jobId}.log`
     const envExports = Object.entries(options.env ?? {})
       .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
       .map(([k, v]) => `export ${k}=${quotePosixShellArg(v)}`)
@@ -734,7 +756,7 @@ export class SshSessionManager {
     const script = [
       `mkdir -p "$HOME/.proma/jobs" "$HOME/.proma/logs"`,
       `cd ${quoteRemotePathForShell(cwd)}`,
-      `LOG_PATH="${logPath}"`,
+      `LOG_PATH=${quoteRemotePathPreservingHome(logPath)}`,
       `nohup sh -c ${quotePosixShellArg(wrappedCmd)} > "$LOG_PATH" 2>&1 < /dev/null &`,
       `PID=$!`,
       `printf '%s\n' "$PID"`,
@@ -793,14 +815,18 @@ export class SshSessionManager {
   }
 
   private async bgStatusFallback(target: SshConnectionTarget, meta: Fsh2BgJob): Promise<Fsh2BgJob> {
+    // 远端 jobs 元数据可能被外部污染：pid 仅允许非负安全整数，日志路径仅接受字符串。
+    const pid = typeof meta.pid === 'number' && Number.isSafeInteger(meta.pid) && meta.pid > 0 ? meta.pid : 0
+    const logPath = typeof meta.log_path === 'string' ? meta.log_path : ''
     const probe = await runSshCommand(
       target,
-      `if [ "${meta.pid}" -gt 0 ] 2>/dev/null && kill -0 "${meta.pid}" 2>/dev/null; then printf '1'; else printf '0'; fi; printf ' '; stat -c%s ${quotePosixShellArg(meta.log_path)} 2>/dev/null || wc -c < ${quotePosixShellArg(meta.log_path)} 2>/dev/null || printf '0'`,
+      `if [ "${pid}" -gt 0 ] 2>/dev/null && kill -0 "${pid}" 2>/dev/null; then printf '1'; else printf '0'; fi; printf ' '; stat -c%s ${quotePosixShellArg(logPath)} 2>/dev/null || wc -c < ${quotePosixShellArg(logPath)} 2>/dev/null || printf '0'`,
       { timeoutMs: 10_000 },
     )
     const [aliveStr, sizeStr] = probe.stdout.trim().split(/\s+/)
     return {
       ...meta,
+      pid,
       running: aliveStr === '1',
       log_size: Number(sizeStr || '0') || 0,
     }
@@ -830,17 +856,25 @@ export class SshSessionManager {
       return client.bgLogs(jobId, options)
     }
     const job = await this.bgStatus(target, jobId)
-    const maxBytes = options?.maxBytes ?? 64 * 1024
+    const maxBytes = typeof options?.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.max(1, Math.floor(options.maxBytes))
+      : 64 * 1024
+    const tailLines = typeof options?.tailLines === 'number' && Number.isFinite(options.tailLines) && options.tailLines > 0
+      ? Math.floor(options.tailLines)
+      : undefined
+    const offset = typeof options?.offset === 'number' && Number.isFinite(options.offset) && options.offset > 0
+      ? Math.floor(options.offset)
+      : undefined
     const logArg = quotePosixShellArg(job.log_path)
-    const cmd = options?.tailLines && options.tailLines > 0
-      ? `tail -n ${Math.floor(options.tailLines)} ${logArg} 2>/dev/null | tail -c ${maxBytes}`
-      : options?.offset && options.offset > 0
-        ? `tail -c +${Math.floor(options.offset) + 1} ${logArg} 2>/dev/null | head -c ${maxBytes}`
+    const cmd = tailLines !== undefined
+      ? `tail -n ${tailLines} ${logArg} 2>/dev/null | tail -c ${maxBytes}`
+      : offset !== undefined
+        ? `tail -c +${offset + 1} ${logArg} 2>/dev/null | head -c ${maxBytes}`
         : `tail -c ${maxBytes} ${logArg} 2>/dev/null`
     const res = await runSshCommand(target, cmd, { timeoutMs: 15_000 })
     const content = res.stdout
     const byteLen = Buffer.byteLength(content, 'utf-8')
-    const startOffset = options?.offset ?? Math.max(0, job.log_size - byteLen)
+    const startOffset = offset ?? Math.max(0, job.log_size - byteLen)
     return {
       job_id: job.job_id,
       running: job.running,

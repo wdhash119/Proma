@@ -50,6 +50,8 @@ export interface QianwenAuthWindowOptions {
   silent?: boolean
   /** 静默模式下跳转到非授权页（如登录页）或未找到授权按钮时回调一次。 */
   onSilentFailed?: () => void
+  /** 取消信号：触发后关闭自己拥有的窗口并中止加载，用于超时/取消时避免隐藏窗口泄漏。 */
+  signal?: AbortSignal
 }
 
 export interface AutoConsentDeps extends QianwenAuthWindowOptions {
@@ -121,6 +123,56 @@ function closeOwnedWindow(owner: symbol): void {
  *                 服务主动 close 不触发，避免误取消后续登录流程。
  * @returns 只代表本流程的窗口句柄；正常结束流程时用它关闭窗口。
  */
+/** 授权窗口仅允许 https 导航，阻止页面跳向 file:/javascript: 等本地或脚本协议。 */
+function isAllowedAuthNavigationUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 加载授权页，并在取消信号触发时立即拒绝、关闭本流程拥有的窗口。
+ * 加载失败时在仅拥有该窗口的前提下关闭窗口，避免静默流程遗留持久 profile 的隐藏窗口。
+ */
+async function loadAuthUrlWithAbort(
+  win: BrowserWindow,
+  url: string,
+  owner: symbol,
+  signal: AbortSignal | undefined,
+  closeOnFailure: boolean,
+): Promise<void> {
+  try {
+    const loadPromise = win.loadURL(url)
+    if (!signal) {
+      await loadPromise
+      return
+    }
+    if (signal.aborted) throw new Error('千问授权窗口已取消')
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        closeOwnedWindow(owner)
+        reject(new Error('千问授权窗口已取消'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      Promise.resolve(loadPromise).then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(value)
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      )
+    })
+  } catch (error) {
+    if (closeOnFailure) closeOwnedWindow(owner)
+    throw error
+  }
+}
+
 export async function openQianwenAuthWindow(
   url: string,
   onClosed?: () => void,
@@ -131,6 +183,14 @@ export async function openQianwenAuthWindow(
   }
   const owner = Symbol('qianwen-auth-window')
   const silent = deps.silent === true
+  const existingWindow = authWindow && !authWindow.isDestroyed() ? authWindow : null
+  // 静默流程不得抢占用户手动打开的可见授权窗口（会改归属且随后被自动关闭）。
+  if (silent && existingWindow && activeFlow && !activeFlow.silent) {
+    throw new Error('已有用户手动进行的千问授权窗口，已跳过静默续期')
+  }
+  if (deps.signal?.aborted) {
+    throw new Error('千问授权窗口已取消')
+  }
   let silentFailedNotified = false
   const notifySilentFailed = () => {
     if (silentFailedNotified || windowOwner !== owner) return
@@ -143,13 +203,13 @@ export async function openQianwenAuthWindow(
   activeFlow = { owner, silent, deps, notifySilentFailed }
   const handle: QianwenAuthWindowHandle = { close: () => closeOwnedWindow(owner) }
 
-  if (authWindow && !authWindow.isDestroyed()) {
+  if (existingWindow) {
     if (!silent) {
-      authWindow.show?.()
-      authWindow.focus()
+      existingWindow.show?.()
+      existingWindow.focus()
     }
     // did-finish-load 会触发自动授权检查，这里不重复发起。
-    await authWindow.loadURL(url)
+    await loadAuthUrlWithAbort(existingWindow, url, owner, deps.signal, silent || Boolean(deps.signal))
     return handle
   }
 
@@ -168,6 +228,13 @@ export async function openQianwenAuthWindow(
   })
   authWindow = win
 
+  // 授权窗口不需要弹窗；拒绝新窗口，避免子窗口继承持久 profile。
+  if (typeof win.webContents.setWindowOpenHandler === 'function') {
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  }
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedAuthNavigationUrl(targetUrl)) event.preventDefault()
+  })
   win.webContents.on('did-finish-load', () => {
     if (win.isDestroyed()) return
     const flow = activeFlow
@@ -193,7 +260,7 @@ export async function openQianwenAuthWindow(
     handler?.()
   })
 
-  await win.loadURL(url)
+  await loadAuthUrlWithAbort(win, url, owner, deps.signal, silent || Boolean(deps.signal))
   return handle
 }
 

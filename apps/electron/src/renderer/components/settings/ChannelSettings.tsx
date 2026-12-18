@@ -279,7 +279,7 @@ interface ChannelRowProps {
   onToggle: () => void
 }
 
-function ChannelRow({ channel, onEdit, onDelete, onToggle }: ChannelRowProps): React.ReactElement {
+export function ChannelRow({ channel, onEdit, onDelete, onToggle }: ChannelRowProps): React.ReactElement {
   const enabledModels = channel.models.filter((m) => m.enabled)
   const categoryCounts = React.useMemo(() => {
     const counts: Record<ModelCategory, number> = { chat: 0, image: 0, video: 0, audio: 0 }
@@ -291,14 +291,14 @@ function ChannelRow({ channel, onEdit, onDelete, onToggle }: ChannelRowProps): R
   }, [enabledModels])
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onEdit}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onEdit() } }}
-      className="group flex items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/35 cursor-pointer"
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-3">
+    <div className="group flex items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/35">
+      {/* 主操作使用原生 button，避免 role="button" 包裹按钮/Switch 造成交互控件嵌套。 */}
+      <button
+        type="button"
+        onClick={onEdit}
+        aria-label={`编辑渠道 ${channel.name}`}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      >
         <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background/80 p-1.5 shadow-2xs">
           <img src={getChannelLogo(channel)} alt="" className="h-6 w-6 rounded-sm object-contain" />
           <span
@@ -338,32 +338,32 @@ function ChannelRow({ channel, onEdit, onDelete, onToggle }: ChannelRowProps): R
             )}
           </div>
         </div>
-      </div>
+        <span
+          aria-hidden="true"
+          className="ml-auto shrink-0 rounded-md p-1.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+        >
+          <Pencil size={14} />
+        </span>
+      </button>
 
       <div
+        role="group"
+        aria-label={`${channel.name} 操作`}
         className="flex shrink-0 items-center gap-1.5"
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => e.stopPropagation()}
       >
         <button
           type="button"
-          onClick={onEdit}
-          className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground opacity-60 group-hover:opacity-100"
-          title="编辑渠道"
-        >
-          <Pencil size={14} />
-        </button>
-        <button
-          type="button"
           onClick={onDelete}
-          className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive opacity-0 group-hover:opacity-100 focus:opacity-100"
+          aria-label={`删除渠道 ${channel.name}`}
           title="删除渠道"
+          className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100"
         >
           <Trash2 size={14} />
         </button>
         <Switch
           checked={channel.enabled}
           onCheckedChange={onToggle}
+          aria-label={`启用渠道 ${channel.name}`}
         />
       </div>
     </div>

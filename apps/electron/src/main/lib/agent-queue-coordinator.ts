@@ -91,7 +91,10 @@ export class AgentQueueCoordinator {
   }
 
   snapshot(sessionId: string): AgentQueuedMessageSnapshot[] {
-    return (this.queues.get(sessionId) ?? []).map((entry) => ({ input: { ...entry.input }, queuedAt: entry.queuedAt }))
+    // 内部隐藏回合不暴露给 renderer 的排队列表，避免显示为可编辑/可取消的用户消息。
+    return (this.queues.get(sessionId) ?? [])
+      .filter((entry) => entry.input.internalTurn === undefined)
+      .map((entry) => ({ input: { ...entry.input }, queuedAt: entry.queuedAt }))
   }
 
   isDispatching(sessionId: string): boolean {
@@ -134,6 +137,7 @@ export class AgentQueueCoordinator {
         rawUserMessage: entry.input.rawUserMessage,
         startedAt,
         runGeneration,
+        ...(entry.input.internalTurn ? { internal: true } : {}),
     })
     } catch {
       // renderer 可能在检查 isDestroyed() 后立即销毁；发送失败时必须保留消息，等待下一次重试。

@@ -80,6 +80,7 @@ import {
   subscribeCollaborationBoardEvents,
   updateCollaborationBoardTask,
   type CollaborationBoardWakeEvent,
+  type UpdateCollaborationBoardTaskPatch,
 } from './agent-collaboration-board'
 import { serializePiToolResultPayload } from './adapters/pi-tool-result-json'
 
@@ -275,7 +276,8 @@ export function notifyCoordinatorRunEnded(sessionId: string, opts?: { stoppedByU
     return
   }
 
-  stoppedByUserSessions.delete(sessionId)
+  // 不在非停止分支删除 stoppedByUser 标记：标记只由 notifyCoordinatorRunStarted（新一轮真正开始）
+  // 或用户恢复时清除，避免早失败路径误清用户停止标记。
   const hasPendingBoard = peekPendingCollaborationBoardWakeEvents(sessionId).length > 0
   const hasUnackFinished = getUnacknowledgedFinishedDelegations(sessionId).length > 0
   if (hasPendingBoard || hasUnackFinished) {
@@ -493,6 +495,9 @@ function assertExecutionModeDelegationArgs(
     const agentName = args.agentName?.trim()
     if (!agentName) {
       throw new Error('协同模式要求在委派时提供具名工作 Agent 标识 agentName（例如 worker-api、worker-ui、verifier）。')
+    }
+    if (agentName.replace(/^@+/, '').toLowerCase() === 'coordinator') {
+      throw new Error('agentName 不能使用保留名 coordinator（该标识由协调器独占）。')
     }
     const boardTaskId = args.boardTaskId?.trim()
     if (!boardTaskId) {
@@ -1400,6 +1405,7 @@ function startDelegation(
     sourceDelegationId: delegationId,
     sourceAutomationId: parent?.sourceAutomationId,
     delegationRole: role,
+    ...(agentName ? { delegationAgentName: agentName } : {}),
     delegationStatus: 'running',
     delegationDepth: (parent?.delegationDepth ?? 0) + 1,
     delegationGoal: goal,
@@ -1438,11 +1444,7 @@ function startDelegation(
     const updatedBoard = updateCollaborationBoardTask(
       ctx.sessionId,
       modeCheck.boardTaskId,
-      {
-        status: 'in_progress',
-        ...(agentName ? { assignee: agentName } : {}),
-        delegationId,
-      },
+      buildDelegationBoardTaskPatch({ isVerifier: isVerifierChild, agentName, delegationId }),
       'coordinator',
     )
     boardOwnedScope = updatedBoard.task.ownedScope
@@ -2170,6 +2172,7 @@ export function buildPiCollaborationTools(
       ? buildPiCollaborationBoardTools(sdk, {
           boardSessionId: ctx.sessionId,
           actorName: 'coordinator',
+          actorRole: 'coordinator',
           allowCreate: true,
         })
       : []),
@@ -2181,12 +2184,90 @@ export function buildPiCollaborationTools(
  * - 协调器（allowCreate=true）可创建、读取与更新看板任务；
  * - 具名工作 Agent 与 verifier（allowCreate=false）可读取与更新同一块共享看板，实时对齐进展。
  */
+/**
+ * 委派时写入看板的任务补丁：
+ * verifier 接手核验只绑定委派关系，保留 in_review 状态与原 worker 归属；
+ * 工作 Agent 委派才进入 in_progress 并更新负责人。
+ */
+export function buildDelegationBoardTaskPatch(input: {
+  isVerifier: boolean
+  agentName?: string
+  delegationId: string
+}): UpdateCollaborationBoardTaskPatch {
+  if (input.isVerifier) return { delegationId: input.delegationId }
+  return {
+    status: 'in_progress',
+    ...(input.agentName ? { assignee: input.agentName } : {}),
+    delegationId: input.delegationId,
+  }
+}
+
+export type CollaborationBoardActorRole = 'coordinator' | 'worker' | 'verifier'
+
+const WORKER_ALLOWED_BOARD_STATUSES = new Set<CollaborationBoardTaskStatus>(['in_progress', 'in_review', 'blocked'])
+const VERIFIER_ALLOWED_BOARD_STATUSES = new Set<CollaborationBoardTaskStatus>(['done', 'blocked'])
+
+function normalizeBoardActorName(name: string): string {
+  return name.trim().replace(/^@+/, '').toLowerCase()
+}
+
+/**
+ * 看板工具的服务端硬约束（不依赖提示词自觉）：
+ * - 协调器可修改任意字段与状态；
+ * - 工作 Agent 只能更新归属自己的任务，状态限 in_progress / in_review / blocked，禁止改归属与标题等字段；
+ * - verifier 只能核验 in_review（或分配给自己的）任务并置为 done / blocked，禁止改归属与标题等字段。
+ */
+export function assertCollaborationBoardTaskPatchAllowed(input: {
+  actorName: string
+  actorRole: CollaborationBoardActorRole
+  task: { id: string; status: CollaborationBoardTaskStatus; assignee: string }
+  patch: UpdateCollaborationBoardTaskPatch
+}): void {
+  const { actorName, actorRole, task, patch } = input
+  if (actorRole === 'coordinator') return
+  const normalizedActor = normalizeBoardActorName(actorName)
+  if (!normalizedActor) {
+    throw new Error('看板操作缺少具名 Agent 身份，已拒绝更新。')
+  }
+
+  const forbiddenFields: string[] = []
+  if (patch.assignee !== undefined) forbiddenFields.push('assignee')
+  if (patch.title !== undefined) forbiddenFields.push('title')
+  if (patch.description !== undefined) forbiddenFields.push('description')
+  if (patch.delegationId !== undefined) forbiddenFields.push('delegationId')
+  if (patch.ownedScope !== undefined) forbiddenFields.push('ownedScope')
+  if (forbiddenFields.length > 0) {
+    throw new Error(`具名子 Agent 无权修改看板任务的 ${forbiddenFields.join('、')} 字段（仅协调器可修改）。`)
+  }
+
+  if (actorRole === 'worker') {
+    if (normalizeBoardActorName(task.assignee) !== normalizedActor) {
+      throw new Error(`看板任务 ${task.id} 归属 ${task.assignee}，${actorName} 无权更新。`)
+    }
+    if (patch.status !== undefined && !WORKER_ALLOWED_BOARD_STATUSES.has(patch.status)) {
+      throw new Error('工作 Agent 只能将任务状态更新为 in_progress / in_review / blocked；done 须由 verifier 或协调器标记。')
+    }
+    return
+  }
+
+  // verifier：独立核验者，只能处理 in_review（或直接分配给自己的）任务。
+  const isOwnTask = normalizeBoardActorName(task.assignee) === normalizedActor
+  if (task.status !== 'in_review' && !isOwnTask) {
+    throw new Error(`看板任务 ${task.id} 当前状态为 ${task.status}，仅 in_review 任务可由 verifier 核验。`)
+  }
+  if (patch.status !== undefined && !VERIFIER_ALLOWED_BOARD_STATUSES.has(patch.status)) {
+    throw new Error('verifier 只能将任务状态更新为 done（核验通过）或 blocked（发现缺陷）。')
+  }
+}
+
 export function buildPiCollaborationBoardTools(
   sdk: typeof import('@earendil-works/pi-coding-agent'),
   options: {
     boardSessionId: string
     actorName: string
     allowCreate: boolean
+    /** 缺省时协调器（allowCreate=true）按 coordinator 处理，其余按 worker 处理。 */
+    actorRole?: CollaborationBoardActorRole
   },
 ): unknown[] {
   const { Type } = require('typebox') as typeof import('typebox')
@@ -2256,18 +2337,30 @@ export function buildPiCollaborationBoardTools(
           title?: string
           description?: string
         }
+        const patch: UpdateCollaborationBoardTaskPatch = {
+          status: args.status,
+          assignee: args.assignee,
+          ownedScope: args.ownedScope,
+          delegationId: args.delegationId,
+          notes: args.notes,
+          title: args.title,
+          description: args.description,
+        }
+        const board = getCollaborationBoard(options.boardSessionId)
+        const task = board.tasks.find((item) => item.id === args.taskId.trim())
+        if (!task) {
+          throw new Error(`未找到看板任务: ${args.taskId}`)
+        }
+        assertCollaborationBoardTaskPatchAllowed({
+          actorName: options.actorName,
+          actorRole: options.actorRole ?? (options.allowCreate ? 'coordinator' : 'worker'),
+          task,
+          patch,
+        })
         const updated = updateCollaborationBoardTask(
           options.boardSessionId,
           args.taskId,
-          {
-            status: args.status,
-            assignee: args.assignee,
-            ownedScope: args.ownedScope,
-            delegationId: args.delegationId,
-            notes: args.notes,
-            title: args.title,
-            description: args.description,
-          },
+          patch,
           options.actorName,
         )
         return toResult({

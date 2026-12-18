@@ -62,9 +62,10 @@ async function readRemoteInstructionFile(
       const raw = await manager.readFileText(target, candidate, MAX_INSTRUCTION_BYTES + 1024)
       const trimmed = raw.trim()
       if (!trimmed) continue
-      const truncated = Buffer.byteLength(trimmed, 'utf-8') > MAX_INSTRUCTION_BYTES
+      const trimmedBytes = Buffer.from(trimmed, 'utf-8')
+      const truncated = trimmedBytes.length > MAX_INSTRUCTION_BYTES
       const content = truncated
-        ? trimmed.slice(0, MAX_INSTRUCTION_BYTES) + '\n\n...(truncated)'
+        ? trimmedBytes.subarray(0, MAX_INSTRUCTION_BYTES).toString('utf-8').replace(/\uFFFD$/, '') + '\n\n...(truncated)'
         : trimmed
       return { path: candidate, content, truncated }
     } catch {

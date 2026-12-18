@@ -1,10 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import {
   canDropFilePanelItemsIntoDir,
+  clearFilePanelDragData,
   filterRedundantNestedDragItems,
+  getFilePanelDragData,
   getParentDirPath,
+  hasFilePanelDragData,
   isDescendantPath,
   isSamePath,
+  setFilePanelDragData,
   type FilePanelDragItem,
 } from './file-panel-drag'
 
@@ -69,5 +73,51 @@ describe('file-panel-drag 路径与投放校验', () => {
     expect(canDropFilePanelItemsIntoDir([folder], 'D:\\proma\\project\\src')).toBe(false)
     expect(canDropFilePanelItemsIntoDir([folder], 'D:\\proma\\project\\src\\components')).toBe(false)
     expect(canDropFilePanelItemsIntoDir([folder], 'D:\\proma\\project\\other')).toBe(true)
+  })
+})
+
+function createFakeDataTransfer(initial: Record<string, string> = {}, forcedTypes?: string[]) {
+  const data = new Map(Object.entries(initial))
+  return {
+    get types(): string[] {
+      return forcedTypes ?? [...data.keys()]
+    },
+    effectAllowed: 'uninitialized',
+    setData(type: string, value: string): void {
+      data.set(type, value)
+    },
+    getData(type: string): string {
+      return data.get(type) ?? ''
+    },
+  }
+}
+
+const PANEL_MIME = 'application/x-proma-file-panel'
+
+describe('拖拽快照与外部文件拖放隔离', () => {
+  test('Given 面板拖拽快照残留 When 系统文件拖入 Then 不误判为面板拖拽', () => {
+    clearFilePanelDragData()
+    const panelTransfer = createFakeDataTransfer()
+    setFilePanelDragData(panelTransfer as unknown as DataTransfer, [
+      { path: 'D:\\proj\\a.txt', name: 'a.txt', isDirectory: false, scope: 'project' },
+    ])
+    // 模拟源行卸载未触发 dragend，快照仍残留在模块级变量中。
+    const osTransfer = createFakeDataTransfer({ Files: '' }, ['Files'])
+    expect(hasFilePanelDragData(osTransfer as unknown as DataTransfer)).toBe(false)
+    expect(getFilePanelDragData(osTransfer as unknown as DataTransfer)).toBeNull()
+    // 真实面板投放仍可从 MIME 载荷读取。
+    expect(getFilePanelDragData(panelTransfer as unknown as DataTransfer)?.[0]?.path).toBe('D:\\proj\\a.txt')
+    clearFilePanelDragData()
+  })
+
+  test('Given 宿主隐藏 getData 但声明面板 MIME When 读取 Then 允许回退快照', () => {
+    clearFilePanelDragData()
+    setFilePanelDragData(createFakeDataTransfer() as unknown as DataTransfer, [
+      { path: 'D:\\proj\\b.txt', name: 'b.txt', isDirectory: false, scope: 'project' },
+    ])
+    const hidden = createFakeDataTransfer({}, [PANEL_MIME])
+    expect(hasFilePanelDragData(hidden as unknown as DataTransfer)).toBe(true)
+    expect(getFilePanelDragData(hidden as unknown as DataTransfer)?.[0]?.path).toBe('D:\\proj\\b.txt')
+    clearFilePanelDragData()
   })
 })

@@ -54,6 +54,10 @@ describe('mapToolPathToRemotePath', () => {
     expect(mapToolPathToRemotePath('/Users/alice/.bashrc', localCwd, '/srv/app', opts))
       .toBe('~/.bashrc')
   })
+
+  test('路径包含 NUL 字符时拒绝', () => {
+    expect(() => mapToolPathToRemotePath('/etc/hosts\0.txt', '/tmp/ws', '/srv/app')).toThrow('NUL')
+  })
 })
 
 describe('SSH Pi Operations 适配器', () => {

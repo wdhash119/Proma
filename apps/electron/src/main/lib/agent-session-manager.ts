@@ -15,6 +15,7 @@ import { writeJsonFileAtomic, writeTextFileAtomic, readJsonFileSafe } from './sa
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { rmSyncWithRetry, renameWithRetry } from './fs-retry'
+import { retirePiSessionArtifact } from './pi-artifact-retirement'
 import { isAbsolute, join } from 'node:path'
 import {
   getAgentSessionsIndexPath,
@@ -1550,6 +1551,7 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
 
   // 回退到首条用户消息之前（无前置 assistant 锚点）：清空当前会话消息并重置 Pi session 绑定。
   if (!assistantMessageUuid) {
+    const previousPiSessionFile = meta.piSessionFile
     const originalContent = existsSync(filePath) ? readFileSync(filePath, 'utf-8') : null
     if (originalContent !== null) {
       writeTextFileAtomic(filePath, '')
@@ -1572,6 +1574,9 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
       }
       throw error
     }
+    // metadata 提交成功后才清理/登记旧 artifact；失败回滚时旧数据完全不受影响。
+    removeLiveCompactSidecar(previousPiSessionFile)
+    retirePiSessionArtifact(previousPiSessionFile)
     console.log(`[Agent 会话] Pi 会话已回退至初始空状态: sessionId=${sessionId}`)
     return 0
   }
@@ -1606,6 +1611,7 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
       retainedAssistantUuids.has(messageUuid) && Boolean(rewindManager.getEntry(mappedEntryId))),
   )
 
+  const previousPiSessionFile = meta.piSessionFile
   writeTextFileAtomic(filePath, truncatedContent)
   invalidateSdkMessagesCache(filePath)
   try {
@@ -1620,6 +1626,12 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
       invalidateSdkMessagesCache(filePath)
     } catch { /* 保留原始 metadata 错误 */ }
     throw error
+  }
+
+  // 新 branch artifact 已被 metadata 引用；旧 artifact 先删 Proma sidecar，再登记延迟回收。
+  if (previousPiSessionFile && previousPiSessionFile !== branchFile) {
+    removeLiveCompactSidecar(previousPiSessionFile)
+    retirePiSessionArtifact(previousPiSessionFile)
   }
 
   console.log(`[Agent 会话] Pi 会话已回退: sessionId=${sessionId}, 保留 ${kept.length}/${originalMessages.length} 条`)

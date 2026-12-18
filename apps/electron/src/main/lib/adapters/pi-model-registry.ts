@@ -503,8 +503,22 @@ const SUPPORTED_OPENCODE_GO_APIS = new Set<Api>([
   'google-generative-ai',
 ])
 
+/**
+ * 只有 OpenCode Go 自有目录条目才能决定 Go 渠道的 api/baseUrl。
+ * findPiCatalogModel 在自有目录未命中时会回退到其他 provider 的目录；
+ * 若把那些条目的 baseUrl 用于 Go 渠道，会把 Go API Key 发往第三方域名。
+ */
+function isOpenCodeGoCatalogModel(catalogModel?: PiCatalogModel): boolean {
+  return catalogModel?.provider === 'opencode-go'
+}
+
 function resolvePiApi(provider: ProviderType, catalogModel?: PiCatalogModel): Api {
-  if (provider === 'opencode-go-openai' && catalogModel && SUPPORTED_OPENCODE_GO_APIS.has(catalogModel.api)) {
+  if (
+    provider === 'opencode-go-openai'
+    && catalogModel
+    && isOpenCodeGoCatalogModel(catalogModel)
+    && SUPPORTED_OPENCODE_GO_APIS.has(catalogModel.api)
+  ) {
     return catalogModel.api
   }
   return normalizePiApi(provider)
@@ -599,7 +613,31 @@ async function getCatalogModels(provider: KnownProvider): Promise<readonly PiCat
   }
 }
 
-async function findPiCatalogModel(provider: ProviderType, modelId: string): Promise<PiCatalogModel | undefined> {
+const CATALOG_MODEL_CACHE_MAX = 1_000
+const catalogModelCache = new Map<string, Promise<PiCatalogModel | undefined>>()
+
+/** 目录查找结果 LRU 缓存：能力摘要/视觉/推理判定会重复查询同一模型，避免反复遍历全目录。 */
+function findPiCatalogModel(provider: ProviderType, modelId: string): Promise<PiCatalogModel | undefined> {
+  const key = `${provider}\u0000${modelId.trim().toLowerCase()}`
+  const cached = catalogModelCache.get(key)
+  if (cached) {
+    catalogModelCache.delete(key)
+    catalogModelCache.set(key, cached)
+    return cached
+  }
+  const promise = findPiCatalogModelUncached(provider, modelId).catch((error) => {
+    catalogModelCache.delete(key)
+    throw error
+  })
+  catalogModelCache.set(key, promise)
+  if (catalogModelCache.size > CATALOG_MODEL_CACHE_MAX) {
+    const oldest = catalogModelCache.keys().next().value
+    if (oldest !== undefined) catalogModelCache.delete(oldest)
+  }
+  return promise
+}
+
+async function findPiCatalogModelUncached(provider: ProviderType, modelId: string): Promise<PiCatalogModel | undefined> {
   if (provider === 'openai-codex') {
     return findCatalogModelById(await getCodexCatalogModels(), modelId)
   }
@@ -784,6 +822,7 @@ async function resolvePiModelDefaults(input: {
   const api = resolvePiApi(input.provider, catalogModel)
   const catalogBaseUrl = input.provider === 'opencode-go-openai'
     && catalogModel
+    && isOpenCodeGoCatalogModel(catalogModel)
     && SUPPORTED_OPENCODE_GO_APIS.has(catalogModel.api)
     ? catalogModel.baseUrl
     : undefined
@@ -847,10 +886,76 @@ function mergeModalities(base: readonly ModelModality[], extra: readonly ModelMo
   return MODALITY_ORDER.filter((m) => set.has(m))
 }
 
+const MODEL_CAPABILITY_SUMMARY_CACHE_MAX = 1_000
+const modelCapabilitySummaryCache = new Map<string, Promise<ModelCapabilitySummary>>()
+
 /**
  * 解析模型能力自动检测摘要（不含手动覆盖），供模型设置界面展示默认值与识别状态。
+ * 同一 provider/model 的解析结果在进程内单飞并缓存（失败不缓存），批量与弹窗复用同一结果。
  */
-export async function resolveModelCapabilitySummary(
+export function resolveModelCapabilitySummary(
+  provider: ProviderType,
+  modelId: string,
+): Promise<ModelCapabilitySummary> {
+  const resolvedModelId = stripLegacyAgentSdkContextSuffix(modelId)
+  if (!resolvedModelId) return computeModelCapabilitySummary(provider, modelId)
+  const key = `${provider}\u0000${resolvedModelId.trim().toLowerCase()}`
+  const cached = modelCapabilitySummaryCache.get(key)
+  if (cached) {
+    modelCapabilitySummaryCache.delete(key)
+    modelCapabilitySummaryCache.set(key, cached)
+    return cached
+  }
+  const promise = computeModelCapabilitySummary(provider, modelId).catch((error) => {
+    modelCapabilitySummaryCache.delete(key)
+    throw error
+  })
+  modelCapabilitySummaryCache.set(key, promise)
+  if (modelCapabilitySummaryCache.size > MODEL_CAPABILITY_SUMMARY_CACHE_MAX) {
+    const oldest = modelCapabilitySummaryCache.keys().next().value
+    if (oldest !== undefined) modelCapabilitySummaryCache.delete(oldest)
+  }
+  return promise
+}
+
+/**
+ * 批量解析模型能力摘要：去重后有限并发处理，单项失败仅跳过该项。
+ * 供单次 IPC 批量请求使用，复用进程级目录与摘要缓存。
+ */
+export async function resolveModelCapabilitySummariesBatch(
+  provider: ProviderType,
+  modelIds: string[],
+): Promise<Record<string, ModelCapabilitySummary>> {
+  const uniqueIds: string[] = []
+  const seen = new Set<string>()
+  for (const raw of modelIds) {
+    if (typeof raw !== 'string') continue
+    const id = raw.trim()
+    if (!id) continue
+    const lower = id.toLowerCase()
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    uniqueIds.push(id)
+  }
+
+  const summaries: Record<string, ModelCapabilitySummary> = {}
+  let cursor = 0
+  const workerCount = Math.min(4, uniqueIds.length)
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < uniqueIds.length) {
+      const id = uniqueIds[cursor++]!
+      try {
+        summaries[id] = await resolveModelCapabilitySummary(provider, id)
+      } catch (error) {
+        console.warn(`[模型能力] 批量解析失败 (${provider}/${id}):`, error)
+      }
+    }
+  })
+  await Promise.all(workers)
+  return summaries
+}
+
+async function computeModelCapabilitySummary(
   provider: ProviderType,
   modelId: string,
 ): Promise<ModelCapabilitySummary> {

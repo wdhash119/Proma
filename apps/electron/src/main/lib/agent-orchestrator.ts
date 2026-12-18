@@ -699,7 +699,7 @@ export class AgentOrchestrator {
     callbacks: SessionCallbacks,
     extensions: { piCustomTools?: ToolDefinition[] } = {},
   ): Promise<void> {
-    const { sessionId, userMessage, rawUserMessage, userMessageUuid, channelId, modelId, workspaceId: requestedWorkspaceId, additionalDirectories, mentionedSkills, mentionedMcpServers, mentionedSessionIds, mentionedTodoIds, mentionedCalendarEventIds, automationContext, retryOfErrorUuid } = input
+    const { sessionId, userMessage, rawUserMessage, userMessageUuid, channelId, modelId, workspaceId: requestedWorkspaceId, additionalDirectories, mentionedSkills, mentionedMcpServers, mentionedSessionIds, mentionedTodoIds, mentionedCalendarEventIds, automationContext, retryOfErrorUuid, internalTurn } = input
     // Capture the focus once per turn. Later UI focus changes must not rewrite this reply's attribution.
     const initialVaultFocus = getVaultUserContext(sessionId)
     const streamStartedAt = input.startedAt ?? Date.now()
@@ -751,7 +751,8 @@ export class AgentOrchestrator {
 
     // 0. 并发保护
     const hasActiveRun = this.activeSessions.has(sessionId)
-    const shouldPersistUserMessage = shouldPersistInitialUserMessage({ hasActiveRun, retryOfErrorUuid })
+    // 内部隐藏回合仍会发给模型，但不写入 Proma 用户消息 JSONL（不展示、不参与标题/回放/计数）。
+    const shouldPersistUserMessage = !internalTurn && shouldPersistInitialUserMessage({ hasActiveRun, retryOfErrorUuid })
     if (hasActiveRun) {
       // 并发请求没有真正启动新的 Agent run，绝不能把它当作新用户输入写入 JSONL。
       // 尤其在用户点击停止后、底层 query 尚未完全退出的短暂窗口内，否则同一条
@@ -1366,7 +1367,7 @@ export class AgentOrchestrator {
         isSteward: isStewardRouterSession,
       }) + (automationContext ? `\n\n## 定时任务执行上下文\n\n${automationContext}` : '')
       const startAutoTitleGeneration = (): void => {
-        if (titleGenerationStarted) return
+        if (titleGenerationStarted || internalTurn) return
         titleGenerationStarted = true
 
         // 标题请求与前台 Agent run 使用独立的 Codex Responses 请求，可并发执行。

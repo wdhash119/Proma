@@ -81,6 +81,8 @@ import { initializeRuntime } from './lib/runtime-init'
 import { seedDefaultSkills } from './lib/config-paths'
 import { upgradeDefaultSkillsInWorkspaces } from './lib/agent-workspace-manager'
 import { hasActiveAgentSessions, stopAllAgents } from './lib/agent-service'
+import { flushCollaborationBoardPersistenceSync } from './lib/agent-collaboration-board'
+import { startRetiredPiSessionArtifactSweep } from './lib/pi-artifact-retirement'
 import { stopAllTerminals } from './lib/terminal-service'
 import { sshSessionManager } from './lib/ssh-session-manager'
 import { sshPortForwardManager } from './lib/ssh-port-forward-manager'
@@ -263,6 +265,7 @@ async function recoverEnabledSlackBots(): Promise<void> {
 let mainWindow: BrowserWindow | null = null
 /** Computer Use 更新检查调度器的停止函数。 */
 let stopCuaCdnUpdateChecks: (() => void) | undefined
+let stopRetiredPiSessionArtifactSweep: (() => void) | undefined
 let startupSplashWindow: BrowserWindow | null = null
 
 const DEFAULT_MAIN_WINDOW_WIDTH = 1400
@@ -733,6 +736,11 @@ async function bootstrap(): Promise<void> {
   // 收敛上次退出时遗留的运行中委派子会话（内存态丢失，无法续跑）
   safeRun('markRunningDelegationsAsInterrupted', markRunningDelegationsAsInterrupted)
 
+  // 定时回收已登记退役且过宽限期的旧 Pi session artifact（启动后延迟执行一次）
+  safeRun('startRetiredPiSessionArtifactSweep', () => {
+    stopRetiredPiSessionArtifactSweep = startRetiredPiSessionArtifactSweep()
+  })
+
   // Set dock icon on macOS
   // 确保 Dock 图标可见（dev 模式下通过 spawn 启动时可能不会自动显示）
   // 如果用户有保存的图标偏好则使用，否则用默认图标
@@ -959,6 +967,14 @@ app.on('before-quit', () => {
   } catch (error) {
     console.error('[退出] 刷新 Agent 会话索引失败:', error)
   }
+  // 退出前同步落盘合批中的协同看板，避免丢失最近的备注/动态
+  try {
+    flushCollaborationBoardPersistenceSync()
+  } catch (error) {
+    console.error('[退出] 刷新协同看板失败:', error)
+  }
+  stopRetiredPiSessionArtifactSweep?.()
+  stopRetiredPiSessionArtifactSweep = undefined
   // Clean up system tray before quitting
   destroyTray()
 })

@@ -56,8 +56,8 @@ interface Harness {
   cancels: () => number
   /** 自动续期传给授权窗口的关窗回调；调用它模拟用户手动关窗。 */
   openedOnClosed: Array<() => void>
-  /** 自动续期传给授权窗口的选项（验证 silent 与 onSilentFailed）。 */
-  openedOptions: Array<{ silent?: boolean; onSilentFailed?: () => void } | undefined>
+  /** 自动续期传给授权窗口的选项（验证 silent、onSilentFailed 与取消信号）。 */
+  openedOptions: Array<{ silent?: boolean; onSilentFailed?: () => void; signal?: AbortSignal } | undefined>
   deps: NonNullable<Parameters<typeof triggerQianwenAutoRenewIfNeeded>[2]>
   resolveLogin: (credentials: QianwenPlanQuotaCredentials) => void
   rejectLogin: (error: Error) => void
@@ -71,7 +71,7 @@ function createHarness(options: { autoResolve?: boolean } = {}): Harness {
   const invalidated: string[] = []
   const notified: string[] = []
   const openedOnClosed: Array<() => void> = []
-  const openedOptions: Array<{ silent?: boolean; onSilentFailed?: () => void } | undefined> = []
+  const openedOptions: Array<{ silent?: boolean; onSilentFailed?: () => void; signal?: AbortSignal } | undefined> = []
   let resolveLogin: (credentials: QianwenPlanQuotaCredentials) => void = () => undefined
   let rejectLogin: (error: Error) => void = () => undefined
   let pending: Promise<QianwenPlanQuotaCredentials> | undefined
@@ -327,6 +327,8 @@ describe('triggerQianwenAutoRenewIfNeeded：去重与冷却', () => {
     triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)
     await new Promise<void>((resolve) => { setTimeout(resolve, 60) })
     expect(h.closed()).toBe(1)
+    // 超时取消时同步 abort 传给授权窗口的信号，使其主动关闭隐藏窗口。
+    expect(h.openedOptions[0]?.signal?.aborted).toBe(true)
 
     currentNow = NOW + QIANWEN_AUTO_RENEW_MIN_INTERVAL_MS
     triggerQianwenAutoRenewIfNeeded(CHANNEL, EXPIRED_RESULT, h.deps)

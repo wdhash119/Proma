@@ -3,7 +3,8 @@
  *
  * 为协同模式（collaboration，参考 Swarm 共享看板与公共动态流）的父会话及其具名工作 Agent / verifier 提供统一的实时任务看板与公共动态。
  * - 内存按 rootSessionId 维护最新看板状态与动态消息流，确保高并发读写零冲突；
- * - 每次变更原子持久化到 `~/.proma/agent-sessions/{sessionId}.collaboration-board.json`，应用更新/重启后自动从磁盘恢复；
+ * - 关键状态变更（创建任务/状态迁移）同步原子写盘，高频更新（备注/动态）合批防抖写盘，
+ *   退出前 flush；应用更新/重启后自动从磁盘恢复 `~/.proma/agent-sessions/{sessionId}.collaboration-board.json`；
  * - 每次变更通过 AgentEventBus 实时广播 `collaboration_board_updated` 事件到前端；
  * - 同步提供只读查询供前端切会话时拉取初始快照。
  */
@@ -62,6 +63,18 @@ const VALID_MESSAGE_KINDS: ReadonlySet<CollaborationBoardMessageKind> = new Set(
 
 const MAX_BOARD_MESSAGES = 100
 const MAX_PENDING_WAKE_EVENTS = 50
+/** 看板文本字段长度上限：避免单个 Agent 写入过长文本造成每轮上下文与磁盘持久化膨胀。 */
+const BOARD_TITLE_MAX_CHARS = 300
+const BOARD_DESCRIPTION_MAX_CHARS = 4_000
+const BOARD_NOTES_MAX_CHARS = 4_000
+const BOARD_OWNED_SCOPE_MAX_CHARS = 1_000
+const BOARD_MESSAGE_MAX_CHARS = 4_000
+const BOARD_ASSIGNEE_MAX_CHARS = 80
+const BOARD_DELEGATION_ID_MAX_CHARS = 200
+
+function clampBoardText(value: string, maxChars: number): string {
+  return value.length > maxChars ? value.slice(0, maxChars) : value
+}
 
 const boards = new Map<string, CollaborationBoardState>()
 const taskCounters = new Map<string, number>()
@@ -241,11 +254,44 @@ function loadBoardFromDisk(sessionId: string): CollaborationBoardState | undefin
   return board
 }
 
-function persistBoard(board: CollaborationBoardState): void {
-  const filePath = resolveBoardFilePath(board.sessionId)
-  if (!filePath) return
+const BOARD_PERSIST_DEBOUNCE_MS = 150
+const BOARD_PERSIST_MAX_WAIT_MS = 500
+const BOARD_PERSIST_RETRY_BASE_MS = 1_000
+const BOARD_PERSIST_RETRY_MAX_MS = 5_000
 
-  const payload: PersistedCollaborationBoard = {
+interface BoardPersistState {
+  dirty: boolean
+  timer?: ReturnType<typeof setTimeout>
+  retryTimer?: ReturnType<typeof setTimeout>
+  firstDirtyAt?: number
+  attempts: number
+  generation: number
+}
+
+const boardPersistStates = new Map<string, BoardPersistState>()
+
+function getBoardPersistState(sessionId: string): BoardPersistState {
+  let state = boardPersistStates.get(sessionId)
+  if (!state) {
+    state = { dirty: false, attempts: 0, generation: 0 }
+    boardPersistStates.set(sessionId, state)
+  }
+  return state
+}
+
+function clearBoardPersistTimers(state: BoardPersistState): void {
+  if (state.timer) {
+    clearTimeout(state.timer)
+    state.timer = undefined
+  }
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = undefined
+  }
+}
+
+function buildPersistedBoardPayload(board: CollaborationBoardState): PersistedCollaborationBoard {
+  return {
     version: PERSISTED_BOARD_VERSION,
     sessionId: board.sessionId,
     updatedAt: board.updatedAt,
@@ -257,11 +303,103 @@ function persistBoard(board: CollaborationBoardState): void {
       ...(msg.mentions ? { mentions: [...msg.mentions] } : {}),
     })),
   }
+}
 
+function writeBoardPayloadNow(board: CollaborationBoardState): boolean {
+  const filePath = resolveBoardFilePath(board.sessionId)
+  // 非法 sessionId 无落盘路径，视为无需重试。
+  if (!filePath) return true
   try {
-    writeJsonFileAtomic(filePath, payload)
+    writeJsonFileAtomic(filePath, buildPersistedBoardPayload(board))
+    return true
   } catch (error) {
     console.warn(`[协同看板] 持久化看板失败 (${board.sessionId}):`, error)
+    return false
+  }
+}
+
+function scheduleBoardPersistRetry(sessionId: string, state: BoardPersistState): void {
+  if (state.retryTimer) clearTimeout(state.retryTimer)
+  const exponent = Math.min(Math.max(state.attempts - 1, 0), 3)
+  const delay = Math.min(BOARD_PERSIST_RETRY_MAX_MS, BOARD_PERSIST_RETRY_BASE_MS * 2 ** exponent)
+  const generation = state.generation
+  state.retryTimer = setTimeout(() => {
+    state.retryTimer = undefined
+    if (state.generation !== generation || !state.dirty) return
+    const latest = boards.get(sessionId)
+    if (!latest) return
+    persistBoardImmediately(latest)
+  }, delay)
+}
+
+function persistBoardImmediately(board: CollaborationBoardState): void {
+  const sessionId = board.sessionId
+  const state = getBoardPersistState(sessionId)
+  clearBoardPersistTimers(state)
+  state.dirty = true
+  state.firstDirtyAt = undefined
+  const ok = writeBoardPayloadNow(board)
+  if (ok) {
+    state.dirty = false
+    state.attempts = 0
+    return
+  }
+  state.attempts += 1
+  scheduleBoardPersistRetry(sessionId, state)
+}
+
+function persistBoardDebounced(board: CollaborationBoardState): void {
+  const sessionId = board.sessionId
+  const state = getBoardPersistState(sessionId)
+  const now = Date.now()
+  if (state.firstDirtyAt === undefined) state.firstDirtyAt = now
+  state.dirty = true
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = undefined
+  }
+  if (state.timer) clearTimeout(state.timer)
+  const elapsed = now - state.firstDirtyAt
+  const delay = Math.max(0, Math.min(BOARD_PERSIST_DEBOUNCE_MS, BOARD_PERSIST_MAX_WAIT_MS - elapsed))
+  const generation = state.generation
+  state.timer = setTimeout(() => {
+    state.timer = undefined
+    if (state.generation !== generation || !state.dirty) return
+    const latest = boards.get(sessionId)
+    if (!latest) return
+    persistBoardImmediately(latest)
+  }, delay)
+}
+
+function persistBoard(board: CollaborationBoardState, options: { immediate?: boolean } = {}): void {
+  if (options.immediate) {
+    persistBoardImmediately(board)
+    return
+  }
+  persistBoardDebounced(board)
+}
+
+/**
+ * 同步刷出待写的看板变更（进程退出屏障 / 强制 flush）。
+ * 传入 sessionId 时仅刷出指定会话，否则刷出全部。
+ */
+export function flushCollaborationBoardPersistenceSync(sessionId?: string): void {
+  const sessionIds = sessionId ? [sessionId] : [...boardPersistStates.keys()]
+  for (const id of sessionIds) {
+    const state = boardPersistStates.get(id)
+    if (!state) continue
+    clearBoardPersistTimers(state)
+    if (!state.dirty) continue
+    const board = boards.get(id)
+    if (!board) {
+      state.dirty = false
+      state.firstDirtyAt = undefined
+      continue
+    }
+    const ok = writeBoardPayloadNow(board)
+    state.dirty = false
+    state.attempts = ok ? 0 : state.attempts + 1
+    state.firstDirtyAt = undefined
   }
 }
 
@@ -319,13 +457,16 @@ function appendBoardMessage(
   },
 ): CollaborationBoardMessage {
   const normalizedKind = input.kind && VALID_MESSAGE_KINDS.has(input.kind) ? input.kind : undefined
+  const normalizedMentions = input.mentions && input.mentions.length > 0
+    ? [...new Set(input.mentions.map((m) => clampBoardText(m.trim(), BOARD_ASSIGNEE_MAX_CHARS)).filter(Boolean))].slice(0, 50)
+    : undefined
   const message: CollaborationBoardMessage = {
     id: nextMessageId(board.sessionId),
-    author: input.author.trim() || 'coordinator',
+    author: clampBoardText(input.author.trim() || 'coordinator', BOARD_ASSIGNEE_MAX_CHARS),
     ...(normalizedKind ? { kind: normalizedKind } : {}),
-    content: input.content.trim(),
-    ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
-    ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
+    content: clampBoardText(input.content.trim(), BOARD_MESSAGE_MAX_CHARS),
+    ...(normalizedMentions && normalizedMentions.length > 0 ? { mentions: normalizedMentions } : {}),
+    ...(input.taskId?.trim() ? { taskId: clampBoardText(input.taskId.trim(), BOARD_DELEGATION_ID_MAX_CHARS) } : {}),
     createdAt: input.createdAt ?? Date.now(),
   }
   if (!board.messages) board.messages = []
@@ -374,22 +515,23 @@ export function createCollaborationBoardTasks(
   const created: CollaborationBoardTask[] = []
 
   for (const item of items) {
-    const title = item.title?.trim()
-    if (!title) {
+    const rawTitle = item.title?.trim()
+    if (!rawTitle) {
       throw new Error('看板任务标题不能为空')
     }
-    const assignee = item.assignee?.trim() || 'worker'
+    const title = clampBoardText(rawTitle, BOARD_TITLE_MAX_CHARS)
+    const assignee = clampBoardText(item.assignee?.trim() || 'worker', BOARD_ASSIGNEE_MAX_CHARS)
     const status: CollaborationBoardTaskStatus =
       item.status && VALID_BOARD_STATUSES.has(item.status) ? item.status : 'todo'
     const task: CollaborationBoardTask = {
       id: nextTaskId(sessionId),
       title,
-      ...(item.description?.trim() ? { description: item.description.trim() } : {}),
-      ...(item.ownedScope?.trim() ? { ownedScope: item.ownedScope.trim() } : {}),
+      ...(item.description?.trim() ? { description: clampBoardText(item.description.trim(), BOARD_DESCRIPTION_MAX_CHARS) } : {}),
+      ...(item.ownedScope?.trim() ? { ownedScope: clampBoardText(item.ownedScope.trim(), BOARD_OWNED_SCOPE_MAX_CHARS) } : {}),
       status,
       assignee,
-      ...(item.delegationId?.trim() ? { delegationId: item.delegationId.trim() } : {}),
-      ...(item.notes?.trim() ? { notes: item.notes.trim() } : {}),
+      ...(item.delegationId?.trim() ? { delegationId: clampBoardText(item.delegationId.trim(), BOARD_DELEGATION_ID_MAX_CHARS) } : {}),
+      ...(item.notes?.trim() ? { notes: clampBoardText(item.notes.trim(), BOARD_NOTES_MAX_CHARS) } : {}),
       updatedAt: now,
       updatedBy: actor,
     }
@@ -409,7 +551,7 @@ export function createCollaborationBoardTasks(
   })
 
   board.updatedAt = now
-  persistBoard(board)
+  persistBoard(board, { immediate: true })
   emitBoardUpdated(board)
   return { board: cloneBoard(board), created }
 }
@@ -455,12 +597,24 @@ export function updateCollaborationBoardTask(
   const prevStatus = target.status
   const now = Date.now()
   if (patch.status !== undefined) target.status = patch.status
-  if (patch.assignee !== undefined && patch.assignee.trim()) target.assignee = patch.assignee.trim()
-  if (patch.ownedScope !== undefined) target.ownedScope = patch.ownedScope.trim() || undefined
-  if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim()
-  if (patch.description !== undefined) target.description = patch.description.trim() || undefined
-  if (patch.delegationId !== undefined) target.delegationId = patch.delegationId.trim() || undefined
-  if (patch.notes !== undefined) target.notes = patch.notes.trim() || undefined
+  if (patch.assignee !== undefined && patch.assignee.trim()) {
+    target.assignee = clampBoardText(patch.assignee.trim(), BOARD_ASSIGNEE_MAX_CHARS)
+  }
+  if (patch.ownedScope !== undefined) {
+    target.ownedScope = clampBoardText(patch.ownedScope.trim(), BOARD_OWNED_SCOPE_MAX_CHARS) || undefined
+  }
+  if (patch.title !== undefined && patch.title.trim()) {
+    target.title = clampBoardText(patch.title.trim(), BOARD_TITLE_MAX_CHARS)
+  }
+  if (patch.description !== undefined) {
+    target.description = clampBoardText(patch.description.trim(), BOARD_DESCRIPTION_MAX_CHARS) || undefined
+  }
+  if (patch.delegationId !== undefined) {
+    target.delegationId = clampBoardText(patch.delegationId.trim(), BOARD_DELEGATION_ID_MAX_CHARS) || undefined
+  }
+  if (patch.notes !== undefined) {
+    target.notes = clampBoardText(patch.notes.trim(), BOARD_NOTES_MAX_CHARS) || undefined
+  }
   target.updatedAt = now
   target.updatedBy = actor
 
@@ -504,7 +658,8 @@ export function updateCollaborationBoardTask(
   }
 
   board.updatedAt = now
-  persistBoard(board)
+  // 任务状态迁移/委派绑定属于关键状态，立即写盘；备注/标题等高频更新走防抖合批。
+  persistBoard(board, { immediate: patch.status !== undefined || patch.delegationId !== undefined })
   emitBoardUpdated(board)
   return { board: cloneBoard(board), task: { ...target } }
 }
@@ -564,8 +719,17 @@ export function postCollaborationBoardMessage(
   return { board: cloneBoard(board), message: { ...message } }
 }
 
-/** 仅清理内存缓存（不删磁盘持久化文件，供测试模拟进程重启）。 */
-export function evictCollaborationBoardCache(sessionId: string): void {
+/** 丢弃内存态并作废所有待写定时器（不碰磁盘文件）。 */
+function resetCollaborationBoardMemory(sessionId: string): void {
+  const state = boardPersistStates.get(sessionId)
+  if (state) {
+    clearBoardPersistTimers(state)
+    state.generation += 1
+    state.dirty = false
+    state.attempts = 0
+    state.firstDirtyAt = undefined
+    boardPersistStates.delete(sessionId)
+  }
   boards.delete(sessionId)
   taskCounters.delete(sessionId)
   messageCounters.delete(sessionId)
@@ -573,8 +737,14 @@ export function evictCollaborationBoardCache(sessionId: string): void {
   pendingWakeEvents.delete(sessionId)
 }
 
+/** 仅清理内存缓存（先刷出待写变更再清空，供模拟优雅重启/测试使用；不删磁盘持久化文件）。 */
+export function evictCollaborationBoardCache(sessionId: string): void {
+  flushCollaborationBoardPersistenceSync(sessionId)
+  resetCollaborationBoardMemory(sessionId)
+}
+
 /** 清理会话看板（包含内存与磁盘持久化文件；会话删除或测试重置时调用）。 */
 export function clearCollaborationBoard(sessionId: string): void {
-  evictCollaborationBoardCache(sessionId)
+  resetCollaborationBoardMemory(sessionId)
   removePersistedBoard(sessionId)
 }

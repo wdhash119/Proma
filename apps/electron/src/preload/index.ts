@@ -370,6 +370,12 @@ export interface ElectronAPI {
   /** 解析模型能力自动检测摘要（供模型设置界面展示默认值与识别状态） */
   resolveModelCapabilities: (provider: ProviderType, modelId: string) => Promise<ModelCapabilitySummary>
 
+  /** 批量解析模型能力自动检测摘要（单次 IPC，失败项不出现在 summaries 中） */
+  resolveModelCapabilitiesBatch: (
+    provider: ProviderType,
+    modelIds: string[],
+  ) => Promise<import('@proma/shared').ResolveModelCapabilitiesBatchResult>
+
   /** 查询渠道订阅 Plan 额度 */
   getChannelPlanQuota: (channelId: string) => Promise<ChannelPlanQuotaResult>
 
@@ -1562,6 +1568,10 @@ const electronAPI: ElectronAPI = {
 
   resolveModelCapabilities: (provider: ProviderType, modelId: string) => {
     return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES, provider, modelId)
+  },
+
+  resolveModelCapabilitiesBatch: (provider: ProviderType, modelIds: string[]) => {
+    return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES_BATCH, { provider, modelIds })
   },
 
   getChannelPlanQuota: (channelId: string) => {

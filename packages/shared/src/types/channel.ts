@@ -600,6 +600,17 @@ export interface ChannelDirectTestInput {
  * 供模型设置界面展示自动检测默认值与识别状态；手动覆盖不在此返回，
  * 由渠道配置中的 ChannelModel.capabilities 单独保存。
  */
+/** 批量解析模型能力自动检测摘要的请求。 */
+export interface ResolveModelCapabilitiesBatchInput {
+  provider: ProviderType
+  modelIds: string[]
+}
+
+/** 批量解析模型能力自动检测摘要的结果；解析失败的模型不出现在 summaries 中。 */
+export interface ResolveModelCapabilitiesBatchResult {
+  summaries: Record<string, ModelCapabilitySummary>
+}
+
 export interface ModelCapabilitySummary {
   /** 自动检测的模型类型 */
   category: ModelCategory
@@ -696,6 +707,8 @@ export const CHANNEL_IPC_CHANNELS = {
   FETCH_MODELS: 'channel:fetch-models',
   /** 解析模型能力自动检测摘要（供设置界面展示默认值与识别状态） */
   RESOLVE_MODEL_CAPABILITIES: 'channel:resolve-model-capabilities',
+  /** 批量解析模型能力自动检测摘要（单次 IPC，去重后逐项返回） */
+  RESOLVE_MODEL_CAPABILITIES_BATCH: 'channel:resolve-model-capabilities-batch',
   /** 直接测试连接（无需已保存渠道，传入明文凭证） */
   TEST_DIRECT: 'channel:test-direct',
   /** 查询订阅 Plan 额度 */

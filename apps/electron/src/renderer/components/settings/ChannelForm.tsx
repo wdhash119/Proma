@@ -72,6 +72,7 @@ import {
   resolveOpenAIResponsesUrl,
 } from '@proma/core'
 import { getProviderLogo } from '@/lib/model-logo'
+import { useModelCapabilitySummaries } from '@/lib/model-capability-summary-cache'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   AlertDialog,
@@ -434,7 +435,6 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
 
   // 模型能力手动设置
   const [capabilitiesModelId, setCapabilitiesModelId] = React.useState<string | null>(null)
-  const [capabilitySummaries, setCapabilitySummaries] = React.useState<Record<string, ModelCapabilitySummary>>({})
 
   // UI 状态
   const [saving, setSaving] = React.useState(false)
@@ -1035,18 +1035,13 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
         toast.error(result.message ?? '千问账号登录失败，请重试')
         return
       }
-      // 首次登录且用户未显式关闭过自动续期时，默认开启后台静默续期。
-      const shouldEnableAutoRenew = qianwenAutoRenew === undefined && channel.planQuotaAutoRenew === undefined
+      // 不默认开启后台静默续期：后台自动点击授权属隐私敏感行为，须由用户显式勾选开启。
       await window.electronAPI.updateChannel(channel.id, {
         provider,
         baseUrl,
         planQuotaCredential: result.credentials,
-        ...(shouldEnableAutoRenew ? { planQuotaAutoRenew: true } : {}),
       })
       setQianwenCredential(result.credentials)
-      if (shouldEnableAutoRenew) {
-        setQianwenAutoRenew(true)
-      }
       toast.success('千问账号登录成功，订阅额度已启用')
     } catch (error) {
       console.error('[模型配置表单] 千问账号登录失败:', error)
@@ -1321,6 +1316,9 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
   const enabledModels = models.filter((m) => m.enabled)
   const disabledModels = React.useMemo(() => models.filter((m) => !m.enabled), [models])
 
+  // 已启用模型的自动检测状态（供「能力未识别」徽标）；共享缓存 + 批量 IPC + 防抖。
+  const capabilitySummaries = useModelCapabilitySummaries(provider, enabledModels.map((m) => m.id))
+
   const enabledCategoryCounts = React.useMemo(() => {
     const counts: Record<ModelCategory, number> = { chat: 0, image: 0, video: 0, audio: 0 }
     for (const m of enabledModels) {
@@ -1362,34 +1360,6 @@ export function ChannelForm({ channel, onSaved, onCancel }: ChannelFormProps): R
   }, [disabledModels, availableCategoryFilter, modelFilter, capabilitySummaries])
 
   const newModelPreviewCategory = newModelId.trim() ? inferModelCategory(newModelId.trim()) : null
-
-  // 已启用模型的自动检测状态（供「能力未识别」徽标）；防抖避免输入时频繁查询。
-  const enabledModelIdsKey = enabledModels.map((m) => m.id).join('|')
-  React.useEffect(() => {
-    const ids = enabledModelIdsKey ? enabledModelIdsKey.split('|') : []
-    if (ids.length === 0) {
-      setCapabilitySummaries({})
-      return
-    }
-    let cancelled = false
-    const timer = setTimeout(() => {
-      void Promise.all(ids.map(async (id) => {
-        try {
-          return [id, await window.electronAPI.resolveModelCapabilities(provider, id)] as const
-        } catch {
-          return [id, null] as const
-        }
-      })).then((entries) => {
-        if (cancelled) return
-        const next: Record<string, ModelCapabilitySummary> = {}
-        for (const [id, summary] of entries) {
-          if (summary) next[id] = summary
-        }
-        setCapabilitySummaries(next)
-      })
-    }, 300)
-    return () => { cancelled = true; clearTimeout(timer) }
-  }, [enabledModelIdsKey, provider])
 
   return (
     <div className="space-y-6">

@@ -317,4 +317,28 @@ describe('千问授权窗口：静默模式', () => {
     await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
     expect(failed).toBe(1)
   })
+
+  test('Given 用户手动打开的授权窗口进行中 When 静默流程尝试打开 Then 拒绝且不掠夺窗口归属', async () => {
+    const manual = await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    const win = FakeBrowserWindow.instances[0]!
+
+    await expect(openQianwenAuthWindow(TRUSTED_URL, undefined, { ...immediateDeps, silent: true }))
+      .rejects.toThrow('手动')
+    expect(FakeBrowserWindow.instances.length).toBe(1)
+
+    // 原手动流程仍拥有窗口，关闭句柄才会销毁它。
+    manual.close()
+    expect(win.destroyed).toBe(true)
+  })
+
+  test('Given silent=true 且取消信号已触发 When 打开窗口 Then 不创建窗口并抛错', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    await expect(openQianwenAuthWindow(TRUSTED_URL, undefined, {
+      ...immediateDeps,
+      silent: true,
+      signal: controller.signal,
+    })).rejects.toThrow('已取消')
+    expect(FakeBrowserWindow.instances.length).toBe(0)
+  })
 })

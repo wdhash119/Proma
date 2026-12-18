@@ -228,7 +228,7 @@ import { loginXaiOAuth, cancelXaiOAuthLogin } from './lib/xai-oauth-service'
 import { loginQianwenOAuth, cancelQianwenOAuthLogin, sanitizeQianwenLoginError } from './lib/qianwen-oauth-service'
 import { openQianwenAuthWindow } from './lib/qianwen-auth-window'
 import type { QianwenAuthWindowHandle } from './lib/qianwen-auth-window'
-import { resolvePiReasoningCapability, resolveModelCapabilitySummary } from './lib/adapters/pi-model-registry'
+import { resolvePiReasoningCapability, resolveModelCapabilitySummariesBatch, resolveModelCapabilitySummary } from './lib/adapters/pi-model-registry'
 import { serializeCodexCredentials, serializeGithubCopilotCredentials, serializeQianwenPlanQuotaCredentials, serializeXaiCredentials } from '@proma/shared'
 import type { ChangeRequestsActionInput } from '@proma/shared'
 import type { CodexOAuthLoginMethod, QianwenOAuthDeviceCode } from '@proma/shared'
@@ -1772,6 +1772,35 @@ export function registerIpcHandlers(): void {
         throw new Error('解析模型能力需要有效的供应商与模型 ID')
       }
       return resolveModelCapabilitySummary(provider, modelId.trim())
+    }
+  )
+
+  // 批量解析模型能力自动检测摘要（单次 IPC，去重后逐项返回；单项失败仅跳过）
+  ipcMain.handle(
+    CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES_BATCH,
+    async (_, input: import('@proma/shared').ResolveModelCapabilitiesBatchInput): Promise<import('@proma/shared').ResolveModelCapabilitiesBatchResult> => {
+      if (!input || typeof input.provider !== 'string' || !input.provider.trim() || !Array.isArray(input.modelIds)) {
+        throw new Error('批量解析模型能力需要有效的供应商与模型 ID 列表')
+      }
+      const uniqueIds: string[] = []
+      const seen = new Set<string>()
+      for (const raw of input.modelIds) {
+        if (typeof raw !== 'string') continue
+        const id = raw.trim()
+        if (!id) continue
+        const lower = id.toLowerCase()
+        if (seen.has(lower)) continue
+        seen.add(lower)
+        uniqueIds.push(id)
+      }
+      if (uniqueIds.length === 0) {
+        throw new Error('批量解析模型能力至少需要一个有效模型 ID')
+      }
+      if (uniqueIds.length > 500) {
+        throw new Error('单次批量解析模型能力最多支持 500 个模型')
+      }
+      const summaries = await resolveModelCapabilitySummariesBatch(input.provider, uniqueIds)
+      return { summaries }
     }
   )
 
@@ -3677,8 +3706,8 @@ export function registerIpcHandlers(): void {
             console.error('[飞书 Session 镜像] 流式卡片初始化失败:', error)
           })
         }
-        // runGeneration 是主进程内部运行身份；renderer IPC 绝不能指定或复用它。
-        const { runGeneration: _ignoredRunGeneration, ...publicInput } = input as AgentSendInput & { runGeneration?: unknown }
+        // runGeneration 是主进程内部运行身份；internalTurn 是主进程内部隐藏回合标记；renderer IPC 绝不能指定或复用它们。
+        const { runGeneration: _ignoredRunGeneration, internalTurn: _ignoredInternalTurn, ...publicInput } = input as AgentSendInput & { runGeneration?: unknown }
         await runAgent(publicInput, event.sender)
       } finally {
         releaseStart()
@@ -3720,7 +3749,9 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.SUBMIT_OR_ENQUEUE_MESSAGE,
     async (event, input: import('@proma/shared').AgentSubmitOrEnqueueInput): Promise<import('@proma/shared').AgentSubmitOrEnqueueResult> => {
-      return submitOrEnqueueAgentMessage(input, event.sender)
+      // internalTurn 仅限主进程内部队列写入；renderer 提交消息入口必须剥离，防止伪造隐藏回合。
+      const { internalTurn: _ignoredInternalTurn, ...publicInput } = input
+      return submitOrEnqueueAgentMessage(publicInput, event.sender)
     },
   )
 

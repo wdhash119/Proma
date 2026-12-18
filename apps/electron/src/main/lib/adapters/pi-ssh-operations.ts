@@ -58,6 +58,9 @@ export function mapToolPathToRemotePath(
   remoteRoot: string,
   options?: { platform?: NodeJS.Platform; localHomeDir?: string },
 ): string {
+  if (inputPath.includes('\0')) {
+    throw new Error('路径包含非法 NUL 字符')
+  }
   const platform = options?.platform ?? process.platform
   const isWin = platform === 'win32'
   const cleanRemoteRoot = stripTrailingSlash(normalizeSlashes(remoteRoot.trim() || '~'))

@@ -1,4 +1,4 @@
-import { cpSync, existsSync, renameSync, rmSync, statSync } from 'node:fs'
+import { cpSync, existsSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 
 function errorCode(error: unknown): string | undefined {
@@ -30,10 +30,19 @@ export function movePathSafely(sourcePath: string, targetDir: string): string {
     throw new Error('目标路径不是文件夹')
   }
   const sourceStats = statSync(source)
-  if (sourceStats.isDirectory() && isSameOrSubpath(source, target)) {
+  // 用 realpath 解析符号链接后再判断自包含，防止目标经 symlink 指向源目录内部绕过检查，
+  // 在 EXDEV 回退路径下先 cp 再 rm 造成源目录数据丢失。
+  let realSource = source
+  let realTarget = target
+  try { realSource = realpathSync(source) } catch { /* 保留 resolve 结果 */ }
+  try { realTarget = realpathSync(target) } catch { /* 保留 resolve 结果 */ }
+  if (sourceStats.isDirectory() && isSameOrSubpath(realSource, realTarget)) {
     throw new Error('不能将文件夹移动到自身或其子目录中')
   }
-  if (source === destination) return destination
+  const samePath = process.platform === 'win32'
+    ? source.toLowerCase() === destination.toLowerCase()
+    : source === destination
+  if (samePath) return destination
   if (existsSync(destination)) {
     throw new Error(`目标文件已存在: ${basename(source)}`)
   }

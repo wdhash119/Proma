@@ -38,6 +38,7 @@ import type {
   ProviderType,
 } from '@proma/shared'
 import { cn } from '@/lib/utils'
+import { getCachedModelCapabilitySummary, loadModelCapabilitySummaries } from '@/lib/model-capability-summary-cache'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -158,16 +159,23 @@ export function ModelCapabilitiesDialog({
     setMaxOutputInput(capabilities?.maxOutputTokens !== undefined ? String(capabilities.maxOutputTokens) : '')
     setReasoningMode(toMode(capabilities?.reasoning))
     setTokenError(null)
+    const cached = getCachedModelCapabilitySummary(provider, modelId)
+    if (cached) {
+      setSummary(cached)
+      setLoading(false)
+      return
+    }
     setSummary(null)
     setLoading(true)
     let cancelled = false
-    window.electronAPI.resolveModelCapabilities(provider, modelId)
-      .then((result) => { if (!cancelled) setSummary(result) })
-      .catch((error) => {
-        console.warn('[模型能力设置] 读取自动检测摘要失败:', error)
-        if (!cancelled) setSummary(null)
-      })
-      .finally(() => { if (!cancelled) setLoading(false) })
+    void loadModelCapabilitySummaries(provider, [modelId]).then((summaries) => {
+      if (cancelled) return
+      const result = summaries[modelId] ?? null
+      if (!result) {
+        console.warn('[模型能力设置] 读取自动检测摘要失败或为空:', provider, modelId)
+      }
+      setSummary(result)
+    }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
     // 仅在切换模型时重置草稿；能力写回引起的 model 更新不重置输入。
     // eslint-disable-next-line react-hooks/exhaustive-deps

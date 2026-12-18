@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { PROMA_DEFAULT_PERMISSION_MODE } from '@proma/shared'
 import {
   buildModel,
+  resolveModelCapabilitySummariesBatch,
   resolveModelCapabilitySummary,
   resolvePiImageInputCapability,
   resolvePiReasoningCapability,
@@ -39,6 +40,22 @@ function createFakeSdk(): PiSdk {
     },
   } as unknown as PiSdk
 }
+
+describe('模型能力摘要缓存与批量解析', () => {
+  test('同一 provider/model 的摘要解析命中进程级缓存（返回同一 Promise）', () => {
+    const first = resolveModelCapabilitySummary('openai', 'cache-probe-model-xyz')
+    const second = resolveModelCapabilitySummary('openai', 'cache-probe-model-xyz')
+    expect(first).toBe(second)
+  })
+
+  test('批量解析去重（大小写不敏感）并逐项返回摘要', async () => {
+    const batch = await resolveModelCapabilitySummariesBatch('openai', [
+      'cache-batch-model-a', ' CACHE-BATCH-MODEL-A ', 'cache-batch-model-b', '', '   ',
+    ])
+    expect(Object.keys(batch)).toEqual(['cache-batch-model-a', 'cache-batch-model-b'])
+    expect(batch['cache-batch-model-a']?.category).toBe('chat')
+  })
+})
 
 describe('模型能力手动覆盖：推理能力', () => {
   test('Given 未识别模型且无覆盖 When 解析推理能力 Then 返回 undefined', async () => {

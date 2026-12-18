@@ -98,7 +98,7 @@ import { detectIsWindows } from '@/lib/platform'
 import { arePathsEqual, getInactiveSessionFileChangePaths, getSessionFileChangeKind, getOwnedSessionWatcherPaths, removeSessionFileChange, upsertSessionFileChange, type SessionFileChange } from '@/lib/session-file-changes'
 import { rememberStopGenerationTarget } from '@/lib/stop-generation-target'
 import { doesWorkspaceChangeAffectPreview } from '@/components/diff/preview-open-path'
-import { removeQueuedMessage, createQueuedAgentStreamState, createAgentQueuedMessage } from '@/lib/agent-message-queue'
+import { removeQueuedMessage, createQueuedAgentStreamState, createAgentQueuedMessage, shouldAppendOptimisticQueuedUserMessage } from '@/lib/agent-message-queue'
 import { createAgentStreamEventBatcher } from '@/lib/agent-stream-event-batcher'
 import { getChangedWorkspaceComponentFromSdkMessage, shouldRevealChangedWorkspaceComponentImmediately } from '@/lib/agent-component-activation'
 import {
@@ -633,19 +633,22 @@ export function useGlobalAgentListeners(): void {
           else map.set(status.sessionId, next)
           return map
         })
-        store.set(agentLiveMessagesAtomFamily(status.sessionId), (current) => {
-          const uuid = status.messageId
-          if (current.some((message) => (message as unknown as { uuid?: string }).uuid === uuid)) return current
-          const optimisticMessage: SDKMessage = {
-            type: "user",
-            uuid,
-            message: { content: [{ type: "text", text: status.rawUserMessage ?? status.userMessage }] },
-            parent_tool_use_id: null,
-            _createdAt: status.startedAt,
-            _promaLiveRunStartedAt: status.startedAt,
-          } as unknown as SDKMessage
-          return [...current, optimisticMessage]
-        })
+        // 内部隐藏回合（如协同看板自动唤醒）只进入流式态，不追加乐观用户气泡。
+        if (shouldAppendOptimisticQueuedUserMessage(status)) {
+          store.set(agentLiveMessagesAtomFamily(status.sessionId), (current) => {
+            const uuid = status.messageId
+            if (current.some((message) => (message as unknown as { uuid?: string }).uuid === uuid)) return current
+            const optimisticMessage: SDKMessage = {
+              type: "user",
+              uuid,
+              message: { content: [{ type: "text", text: status.rawUserMessage ?? status.userMessage }] },
+              parent_tool_use_id: null,
+              _createdAt: status.startedAt,
+              _promaLiveRunStartedAt: status.startedAt,
+            } as unknown as SDKMessage
+            return [...current, optimisticMessage]
+          })
+        }
         store.set(agentStreamErrorsAtom, (prev) => {
           if (!prev.has(status.sessionId)) return prev
           const map = new Map(prev)

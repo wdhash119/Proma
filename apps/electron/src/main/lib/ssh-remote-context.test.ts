@@ -95,4 +95,34 @@ describe('ssh-remote-context', () => {
     expect(snap.instructionFile?.path).toBe('/workspace/llm/CLAUDE.md')
     expect(snap.instructionFile?.content).toBe('# Claude Rules')
   })
+
+  test('中文 AGENTS.md 超过字节上限时按 UTF-8 字节截断而非按字符数', async () => {
+    const longChinese = '中'.repeat(9_000) // 27,000 字节，少于 24K 字符但超过 24KB 字节
+    const fakeManager = {
+      async exec() {
+        return { exitCode: 0, stdout: 'OS=Linux\nUSER=dev\nBRANCH=\nTOOLS=git\n', stderr: '' }
+      },
+      async stat() {
+        return {
+          exists: true,
+          is_dir: false,
+          is_file: true,
+          is_symlink: false,
+          size: 27_000,
+          mtime_ms: null,
+          mode: 0o644,
+        }
+      },
+      async readFileText() {
+        return longChinese
+      },
+    } as unknown as SshSessionManager
+
+    const snap = await probeSshRemoteContext(TARGET, fakeManager, { forceRefresh: true })
+    expect(snap.instructionFile?.truncated).toBe(true)
+    const content = snap.instructionFile?.content ?? ''
+    const suffix = '\n\n...(truncated)'
+    expect(content.endsWith(suffix)).toBe(true)
+    expect(Buffer.byteLength(content.slice(0, -suffix.length), 'utf-8')).toBeLessThanOrEqual(24 * 1024)
+  })
 })

@@ -357,8 +357,9 @@ export async function runAgent(
     updateAgentSessionMeta(input.sessionId, { completedButUnconfirmed: false, isDraft: false })
   } catch (err) { /* 新会话可能尚未写入索引 */ console.debug('[Agent 服务] 清除完成标记失败:', err) }
   // 自动任务会话"毕业"：用户手动发消息（非定时触发）即视为接管，标记后该会话回到普通项目列表，
-  // 调度器也不再复用它注入新的定时运行。
-  if (input.triggeredBy !== 'automation') {
+  // 调度器也不再复用它注入新的定时运行。内部隐藏回合（如协同自动唤醒）不是用户接管，必须排除。
+  const isInternalTurn = input.internalTurn !== undefined
+  if (input.triggeredBy !== 'automation' && !isInternalTurn) {
     try {
       const meta = getAgentSessionMeta(input.sessionId)
       if (meta?.sourceAutomationId && !meta.automationGraduated) {
@@ -537,6 +538,7 @@ export async function runAgentHeadless(
         }
       },
       onComplete: (messages, opts) => {
+        onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: opts?.stoppedByUser === true })
         callbacks.onComplete(messages, {
           ...(opts?.stoppedByUser != null ? { stoppedByUser: opts.stoppedByUser } : {}),
           ...(opts?.startedAt != null ? { startedAt: opts.startedAt } : {}),
@@ -596,6 +598,7 @@ export async function runAgentHeadless(
         }
       },
       onRunStarted: ({ startedAt: persistedStartedAt, runGeneration, userMessage, userMessageUuid }) => {
+        onCoordinatorRunStarted?.(runInput.sessionId)
         // 与 STREAM_COMPLETE 使用同一脱敏投影：不要把 piEntryBindings 等主进程字段发给 renderer。
         const session = getSessionMetaForRenderer(runInput.sessionId)
         eventBus.emit(runInput.sessionId, {
@@ -647,6 +650,7 @@ export async function runAgentHeadless(
       })
     }
     agentQueueCoordinator.onRunComplete(runInput.sessionId, undefined, false, false)
+    onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: false })
   } finally {
     if (route && streamRoutes.removeIfOwner(runInput.sessionId, route.ownerId)) {
       streamForwarder.clear(runInput.sessionId)
@@ -701,6 +705,8 @@ setCoordinatorWaker(({ sessionId, message }) => {
     userMessage: message,
     queueMessageId: `collab-wake-${randomUUID()}`,
     startedAt: Date.now(),
+    // 内部隐藏回合：模型可见但不会作为用户消息持久化/展示，也不触发乐观气泡或标题生成。
+    internalTurn: { kind: 'collaboration_wake', label: '协同看板自动唤醒' },
   })
   return disposition === 'started' || disposition === 'queued'
 })

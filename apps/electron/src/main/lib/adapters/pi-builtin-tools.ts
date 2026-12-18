@@ -36,7 +36,7 @@ import {
   runAutomationNow,
 } from '../automation-scheduler'
 import { getAgentSessionMeta, updateAgentSessionMeta } from '../agent-session-manager'
-import type { DelegationPolicySnapshot } from '../delegation-target'
+import { isVerifierAgentName, type DelegationPolicySnapshot } from '../delegation-target'
 import { appendCheckoutEntry, checkoutFromActiveWorktree } from '../session-checkout'
 import { readWorktreeHeadCommit } from '../session-checkout-restore'
 import { getMainWindow } from '../main-window-store'
@@ -1723,11 +1723,18 @@ export async function buildPiBuiltinTools(
       const boardSessionId = childMeta?.parentSessionId ?? childMeta?.rootSessionId
       const parentMeta = boardSessionId ? getAgentSessionMeta(boardSessionId) : undefined
       if (boardSessionId && resolveAgentExecutionMode(parentMeta?.delegationPolicy) === 'collaboration') {
-        const actorName = childMeta?.title?.match(/^\[([^\]]+)\]/)?.[1]
+        const persistedAgentName = childMeta?.delegationAgentName?.trim()
+        // 新会话从持久化字段读取可信身份；历史会话无该字段时回退到标题/角色推断。
+        const actorName = persistedAgentName
+          ?? childMeta?.title?.match(/^\[([^\]]+)\]/)?.[1]
           ?? (childMeta?.delegationRole === 'review' ? 'verifier' : childMeta?.title || 'worker')
+        const actorRole = isVerifierAgentName(persistedAgentName ?? actorName) || childMeta?.delegationRole === 'review'
+          ? 'verifier' as const
+          : 'worker' as const
         const boardTools = buildPiCollaborationBoardTools(sdk, {
           boardSessionId,
           actorName,
+          actorRole,
           allowCreate: false,
         })
         tools.push(...boardTools as ToolDefinition[])

@@ -39,8 +39,21 @@ export function dispatchInsertFileMention(items: FilePanelDragItem[]): void {
   window.dispatchEvent(new CustomEvent(INSERT_FILE_MENTION_EVENT, { detail: items }))
 }
 
+let dragCleanupInstalled = false
+
+/** 注册 window 级兑底清理，覆盖源行卸载/拖出窗口导致 dragend 未触发的情况。 */
+function ensureDragCleanupListeners(): void {
+  if (dragCleanupInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  dragCleanupInstalled = true
+  const cleanup = (): void => { clearFilePanelDragData() }
+  window.addEventListener('dragend', cleanup, true)
+  window.addEventListener('drop', cleanup, true)
+  window.addEventListener('blur', cleanup)
+}
+
 export function setFilePanelDragData(dataTransfer: DataTransfer, items: FilePanelDragItem[]): void {
   activeFilePanelDragItems = items.length > 0 ? [...items] : null
+  ensureDragCleanupListeners()
   dataTransfer.setData(FILE_PANEL_DRAG_MIME, JSON.stringify(items))
   // 兜底：同时写入 text/plain，避免部分宿主环境要求必须有文本载荷
   dataTransfer.setData('text/plain', items.map((i) => i.path).join('\n'))
@@ -55,16 +68,34 @@ export function getActiveFilePanelDragItems(): FilePanelDragItem[] | null {
   return activeFilePanelDragItems
 }
 
-export function hasFilePanelDragData(dataTransfer: DataTransfer | null | undefined): boolean {
-  if (dataTransfer && Array.from(dataTransfer.types).includes(FILE_PANEL_DRAG_MIME)) {
-    return true
+function getDataTransferTypes(dataTransfer: DataTransfer | null | undefined): string[] {
+  if (!dataTransfer) return []
+  try {
+    return Array.from(dataTransfer.types ?? [])
+  } catch {
+    return []
   }
-  return activeFilePanelDragItems !== null
+}
+
+function hasFilePanelMimeType(dataTransfer: DataTransfer | null | undefined): boolean {
+  return getDataTransferTypes(dataTransfer).includes(FILE_PANEL_DRAG_MIME)
+}
+
+export function hasFilePanelDragData(dataTransfer: DataTransfer | null | undefined): boolean {
+  const types = getDataTransferTypes(dataTransfer)
+  if (types.includes(FILE_PANEL_DRAG_MIME)) return true
+  // 仅当宿主在 dragover 阶段完全拿不到 types 时才回退当前会话快照；
+  // 系统文件拖放会声明 Files 等类型，绝不能消费可能残留的面板快照。
+  return types.length === 0 && activeFilePanelDragItems !== null
 }
 
 export function getFilePanelDragData(dataTransfer: DataTransfer): FilePanelDragItem[] | null {
   const raw = dataTransfer.getData(FILE_PANEL_DRAG_MIME)
-  if (!raw) return activeFilePanelDragItems
+  if (!raw) {
+    // 仅当 dataTransfer 类型声明本身携带面板 MIME（例如 getData 被宿主隐藏）时才回退快照；
+    // 没有该 MIME 的外部拖放应返回 null，不能被残留快照污染。
+    return hasFilePanelMimeType(dataTransfer) ? activeFilePanelDragItems : null
+  }
   try {
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed) || parsed.length === 0) return null

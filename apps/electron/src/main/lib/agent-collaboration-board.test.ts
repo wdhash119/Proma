@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { existsSync, readFileSync } from 'node:fs'
 import { normalizeDelegationPolicy, resolveAgentExecutionMode, resolveVerifierConcurrencyCap } from '@proma/shared'
+import { getAgentSessionCollaborationBoardPath } from './config-paths'
 import {
   clearCollaborationBoard,
   createCollaborationBoardTasks,
   drainPendingCollaborationBoardWakeEvents,
   evictCollaborationBoardCache,
+  flushCollaborationBoardPersistenceSync,
   getCollaborationBoard,
   hasActiveCollaborationBoardWakeListeners,
   peekPendingCollaborationBoardWakeEvents,
@@ -143,6 +146,26 @@ describe('执行模式策略规范化与解析', () => {
 })
 
 describe('协作模式共享实时看板', () => {
+  test('超长任务标题/备注/动态会被截断到上限，避免上下文与持久化膨胀', () => {
+    const { created } = createCollaborationBoardTasks(SESSION_ID, [{
+      title: 'T'.repeat(1_000), assignee: 'worker-x', notes: 'N'.repeat(10_000),
+    }])
+    expect(created[0]?.title.length).toBeLessThanOrEqual(300)
+    expect(created[0]?.notes?.length).toBeLessThanOrEqual(4_000)
+
+    const posted = postCollaborationBoardMessage(SESSION_ID, { author: 'worker-x', content: 'M'.repeat(10_000) })
+    expect(posted.message.content.length).toBeLessThanOrEqual(4_000)
+
+    const updated = updateCollaborationBoardTask(
+      SESSION_ID,
+      created[0]!.id,
+      { title: 'X'.repeat(1_000), notes: 'Y'.repeat(10_000) },
+      'coordinator',
+    )
+    expect(updated.task.title.length).toBeLessThanOrEqual(300)
+    expect(updated.task.notes?.length).toBeLessThanOrEqual(4_000)
+  })
+
   test('协调器创建任务后，具名工作 Agent 与 verifier 可按 ID 实时更新状态与备注', () => {
     const empty = getCollaborationBoard(SESSION_ID)
     expect(empty.tasks).toHaveLength(0)
@@ -399,5 +422,50 @@ describe('协作模式共享实时看板', () => {
     clearCollaborationBoard(SESSION_ID)
     evictCollaborationBoardCache(SESSION_ID)
     expect(getCollaborationBoard(SESSION_ID).tasks).toHaveLength(0)
+  })
+
+  test('高频动态发布合批防抖：窗口内不写盘，定时窗口后一次性写入全部消息', async () => {
+    createCollaborationBoardTasks(SESSION_ID, [{ title: '基线任务', assignee: 'worker-1' }])
+    const boardPath = getAgentSessionCollaborationBoardPath(SESSION_ID)
+    for (let i = 0; i < 10; i++) {
+      postCollaborationBoardMessage(SESSION_ID, { author: 'worker-1', content: `批量消息-${i}` })
+    }
+
+    // 防抖窗口内读磁盘：只有创建任务时的同步写入，不包含新动态。
+    const immediate = readFileSync(boardPath, 'utf8')
+    expect(immediate).not.toContain('批量消息-9')
+
+    await new Promise((resolve) => { setTimeout(resolve, 230) })
+    const flushed = readFileSync(boardPath, 'utf8')
+    expect(flushed).toContain('批量消息-0')
+    expect(flushed).toContain('批量消息-9')
+  })
+
+  test('任务状态变更立即同步落盘，不走防抖', () => {
+    createCollaborationBoardTasks(SESSION_ID, [{ title: '实现', assignee: 'worker-1' }])
+    updateCollaborationBoardTask(SESSION_ID, 'T-1', { status: 'in_progress' }, 'worker-1')
+
+    const immediate = readFileSync(getAgentSessionCollaborationBoardPath(SESSION_ID), 'utf8')
+    expect(immediate).toContain('"status": "in_progress"')
+  })
+
+  test('flushCollaborationBoardPersistenceSync 立即落盘待写变更（退出屏障）', () => {
+    createCollaborationBoardTasks(SESSION_ID, [{ title: '实现', assignee: 'worker-1' }])
+    postCollaborationBoardMessage(SESSION_ID, { author: 'worker-1', content: '退出前最后一条' })
+
+    flushCollaborationBoardPersistenceSync(SESSION_ID)
+    const flushed = readFileSync(getAgentSessionCollaborationBoardPath(SESSION_ID), 'utf8')
+    expect(flushed).toContain('退出前最后一条')
+  })
+
+  test('clearCollaborationBoard 取消防抖写盘，待写定时器不会复活文件', async () => {
+    createCollaborationBoardTasks(SESSION_ID, [{ title: '实现', assignee: 'worker-1' }])
+    postCollaborationBoardMessage(SESSION_ID, { author: 'worker-1', content: '待清理动态' })
+    const boardPath = getAgentSessionCollaborationBoardPath(SESSION_ID)
+
+    clearCollaborationBoard(SESSION_ID)
+    expect(existsSync(boardPath)).toBe(false)
+    await new Promise((resolve) => { setTimeout(resolve, 220) })
+    expect(existsSync(boardPath)).toBe(false)
   })
 })

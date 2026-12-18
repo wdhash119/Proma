@@ -149,14 +149,18 @@ export function triggerQianwenAutoRenewIfNeeded(
     let windowHandle: QianwenAuthWindowHandle | undefined
     let silentFailed = false
     let silentTimer: ReturnType<typeof setTimeout> | undefined
+    let silentAbort: AbortController | undefined
     const failSilently = () => {
       if (silentFailed) return
       silentFailed = true
+      silentAbort?.abort()
       cancelLogin()
     }
     try {
       const credentials = await login({}, {
         openExternal: async (url: string) => {
+          const abort = new AbortController()
+          silentAbort = abort
           if (timeoutMs > 0) {
             silentTimer = setTimeout(() => failSilently(), timeoutMs)
           }
@@ -165,8 +169,10 @@ export function triggerQianwenAutoRenewIfNeeded(
           const handle = await openWindow(url, () => cancelLogin(), {
             silent: true,
             onSilentFailed: failSilently,
+            signal: abort.signal,
           })
           windowHandle = handle ?? undefined
+          if (silentFailed) windowHandle?.close()
         },
       })
       const save = deps.saveCredential ?? defaultSaveCredential

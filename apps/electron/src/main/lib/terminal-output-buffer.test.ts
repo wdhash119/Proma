@@ -107,4 +107,17 @@ describe('终端文本还原（ConPTY / PSReadLine / ANSI 光标覆写）', () =
     const result = readTerminalOutput(buffer, { offset: prefix.length, limit: 1_000, cols: 80, rows: 24 })
     expect(result.output).toBe('(base) PS D:\\workspace\\src\\Proma> ssh -o foo bar\n')
   })
+
+  test('Given CSI @ 携带超大插入列数 When 还原 Then 钳制到列宽且不抛出异常', () => {
+    // 远端任意输出都可能带巨大参数：不得触发无界数组分配或 RangeError。
+    const hugeCount = normalizeTerminalText('abc\u001b[4294967296@', { cols: 10, rows: 4 })
+    expect(hugeCount).toBe('abc')
+    const clamped = normalizeTerminalText('abcd\u001b[4D\u001b[999999999@', { cols: 5, rows: 4 })
+    expect(clamped).toBe('')
+  })
+
+  test('Given CSI @ 插入空白 When 还原 Then 后续字符右移', () => {
+    const normalized = normalizeTerminalText('abcd\u001b[2D\u001b[1@', { cols: 10, rows: 4 })
+    expect(normalized).toBe('ab cd')
+  })
 })

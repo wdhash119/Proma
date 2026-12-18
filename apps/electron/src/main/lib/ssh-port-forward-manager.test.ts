@@ -45,4 +45,25 @@ describe('SshPortForwardManager', () => {
       }),
     ).rejects.toThrow('本地监听地址')
   })
+
+  test('本地监听地址仅允许回环，拒绝 0.0.0.0 等局域网暴露地址', async () => {
+    const mgr = new SshPortForwardManager()
+    await expect(
+      mgr.startForward({
+        target: { host: '10.0.0.8', remotePath: '/srv' },
+        localPort: 8080,
+        remotePort: 8080,
+        localHost: '0.0.0.0',
+      }),
+    ).rejects.toThrow('仅允许 127.0.0.1 或 localhost')
+
+    await expect(
+      mgr.startForward({
+        target: { host: '10.0.0.8', remotePath: '/srv' },
+        localPort: 8080,
+        remotePort: 8080,
+        localHost: '192.168.1.10',
+      }),
+    ).rejects.toThrow('仅允许 127.0.0.1 或 localhost')
+  })
 })

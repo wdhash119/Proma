@@ -11,6 +11,7 @@ import { Paperclip, FolderPlus, Loader2 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { fileToBase64, formatFileNames } from '@/lib/file-utils'
+import { hasFilePanelDragData } from '@/lib/file-panel-drag'
 import { MAX_ATTACHMENT_SIZE } from '@proma/shared'
 
 interface FileDropZoneProps {
@@ -103,6 +104,8 @@ export function FileDropZone({ workspaceSlug, sessionId, target = 'session', onF
   }, [workspaceSlug, sessionId, isWorkspace, onFilesUploaded, onFilesAttached])
 
   const handleDrop = React.useCallback(async (e: React.DragEvent, side: 'left' | 'right'): Promise<void> => {
+    // 面板内部文件拖拽应冒泡给外层文件区域执行移动，不由上传区拦截
+    if (hasFilePanelDragData(e.dataTransfer)) return
     e.preventDefault()
     e.stopPropagation()
     setIsDragOver(null)
@@ -176,12 +179,14 @@ export function FileDropZone({ workspaceSlug, sessionId, target = 'session', onF
   }, [saveFiles, onFoldersDropped, onFilesAttached, isUploading])
 
   const handleDragOver = React.useCallback((e: React.DragEvent, side: 'left' | 'right'): void => {
+    if (hasFilePanelDragData(e.dataTransfer)) return
     e.preventDefault()
     e.stopPropagation()
     setIsDragOver(side)
   }, [])
 
   const handleDragLeave = React.useCallback((e: React.DragEvent): void => {
+    if (hasFilePanelDragData(e.dataTransfer)) return
     e.preventDefault()
     e.stopPropagation()
     // 如果光标仍在同级容器内（切换到兄弟 zone），不清空 state；

@@ -115,7 +115,20 @@ import { PreviewPanel } from '@/components/diff/PreviewPanel'
 import { clearPreviewContentCacheForFile } from '@/lib/preview-content-cache'
 import { useOpenPreview } from '@/components/diff/preview-opener'
 import type { FileEntry, AgentPendingFile, SDKMessage, WorktreeInfo } from '@proma/shared'
-import { setFilePanelDragData, getMediaTypeFromFilename, dispatchInsertFileMention } from '@/lib/file-panel-drag'
+import {
+  setFilePanelDragData,
+  clearFilePanelDragData,
+  getActiveFilePanelDragItems,
+  getFilePanelDragData,
+  hasFilePanelDragData,
+  canDropFilePanelItemsIntoDir,
+  filterRedundantNestedDragItems,
+  getParentDirPath,
+  isSamePath,
+  getMediaTypeFromFilename,
+  dispatchInsertFileMention,
+  type FilePanelDragItem,
+} from '@/lib/file-panel-drag'
 import { CLOSE_ACTIVE_RIGHT_WORKSPACE_TAB_EVENT } from '@/lib/right-workspace-events'
 import {
   getPreviousRightPanelTab,
@@ -1540,15 +1553,157 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
     persistSplitRatio(0.5)
   }, [persistSplitRatio, split, updateSplit])
 
+  // ===== 文件列表拖拽移动（跨会话/项目文件区域、来源页签、附加目录） =====
+  const [fileSourceDropTarget, setFileSourceDropTarget] = React.useState<'session' | 'project' | null>(null)
+  const [fileTabDropTarget, setFileTabDropTarget] = React.useState<'session' | 'project' | null>(null)
+  const tabDragSwitchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearTabDragSwitchTimer = React.useCallback(() => {
+    if (tabDragSwitchTimerRef.current !== null) {
+      clearTimeout(tabDragSwitchTimerRef.current)
+      tabDragSwitchTimerRef.current = null
+    }
+  }, [])
+
+  React.useEffect(() => () => clearTabDragSwitchTimer(), [clearTabDragSwitchTimer])
+
+  const getFileSourceDropRoot = React.useCallback((scope: 'session' | 'project'): string | null => {
+    if (scope === 'session') return sessionPath
+    if (isProjectRootUnavailable || sshTarget) return null
+    return workspaceFilesPath
+  }, [sessionPath, isProjectRootUnavailable, sshTarget, workspaceFilesPath])
+
+  const handleMoveDraggedFilesToDir = React.useCallback(async (
+    targetDir: string,
+    items: FilePanelDragItem[],
+    targetLabel?: string,
+  ): Promise<void> => {
+    if (!canDropFilePanelItemsIntoDir(items, targetDir)) return
+    const candidates = filterRedundantNestedDragItems(items)
+      .filter((item) => !isSamePath(getParentDirPath(item.path), targetDir))
+    if (candidates.length === 0) return
+
+    const movedNames: string[] = []
+    const failedNames: string[] = []
+    let lastError = ''
+    for (const item of candidates) {
+      try {
+        await window.electronAPI.moveFile(item.path, targetDir, fileAccess)
+        movedNames.push(item.name)
+      } catch (err) {
+        failedNames.push(item.name)
+        lastError = err instanceof Error ? err.message : '无法移动文件'
+        console.error('[SidePanel] 拖拽移动文件失败:', item.path, '->', targetDir, err)
+      }
+    }
+    if (movedNames.length > 0) {
+      setFilesVersion((prev) => prev + 1)
+      const destText = targetLabel ? `「${targetLabel}」` : '目标目录'
+      toast.success(
+        movedNames.length === 1
+          ? `已移动「${movedNames[0]}」到${destText}`
+          : `已移动 ${movedNames.length} 个项目到${destText}`,
+      )
+    }
+    if (failedNames.length > 0) {
+      toast.error(`移动失败：${failedNames.join('、')}`, {
+        description: lastError,
+      })
+    }
+  }, [fileAccess, setFilesVersion])
+
+  const handleFileSourceDragOver = React.useCallback((e: React.DragEvent, scope: 'session' | 'project') => {
+    if (!hasFilePanelDragData(e.dataTransfer)) return
+    const targetRoot = getFileSourceDropRoot(scope)
+    if (!canDropFilePanelItemsIntoDir(getActiveFilePanelDragItems(), targetRoot)) {
+      setFileSourceDropTarget((prev) => (prev === scope ? null : prev))
+      return
+    }
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    setFileSourceDropTarget(scope)
+  }, [getFileSourceDropRoot])
+
+  const handleFileSourceDragLeave = React.useCallback((e: React.DragEvent, scope: 'session' | 'project') => {
+    const related = e.relatedTarget as Node | null
+    if (related && e.currentTarget.contains(related)) return
+    setFileSourceDropTarget((prev) => (prev === scope ? null : prev))
+  }, [])
+
+  const handleFileSourceDrop = React.useCallback((e: React.DragEvent, scope: 'session' | 'project') => {
+    if (!hasFilePanelDragData(e.dataTransfer)) return
+    setFileSourceDropTarget(null)
+    const targetRoot = getFileSourceDropRoot(scope)
+    const items = getFilePanelDragData(e.dataTransfer)
+    clearFilePanelDragData()
+    if (!targetRoot || !items || !canDropFilePanelItemsIntoDir(items, targetRoot)) return
+    e.preventDefault()
+    e.stopPropagation()
+    void handleMoveDraggedFilesToDir(targetRoot, items, scope === 'session' ? '会话文件' : '项目文件')
+  }, [getFileSourceDropRoot, handleMoveDraggedFilesToDir])
+
+  const handleFileTabDragOver = React.useCallback((e: React.DragEvent, scope: 'session' | 'project') => {
+    if (!hasFilePanelDragData(e.dataTransfer)) return
+    const targetRoot = getFileSourceDropRoot(scope)
+    const canDrop = canDropFilePanelItemsIntoDir(getActiveFilePanelDragItems(), targetRoot)
+    const canSwitch = fileSourceFilter !== scope
+    if (!canDrop && !canSwitch) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = canDrop ? 'move' : 'none'
+    setFileTabDropTarget(scope)
+    if (canSwitch && tabDragSwitchTimerRef.current === null) {
+      tabDragSwitchTimerRef.current = setTimeout(() => {
+        tabDragSwitchTimerRef.current = null
+        setFileSourceFilter(scope)
+      }, 500)
+    }
+  }, [fileSourceFilter, getFileSourceDropRoot, setFileSourceFilter])
+
+  const handleFileTabDragLeave = React.useCallback((e: React.DragEvent, scope: 'session' | 'project') => {
+    const related = e.relatedTarget as Node | null
+    if (related && e.currentTarget.contains(related)) return
+    setFileTabDropTarget((prev) => (prev === scope ? null : prev))
+    clearTabDragSwitchTimer()
+  }, [clearTabDragSwitchTimer])
+
+  const handleFileTabDrop = React.useCallback((e: React.DragEvent, scope: 'session' | 'project') => {
+    if (!hasFilePanelDragData(e.dataTransfer)) return
+    setFileTabDropTarget(null)
+    clearTabDragSwitchTimer()
+    const targetRoot = getFileSourceDropRoot(scope)
+    const items = getFilePanelDragData(e.dataTransfer)
+    clearFilePanelDragData()
+    if (!targetRoot || !items || !canDropFilePanelItemsIntoDir(items, targetRoot)) return
+    e.preventDefault()
+    e.stopPropagation()
+    void handleMoveDraggedFilesToDir(targetRoot, items, scope === 'session' ? '会话文件' : '项目文件')
+  }, [clearTabDragSwitchTimer, getFileSourceDropRoot, handleMoveDraggedFilesToDir])
+
   const renderFileSourceContent = (scope: 'session' | 'project'): React.ReactElement => {
     const isSession = scope === 'session'
     const hasAttachedItems = isSession ? hasSessionAttachedItems : hasWorkspaceAttachedItems
     const roots = isSession ? sessionFileRoots : projectFileRoots
+    const isDropActive = fileSourceDropTarget === scope
 
     return (
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label={isSession ? '会话文件' : '项目文件'}>
-        <h3 className="flex h-8 shrink-0 items-center px-3 text-[11px] font-medium text-muted-foreground">
-          {isSession ? '会话文件' : '项目文件'}
+      <section
+        className={cn(
+          'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden transition-colors',
+          isDropActive && 'rounded-md bg-primary/[0.04] ring-1 ring-inset ring-primary/50',
+        )}
+        aria-label={isSession ? '会话文件' : '项目文件'}
+        onDragOver={(e) => handleFileSourceDragOver(e, scope)}
+        onDragLeave={(e) => handleFileSourceDragLeave(e, scope)}
+        onDrop={(e) => handleFileSourceDrop(e, scope)}
+      >
+        <h3 className="flex h-8 shrink-0 items-center justify-between px-3 text-[11px] font-medium text-muted-foreground">
+          <span>{isSession ? '会话文件' : '项目文件'}</span>
+          {isDropActive && (
+            <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-normal text-primary">
+              释放移入
+            </span>
+          )}
         </h3>
         <PersistentFileScrollArea
           stateKey={getFileBrowserScrollStateKey(sessionId, scope, roots)}
@@ -1559,13 +1714,13 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
             <AttachedFilesSection scope="session" showSessionBadge={false} attachedFiles={attachedFiles} onDetach={handleDetachFile} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} allowedPaths={basePathsRef.current} sessionId={sessionId} />
           )}
           {isSession && attachedDirs.length > 0 && (
-            <AttachedDirsSection scope="session" showSessionBadge={false} attachedDirs={attachedDirs} onDetach={handleDetachDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} allowedPaths={basePathsRef.current} sessionId={sessionId} />
+            <AttachedDirsSection scope="session" showSessionBadge={false} attachedDirs={attachedDirs} onDetach={handleDetachDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} onDropIntoDir={handleMoveDraggedFilesToDir} allowedPaths={basePathsRef.current} sessionId={sessionId} />
           )}
           {!isSession && wsAttachedFiles.length > 0 && (
             <AttachedFilesSection scope="project" attachedFiles={wsAttachedFiles} onDetach={handleDetachWorkspaceFile} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} allowedPaths={basePathsRef.current} sessionId={sessionId} />
           )}
           {!isSession && wsAttachedDirs.length > 0 && (
-            <AttachedDirsSection scope="project" attachedDirs={wsAttachedDirs} onDetach={handleDetachWorkspaceDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} allowedPaths={basePathsRef.current} sessionId={sessionId} />
+            <AttachedDirsSection scope="project" attachedDirs={wsAttachedDirs} onDetach={handleDetachWorkspaceDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} onDropIntoDir={handleMoveDraggedFilesToDir} allowedPaths={basePathsRef.current} sessionId={sessionId} />
           )}
           {!isSession && isProjectRootUnavailable && <div className="mx-2 my-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">本地项目根目录不可用；当前会话文件仍可访问。</div>}
           {!isSession && sshTarget ? (
@@ -1726,12 +1881,17 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
                     role="tab"
                     className={cn(
                       'relative flex-1 h-7 px-2 text-[11px] transition-colors select-none',
-                      fileSourceFilter === 'project'
-                        ? 'app-tab-active text-foreground'
-                        : 'app-tab-inactive text-muted-foreground hover:text-foreground',
+                      fileTabDropTarget === 'project'
+                        ? 'rounded-t bg-primary/15 text-primary ring-1 ring-inset ring-primary/50'
+                        : fileSourceFilter === 'project'
+                          ? 'app-tab-active text-foreground'
+                          : 'app-tab-inactive text-muted-foreground hover:text-foreground',
                     )}
                     aria-selected={fileSourceFilter === 'project'}
                     onClick={() => setFileSourceFilter('project')}
+                    onDragOver={(e) => handleFileTabDragOver(e, 'project')}
+                    onDragLeave={(e) => handleFileTabDragLeave(e, 'project')}
+                    onDrop={(e) => handleFileTabDrop(e, 'project')}
                   >
                     项目文件
                   </button>
@@ -1740,12 +1900,17 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
                     role="tab"
                     className={cn(
                       'relative flex-1 h-7 px-2 text-[11px] transition-colors select-none',
-                      fileSourceFilter === 'session'
-                        ? 'app-tab-active text-foreground'
-                        : 'app-tab-inactive text-muted-foreground hover:text-foreground',
+                      fileTabDropTarget === 'session'
+                        ? 'rounded-t bg-primary/15 text-primary ring-1 ring-inset ring-primary/50'
+                        : fileSourceFilter === 'session'
+                          ? 'app-tab-active text-foreground'
+                          : 'app-tab-inactive text-muted-foreground hover:text-foreground',
                     )}
                     aria-selected={fileSourceFilter === 'session'}
                     onClick={() => setFileSourceFilter('session')}
+                    onDragOver={(e) => handleFileTabDragOver(e, 'session')}
+                    onDragLeave={(e) => handleFileTabDragLeave(e, 'session')}
+                    onDrop={(e) => handleFileTabDrop(e, 'session')}
                   >
                     会话文件
                   </button>
@@ -1758,22 +1923,30 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
                 {renderFileSourceContent('session')}
               </div>
             ) : (
-              <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin pt-1">
-                {/* 拖拽引用提示：引用块样式，左侧竖线 + 缩进，与下方文件列表内容左对齐 */}
+              <div
+                className={cn(
+                  'flex-1 min-h-0 overflow-y-auto scrollbar-thin pt-1 transition-colors',
+                  fileSourceDropTarget === fileSourceFilter && 'rounded-md bg-primary/[0.04] ring-1 ring-inset ring-primary/50',
+                )}
+                onDragOver={(e) => handleFileSourceDragOver(e, fileSourceFilter)}
+                onDragLeave={(e) => handleFileSourceDragLeave(e, fileSourceFilter)}
+                onDrop={(e) => handleFileSourceDrop(e, fileSourceFilter)}
+              >
+                {/* 拖拽提示：引用块样式，左侧竖线 + 缩进，与下方文件列表内容左对齐 */}
                 <div className="mb-1.5 ml-4 border-l-2 border-primary/40 pl-2 text-[11px] leading-4 text-foreground/75">
-                  支持拖拽文件或文件夹到输入框，实现引用
+                  支持拖拽文件到目录/页签移动，或拖到输入框引用
                 </div>
                 {showProjectFiles && wsAttachedFiles.length > 0 && (
                   <AttachedFilesSection scope="project" attachedFiles={wsAttachedFiles} onDetach={handleDetachWorkspaceFile} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} allowedPaths={basePathsRef.current} sessionId={sessionId} />
                 )}
                 {showProjectFiles && wsAttachedDirs.length > 0 && (
-                  <AttachedDirsSection scope="project" attachedDirs={wsAttachedDirs} onDetach={handleDetachWorkspaceDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} allowedPaths={basePathsRef.current} sessionId={sessionId} />
+                  <AttachedDirsSection scope="project" attachedDirs={wsAttachedDirs} onDetach={handleDetachWorkspaceDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} onDropIntoDir={handleMoveDraggedFilesToDir} allowedPaths={basePathsRef.current} sessionId={sessionId} />
                 )}
                 {showSessionFiles && attachedFiles.length > 0 && (
                   <AttachedFilesSection scope="session" showSessionBadge={false} attachedFiles={attachedFiles} onDetach={handleDetachFile} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} allowedPaths={basePathsRef.current} sessionId={sessionId} />
                 )}
                 {showSessionFiles && attachedDirs.length > 0 && (
-                  <AttachedDirsSection scope="session" showSessionBadge={false} attachedDirs={attachedDirs} onDetach={handleDetachDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} allowedPaths={basePathsRef.current} sessionId={sessionId} />
+                  <AttachedDirsSection scope="session" showSessionBadge={false} attachedDirs={attachedDirs} onDetach={handleDetachDirectory} refreshVersion={filesVersion} onAddToInput={handleAddToInput} onFilePreview={handleFilePreview} onOpenDirectoryTerminal={handleOpenDirectoryTerminal} onDropIntoDir={handleMoveDraggedFilesToDir} allowedPaths={basePathsRef.current} sessionId={sessionId} />
                 )}
                 {showProjectFiles && isProjectRootUnavailable && (
                   <div className="mx-2 my-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -2040,13 +2213,15 @@ interface AttachedDirsSectionProps {
   onFilePreview?: (filePath: string) => void
   /** 在右侧工作区中以指定目录为 cwd 打开终端。 */
   onOpenDirectoryTerminal?: (directoryPath: string, directoryName: string) => void
+  /** 拖拽文件到此目录树中的文件夹时触发移动 */
+  onDropIntoDir?: (targetDir: string, items: FilePanelDragItem[], targetLabel?: string) => Promise<void>
   /** 所有允许访问的路径（传给 IPC 做路径校验） */
   allowedPaths?: string[]
   sessionId: string
 }
 
 /** 附加目录区域：统一管理所有子项的选中状态 */
-function AttachedDirsSection({ title, scope = 'project', showSessionBadge = true, attachedDirs, onDetach, refreshVersion, onAddToInput, onFilePreview, onOpenDirectoryTerminal, allowedPaths, sessionId }: AttachedDirsSectionProps): React.ReactElement {
+function AttachedDirsSection({ title, scope = 'project', showSessionBadge = true, attachedDirs, onDetach, refreshVersion, onAddToInput, onFilePreview, onOpenDirectoryTerminal, onDropIntoDir, allowedPaths, sessionId }: AttachedDirsSectionProps): React.ReactElement {
   const [selectedPaths, setSelectedPaths] = React.useState<Set<string>>(new Set())
 
   // ===== 接入搜索点击触发的 reveal：附加目录文件搜到后，需要展开/选中目标 =====
@@ -2109,6 +2284,7 @@ function AttachedDirsSection({ title, scope = 'project', showSessionBadge = true
             onAddToInput={onAddToInput}
             onFilePreview={onFilePreview}
             onOpenDirectoryTerminal={onOpenDirectoryTerminal}
+            onDropIntoDir={onDropIntoDir}
             allowedPaths={allowedPaths}
             sessionId={sessionId}
             scope={scope}
@@ -2133,6 +2309,7 @@ interface AttachedDirTreeProps {
   onAddToInput?: (entry: FileEntry) => void
   onFilePreview?: (filePath: string) => void
   onOpenDirectoryTerminal?: (directoryPath: string, directoryName: string) => void
+  onDropIntoDir?: (targetDir: string, items: FilePanelDragItem[], targetLabel?: string) => Promise<void>
   allowedPaths?: string[]
   sessionId: string
   scope: 'project' | 'session'
@@ -2143,9 +2320,18 @@ interface AttachedDirTreeProps {
   revealTs?: number
 }
 
-function AttachedDirTree({ dirPath, onDetach, selectedPaths, onSelect, refreshVersion, onAddToInput, onFilePreview, onOpenDirectoryTerminal, allowedPaths, sessionId, scope, showSessionBadge, revealTarget = null, revealTs = 0 }: AttachedDirTreeProps): React.ReactElement {
+function AttachedDirTree({ dirPath, onDetach, selectedPaths, onSelect, refreshVersion, onAddToInput, onFilePreview, onOpenDirectoryTerminal, onDropIntoDir, allowedPaths, sessionId, scope, showSessionBadge, revealTarget = null, revealTs = 0 }: AttachedDirTreeProps): React.ReactElement {
   const expandedStateKey = getAttachedDirectoryStateKey(sessionId, scope, dirPath)
   const [expanded, setExpanded] = useFileTreeExpanded(expandedStateKey, dirPath)
+  const [isDragOverDir, setIsDragOverDir] = React.useState(false)
+  const springExpandTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearSpringExpandTimer = React.useCallback(() => {
+    if (springExpandTimerRef.current !== null) {
+      clearTimeout(springExpandTimerRef.current)
+      springExpandTimerRef.current = null
+    }
+  }, [])
+  React.useEffect(() => () => clearSpringExpandTimer(), [clearSpringExpandTimer])
   const { children, loaded, error } = useAttachedDirectoryChildren({
     stateKey: expandedStateKey, path: dirPath, sessionId, allowedPaths,
     expanded, isDirectory: true, refreshVersion,
@@ -2190,13 +2376,56 @@ function AttachedDirTree({ dirPath, onDetach, selectedPaths, onSelect, refreshVe
             scope,
           }])
         }}
+        onDragEnd={() => {
+          clearFilePanelDragData()
+          clearSpringExpandTimer()
+          setIsDragOverDir(false)
+        }}
+        onDragOver={(e) => {
+          if (!onDropIntoDir || !hasFilePanelDragData(e.dataTransfer)) return
+          if (!canDropFilePanelItemsIntoDir(getActiveFilePanelDragItems(), dirPath)) {
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'none'
+            setIsDragOverDir(false)
+            clearSpringExpandTimer()
+            return
+          }
+          e.preventDefault()
+          e.stopPropagation()
+          e.dataTransfer.dropEffect = 'move'
+          setIsDragOverDir(true)
+          if (!expanded && springExpandTimerRef.current === null) {
+            springExpandTimerRef.current = setTimeout(() => {
+              springExpandTimerRef.current = null
+              setExpanded(true)
+            }, 600)
+          }
+        }}
+        onDragLeave={(e) => {
+          const related = e.relatedTarget as Node | null
+          if (related && e.currentTarget.contains(related)) return
+          setIsDragOverDir(false)
+          clearSpringExpandTimer()
+        }}
+        onDrop={(e) => {
+          if (!onDropIntoDir || !hasFilePanelDragData(e.dataTransfer)) return
+          e.preventDefault()
+          e.stopPropagation()
+          setIsDragOverDir(false)
+          clearSpringExpandTimer()
+          const items = getFilePanelDragData(e.dataTransfer)
+          clearFilePanelDragData()
+          if (!items || !canDropFilePanelItemsIntoDir(items, dirPath)) return
+          void onDropIntoDir(dirPath, items, dirName)
+        }}
       >
         <span
           aria-hidden="true"
           className={cn(
             'pointer-events-none absolute inset-y-0 left-2 right-2 z-0 rounded-[17px] transition-colors',
-            // sticky 行 hover 用不透明色，避免下方滚动内容透出；普通行保持半透明柔和感
-            isSticky ? 'group-hover:bg-accent' : 'group-hover:bg-accent/50',
+            isDragOverDir
+              ? 'bg-primary/15 ring-1 ring-inset ring-primary/50'
+              : isSticky ? 'group-hover:bg-accent' : 'group-hover:bg-accent/50',
           )}
         />
         <ChevronRight
@@ -2263,7 +2492,7 @@ function AttachedDirTree({ dirPath, onDetach, selectedPaths, onSelect, refreshVe
             </div>
           )}
           {children.map((child) => (
-            <AttachedDirItem key={child.path} expandedStateKey={expandedStateKey} entry={child} depth={1} selectedPaths={selectedPaths} onSelect={onSelect} refreshVersion={refreshVersion} onAddToInput={onAddToInput} onFilePreview={onFilePreview} onOpenDirectoryTerminal={onOpenDirectoryTerminal} allowedPaths={allowedPaths} sessionId={sessionId} scope={scope} revealTarget={revealTarget} revealTs={revealTs} revealAncestors={revealAncestors} />
+            <AttachedDirItem key={child.path} expandedStateKey={expandedStateKey} entry={child} depth={1} selectedPaths={selectedPaths} onSelect={onSelect} refreshVersion={refreshVersion} onAddToInput={onAddToInput} onFilePreview={onFilePreview} onOpenDirectoryTerminal={onOpenDirectoryTerminal} onDropIntoDir={onDropIntoDir} allowedPaths={allowedPaths} sessionId={sessionId} scope={scope} revealTarget={revealTarget} revealTs={revealTs} revealAncestors={revealAncestors} />
           ))}
         </div>
       )}
@@ -2281,6 +2510,7 @@ interface AttachedDirItemProps {
   onAddToInput?: (entry: FileEntry) => void
   onFilePreview?: (filePath: string) => void
   onOpenDirectoryTerminal?: (directoryPath: string, directoryName: string) => void
+  onDropIntoDir?: (targetDir: string, items: FilePanelDragItem[], targetLabel?: string) => Promise<void>
   allowedPaths?: string[]
   sessionId: string
   scope: 'project' | 'session'
@@ -2292,7 +2522,7 @@ interface AttachedDirItemProps {
   revealAncestors?: Set<string>
 }
 
-function AttachedDirItem({ expandedStateKey, entry, depth, selectedPaths, onSelect, refreshVersion, onAddToInput, onFilePreview, onOpenDirectoryTerminal, allowedPaths, sessionId, scope, revealTarget = null, revealTs = 0, revealAncestors }: AttachedDirItemProps): React.ReactElement {
+function AttachedDirItem({ expandedStateKey, entry, depth, selectedPaths, onSelect, refreshVersion, onAddToInput, onFilePreview, onOpenDirectoryTerminal, onDropIntoDir, allowedPaths, sessionId, scope, revealTarget = null, revealTs = 0, revealAncestors }: AttachedDirItemProps): React.ReactElement {
   // 重命名状态
   const [isRenaming, setIsRenaming] = React.useState(false)
   const [renameValue, setRenameValue] = React.useState(entry.name)
@@ -2301,6 +2531,15 @@ function AttachedDirItem({ expandedStateKey, entry, depth, selectedPaths, onSele
   const [currentName, setCurrentName] = React.useState(entry.name)
   const [currentPath, setCurrentPath] = React.useState(entry.path)
   const [expanded, setExpanded, relocateExpandedPath] = useFileTreeExpanded(expandedStateKey, currentPath)
+  const [isDragOverDir, setIsDragOverDir] = React.useState(false)
+  const springExpandTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearSpringExpandTimer = React.useCallback(() => {
+    if (springExpandTimerRef.current !== null) {
+      clearTimeout(springExpandTimerRef.current)
+      springExpandTimerRef.current = null
+    }
+  }, [])
+  React.useEffect(() => () => clearSpringExpandTimer(), [clearSpringExpandTimer])
   const { children, loaded, error } = useAttachedDirectoryChildren({
     stateKey: expandedStateKey, path: currentPath, sessionId, allowedPaths,
     expanded, isDirectory: entry.isDirectory, refreshVersion,
@@ -2422,17 +2661,61 @@ function AttachedDirItem({ expandedStateKey, entry, depth, selectedPaths, onSele
             scope,
           }])
         }}
+        onDragEnd={() => {
+          clearFilePanelDragData()
+          clearSpringExpandTimer()
+          setIsDragOverDir(false)
+        }}
+        onDragOver={(e) => {
+          if (!entry.isDirectory || !onDropIntoDir || !hasFilePanelDragData(e.dataTransfer)) return
+          if (!canDropFilePanelItemsIntoDir(getActiveFilePanelDragItems(), currentPath)) {
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'none'
+            setIsDragOverDir(false)
+            clearSpringExpandTimer()
+            return
+          }
+          e.preventDefault()
+          e.stopPropagation()
+          e.dataTransfer.dropEffect = 'move'
+          setIsDragOverDir(true)
+          if (!expanded && springExpandTimerRef.current === null) {
+            springExpandTimerRef.current = setTimeout(() => {
+              springExpandTimerRef.current = null
+              setExpanded(true)
+            }, 600)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!entry.isDirectory) return
+          const related = e.relatedTarget as Node | null
+          if (related && e.currentTarget.contains(related)) return
+          setIsDragOverDir(false)
+          clearSpringExpandTimer()
+        }}
+        onDrop={(e) => {
+          if (!entry.isDirectory || !onDropIntoDir || !hasFilePanelDragData(e.dataTransfer)) return
+          e.preventDefault()
+          e.stopPropagation()
+          setIsDragOverDir(false)
+          clearSpringExpandTimer()
+          const items = getFilePanelDragData(e.dataTransfer)
+          clearFilePanelDragData()
+          if (!items || !canDropFilePanelItemsIntoDir(items, currentPath)) return
+          void onDropIntoDir(currentPath, items, currentName)
+        }}
       >
         <span
           aria-hidden="true"
           className={cn(
             'pointer-events-none absolute inset-y-0 left-2 right-2 z-0 rounded-[17px] transition-colors',
-            // sticky 行 hover 用不透明色，避免下方滚动内容透出；普通行保持半透明柔和感
-            isSelected
-              ? 'bg-accent'
-              : isSticky
-                ? 'group-hover:bg-accent'
-                : 'group-hover:bg-accent/50',
+            isDragOverDir
+              ? 'bg-primary/15 ring-1 ring-inset ring-primary/50'
+              : isSelected
+                ? 'bg-accent'
+                : isSticky
+                  ? 'group-hover:bg-accent'
+                  : 'group-hover:bg-accent/50',
           )}
         />
         {/* sticky 行祖先链竖线，逻辑见 tree-row-layout.tsx 的 AncestorGuides。
@@ -2588,7 +2871,7 @@ function AttachedDirItem({ expandedStateKey, entry, depth, selectedPaths, onSele
             </div>
           )}
           {children.map((child) => (
-            <AttachedDirItem key={child.path} expandedStateKey={expandedStateKey} entry={child} depth={depth + 1} selectedPaths={selectedPaths} onSelect={onSelect} refreshVersion={refreshVersion} onAddToInput={onAddToInput} onFilePreview={onFilePreview} onOpenDirectoryTerminal={onOpenDirectoryTerminal} allowedPaths={allowedPaths} sessionId={sessionId} scope={scope} revealTarget={revealTarget} revealTs={revealTs} revealAncestors={revealAncestors} />
+            <AttachedDirItem key={child.path} expandedStateKey={expandedStateKey} entry={child} depth={depth + 1} selectedPaths={selectedPaths} onSelect={onSelect} refreshVersion={refreshVersion} onAddToInput={onAddToInput} onFilePreview={onFilePreview} onOpenDirectoryTerminal={onOpenDirectoryTerminal} onDropIntoDir={onDropIntoDir} allowedPaths={allowedPaths} sessionId={sessionId} scope={scope} revealTarget={revealTarget} revealTs={revealTs} revealAncestors={revealAncestors} />
           ))}
         </div>
       )}

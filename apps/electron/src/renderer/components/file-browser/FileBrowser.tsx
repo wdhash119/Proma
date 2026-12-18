@@ -11,7 +11,7 @@
  */
 
 import * as React from 'react'
-import { useAtomValue } from 'jotai'
+import { useAtomValue, useSetAtom } from 'jotai'
 import { useFileTreeExpanded } from './use-file-tree-expanded'
 import { toast } from 'sonner'
 import {
@@ -57,7 +57,19 @@ import {
   STICKY_ROW_BASE_CLASS,
   canBeSticky,
 } from './tree-row-layout'
-import { setFilePanelDragData, dispatchInsertFileMention } from '@/lib/file-panel-drag'
+import {
+  setFilePanelDragData,
+  clearFilePanelDragData,
+  getActiveFilePanelDragItems,
+  getFilePanelDragData,
+  hasFilePanelDragData,
+  canDropFilePanelItemsIntoDir,
+  filterRedundantNestedDragItems,
+  getParentDirPath,
+  isSamePath,
+  dispatchInsertFileMention,
+  type FilePanelDragItem,
+} from '@/lib/file-panel-drag'
 import { getFileBrowserRootsFromKey, getFileBrowserRootsKey } from './file-browser-roots'
 import { isCurrentFileBrowserLoadRequest, shouldShowFileBrowserEmptyState } from './file-browser-load-state'
 import type { FileBrowserRoot, FileScope } from './file-browser-roots'
@@ -161,7 +173,16 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
   const [loadedRootsKey, setLoadedRootsKey] = React.useState<string | null>(null)
   const loadRequestIdRef = React.useRef(0)
   const filesVersion = useAtomValue(workspaceFilesVersionAtom)
+  const setFilesVersion = useSetAtom(workspaceFilesVersionAtom)
   const currentSessionId = useAtomValue(currentAgentSessionIdAtom)
+  // 记录当前文件树中已加载的条目，便于多选拖拽时组装完整载荷
+  const knownEntriesRef = React.useRef<Map<string, ScopedFileEntry>>(new Map())
+  const registerEntries = React.useCallback((items: ScopedFileEntry[]) => {
+    for (const item of items) {
+      knownEntriesRef.current.set(item.path, item)
+    }
+  }, [])
+  const [isRootDragOver, setIsRootDragOver] = React.useState(false)
   const expandedStateKey = React.useMemo(
     () => getFileBrowserStateKey(currentSessionId, browserRoots),
     [currentSessionId, browserRoots],
@@ -251,7 +272,9 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
         return items.map((entry): ScopedFileEntry => ({ ...entry, scope: root.scope, rootPath: root.path }))
       }))
       if (!isCurrentRequest()) return
-      setEntries(sortEntries(groups.flat()))
+      const sorted = sortEntries(groups.flat())
+      registerEntries(sorted)
+      setEntries(sorted)
       setLoadedRootsKey(requestRootsKey)
     } catch (err) {
       if (!isCurrentRequest()) return
@@ -391,13 +414,14 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
         await window.electronAPI.moveFile(entry.path, result.path, access)
       }
       setSelectedPaths(new Set())
+      setFilesVersion((prev) => prev + 1)
       await loadRoot()
     } catch (err) {
       console.error('[FileBrowser] 移动失败:', err)
     } finally {
       setMoving(false)
     }
-  }, [selectedPaths, loadRoot, access])
+  }, [selectedPaths, loadRoot, access, setFilesVersion])
 
   /** 将当前会话私有文件移入共享项目根。 */
   const handlePromoteToProject = React.useCallback(async (entry: ScopedFileEntry) => {
@@ -406,6 +430,7 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
     try {
       await window.electronAPI.moveFile(entry.path, projectRootPath, access)
       setSelectedPaths(new Set())
+      setFilesVersion((prev) => prev + 1)
       await loadRoot()
     } catch (err) {
       console.error('[FileBrowser] 移入项目失败:', err)
@@ -415,7 +440,100 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
     } finally {
       setMoving(false)
     }
-  }, [projectRootPath, loadRoot, access])
+  }, [projectRootPath, loadRoot, access, setFilesVersion])
+
+  /** 构建拖拽载荷：若当前行在多选集合内，则一并拖动所有选中项。 */
+  const getDragItemsForEntry = React.useCallback((entry: ScopedFileEntry): FilePanelDragItem[] => {
+    const toItem = (item: ScopedFileEntry): FilePanelDragItem => ({
+      path: item.path,
+      name: item.name,
+      isDirectory: item.isDirectory,
+      scope: item.scope,
+    })
+    if (selectedPaths.has(entry.path) && selectedPaths.size > 1) {
+      const items: FilePanelDragItem[] = []
+      for (const path of selectedPaths) {
+        const known = knownEntriesRef.current.get(path)
+        if (known) items.push(toItem(known))
+      }
+      if (items.length > 0) return items
+    }
+    return [toItem(entry)]
+  }, [selectedPaths])
+
+  /** 拖拽投放文件/文件夹到指定目标目录。 */
+  const handleDropIntoDir = React.useCallback(async (
+    targetDir: string,
+    items: FilePanelDragItem[],
+    targetLabel?: string,
+  ): Promise<void> => {
+    if (!canDropFilePanelItemsIntoDir(items, targetDir)) return
+    const candidates = filterRedundantNestedDragItems(items)
+      .filter((item) => !isSamePath(getParentDirPath(item.path), targetDir))
+    if (candidates.length === 0) return
+
+    setMoving(true)
+    const movedNames: string[] = []
+    const failedNames: string[] = []
+    let lastError = ''
+    try {
+      for (const item of candidates) {
+        try {
+          await window.electronAPI.moveFile(item.path, targetDir, access)
+          movedNames.push(item.name)
+        } catch (err) {
+          failedNames.push(item.name)
+          lastError = err instanceof Error ? err.message : '无法移动文件'
+          console.error('[FileBrowser] 拖拽移动失败:', item.path, '->', targetDir, err)
+        }
+      }
+      if (movedNames.length > 0) {
+        setSelectedPaths(new Set())
+        setFilesVersion((prev) => prev + 1)
+        await loadRoot()
+        const destText = targetLabel ? `「${targetLabel}」` : '目标目录'
+        toast.success(
+          movedNames.length === 1
+            ? `已移动「${movedNames[0]}」到${destText}`
+            : `已移动 ${movedNames.length} 个项目到${destText}`,
+        )
+      }
+      if (failedNames.length > 0) {
+        toast.error(`移动失败：${failedNames.join('、')}`, {
+          description: lastError,
+        })
+      }
+    } finally {
+      setMoving(false)
+    }
+  }, [access, loadRoot, setFilesVersion])
+
+  const standaloneRootPath = !embedded && browserRoots.length === 1 ? (browserRoots[0]?.path ?? null) : null
+
+  const handleRootDragOver = React.useCallback((e: React.DragEvent) => {
+    if (!standaloneRootPath || !hasFilePanelDragData(e.dataTransfer)) return
+    if (!canDropFilePanelItemsIntoDir(getActiveFilePanelDragItems(), standaloneRootPath)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    setIsRootDragOver(true)
+  }, [standaloneRootPath])
+
+  const handleRootDragLeave = React.useCallback((e: React.DragEvent) => {
+    if (!standaloneRootPath) return
+    const related = e.relatedTarget as Node | null
+    if (related && e.currentTarget.contains(related)) return
+    setIsRootDragOver(false)
+  }, [standaloneRootPath])
+
+  const handleRootDrop = React.useCallback((e: React.DragEvent) => {
+    if (!standaloneRootPath || !hasFilePanelDragData(e.dataTransfer)) return
+    setIsRootDragOver(false)
+    const items = getFilePanelDragData(e.dataTransfer)
+    clearFilePanelDragData()
+    if (!items || !canDropFilePanelItemsIntoDir(items, standaloneRootPath)) return
+    e.preventDefault()
+    void handleDropIntoDir(standaloneRootPath, items)
+  }, [standaloneRootPath, handleDropIntoDir])
 
   // 显示首个根路径最后两段作为面包屑（嵌入模式由 SidePanel 自己提供文件 Tab 语义）。
   const breadcrumb = React.useMemo(() => {
@@ -428,7 +546,17 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
   const visibleError = errorRootsKey === effectiveRootsKey ? error : null
 
   const fileTree = (
-    <div className={cn('file-tree-guide-scope', embedded ? 'py-0' : 'py-1')} onClick={handleBackgroundClick}>
+    <div
+      className={cn(
+        'file-tree-guide-scope',
+        embedded ? 'py-0' : 'py-1 min-h-full',
+        isRootDragOver && 'rounded-md bg-primary/[0.04] ring-1 ring-inset ring-primary/50',
+      )}
+      onClick={handleBackgroundClick}
+      onDragOver={handleRootDragOver}
+      onDragLeave={handleRootDragLeave}
+      onDrop={handleRootDrop}
+    >
       {visibleError && (
         <div className="px-3 py-2 text-xs text-destructive">{visibleError}</div>
       )}
@@ -469,6 +597,9 @@ export function FileBrowser({ rootPath, roots, hideToolbar, embedded, hideEmpty,
           onDelete={handleRequestDelete}
           onMove={handleMove}
           onPromoteToProject={projectRootPath ? handlePromoteToProject : undefined}
+          getDragItems={getDragItemsForEntry}
+          onRegisterEntries={registerEntries}
+          onDropIntoDir={handleDropIntoDir}
           showSessionBadge={showSessionBadge}
           onRefresh={loadRoot}
           onClearSelection={() => setSelectedPaths(new Set())}
@@ -580,6 +711,9 @@ interface FileTreeItemProps {
   onDelete: (entry: FileEntry) => void
   onMove: (entry: FileEntry) => void
   onPromoteToProject?: (entry: ScopedFileEntry) => void
+  getDragItems: (entry: ScopedFileEntry) => FilePanelDragItem[]
+  onRegisterEntries: (items: ScopedFileEntry[]) => void
+  onDropIntoDir: (targetDir: string, items: FilePanelDragItem[], targetLabel?: string) => Promise<void>
   showSessionBadge: boolean
   onRefresh: () => Promise<void>
   onClearSelection: () => void
@@ -611,6 +745,9 @@ function FileTreeItem({
   onDelete,
   onMove,
   onPromoteToProject,
+  getDragItems,
+  onRegisterEntries,
+  onDropIntoDir,
   showSessionBadge,
   onRefresh,
   onClearSelection,
@@ -620,7 +757,18 @@ function FileTreeItem({
   const [expanded, setExpanded] = useFileTreeExpanded(expandedStateKey, entry.path)
   const [children, setChildren] = React.useState<ScopedFileEntry[]>([])
   const [childrenLoaded, setChildrenLoaded] = React.useState(false)
+  const [isDragOverDir, setIsDragOverDir] = React.useState(false)
+  const springExpandTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const rowRef = React.useRef<HTMLDivElement>(null)
+
+  const clearSpringExpandTimer = React.useCallback(() => {
+    if (springExpandTimerRef.current !== null) {
+      clearTimeout(springExpandTimerRef.current)
+      springExpandTimerRef.current = null
+    }
+  }, [])
+
+  React.useEffect(() => () => clearSpringExpandTimer(), [clearSpringExpandTimer])
   const supportsTerminalFolderOpen = Boolean(onOpenDirectoryTerminal)
     || (typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac'))
 
@@ -632,7 +780,9 @@ function FileTreeItem({
     window.electronAPI.listDirectory(entry.path, access)
       .then((items) => {
         if (cancelled) return
-        setChildren(items.map((child) => ({ ...child, scope: entry.scope, rootPath: entry.rootPath })))
+        const scoped = items.map((child) => ({ ...child, scope: entry.scope, rootPath: entry.rootPath }))
+        onRegisterEntries(scoped)
+        setChildren(scoped)
         setChildrenLoaded(true)
       })
       .catch((err) => console.error('[FileTreeItem] 恢复已展开目录失败:', err))
@@ -644,7 +794,11 @@ function FileTreeItem({
   React.useEffect(() => {
     if (expanded && childrenLoaded && entry.isDirectory) {
       window.electronAPI.listDirectory(entry.path, access)
-        .then((items) => setChildren(items.map((child) => ({ ...child, scope: entry.scope, rootPath: entry.rootPath }))))
+        .then((items) => {
+          const scoped = items.map((child) => ({ ...child, scope: entry.scope, rootPath: entry.rootPath }))
+          onRegisterEntries(scoped)
+          setChildren(scoped)
+        })
         .catch((err) => console.error('[FileTreeItem] 刷新子目录失败:', err))
     }
   }, [refreshVersion]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -715,7 +869,9 @@ function FileTreeItem({
     if (!expanded && !childrenLoaded) {
       try {
         const items = await window.electronAPI.listDirectory(entry.path, access)
-        setChildren(items.map((child) => ({ ...child, scope: entry.scope, rootPath: entry.rootPath })))
+        const scoped = items.map((child) => ({ ...child, scope: entry.scope, rootPath: entry.rootPath }))
+        onRegisterEntries(scoped)
+        setChildren(scoped)
         setChildrenLoaded(true)
 
         // 首次展开空目录时，延迟重试一次（应对 Agent 正在写入文件的时序问题）
@@ -748,16 +904,59 @@ function FileTreeItem({
     }
   }
 
-  /** 拖拽到 Agent 输入框：写入面板文件引用载荷 */
+  /** 拖拽到 Agent 输入框或文件面板目录：写入面板文件引用/移动载荷（支持多选） */
   const handleRowDragStart = React.useCallback((e: React.DragEvent): void => {
     e.stopPropagation()
-    setFilePanelDragData(e.dataTransfer, [{
-      path: entry.path,
-      name: entry.name,
-      isDirectory: entry.isDirectory,
-      scope: entry.scope,
-    }])
-  }, [entry.path, entry.name, entry.isDirectory, entry.scope])
+    setFilePanelDragData(e.dataTransfer, getDragItems(entry))
+  }, [entry, getDragItems])
+
+  const handleRowDragEnd = React.useCallback((): void => {
+    clearFilePanelDragData()
+    clearSpringExpandTimer()
+    setIsDragOverDir(false)
+  }, [clearSpringExpandTimer])
+
+  const handleRowDragOver = React.useCallback((e: React.DragEvent): void => {
+    if (!entry.isDirectory || !hasFilePanelDragData(e.dataTransfer)) return
+    const valid = canDropFilePanelItemsIntoDir(getActiveFilePanelDragItems(), entry.path)
+    if (!valid) {
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'none'
+      setIsDragOverDir(false)
+      clearSpringExpandTimer()
+      return
+    }
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'move'
+    setIsDragOverDir(true)
+    if (!expanded && springExpandTimerRef.current === null) {
+      springExpandTimerRef.current = setTimeout(() => {
+        springExpandTimerRef.current = null
+        void toggleDir()
+      }, 600)
+    }
+  }, [entry.isDirectory, entry.path, expanded, clearSpringExpandTimer]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleRowDragLeave = React.useCallback((e: React.DragEvent): void => {
+    if (!entry.isDirectory) return
+    const related = e.relatedTarget as Node | null
+    if (related && e.currentTarget.contains(related)) return
+    setIsDragOverDir(false)
+    clearSpringExpandTimer()
+  }, [entry.isDirectory, clearSpringExpandTimer])
+
+  const handleRowDrop = React.useCallback((e: React.DragEvent): void => {
+    if (!entry.isDirectory || !hasFilePanelDragData(e.dataTransfer)) return
+    e.preventDefault()
+    e.stopPropagation()
+    setIsDragOverDir(false)
+    clearSpringExpandTimer()
+    const items = getFilePanelDragData(e.dataTransfer)
+    clearFilePanelDragData()
+    if (!items || !canDropFilePanelItemsIntoDir(items, entry.path)) return
+    void onDropIntoDir(entry.path, items, entry.name)
+  }, [entry.isDirectory, entry.path, entry.name, clearSpringExpandTimer, onDropIntoDir])
 
   /** 删除后刷新子目录 */
   const handleRefreshAfterDelete = async (): Promise<void> => {
@@ -862,17 +1061,22 @@ function FileTreeItem({
         onClick={handleClick}
         draggable={!isRenaming}
         onDragStart={handleRowDragStart}
+        onDragEnd={handleRowDragEnd}
+        onDragOver={handleRowDragOver}
+        onDragLeave={handleRowDragLeave}
+        onDrop={handleRowDrop}
       >
         <span
           aria-hidden="true"
           className={cn(
             'pointer-events-none absolute inset-y-0 left-2 right-2 z-0 rounded-[17px] transition-colors',
-            // sticky 行 hover 用不透明色，避免下方滚动内容透出；普通行保持半透明柔和感
-            isSelected
-              ? 'bg-accent'
-              : isSticky
-                ? 'group-hover:bg-accent'
-                : 'group-hover:bg-accent/50',
+            isDragOverDir
+              ? 'bg-primary/15 ring-1 ring-inset ring-primary/50'
+              : isSelected
+                ? 'bg-accent'
+                : isSticky
+                  ? 'group-hover:bg-accent'
+                  : 'group-hover:bg-accent/50',
           )}
         />
         {/* sticky 行祖先链竖线，逻辑见 tree-row-layout.tsx 的 AncestorGuides */}
@@ -1122,6 +1326,9 @@ function FileTreeItem({
               onDelete={onDelete}
               onMove={onMove}
               onPromoteToProject={onPromoteToProject}
+              getDragItems={getDragItems}
+              onRegisterEntries={onRegisterEntries}
+              onDropIntoDir={onDropIntoDir}
               showSessionBadge={showSessionBadge}
               onRefresh={handleRefreshAfterDelete}
               onClearSelection={onClearSelection}

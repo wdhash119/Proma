@@ -1,10 +1,20 @@
 import { cpSync, existsSync, renameSync, rmSync, statSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 
 function errorCode(error: unknown): string | undefined {
   if (!error || typeof error !== 'object' || !('code' in error)) return undefined
   const code = (error as { code?: unknown }).code
   return typeof code === 'string' ? code : undefined
+}
+
+function isSameOrSubpath(parentPath: string, candidatePath: string): boolean {
+  const norm = (p: string): string => {
+    const trimmed = p.replace(/[/\\]+$/, '')
+    return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+  }
+  const parent = norm(parentPath)
+  const candidate = norm(candidatePath)
+  return candidate === parent || candidate.startsWith(parent + sep)
 }
 
 /**
@@ -19,6 +29,10 @@ export function movePathSafely(sourcePath: string, targetDir: string): string {
   if (!statSync(target).isDirectory()) {
     throw new Error('目标路径不是文件夹')
   }
+  const sourceStats = statSync(source)
+  if (sourceStats.isDirectory() && isSameOrSubpath(source, target)) {
+    throw new Error('不能将文件夹移动到自身或其子目录中')
+  }
   if (source === destination) return destination
   if (existsSync(destination)) {
     throw new Error(`目标文件已存在: ${basename(source)}`)
@@ -31,7 +45,6 @@ export function movePathSafely(sourcePath: string, targetDir: string): string {
     if (errorCode(error) !== 'EXDEV') throw error
   }
 
-  const sourceStats = statSync(source)
   cpSync(source, destination, {
     recursive: sourceStats.isDirectory(),
     errorOnExist: true,

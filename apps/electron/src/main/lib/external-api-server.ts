@@ -1240,7 +1240,16 @@ export class ExternalApiServer {
       return
     }
 
-    const result = await this.enqueueOrExecuteRun(meta, token, modelTarget, message, timeoutMs)
+    // 同步响应客户端断开时同样中止运行，避免断开后继续消耗模型/工具额度。
+    const syncAbort = new AbortController()
+    const onSyncClose = (): void => { if (!res.writableEnded) syncAbort.abort() }
+    res.once('close', onSyncClose)
+    let result: RunExecutionResult
+    try {
+      result = await this.enqueueOrExecuteRun(meta, token, modelTarget, message, timeoutMs, { signal: syncAbort.signal })
+    } finally {
+      res.off('close', onSyncClose)
+    }
     if (result.status === 'completed') {
       sendJson(res, 200, result)
     } else if (result.status === 'timeout') {
@@ -1535,7 +1544,15 @@ export class ExternalApiServer {
       return
     }
 
-    const result = await this.enqueueOrExecuteRun(meta, token, modelTarget, prompt, DEFAULT_RUN_TIMEOUT_MS)
+    const syncAbort = new AbortController()
+    const onSyncClose = (): void => { if (!res.writableEnded) syncAbort.abort() }
+    res.once('close', onSyncClose)
+    let result: RunExecutionResult
+    try {
+      result = await this.enqueueOrExecuteRun(meta, token, modelTarget, prompt, DEFAULT_RUN_TIMEOUT_MS, { signal: syncAbort.signal })
+    } finally {
+      res.off('close', onSyncClose)
+    }
     if (result.status !== 'completed') {
       sendError(res, result.status === 'timeout' ? 504 : 500, result.status === 'timeout' ? 'run_timeout' : 'run_failed', result.error ?? '会话运行失败')
       return

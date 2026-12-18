@@ -133,6 +133,7 @@ import {
 import { registerGlobalShortcut, unregisterAllGlobalShortcuts } from './lib/global-shortcut-service'
 import { disposeChangeRequestService, initChangeRequestService } from './lib/change-request-service'
 import { initExternalApiServer, stopExternalApiServer } from './lib/external-api-server'
+import { sweepOrphanSessionApiTokens } from './lib/external-api-token-store'
 import { setPromaVersion } from '@proma/core'
 import { canRecoverRenderer, RENDERER_RECOVERY_WINDOW_MS } from './lib/renderer-process-recovery'
 import { TRAY_IPC_CHANNELS } from '../types'
@@ -735,6 +736,16 @@ async function bootstrap(): Promise<void> {
 
   // 收敛上次退出时遗留的运行中委派子会话（内存态丢失，无法续跑）
   safeRun('markRunningDelegationsAsInterrupted', markRunningDelegationsAsInterrupted)
+
+  // 清扫已删除会话遗留的单会话外部 API Key（例如删除时写盘失败的补偿；索引/存储损坏时保守中止）
+  safeRun('sweepOrphanSessionApiTokens', () => {
+    const result = sweepOrphanSessionApiTokens()
+    if (result.removed > 0) {
+      console.log(`[启动] 已清扫 ${result.removed} 个已删除会话的孤儿外部 API Key`)
+    } else if (result.aborted) {
+      console.warn('[启动] 孤儿外部 API Key 清扫已保守中止')
+    }
+  })
 
   // 定时回收已登记退役且过宽限期的旧 Pi session artifact（启动后延迟执行一次）
   safeRun('startRetiredPiSessionArtifactSweep', () => {

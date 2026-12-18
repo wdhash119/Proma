@@ -1265,6 +1265,7 @@ export function deleteAgentSession(id: string): void {
       console.log(`[Agent 会话] 已清理关联的外部 API Key (${removedTokens} 个): ${id}`)
     }
   } catch (error) {
+    // 写盘失败时残留的孤儿 Key 会在下次应用启动的 sweepOrphanSessionApiTokens 中按现存会话清单回收。
     console.warn(`[Agent 会话] 清理关联外部 API Key 失败 (${id}):`, error)
   }
 
@@ -1309,7 +1310,8 @@ function removeLiveCompactSidecar(piSessionFile: string | undefined): void {
 /**
  * 收集会话及其全部委派子会话。
  */
-function collectSessionTreeIds(sessions: AgentSessionMeta[], sessionId: string): Set<string> {
+/** 收集会话及其全部委派子会话（按 sourceDelegationId + parent/root 关系递归）。 */
+export function collectSessionTreeIds(sessions: AgentSessionMeta[], sessionId: string): Set<string> {
   const ids = new Set<string>([sessionId])
   let changed = true
 
@@ -1332,6 +1334,14 @@ function collectSessionTreeIds(sessions: AgentSessionMeta[], sessionId: string):
   }
 
   return ids
+}
+
+/** 返回指定会话的全部委派子会话 ID（不含会话自身）。 */
+export function listDelegatedDescendantSessionIds(sessionId: string): string[] {
+  const index = readIndex()
+  const ids = collectSessionTreeIds(index.sessions, sessionId)
+  ids.delete(sessionId)
+  return [...ids]
 }
 
 function moveSessionWorkspaceDir(session: AgentSessionMeta, targetWorkspaceSlug: string): void {

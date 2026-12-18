@@ -22,7 +22,7 @@ import {
   type SessionApiTokenSummary,
   type UpdateExternalApiConfigInput,
 } from '@proma/shared'
-import { getConfigDir } from './config-paths'
+import { getAgentSessionsIndexPath, getConfigDir } from './config-paths'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 
 export const DEFAULT_EXTERNAL_API_HOST = '127.0.0.1'
@@ -253,6 +253,52 @@ export function removeTokensForDeletedSession(sessionId: string, configDir?: str
   const removed = before - store.tokens.length
   if (removed > 0) writeStore(store, configDir)
   return removed
+}
+
+export interface OrphanTokenSweepResult {
+  removed: number
+  aborted: boolean
+}
+
+/**
+ * 启动时清扫已删除会话遗留的单会话 Token（全局 Key 与有效会话 Key 保留）。
+ * 会话索引损坏或 Token 存储损坏时保守中止，不误删任何 Key。
+ */
+export function sweepOrphanSessionApiTokens(configDir?: string): OrphanTokenSweepResult {
+  const sessionsIndexPath = configDir
+    ? join(configDir, 'agent-sessions.json')
+    : getAgentSessionsIndexPath()
+  const existingSessionIds = new Set<string>()
+  if (existsSync(sessionsIndexPath) || existsSync(`${sessionsIndexPath}.bak`)) {
+    const indexData = readJsonFileSafe<{ sessions?: unknown }>(sessionsIndexPath)
+    if (!indexData || !Array.isArray(indexData.sessions)) {
+      console.warn(`[ExternalAPI] 会话索引无法解析，跳过孤儿 Token 清扫: ${sessionsIndexPath}`)
+      return { removed: 0, aborted: true }
+    }
+    for (const item of indexData.sessions) {
+      if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+        existingSessionIds.add((item as { id: string }).id)
+      }
+    }
+  }
+
+  let store: ExternalApiStoreFile
+  try {
+    store = readStore(configDir, { forWrite: true })
+  } catch (error) {
+    console.warn('[ExternalAPI] Token 存储损坏，跳过孤儿 Token 清扫:', error)
+    return { removed: 0, aborted: true }
+  }
+  const kept = store.tokens.filter((token) => token.scope !== 'session' || existingSessionIds.has(token.sessionId))
+  const removed = store.tokens.length - kept.length
+  if (removed === 0) return { removed: 0, aborted: false }
+  try {
+    writeStore({ ...store, tokens: kept }, configDir)
+  } catch (error) {
+    console.warn('[ExternalAPI] 写入孤儿 Token 清扫结果失败:', error)
+    return { removed: 0, aborted: true }
+  }
+  return { removed, aborted: false }
 }
 
 export interface VerifyTokenResult {

@@ -38,7 +38,7 @@ export interface McpSessionBridge {
   createSession?: (input: { title?: string; workspaceId?: string }) => Promise<unknown>
   getSession: (sessionId: string) => Promise<unknown>
   getMessages: (sessionId: string, limit: number) => Promise<unknown>
-  sendMessage: (sessionId: string, message: string, timeoutMs?: number) => Promise<{
+  sendMessage: (sessionId: string, message: string, timeoutMs?: number, signal?: AbortSignal) => Promise<{
     runId: string
     sessionId: string
     status: string
@@ -190,6 +190,7 @@ const MCP_TOOLS = [
 export async function handleMcpRequest(
   req: JsonRpcRequest,
   bridge: McpSessionBridge,
+  options?: { signal?: AbortSignal },
 ): Promise<JsonRpcResponse | null> {
   // JSON-RPC Notification（无 id）不需要响应
   const isNotification = req.id === undefined
@@ -215,7 +216,7 @@ export async function handleMcpRequest(
         },
         serverInfo: {
           name: 'proma-session-mcp',
-          version: '0.1.4',
+          version: '0.1.5',
         },
       },
     }
@@ -394,10 +395,22 @@ export async function handleMcpRequest(
         const timeoutSeconds = typeof toolArgs.timeoutSeconds === 'number' && toolArgs.timeoutSeconds > 0
           ? toolArgs.timeoutSeconds
           : undefined
+        const signal = options?.signal
+        if (signal?.aborted) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: '请求已取消' }],
+            },
+          }
+        }
         const res = await bridge.sendMessage(
           sessionId,
           message,
           timeoutSeconds !== undefined ? Math.round(timeoutSeconds * 1000) : undefined,
+          signal,
         )
         const isError = res.status !== 'completed'
         const text = isError
@@ -469,7 +482,7 @@ register({
       createSession: (input) => getClient().createSession(input),
       getSession: (sessionId) => getClient().getSession(sessionId),
       getMessages: (sessionId, limit) => getClient().getMessages(sessionId, limit),
-      sendMessage: (sessionId, message, timeoutMs) => getClient().runSync(sessionId, message, timeoutMs),
+      sendMessage: (sessionId, message, timeoutMs, signal) => getClient().runSync(sessionId, message, timeoutMs, signal),
       stopSession: (sessionId) => getClient().stopSession(sessionId),
       getWeChatStatus: () => getClient().getWeChatStatus(),
       sendWeChat: (params) => getClient().sendWeChat(params),
@@ -500,6 +513,7 @@ register({
     }
 
     const activeRequests = new Set<Promise<void>>()
+    const inFlightControllers = new Map<string, AbortController>()
     const processLine = async (line: string): Promise<void> => {
       let parsed: unknown
       try {
@@ -514,17 +528,32 @@ register({
         return
       }
       const req = parsed as JsonRpcRequest
+      if (req.method === 'notifications/cancelled') {
+        const targetId = req.params?.requestId
+        if (typeof targetId === 'string' || typeof targetId === 'number') {
+          inFlightControllers.get(String(targetId))?.abort()
+        }
+        return
+      }
+      const controller = new AbortController()
+      const requestKey = typeof req.id === 'string' || typeof req.id === 'number' ? String(req.id) : undefined
+      if (requestKey !== undefined) inFlightControllers.set(requestKey, controller)
       try {
         // 并发派发请求，避免长耗时 send_message 阻塞 ping / 其它工具 / stop 请求。
-        const resp = await handleMcpRequest(req, bridge)
-        if (resp) await writeResponse(resp)
+        const resp = await handleMcpRequest(req, bridge, { signal: controller.signal })
+        // 已被 notifications/cancelled 取消的请求不再回写响应。
+        if (resp && !controller.signal.aborted) await writeResponse(resp)
       } catch (error) {
-        const id = typeof req.id === 'string' || typeof req.id === 'number' ? req.id : null
-        await writeResponse({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
-        })
+        if (!controller.signal.aborted) {
+          const id = typeof req.id === 'string' || typeof req.id === 'number' ? req.id : null
+          await writeResponse({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+          })
+        }
+      } finally {
+        if (requestKey !== undefined) inFlightControllers.delete(requestKey)
       }
     }
 

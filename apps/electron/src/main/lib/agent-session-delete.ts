@@ -6,7 +6,7 @@
  */
 
 import { dirname } from 'node:path'
-import { deleteAgentSession, getAgentSessionMeta, listAgentSessions } from './agent-session-manager'
+import { deleteAgentSession, getAgentSessionMeta, listAgentSessions, listDelegatedDescendantSessionIds } from './agent-session-manager'
 import { clearAgentQueuedMessages, stopAgentAndDrain } from './agent-service'
 import {
   getWorkspaceAttachedDirectories,
@@ -42,30 +42,47 @@ export function releaseAttachedFileWatchers(filePaths: readonly string[] | undef
   }
 }
 
+/** 清理单个会话的运行态与附属资源（不删除会话索引与消息文件）。 */
+async function cleanupSessionResources(sessionId: string): Promise<void> {
+  // Tombstone first so a headless run still in async preflight cannot start
+  // or recreate its transcript after this handler removes session files.
+  await stopAgentAndDrain(sessionId)
+  // 清理权限服务中该会话的白名单
+  permissionService.clearSessionWhitelist(sessionId)
+  permissionService.clearSessionPending(sessionId)
+  // 清理 AskUser 服务中的待处理请求
+  askUserService.clearSessionPending(sessionId)
+  // 清理 ExitPlanMode 服务中的待处理请求
+  exitPlanService.clearSessionPending(sessionId)
+  clearAgentQueuedMessages(sessionId)
+  // 清理自操作的引用与在途指令，避免会话删除后仍持有主窗口 debugger 引用。
+  promaSelfController.disposeSession(sessionId)
+  // 预览会话持有驱动采集会话，删除会话时必须一并回收。
+  computerUsePreview.finishSession(sessionId)
+  await browserController.close(sessionId)
+  closeTerminalsForSession(sessionId)
+}
+
 /**
- * 完整删除一个会话。
+ * 完整删除一个会话，并级联删除其委派子会话（协作/深研子 Agent 的 parent/root 树）。
  *
  * 调用方无需再单独调用 stopSession/deleteAgentSession；重复删除不存在的会话应视为无害。
  */
 export async function deleteAgentSessionCompletely(id: string): Promise<void> {
-  const attachedFiles = getAgentSessionMeta(id)?.attachedFiles
-  // Tombstone first so a headless run still in async preflight cannot start
-  // or recreate its transcript after this handler removes session files.
-  await stopAgentAndDrain(id)
-  // 清理权限服务中该会话的白名单
-  permissionService.clearSessionWhitelist(id)
-  permissionService.clearSessionPending(id)
-  // 清理 AskUser 服务中的待处理请求
-  askUserService.clearSessionPending(id)
-  // 清理 ExitPlanMode 服务中的待处理请求
-  exitPlanService.clearSessionPending(id)
-  clearAgentQueuedMessages(id)
-  // 清理自操作的引用与在途指令，避免会话删除后仍持有主窗口 debugger 引用。
-  promaSelfController.disposeSession(id)
-  // 预览会话持有驱动采集会话，删除会话时必须一并回收。
-  computerUsePreview.finishSession(id)
-  await browserController.close(id)
-  closeTerminalsForSession(id)
+  const descendantIds = listDelegatedDescendantSessionIds(id)
+  const allIds = [...descendantIds, id]
+  const attachedFiles = allIds.flatMap((sessionId) => getAgentSessionMeta(sessionId)?.attachedFiles ?? [])
+
+  // 先清理并删除子会话，再删除主会话；单个子会话失败不阻塞其余会话删除。
+  for (const childId of descendantIds) {
+    try {
+      await cleanupSessionResources(childId)
+      deleteAgentSession(childId)
+    } catch (error) {
+      console.warn(`[Agent 会话] 级联删除委派子会话失败 (${childId}):`, error)
+    }
+  }
+  await cleanupSessionResources(id)
   deleteAgentSession(id)
   releaseAttachedFileWatchers(attachedFiles)
 }

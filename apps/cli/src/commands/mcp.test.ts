@@ -199,3 +199,53 @@ describe('proma mcp stdio protocol', () => {
     expect((globalList?.result as { tools: Array<{ name: string }> }).tools).toHaveLength(8)
   })
 })
+
+describe('proma mcp 取消在途请求', () => {
+  test('Given 长耗时 send_message 正在等待 When 收到 abort signal Then 透传 signal 并返回取消错误', async () => {
+    const bridge = createMockBridge()
+    let capturedSignal: AbortSignal | undefined
+    bridge.sendMessage = async (_sessionId, _message, _timeoutMs, signal) => {
+      capturedSignal = signal
+      await new Promise<void>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('aborted'))
+          return
+        }
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+      return { runId: 'r', sessionId: 's', status: 'cancelled', text: '', durationMs: 0 }
+    }
+
+    const controller = new AbortController()
+    const pending = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: { name: 'proma_send_message', arguments: { message: '慢任务' } },
+    }, bridge, { signal: controller.signal })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    controller.abort()
+    const resp = await pending
+    expect(capturedSignal).toBe(controller.signal)
+    expect(capturedSignal?.aborted).toBe(true)
+    const result = resp?.result as { isError?: boolean; content?: Array<{ text?: string }> }
+    expect(result.isError).toBe(true)
+    expect(result.content?.[0]?.text).toContain('aborted')
+  })
+
+  test('Given 已取消的 signal When 调用 send_message Then 直接返回请求已取消且不调用 bridge', async () => {
+    const bridge = createMockBridge()
+    const controller = new AbortController()
+    controller.abort()
+    const resp = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 22,
+      method: 'tools/call',
+      params: { name: 'proma_send_message', arguments: { message: '不应执行' } },
+    }, bridge, { signal: controller.signal })
+    const result = resp?.result as { isError?: boolean; content?: Array<{ text?: string }> }
+    expect(result.isError).toBe(true)
+    expect(result.content?.[0]?.text).toContain('请求已取消')
+    expect(bridge.calls).toEqual([])
+  })
+})

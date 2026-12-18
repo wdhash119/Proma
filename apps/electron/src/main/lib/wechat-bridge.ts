@@ -22,6 +22,7 @@ import { getDecryptedCredentials, saveWeChatCredentials, clearWeChatCredentials,
 import { getWeChatBindingsPath, getWeChatSyncPath } from './config-paths'
 import { BridgeCommandHandler, type BridgeAttachment } from './bridge-command-handler'
 import { resolveExternalWeChatTarget } from './wechat-external-target'
+import { WeChatContextTokenCache } from './wechat-context-token-cache'
 import { createJsonBridgeChatBindingStore } from './bridge-binding-store'
 import { registerBridgeOutbound } from './bridge-outbound-registry'
 import { onAbort } from './abort-utils'
@@ -697,9 +698,7 @@ class WeChatBridge {
   private pendingImages = new Map<string, { images: WeChatImageAttachment[]; createdAt: number }>()
   private pendingFiles = new Map<string, { files: WeChatFileAttachment[]; createdAt: number }>()
   /** 记录每个微信 chatId 最近收到的 contextToken，供外部 API 主动推送消息时复用（有容量与过期上限） */
-  private lastContextTokens = new Map<string, { token: string; updatedAt: number }>()
-  private static readonly CONTEXT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000
-  private static readonly CONTEXT_TOKENS_MAX = 200
+  private lastContextTokens = new WeChatContextTokenCache()
   private static readonly PENDING_IMAGES_TTL = 10 * 60 * 1000 // 10 minutes
   private static readonly PENDING_IMAGES_MAX = 15
   private static readonly PENDING_FILES_MAX = 15
@@ -739,34 +738,12 @@ class WeChatBridge {
     return { ...this.state }
   }
 
-  private pruneLastContextTokens(now = Date.now()): void {
-    for (const [chatId, entry] of this.lastContextTokens) {
-      if (now - entry.updatedAt > WeChatBridge.CONTEXT_TOKEN_TTL_MS) {
-        this.lastContextTokens.delete(chatId)
-      }
-    }
-    while (this.lastContextTokens.size > WeChatBridge.CONTEXT_TOKENS_MAX) {
-      const oldest = this.lastContextTokens.keys().next().value
-      if (oldest === undefined) break
-      this.lastContextTokens.delete(oldest)
-    }
-  }
-
   private rememberContextToken(chatId: string, contextToken: string): void {
-    if (!chatId || !contextToken) return
-    this.lastContextTokens.delete(chatId)
-    this.lastContextTokens.set(chatId, { token: contextToken, updatedAt: Date.now() })
-    this.pruneLastContextTokens()
+    this.lastContextTokens.remember(chatId, contextToken)
   }
 
   private getCachedContextToken(chatId: string): string {
-    const entry = this.lastContextTokens.get(chatId)
-    if (!entry) return ''
-    if (Date.now() - entry.updatedAt > WeChatBridge.CONTEXT_TOKEN_TTL_MS) {
-      this.lastContextTokens.delete(chatId)
-      return ''
-    }
-    return entry.token
+    return this.lastContextTokens.get(chatId)
   }
 
   /** 列出微信聊天与 Proma 会话的当前绑定关系 */
@@ -778,10 +755,10 @@ class WeChatBridge {
     modelId?: string
     hasContextToken: boolean
   }> {
-    this.pruneLastContextTokens()
+    this.lastContextTokens.prune()
     return this.commandHandler.listBindings().map((binding) => ({
       ...binding,
-      hasContextToken: Boolean(this.getCachedContextToken(binding.chatId)),
+      hasContextToken: this.lastContextTokens.has(binding.chatId),
     }))
   }
 

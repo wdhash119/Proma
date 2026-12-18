@@ -115,8 +115,10 @@ print(resp.choices[0].message.content)
 - **损坏保护**：配置文件无法解析时读取降级为禁用空配置、写入与鉴权失败关闭，绝不用空 Token 列表覆盖原文件。
 - **常量时间校验**：请求鉴权时使用 `crypto.timingSafeEqual` 比对哈希，防范时序攻击；使用统计（`requestCount`/`lastUsedAt`）在内存累计并节流合并写盘。
 - **鉴权请求头**：支持 `Authorization: Bearer <token>` 或 `x-api-key: <token>`。
-- **删会话级联清理**：在桌面端或通过全局 API 删除会话时走同一完整删除流程（元墓碑 + 等待运行收束、权限/AskUser/ExitPlan/队列/浏览器/终端/预览/文件监听清理），并由 `deleteAgentSession(id)` 调用 `removeTokensForDeletedSession(id)` 吊销该会话关联的所有单会话 Token（清理失败仅告警，属尽力而为）。
+- **删会话级联清理**：在桌面端或通过全局 API 删除会话时走同一完整删除流程（元墓碑 + 等待运行收束、权限/AskUser/ExitPlan/队列/浏览器/终端/预览/文件监听清理），**并级联删除该会话的委派子会话（`parentSessionId`/`rootSessionId` + `sourceDelegationId` 树）**，最后由 `deleteAgentSession(id)` 调用 `removeTokensForDeletedSession(id)` 吊销关联单会话 Token（清理失败仅告警，属尽力而为）。
+- **启动孤儿 Token 清扫**：应用启动时按当前会话索引清扫已删除会话遗留的单会话 Token；会话索引或 Token 存储损坏时保守中止，不误删有效 Key。
 - **创建 Key 不隐式启服**：若用户已把本地 API 服务开关关闭，创建 Token 不会自动把 `enabled` 改回 true 或启动监听；需在弹窗中手动开启服务。
+- **创建确认**：生成全局编排 Key 或选择 `bypassPermissions` 时弹窗会要求二次确认，说明跨会话访问或自动执行工具的风险。
 
 ### 3.2 权限策略与并发策略
 

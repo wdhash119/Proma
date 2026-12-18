@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { Channel } from '@proma/shared'
 import { ChannelRow } from './ChannelSettings'
@@ -39,5 +41,30 @@ describe('ChannelRow 可访问性语义', () => {
     const editButtonHtml = html.slice(html.lastIndexOf('<button', editStart), editClose)
     expect(editButtonHtml.match(/<button/g)?.length ?? 0).toBe(1)
     expect(editButtonHtml).not.toContain('role="switch"')
+  })
+})
+
+describe('模型配置页面清理项', () => {
+  test('Given 渠道配置列表 When 检查 Then 不再渲染下载商业版推广横幅', () => {
+    const source = readFileSync(join(import.meta.dir, 'ChannelSettings.tsx'), 'utf-8')
+    expect(source).not.toContain('下载商业版')
+    expect(source).not.toContain('PromaProviderCard')
+    expect(source).not.toContain('Proma 商业版')
+  })
+
+  test('Given 渠道表单 When 手动修改 Base URL Then 不再弹出第三方中转站风险确认弹窗或阻断保存', () => {
+    const source = readFileSync(join(import.meta.dir, 'ChannelForm.tsx'), 'utf-8')
+    expect(source).not.toContain('确认使用第三方中转站')
+    expect(source).not.toContain('requiresBaseUrlRiskAcknowledgement')
+    expect(source).not.toContain('showBaseUrlRiskDialog')
+    expect(source).not.toContain('requestBaseUrlRiskAcknowledgement')
+    expect(source).not.toContain('isThirdPartyBaseUrl')
+  })
+
+  test('Given API Key 弹窗 When 创建全局或自动放行 Key Then 存在二次确认提示', () => {
+    const source = readFileSync(join(import.meta.dir, '../agent/SessionApiDialog.tsx'), 'utf-8')
+    expect(source).toContain('创建全局编排 API Key？')
+    expect(source).toContain('授予自动放行工具权限？')
+    expect(source).toContain('handleConfirmCreateToken')
   })
 })

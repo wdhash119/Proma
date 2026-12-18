@@ -13,6 +13,7 @@ import {
   listSessionApiTokens,
   removeTokensForDeletedSession,
   revokeSessionApiToken,
+  sweepOrphanSessionApiTokens,
   updateExternalApiConfig,
   verifySessionApiToken,
 } from './external-api-token-store'
@@ -44,6 +45,35 @@ describe('外部 API 存储可靠性', () => {
     expect(verifySessionApiToken('pm_sess_invalid', undefined, dir)).toBeNull()
     // 原损坏文件保持不变，未被空配置覆盖
     expect(readFileSync(storePath, 'utf-8')).toBe(corrupt)
+  })
+})
+
+describe('启动孤儿 Token 清扫与删除失败补偿', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'proma-token-orphan-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('移除已删除会话的单会话 Key，保留有效会话与全局编排 Key', () => {
+    createSessionApiToken({ sessionId: 'sess-valid', name: '有效会话' }, dir)
+    createSessionApiToken({ sessionId: 'sess-deleted', name: '已删除会话' }, dir)
+    createSessionApiToken({ scope: 'global', name: '全局' }, dir)
+    writeFileSync(join(dir, 'agent-sessions.json'), JSON.stringify({ sessions: [{ id: 'sess-valid' }] }), 'utf-8')
+
+    const result = sweepOrphanSessionApiTokens(dir)
+    expect(result).toEqual({ removed: 1, aborted: false })
+    expect(listSessionApiTokens('sess-valid', dir)).toHaveLength(1)
+    expect(listSessionApiTokens('sess-deleted', dir)).toHaveLength(0)
+    expect(listGlobalApiTokens(dir)).toHaveLength(1)
+  })
+
+  test('会话索引损坏时保守中止，不误删任何单会话 Key', () => {
+    createSessionApiToken({ sessionId: 'sess-1', name: '会话 1' }, dir)
+    writeFileSync(join(dir, 'agent-sessions.json'), '{broken-index', 'utf-8')
+
+    const result = sweepOrphanSessionApiTokens(dir)
+    expect(result.aborted).toBe(true)
+    expect(result.removed).toBe(0)
+    expect(listSessionApiTokens('sess-1', dir)).toHaveLength(1)
   })
 })
 

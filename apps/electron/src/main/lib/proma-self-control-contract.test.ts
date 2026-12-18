@@ -92,6 +92,6 @@ describe('Proma 自操作契约', () => {
 
     // 删除流程已抽取为 IPC 与外部 API 共用的完整清理模块。
     expect(ipc).toContain('deleteAgentSessionCompletely(id)')
-    expect(deleteFlow).toContain('promaSelfController.disposeSession(id)')
+    expect(deleteFlow).toContain('promaSelfController.disposeSession(sessionId)')
   })
 })

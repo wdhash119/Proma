@@ -23,6 +23,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import {
@@ -88,6 +98,7 @@ export function SessionApiDialog({
 
   const [freshToken, setFreshToken] = React.useState<string | null>(null)
   const [revealFreshToken, setRevealFreshToken] = React.useState(false)
+  const [showCreateConfirm, setShowCreateConfirm] = React.useState(false)
   const [snippetTab, setSnippetTab] = React.useState<SnippetTab>('openai-python')
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
 
@@ -127,6 +138,7 @@ export function SessionApiDialog({
       setRevealFreshToken(false)
       setCopiedKey(null)
       setConfirmRevokeId(null)
+      setShowCreateConfirm(false)
     }
   }, [open, loadData])
 
@@ -159,7 +171,7 @@ export function SessionApiDialog({
     }
   }
 
-  const handleCreateToken = async (): Promise<void> => {
+  const performCreateToken = async (): Promise<void> => {
     if (creating) return
     const requestScope = scopeTab
     const requestSessionId = activeScopeSessionId
@@ -193,6 +205,21 @@ export function SessionApiDialog({
     } finally {
       setCreating(false)
     }
+  }
+
+  const handleCreateToken = async (): Promise<void> => {
+    if (creating) return
+    // 全局作用域跨全部会话，或选择自动放行工具时，必须二次确认。
+    if (scopeTab === 'global' || permissionPolicy === 'bypassPermissions') {
+      setShowCreateConfirm(true)
+      return
+    }
+    await performCreateToken()
+  }
+
+  const handleConfirmCreateToken = async (): Promise<void> => {
+    setShowCreateConfirm(false)
+    await performCreateToken()
   }
 
   const handleRevokeToken = async (tokenId: string): Promise<void> => {
@@ -324,6 +351,7 @@ print(resp.choices[0].message.content)`,
                 setFreshToken(null)
                 setRevealFreshToken(false)
                 setConfirmRevokeId(null)
+                setShowCreateConfirm(false)
               }}
               className={`rounded-md px-3 py-1 transition-colors disabled:opacity-50 ${
                 scopeTab === 'session'
@@ -343,6 +371,7 @@ print(resp.choices[0].message.content)`,
                 setFreshToken(null)
                 setRevealFreshToken(false)
                 setConfirmRevokeId(null)
+                setShowCreateConfirm(false)
               }}
               className={`rounded-md px-3 py-1 transition-colors disabled:opacity-50 ${
                 scopeTab === 'global'
@@ -541,6 +570,36 @@ print(resp.choices[0].message.content)`,
           )}
         </div>
       </DialogContent>
+
+      <AlertDialog open={showCreateConfirm} onOpenChange={setShowCreateConfirm}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {scopeTab === 'global' && permissionPolicy === 'bypassPermissions'
+                ? '创建全局自动放行 API Key？'
+                : scopeTab === 'global'
+                  ? '创建全局编排 API Key？'
+                  : '授予自动放行工具权限？'}
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-xs">
+                {scopeTab === 'global' && (
+                  <p>全局编排 Key 可列举、创建、删除并调用你的全部会话，也能控制微信桥接与向任意微信聊天推送消息。请仅在可信外部 Agent 中使用并妥善保管。</p>
+                )}
+                {permissionPolicy === 'bypassPermissions' && (
+                  <p>自动放行工具（bypassPermissions）意味着外部调用无需你的确认即可执行工具，可能读写本地文件、运行命令或访问外部网络。</p>
+                )}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleConfirmCreateToken()}>
+              确认创建
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   )
 }

@@ -153,6 +153,19 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_RUN_CLIENT_TIMEOUT_MS = 10 * 60 * 1000
 const MAX_RESPONSE_TEXT_BYTES = 10 * 1024 * 1024
 
+function combineAbortSignals(timeoutSignal: AbortSignal, userSignal: AbortSignal): AbortSignal {
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any
+  if (typeof anyFn === 'function') return anyFn([timeoutSignal, userSignal])
+  const controller = new AbortController()
+  const abort = (): void => controller.abort()
+  if (timeoutSignal.aborted || userSignal.aborted) controller.abort()
+  else {
+    timeoutSignal.addEventListener('abort', abort, { once: true })
+    userSignal.addEventListener('abort', abort, { once: true })
+  }
+  return controller.signal
+}
+
 async function readResponseTextLimited(res: Response, maxBytes: number): Promise<string> {
   if (!res.body) return ''
   const reader = res.body.getReader()
@@ -217,7 +230,7 @@ export class PromaApiClient {
       method: init.method ?? 'GET',
       headers,
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: init.signal ?? timeoutSignal,
+      signal: init.signal ? combineAbortSignals(timeoutSignal, init.signal) : timeoutSignal,
       redirect: 'error',
     })
 
@@ -311,7 +324,7 @@ export class PromaApiClient {
     )
   }
 
-  async runSync(sessionId: string, message: string, timeoutMs?: number): Promise<ApiRunResult> {
+  async runSync(sessionId: string, message: string, timeoutMs?: number, signal?: AbortSignal): Promise<ApiRunResult> {
     return this.requestJson<ApiRunResult>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/runs`,
       {
@@ -322,6 +335,7 @@ export class PromaApiClient {
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         },
         timeoutMs: (timeoutMs ?? DEFAULT_RUN_CLIENT_TIMEOUT_MS) + 15_000,
+        ...(signal ? { signal } : {}),
       },
     )
   }

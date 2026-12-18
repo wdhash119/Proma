@@ -61,8 +61,8 @@ const BINARY: Asset = {
   remoteUrl: `${RELEASE_BASE_URL}/flash-sh-windows-x64.exe`,
   localPath: join('target', 'release', 'flash-sh.exe'),
   fileName: 'flash-sh.exe',
-  sha256: 'ed7f36a787547230077d371754110cf121e42a8a1aa7ef15c98dcd651a7a1d3c',
-  sizeBytes: 2_674_176,
+  sha256: 'b477cba287b05c34df099a74ed958afcba986fd725d442f4a869446e167f35d8',
+  sizeBytes: 2_759_168,
 }
 
 /** PATH shim 文件名：同一份二进制以这两个名字出现在 flash-sh 模式的前置目录。 */

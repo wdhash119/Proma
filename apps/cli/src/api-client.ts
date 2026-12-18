@@ -1,0 +1,308 @@
+/**
+ * Proma External API HTTP/SSE 客户端（electron-free，零外部依赖）。
+ *
+ * 自动发现规则（优先级由高到低）：
+ *   1. 显式传入 baseUrl（--base-url）
+ *   2. 环境变量 PROMA_API_URL
+ *   3. 发现文件 <configDir>/api-server.json
+ *
+ * Token 解析规则：
+ *   1. 显式传入 token（--token）
+ *   2. 环境变量 PROMA_API_TOKEN
+ */
+
+import { existsSync, readFileSync } from 'node:fs'
+import { getApiServerDiscoveryPath, type PathOptions } from './paths'
+
+export interface ApiDiscoveryInfo {
+  pid: number
+  host: string
+  port: number
+  baseUrl: string
+  startedAt: number
+}
+
+export interface ApiClientOptions {
+  baseUrl?: string
+  token?: string
+  pathOpts?: PathOptions
+}
+
+export interface ApiHealthResult {
+  ok: boolean
+  service: string
+}
+
+export interface ApiSessionInfo {
+  id: string
+  title: string
+  workspaceId: string | null
+  modelId: string | null
+  busy: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ApiMessageItem {
+  uuid?: string
+  role: 'user' | 'assistant'
+  text: string
+}
+
+export interface ApiMessagesResult {
+  sessionId: string
+  messages: ApiMessageItem[]
+}
+
+export interface ApiRunResult {
+  runId: string
+  sessionId: string
+  status: 'completed' | 'failed' | 'timeout'
+  text: string
+  error?: string
+  durationMs: number
+}
+
+export interface ApiSseEvent {
+  event: string
+  data: unknown
+}
+
+export class PromaApiError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'PromaApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+export function readApiDiscoveryFile(pathOpts: PathOptions = {}): ApiDiscoveryInfo | null {
+  const filePath = getApiServerDiscoveryPath(pathOpts)
+  if (!existsSync(filePath)) return null
+  try {
+    const raw = readFileSync(filePath, 'utf-8')
+    const parsed = JSON.parse(raw) as Partial<ApiDiscoveryInfo> | null
+    if (!parsed || typeof parsed.baseUrl !== 'string' || !parsed.baseUrl) return null
+    return {
+      pid: typeof parsed.pid === 'number' ? parsed.pid : 0,
+      host: typeof parsed.host === 'string' ? parsed.host : '127.0.0.1',
+      port: typeof parsed.port === 'number' ? parsed.port : 0,
+      baseUrl: parsed.baseUrl.replace(/\/+$/, ''),
+      startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function resolveApiBaseUrl(opts: ApiClientOptions = {}): string {
+  const explicit = opts.baseUrl?.trim() || process.env.PROMA_API_URL?.trim()
+  if (explicit) return explicit.replace(/\/+$/, '')
+
+  const discovered = readApiDiscoveryFile(opts.pathOpts)
+  if (discovered) return discovered.baseUrl
+
+  throw new Error(
+    '未发现运行中的 Proma 外部 API 服务。请先启动 Proma 并在会话右上角「API 访问」中生成 Key / 启动服务，或通过 --base-url / PROMA_API_URL 指定地址。',
+  )
+}
+
+export function resolveApiToken(explicitToken?: string): string {
+  const token = explicitToken?.trim() || process.env.PROMA_API_TOKEN?.trim()
+  if (!token) {
+    throw new Error('缺少 API Token。请通过 --token 或环境变量 PROMA_API_TOKEN 提供会话 Key。')
+  }
+  return token
+}
+
+export class PromaApiClient {
+  readonly baseUrl: string
+  private readonly token?: string
+
+  constructor(opts: ApiClientOptions = {}) {
+    this.baseUrl = resolveApiBaseUrl(opts)
+    this.token = opts.token?.trim() || process.env.PROMA_API_TOKEN?.trim() || undefined
+  }
+
+  private requireToken(): string {
+    return resolveApiToken(this.token)
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = {}
+    if (init.auth !== false) {
+      headers.Authorization = `Bearer ${this.requireToken()}`
+    }
+    if (init.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+    }
+
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      method: init.method ?? 'GET',
+      headers,
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: init.signal,
+    })
+
+    const text = await res.text()
+    let parsed: unknown = null
+    if (text) {
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        parsed = null
+      }
+    }
+
+    if (!res.ok) {
+      const errObj = (parsed && typeof parsed === 'object' && 'error' in parsed)
+        ? (parsed as { error?: { code?: string; message?: string } }).error
+        : undefined
+      throw new PromaApiError(
+        res.status,
+        errObj?.code ?? `http_${res.status}`,
+        errObj?.message ?? (text || `HTTP ${res.status}`),
+      )
+    }
+
+    return parsed as T
+  }
+
+  async health(): Promise<ApiHealthResult> {
+    return this.requestJson<ApiHealthResult>('/health', { auth: false })
+  }
+
+  /** 通过 /v1/models 推断当前 Scoped Token 绑定的 sessionId */
+  async resolveBoundSessionId(): Promise<string> {
+    const res = await this.requestJson<{ data?: Array<{ id?: string }> }>('/v1/models')
+    const firstId = res.data?.[0]?.id
+    if (firstId && firstId.startsWith('proma-session:')) {
+      return firstId.slice('proma-session:'.length)
+    }
+    throw new Error('无法从当前 Token 推断绑定的会话 ID，请显式指定 sessionId。')
+  }
+
+  async getSession(sessionId: string): Promise<ApiSessionInfo> {
+    return this.requestJson<ApiSessionInfo>(`/v1/sessions/${encodeURIComponent(sessionId)}`)
+  }
+
+  async getMessages(sessionId: string, limit = 50): Promise<ApiMessagesResult> {
+    const qs = `?limit=${encodeURIComponent(String(limit))}`
+    return this.requestJson<ApiMessagesResult>(`/v1/sessions/${encodeURIComponent(sessionId)}/messages${qs}`)
+  }
+
+  async stopSession(sessionId: string): Promise<{ ok: boolean; sessionId: string }> {
+    return this.requestJson<{ ok: boolean; sessionId: string }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/stop`,
+      { method: 'POST' },
+    )
+  }
+
+  async runSync(sessionId: string, message: string, timeoutMs?: number): Promise<ApiRunResult> {
+    return this.requestJson<ApiRunResult>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/runs`,
+      {
+        method: 'POST',
+        body: {
+          message,
+          mode: 'sync',
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        },
+      },
+    )
+  }
+
+  async runStream(
+    sessionId: string,
+    message: string,
+    onEvent: (ev: ApiSseEvent) => void,
+    timeoutMs?: number,
+  ): Promise<ApiRunResult | null> {
+    const res = await fetch(`${this.baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.requireToken()}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        message,
+        stream: true,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      }),
+    })
+
+    if (!res.ok) {
+      const text = await res.text()
+      let errCode = `http_${res.status}`
+      let errMsg = text || `HTTP ${res.status}`
+      try {
+        const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } }
+        if (parsed.error?.code) errCode = parsed.error.code
+        if (parsed.error?.message) errMsg = parsed.error.message
+      } catch {
+        /* ignore */
+      }
+      throw new PromaApiError(res.status, errCode, errMsg)
+    }
+
+    if (!res.body) return null
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let finalResult: ApiRunResult | null = null
+
+    const dispatchBlock = (block: string): void => {
+      let eventName = 'message'
+      const dataLines: string[] = []
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue
+        if (rawLine.startsWith('event:')) {
+          eventName = rawLine.slice(6).trim()
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trim())
+        }
+      }
+      if (dataLines.length === 0) return
+      const dataStr = dataLines.join('\n')
+      let data: unknown = dataStr
+      try {
+        data = JSON.parse(dataStr)
+      } catch {
+        /* keep string */
+      }
+      onEvent({ event: eventName, data })
+      if ((eventName === 'run.completed' || eventName === 'run.failed') && data && typeof data === 'object') {
+        finalResult = data as ApiRunResult
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+
+      let sepIndex = buffer.indexOf('\n\n')
+      while (sepIndex !== -1) {
+        const block = buffer.slice(0, sepIndex)
+        buffer = buffer.slice(sepIndex + 2)
+        dispatchBlock(block)
+        sepIndex = buffer.indexOf('\n\n')
+      }
+    }
+
+    if (buffer.trim()) {
+      dispatchBlock(buffer)
+    }
+
+    return finalResult
+  }
+}

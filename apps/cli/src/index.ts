@@ -25,10 +25,12 @@ import './commands/info'
 import './commands/outline'
 import './commands/search'
 import './commands/export'
+import './commands/api'
+import './commands/mcp'
 
 function printHelp(): void {
-  info('proma — Proma 会话渐进式读取 CLI\n')
-  info('用法: proma session <command> [args] [--flags]\n')
+  info('proma — Proma 会话读取与外部控制 CLI\n')
+  info('用法: proma [session] <command> [args] [--flags]\n')
   info('命令:')
   for (const c of allCommands()) {
     info(`  ${c.usage.padEnd(64)} ${c.summary}`)

@@ -22,10 +22,14 @@ export interface PathOptions {
   dev?: boolean
 }
 
-function resolveConfigDir(opts: PathOptions = {}): string {
+export function resolveConfigDir(opts: PathOptions = {}): string {
   if (opts.configDir) return opts.configDir
   const useDev = opts.dev || process.env.PROMA_DEV === '1'
   return join(homedir(), useDev ? '.proma-dev' : '.proma')
+}
+
+export function getApiServerDiscoveryPath(opts: PathOptions = {}): string {
+  return join(resolveConfigDir(opts), 'api-server.json')
 }
 
 export function getSessionsIndexPath(opts: PathOptions = {}): string {

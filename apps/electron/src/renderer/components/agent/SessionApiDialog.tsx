@@ -37,7 +37,7 @@ interface SessionApiDialogProps {
   sessionTitle: string
 }
 
-type SnippetTab = 'openai-python' | 'curl-native' | 'curl-openai'
+type SnippetTab = 'openai-python' | 'curl-native' | 'curl-openai' | 'proma-cli' | 'mcp-config'
 
 const PERMISSION_LABELS: Record<ExternalApiPermissionPolicy, string> = {
   bypassPermissions: '自动放行工具',
@@ -199,6 +199,19 @@ print(resp.choices[0].message.content)`,
   -H "Authorization: Bearer ${displayToken}" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"proma-session:${sessionId}","stream":true,"messages":[{"role":"user","content":"请汇报当前工作区进展"}]}'`,
+    'proma-cli': `PROMA_API_TOKEN="${displayToken}" proma api ask ${sessionId} "请汇报当前工作区进展" --stream`,
+    'mcp-config': JSON.stringify({
+      mcpServers: {
+        [`proma-${sessionId.slice(0, 8)}`]: {
+          command: 'proma',
+          args: ['mcp'],
+          env: {
+            PROMA_API_TOKEN: displayToken,
+            PROMA_API_URL: baseUrl,
+          },
+        },
+      },
+    }, null, 2),
   }
 
   return (
@@ -325,11 +338,13 @@ print(resp.choices[0].message.content)`,
         {/* 调用示例 */}
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {([
-                ['openai-python', 'OpenAI Python SDK'],
+                ['openai-python', 'OpenAI Python'],
                 ['curl-native', 'REST cURL'],
-                ['curl-openai', 'OpenAI SSE cURL'],
+                ['curl-openai', 'OpenAI SSE'],
+                ['proma-cli', 'proma CLI'],
+                ['mcp-config', 'MCP 配置'],
               ] as const).map(([tab, label]) => (
                 <button
                   key={tab}

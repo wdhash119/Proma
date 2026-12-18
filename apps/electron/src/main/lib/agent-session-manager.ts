@@ -55,6 +55,7 @@ import { convertLegacyMessage } from '@proma/session-core'
 import { assertEnabledModelForChannel } from './agent-model-selection'
 import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
 import { clearCollaborationBoard } from './agent-collaboration-board'
+import { removeTokensForDeletedSession } from './external-api-token-store'
 
 /**
  * 会话索引文件格式
@@ -825,7 +826,17 @@ interface SdkMessagesCacheEntry {
  * 每个条目可能持有长会话的完整消息数组，必须有界避免主进程内存无限增长。
  */
 const SDK_MESSAGES_CACHE_MAX = 16
+/** 缓存总字节预算（以消息文件大小为代理指标），防止长会话数组累计占用数百 MB。 */
+const SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 const sdkMessagesCache = new Map<string, SdkMessagesCacheEntry>()
+let sdkMessagesCacheTotalBytes = 0
+
+function deleteCachedSdkMessages(filePath: string): void {
+  const existing = sdkMessagesCache.get(filePath)
+  if (!existing) return
+  sdkMessagesCache.delete(filePath)
+  sdkMessagesCacheTotalBytes = Math.max(0, sdkMessagesCacheTotalBytes - existing.size)
+}
 
 /** 文件不存在时的稳定 revision；文件出现后 revision 会变化并触发重新读取。 */
 const MISSING_SDK_MESSAGES_REVISION = 'missing'
@@ -836,14 +847,14 @@ function buildSdkMessagesRevision(mtimeMs: number, size: number): string {
 
 /** 会话消息文件被本进程改写或删除后调用，确保下一次读取不会命中旧缓存。 */
 function invalidateSdkMessagesCache(filePath: string): void {
-  sdkMessagesCache.delete(filePath)
+  deleteCachedSdkMessages(filePath)
 }
 
 function getCachedSdkMessages(filePath: string, stats: Pick<Stats, 'mtimeMs' | 'size'>): SDKMessage[] | undefined {
   const cached = sdkMessagesCache.get(filePath)
   if (!cached) return undefined
   if (cached.mtimeMs !== stats.mtimeMs || cached.size !== stats.size) {
-    sdkMessagesCache.delete(filePath)
+    deleteCachedSdkMessages(filePath)
     return undefined
   }
   // 刷新 LRU 顺序：重新插入使其成为最近使用项。
@@ -857,12 +868,18 @@ function setCachedSdkMessages(
   stats: Pick<Stats, 'mtimeMs' | 'size'>,
   messages: SDKMessage[],
 ): void {
-  sdkMessagesCache.delete(filePath)
+  deleteCachedSdkMessages(filePath)
+  // 单个超大会话不进入缓存，避免与预算较劲；调用方仍能拿到本次读取结果。
+  if (stats.size > SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES) return
   sdkMessagesCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, messages })
-  while (sdkMessagesCache.size > SDK_MESSAGES_CACHE_MAX) {
+  sdkMessagesCacheTotalBytes += stats.size
+  while (
+    sdkMessagesCache.size > SDK_MESSAGES_CACHE_MAX
+    || sdkMessagesCacheTotalBytes > SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES
+  ) {
     const oldest = sdkMessagesCache.keys().next().value
     if (oldest === undefined) break
-    sdkMessagesCache.delete(oldest)
+    deleteCachedSdkMessages(oldest)
   }
 }
 
@@ -1162,7 +1179,7 @@ export function readTailSdkMessages(
  */
 export function updateAgentSessionMeta(
   id: string,
-  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'liveCompactState' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
+  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'liveCompactState' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationAgentName' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
 ): AgentSessionMeta {
   const index = readIndex()
   const idx = index.sessions.findIndex((s) => s.id === id)
@@ -1239,6 +1256,16 @@ export function deleteAgentSession(id: string): void {
 
   // 协同模式共享看板持久化文件随会话一起清理。
   clearCollaborationBoard(id)
+
+  // 外部 API 会话级 Token 随会话一起清理，避免孤儿 Key 残留。
+  try {
+    const removedTokens = removeTokensForDeletedSession(id)
+    if (removedTokens > 0) {
+      console.log(`[Agent 会话] 已清理关联的外部 API Key (${removedTokens} 个): ${id}`)
+    }
+  } catch (error) {
+    console.warn(`[Agent 会话] 清理关联外部 API Key 失败 (${id}):`, error)
+  }
 
   // 清理 session 工作目录
   if (removed.workspaceId) {
@@ -1533,6 +1560,8 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
         sdkSessionId: undefined,
         piSessionFile: undefined,
         piEntryBindings: {},
+        // 消息已清空，旧的 Live Compact 续跑状态不再属于本会话。
+        liveCompactState: undefined,
       })
     } catch (error) {
       if (originalContent !== null) {

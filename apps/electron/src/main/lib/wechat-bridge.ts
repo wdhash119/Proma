@@ -695,6 +695,8 @@ class WeChatBridge {
   private polling = false
   private pendingImages = new Map<string, { images: WeChatImageAttachment[]; createdAt: number }>()
   private pendingFiles = new Map<string, { files: WeChatFileAttachment[]; createdAt: number }>()
+  /** 记录每个微信 chatId 最近收到的 contextToken，供外部 API 主动推送消息时复用 */
+  private lastContextTokens = new Map<string, string>()
   private static readonly PENDING_IMAGES_TTL = 10 * 60 * 1000 // 10 minutes
   private static readonly PENDING_IMAGES_MAX = 15
   private static readonly PENDING_FILES_MAX = 15
@@ -732,6 +734,85 @@ class WeChatBridge {
   /** 获取当前状态 */
   getStatus(): WeChatBridgeState {
     return { ...this.state }
+  }
+
+  /** 列出微信聊天与 Proma 会话的当前绑定关系 */
+  listBindings(): Array<{
+    chatId: string
+    sessionId: string
+    workspaceId: string
+    channelId: string
+    modelId?: string
+    hasContextToken: boolean
+  }> {
+    return this.commandHandler.listBindings().map((binding) => ({
+      ...binding,
+      hasContextToken: Boolean(this.lastContextTokens.get(binding.chatId)),
+    }))
+  }
+
+  /** 将微信 chatId 绑定到指定 Proma 会话 */
+  bindChatToSession(chatId: string, sessionId: string): {
+    chatId: string
+    sessionId: string
+    workspaceId: string
+  } {
+    const binding = this.commandHandler.bindChatToSession(chatId, sessionId)
+    return {
+      chatId: binding.chatId,
+      sessionId: binding.sessionId,
+      workspaceId: binding.workspaceId,
+    }
+  }
+
+  /** 通过外部 API 主动向微信发送文本消息 */
+  async sendExternalText(params: {
+    chatId?: string
+    sessionId?: string
+    text: string
+    contextToken?: string
+  }): Promise<{ chatId: string; sessionId?: string }> {
+    if (!this.client || this.state.status !== 'connected') {
+      throw new Error('微信 Bridge 未连接，请先在 Proma 连接微信')
+    }
+    const text = params.text.trim()
+    if (!text) {
+      throw new Error('发送内容不能为空')
+    }
+
+    let targetChatId = params.chatId?.trim() || undefined
+    let resolvedSessionId = params.sessionId?.trim() || undefined
+
+    if (!targetChatId && resolvedSessionId) {
+      const binding = this.commandHandler.getBindingBySessionId(resolvedSessionId)
+      if (binding) {
+        targetChatId = binding.chatId
+      }
+    }
+
+    if (!targetChatId) {
+      const bindings = this.commandHandler.listBindings()
+      if (bindings.length === 1) {
+        targetChatId = bindings[0]!.chatId
+        resolvedSessionId = resolvedSessionId ?? bindings[0]!.sessionId
+      } else {
+        const creds = getDecryptedCredentials()
+        if (creds?.ilinkUserId) {
+          targetChatId = creds.ilinkUserId
+        }
+      }
+    }
+
+    if (!targetChatId) {
+      throw new Error('无法确定目标微信 chatId，请显式传入 chatId 或先从微信发一条消息建立会话绑定')
+    }
+
+    const contextToken = params.contextToken?.trim() || this.lastContextTokens.get(targetChatId) || ''
+    await this.sendTextChunked(targetChatId, text, contextToken)
+    return {
+      chatId: targetChatId,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+    }
   }
 
   /** 在删除项目时清理指向其会话的聊天绑定。 */
@@ -813,6 +894,7 @@ class WeChatBridge {
   logout(): void {
     this.stop()
     clearWeChatCredentials()
+    this.lastContextTokens.clear()
     this.getUpdatesBuf = ''
     this.saveSyncBuf()
     console.log('[微信 Bridge] 已登出')
@@ -1030,6 +1112,9 @@ class WeChatBridge {
 
     const chatId = msg.from_user_id
     const contextToken = msg.context_token
+    if (chatId && contextToken) {
+      this.lastContextTokens.set(chatId, contextToken)
+    }
     // iLink 机器人收到的消息都是一对一聊天，发送者就是会话 ID。
     const source = { senderId: msg.from_user_id, directMessage: true }
 

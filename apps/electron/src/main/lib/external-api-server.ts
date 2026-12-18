@@ -28,6 +28,7 @@ import type {
   SDKMessage,
   SessionApiTokenRecord,
   UpdateExternalApiConfigInput,
+  WeChatBridgeState,
 } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { agentEventBus, isAgentSessionBusy, runAgentHeadless, stopAgent } from './agent-service'
@@ -41,6 +42,7 @@ import {
 import { extractFinalAssistantText, isPartialSDKMessage } from './bridge-agent-message-utils'
 import { getSettings } from './settings-service'
 import { getEnabledModels, listSwitchableChannels } from './bridge-model-utils'
+import { wechatBridge } from './wechat-bridge'
 import {
   getExternalApiConfig,
   hasAnyExternalApiTokens,
@@ -82,6 +84,30 @@ export interface ExternalApiServerDeps {
     },
   ) => Promise<void>
   dispatchWebhook?: (url: string, payload: Record<string, unknown>, secret?: string) => Promise<void>
+  wechat: {
+    getStatus: () => WeChatBridgeState
+    listBindings: () => Array<{
+      chatId: string
+      sessionId: string
+      workspaceId: string
+      channelId: string
+      modelId?: string
+      hasContextToken: boolean
+    }>
+    start: () => Promise<void>
+    stop: () => void
+    bindChatToSession: (chatId: string, sessionId: string) => {
+      chatId: string
+      sessionId: string
+      workspaceId: string
+    }
+    sendText: (params: {
+      chatId?: string
+      sessionId?: string
+      text: string
+      contextToken?: string
+    }) => Promise<{ chatId: string; sessionId?: string }>
+  }
 }
 
 interface RunExecutionResult {
@@ -195,6 +221,14 @@ function createDefaultDeps(): ExternalApiServerDeps {
     subscribeEvents: (handler) => agentEventBus.on(handler),
     runHeadless: (input, callbacks) => runAgentHeadless(input, callbacks),
     dispatchWebhook: defaultDispatchWebhook,
+    wechat: {
+      getStatus: () => wechatBridge.getStatus(),
+      listBindings: () => wechatBridge.listBindings(),
+      start: () => wechatBridge.start(),
+      stop: () => wechatBridge.stop(),
+      bindChatToSession: (chatId, sessionId) => wechatBridge.bindChatToSession(chatId, sessionId),
+      sendText: (params) => wechatBridge.sendExternalText(params),
+    },
   }
 }
 
@@ -669,6 +703,11 @@ export class ExternalApiServer {
       return
     }
 
+    if (pathname.startsWith('/v1/channels/wechat/')) {
+      await this.handleWeChatChannelRequest(req, res, method, pathname)
+      return
+    }
+
     const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)(?:\/(messages|runs|stop))?$/)
     if (sessionMatch) {
       const sessionId = decodeURIComponent(sessionMatch[1]!)
@@ -752,6 +791,10 @@ export class ExternalApiServer {
 
     const wantAsync = body.mode === 'async'
     const wantSse = !wantAsync && (body.stream === true || body.mode === 'sse')
+    const notifyWeChat = body.notifyWeChat === true
+    const notifyWeChatChatId = typeof body.notifyWeChatChatId === 'string' && body.notifyWeChatChatId.trim()
+      ? body.notifyWeChatChatId.trim()
+      : undefined
     const webhookUrl = body.webhookUrl !== undefined ? body.webhookUrl : undefined
     const webhookSecret = typeof body.webhookSecret === 'string' && body.webhookSecret.trim()
       ? body.webhookSecret.trim()
@@ -834,6 +877,21 @@ export class ExternalApiServer {
             console.warn(`[ExternalAPI] Webhook 回调投递失败 (${tracked.webhookUrl}):`, error)
           }
         }
+
+        if (notifyWeChat) {
+          const summaryText = result.status === 'completed'
+            ? (result.text || '任务已完成（无文本输出）')
+            : `❌ 异步任务执行失败 (${result.status}): ${result.error ?? '未知错误'}`
+          try {
+            await this.deps.wechat.sendText({
+              chatId: notifyWeChatChatId,
+              sessionId: result.sessionId,
+              text: summaryText,
+            })
+          } catch (error) {
+            console.warn(`[ExternalAPI] 异步任务完成后推送微信失败 (${result.sessionId}):`, error)
+          }
+        }
       })
       return
     }
@@ -872,6 +930,137 @@ export class ExternalApiServer {
     } else {
       sendError(res, 500, 'run_failed', result.error ?? '会话运行失败')
     }
+  }
+
+  private async handleWeChatChannelRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+  ): Promise<void> {
+    const token = this.authenticate(req, res)
+    if (!token) return
+
+    if (pathname === '/v1/channels/wechat/status' && method === 'GET') {
+      const rawStatus = this.deps.wechat.getStatus()
+      const allBindings = this.deps.wechat.listBindings()
+      const bindings = token.scope === 'global'
+        ? allBindings
+        : allBindings.filter((b) => b.sessionId === token.sessionId)
+      sendJson(res, 200, {
+        status: rawStatus.status,
+        ...(rawStatus.connectedAt ? { connectedAt: rawStatus.connectedAt } : {}),
+        ...(rawStatus.errorMessage ? { errorMessage: rawStatus.errorMessage } : {}),
+        hasQrCode: Boolean(rawStatus.qrCodeData),
+        bindings,
+      })
+      return
+    }
+
+    if (pathname === '/v1/channels/wechat/start' && method === 'POST') {
+      if (token.scope !== 'global') {
+        sendError(res, 403, 'global_scope_required', '启停微信远程控制需要全局编排 API Key')
+        return
+      }
+      try {
+        await this.deps.wechat.start()
+        const st = this.deps.wechat.getStatus()
+        sendJson(res, 200, { ok: true, status: st.status })
+      } catch (error) {
+        sendError(res, 400, 'wechat_start_failed', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    if (pathname === '/v1/channels/wechat/stop' && method === 'POST') {
+      if (token.scope !== 'global') {
+        sendError(res, 403, 'global_scope_required', '启停微信远程控制需要全局编排 API Key')
+        return
+      }
+      this.deps.wechat.stop()
+      sendJson(res, 200, { ok: true, status: this.deps.wechat.getStatus().status })
+      return
+    }
+
+    if (pathname === '/v1/channels/wechat/bind' && method === 'POST') {
+      if (token.scope !== 'global') {
+        sendError(res, 403, 'global_scope_required', '修改微信聊天绑定需要全局编排 API Key')
+        return
+      }
+      let body: Record<string, unknown>
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        const code = error instanceof Error ? error.message : 'INVALID_JSON'
+        sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+        return
+      }
+      const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : ''
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+      if (!chatId || !sessionId) {
+        sendError(res, 400, 'invalid_request', 'chatId 与 sessionId 均不能为空')
+        return
+      }
+      try {
+        const binding = this.deps.wechat.bindChatToSession(chatId, sessionId)
+        sendJson(res, 200, { ok: true, binding })
+      } catch (error) {
+        sendError(res, 404, 'bind_failed', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    if (pathname === '/v1/channels/wechat/send' && method === 'POST') {
+      let body: Record<string, unknown>
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        const code = error instanceof Error ? error.message : 'INVALID_JSON'
+        sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+        return
+      }
+      const text = typeof body.text === 'string' ? body.text.trim() : ''
+      if (!text) {
+        sendError(res, 400, 'invalid_request', 'text 字段不能为空')
+        return
+      }
+      const requestedChatId = typeof body.chatId === 'string' && body.chatId.trim() ? body.chatId.trim() : undefined
+      const requestedSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined
+      const contextToken = typeof body.contextToken === 'string' && body.contextToken.trim() ? body.contextToken.trim() : undefined
+
+      let effectiveSessionId = requestedSessionId
+      if (token.scope !== 'global') {
+        if (requestedSessionId && requestedSessionId !== token.sessionId) {
+          sendError(res, 403, 'token_scope_mismatch', '该 Token 仅限向其绑定会话关联的微信聊天发送消息')
+          return
+        }
+        effectiveSessionId = token.sessionId
+        const bound = this.deps.wechat.listBindings().find((b) => b.sessionId === token.sessionId)
+        if (requestedChatId && bound && bound.chatId !== requestedChatId) {
+          sendError(res, 403, 'token_scope_mismatch', '该 Token 无权向其他微信 chatId 发送消息')
+          return
+        }
+        if (!bound) {
+          sendError(res, 404, 'wechat_not_bound', '当前会话未绑定任何微信聊天')
+          return
+        }
+      }
+
+      try {
+        const sent = await this.deps.wechat.sendText({
+          chatId: requestedChatId,
+          sessionId: effectiveSessionId,
+          text,
+          contextToken,
+        })
+        sendJson(res, 200, { ok: true, ...sent })
+      } catch (error) {
+        sendError(res, 400, 'wechat_send_failed', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    sendError(res, 404, 'not_found', `未知微信通道路由: ${method} ${pathname}`)
   }
 
   private async handleOpenAiChatCompletions(req: IncomingMessage, res: ServerResponse): Promise<void> {

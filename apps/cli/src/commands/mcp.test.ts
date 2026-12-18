@@ -38,6 +38,14 @@ function createMockBridge(): McpSessionBridge & { calls: string[] } {
       calls.push(`stopSession:${sessionId}`)
       return { ok: true, sessionId }
     },
+    async getWeChatStatus() {
+      calls.push('getWeChatStatus')
+      return { status: 'connected', bindings: [{ chatId: 'wx-1', sessionId: 'sess-bound' }] }
+    },
+    async sendWeChat(params) {
+      calls.push(`sendWeChat:${params.chatId ?? ''}:${params.sessionId ?? ''}:${params.text}`)
+      return { ok: true, chatId: params.chatId ?? 'wx-1' }
+    },
   }
 }
 
@@ -72,10 +80,12 @@ describe('proma mcp stdio protocol', () => {
       'proma_get_session',
       'proma_get_messages',
       'proma_stop_session',
+      'proma_wechat_status',
+      'proma_wechat_send',
     ])
   })
 
-  test('executes all 6 tools, explicit sessionId override, and validates empty message', async () => {
+  test('executes all 8 tools, explicit sessionId override, and validates empty inputs', async () => {
     const bridge = createMockBridge()
 
     const listRes = await handleMcpRequest({
@@ -138,6 +148,22 @@ describe('proma mcp stdio protocol', () => {
     }, bridge)
     expect((stopRes?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain('"ok": true')
 
+    const wxStatus = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 15,
+      method: 'tools/call',
+      params: { name: 'proma_wechat_status', arguments: {} },
+    }, bridge)
+    expect((wxStatus?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain('connected')
+
+    const wxSend = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 16,
+      method: 'tools/call',
+      params: { name: 'proma_wechat_send', arguments: { text: '任务已完成', sessionId: 'sess-bound' } },
+    }, bridge)
+    expect((wxSend?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain('wx-1')
+
     expect(bridge.calls).toEqual([
       'listSessions:10:ws-1',
       'createSession:Worker 1:',
@@ -145,6 +171,8 @@ describe('proma mcp stdio protocol', () => {
       'getSession:sess-bound',
       'getMessages:sess-bound:15',
       'stopSession:sess-bound',
+      'getWeChatStatus',
+      'sendWeChat::sess-bound:任务已完成',
     ])
   })
 })

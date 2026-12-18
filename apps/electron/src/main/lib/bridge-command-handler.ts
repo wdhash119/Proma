@@ -223,6 +223,48 @@ export class BridgeCommandHandler {
     return this.getValidBinding(chatId)
   }
 
+  /** 列出当前所有有效的聊天绑定 */
+  listBindings(): BridgeChatBinding[] {
+    const valid: BridgeChatBinding[] = []
+    for (const chatId of Array.from(this.chatBindings.keys())) {
+      const binding = this.getValidBinding(chatId)
+      if (binding) valid.push({ ...binding })
+    }
+    return valid
+  }
+
+  /** 按 Proma sessionId 反查绑定的聊天 */
+  getBindingBySessionId(sessionId: string): BridgeChatBinding | undefined {
+    const chatId = this.sessionToChat.get(sessionId)
+    if (!chatId) return undefined
+    return this.getValidBinding(chatId)
+  }
+
+  /** 将指定 chatId 绑定到已有 Proma 会话，并持久化 */
+  bindChatToSession(chatId: string, sessionId: string): BridgeChatBinding {
+    const meta = getAgentSessionMeta(sessionId)
+    if (!meta) {
+      throw new Error(`目标会话不存在: ${sessionId}`)
+    }
+    const existing = this.chatBindings.get(chatId)
+    if (existing && existing.sessionId !== sessionId) {
+      this.sessionToChat.delete(existing.sessionId)
+    }
+    const settings = getSettings()
+    const binding: BridgeChatBinding = {
+      chatId,
+      sessionId: meta.id,
+      workspaceId: meta.workspaceId ?? existing?.workspaceId ?? this.resolveValidWorkspaceId(),
+      channelId: meta.channelId ?? existing?.channelId ?? settings.agentChannelId ?? '',
+      modelId: meta.modelId ?? existing?.modelId ?? settings.agentModelId ?? undefined,
+    }
+    this.chatBindings.set(chatId, binding)
+    this.sessionToChat.set(meta.id, chatId)
+    this.saveBindings()
+    this.log(`已通过外部控制将聊天 ${chatId.slice(0, 8)}... 绑定至会话 ${meta.id.slice(0, 8)}`)
+    return { ...binding }
+  }
+
   /**
    * 在删除工作区前清理所有指向该工作区或其即将删除会话的绑定。
    * 返回实际删除的绑定数，调用方无需分别处理内存和持久化存储。

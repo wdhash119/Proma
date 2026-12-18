@@ -28,12 +28,14 @@ function printApiHelp(): void {
   info('  proma api ask [sessionId] <message...> [--stream|--async]  向会话提问并输出回复')
   info('  proma api run-status <runId>                               查询异步运行状态与结果')
   info('  proma api stop [sessionId]                                 中止当前运行中的任务')
+  info('  proma api wechat <status|start|stop|bind|send> [args]      微信远程控制与消息推送')
   info('\n通用选项:')
   info('  --token KEY             API Key（也可通过 PROMA_API_TOKEN 环境变量提供）')
   info('  --base-url URL          覆盖自动发现的服务地址（也可通过 PROMA_API_URL 提供）')
   info('  --timeout SEC           单轮运行超时秒数（仅 ask/run）')
   info('  --stream                流式输出回复文本（仅 ask/run）')
   info('  --async                 异步提交并立即返回 runId（仅 ask/run）')
+  info('  --notify-wechat         异步完成后自动推送结果到微信（配合 --async）')
   info('  --webhook URL           异步完成后回调的 Webhook 地址（配合 --async）')
   info('  --webhook-secret SECRET Webhook HMAC-SHA256 签名密钥（可选）')
   info('  --json                  输出机器可读 JSON')
@@ -144,6 +146,58 @@ register({
       return status.status === 'failed' || status.status === 'timeout' ? EXIT_ERROR : EXIT_OK
     }
 
+    if (sub === 'wechat') {
+      const action = args.positionals[1]
+      if (!action || action === 'status') {
+        const st = await client.getWeChatStatus()
+        if (json) {
+          emitJson(st)
+        } else {
+          emitText(`wechat: ${st.status} (bindings=${st.bindings.length})`)
+          for (const b of st.bindings) {
+            emitText(`  chat=${b.chatId} -> session=${b.sessionId}${b.hasContextToken ? ' [reply-ready]' : ''}`)
+          }
+        }
+        return EXIT_OK
+      }
+      if (action === 'start') {
+        const res = await client.startWeChat()
+        if (json) emitJson(res)
+        else emitText(`wechat: ${res.status}`)
+        return EXIT_OK
+      }
+      if (action === 'stop') {
+        const res = await client.stopWeChat()
+        if (json) emitJson(res)
+        else emitText(`wechat: ${res.status}`)
+        return EXIT_OK
+      }
+      if (action === 'bind') {
+        const chatId = args.positionals[2]?.trim()
+        const sessionId = args.positionals[3]?.trim()
+        if (!chatId || !sessionId) {
+          throw new UsageError('用法：proma api wechat bind <chatId> <sessionId>')
+        }
+        const res = await client.bindWeChat(chatId, sessionId)
+        if (json) emitJson(res)
+        else emitText(`bound: ${res.binding.chatId} -> ${res.binding.sessionId}`)
+        return EXIT_OK
+      }
+      if (action === 'send') {
+        const chatId = strFlag(args.flags, 'chat-id')
+        const sessionId = strFlag(args.flags, 'session', 's')
+        const text = (strFlag(args.flags, 'message', 'm') ?? args.positionals.slice(2).join(' ')).trim()
+        if (!text) {
+          throw new UsageError('用法：proma api wechat send "消息内容" [--chat-id ID] [--session ID]')
+        }
+        const res = await client.sendWeChat({ text, chatId, sessionId })
+        if (json) emitJson(res)
+        else emitText(`sent to wechat chat=${res.chatId}`)
+        return EXIT_OK
+      }
+      throw new UsageError(`未知 wechat 子命令: ${action}`)
+    }
+
     if (sub === 'session') {
       const sessionId = await resolveSessionArg(client, args.positionals[1])
       const meta = await client.getSession(sessionId)
@@ -210,6 +264,8 @@ register({
       const timeoutSec = numFlag(args.flags, 'timeout')
       const timeoutMs = timeoutSec !== undefined && timeoutSec > 0 ? Math.round(timeoutSec * 1000) : undefined
       const asyncMode = boolFlag(args.flags, 'async')
+      const notifyWeChat = boolFlag(args.flags, 'notify-wechat')
+      const notifyWeChatChatId = strFlag(args.flags, 'wechat-chat-id')
       const webhookUrl = strFlag(args.flags, 'webhook', 'webhook-url')
       const webhookSecret = strFlag(args.flags, 'webhook-secret')
       const stream = !asyncMode && boolFlag(args.flags, 'stream')
@@ -219,6 +275,8 @@ register({
           timeoutMs,
           webhookUrl,
           webhookSecret,
+          notifyWeChat,
+          notifyWeChatChatId,
         })
         if (json) {
           emitJson(accepted)

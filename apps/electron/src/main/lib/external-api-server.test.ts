@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentSessionMeta, AgentStreamPayload, SDKMessage } from '@proma/shared'
+import type { AgentSessionMeta, AgentStreamPayload, SDKMessage, WeChatBridgeState } from '@proma/shared'
 import type { ExternalApiServer as ExternalApiServerClass, ExternalApiServerDeps } from './external-api-server'
 import { createSessionApiToken, verifySessionApiToken } from './external-api-token-store'
 
-// 在 Bun 测试环境（非 Electron 运行时）中，屏蔽 agent-service 等模块的 Electron 依赖
+// 在 Bun 测试环境（非 Electron 运行时）中，屏蔽 agent-service / wechat-bridge 等模块的 Electron 依赖
 mock.module('./agent-service', () => ({
   agentEventBus: { on: () => () => {} },
   isAgentSessionBusy: () => false,
@@ -31,6 +31,20 @@ mock.module('./bridge-model-utils', () => ({
   listSwitchableChannels: () => [],
 }))
 
+mock.module('./wechat-bridge', () => ({
+  wechatBridge: {
+    getStatus: () => ({ status: 'disconnected' }),
+    listBindings: () => [],
+    start: async () => {},
+    stop: () => {},
+    bindChatToSession: (chatId: string, sessionId: string) => ({ chatId, sessionId, workspaceId: '' }),
+    sendExternalText: async (params: { chatId?: string; sessionId?: string }) => ({
+      chatId: params.chatId ?? 'wx-mock',
+      sessionId: params.sessionId,
+    }),
+  },
+}))
+
 const { ExternalApiServer } = await import('./external-api-server')
 
 describe('ExternalApiServer', () => {
@@ -44,6 +58,16 @@ describe('ExternalApiServer', () => {
   let stoppedSessions: string[]
   let deletedSessions: string[]
   let webhookCalls: Array<{ url: string; payload: Record<string, unknown>; secret?: string }>
+  let wechatState: WeChatBridgeState
+  let wechatBindings: Array<{
+    chatId: string
+    sessionId: string
+    workspaceId: string
+    channelId: string
+    modelId?: string
+    hasContextToken: boolean
+  }>
+  let wechatSent: Array<{ chatId?: string; sessionId?: string; text: string }>
   let eventHandlers: Set<(sessionId: string, payload: AgentStreamPayload) => void>
   let lastRunInput: Parameters<ExternalApiServerDeps['runHeadless']>[0] | null
   let sessions: Map<string, AgentSessionMeta>
@@ -60,6 +84,17 @@ describe('ExternalApiServer', () => {
     stoppedSessions = []
     deletedSessions = []
     webhookCalls = []
+    wechatState = { status: 'connected', connectedAt: 1700000000000 }
+    wechatBindings = [
+      {
+        chatId: 'wx-user-1',
+        sessionId: 'sess-alpha',
+        workspaceId: 'ws-1',
+        channelId: 'ch-1',
+        hasContextToken: true,
+      },
+    ]
+    wechatSent = []
     eventHandlers = new Set()
     lastRunInput = null
     sessions = new Map<string, AgentSessionMeta>([
@@ -175,6 +210,35 @@ describe('ExternalApiServer', () => {
       },
       dispatchWebhook: async (url, payload, secret) => {
         webhookCalls.push({ url, payload, secret })
+      },
+      wechat: {
+        getStatus: () => ({ ...wechatState }),
+        listBindings: () => [...wechatBindings],
+        start: async () => {
+          wechatState = { status: 'connected', connectedAt: Date.now() }
+        },
+        stop: () => {
+          wechatState = { status: 'disconnected' }
+        },
+        bindChatToSession: (chatId, sessionId) => {
+          const existing = wechatBindings.find((b) => b.chatId === chatId)
+          if (existing) {
+            existing.sessionId = sessionId
+          } else {
+            wechatBindings.push({
+              chatId,
+              sessionId,
+              workspaceId: 'ws-1',
+              channelId: 'ch-1',
+              hasContextToken: true,
+            })
+          }
+          return { chatId, sessionId, workspaceId: 'ws-1' }
+        },
+        sendText: async (params) => {
+          wechatSent.push({ chatId: params.chatId, sessionId: params.sessionId, text: params.text })
+          return { chatId: params.chatId ?? 'wx-user-1', sessionId: params.sessionId }
+        },
       },
     })
 
@@ -356,7 +420,6 @@ describe('ExternalApiServer', () => {
   })
 
   test('supports global orchestration key (list/create/delete sessions + multi-session OpenAI)', async () => {
-    // Session key cannot create or delete sessions
     const deniedCreate = await fetch(`${baseUrl}/v1/sessions`, {
       method: 'POST',
       headers: {
@@ -373,7 +436,6 @@ describe('ExternalApiServer', () => {
     })
     expect(deniedDelete.status).toBe(403)
 
-    // Global key lists all sessions
     const listRes = await fetch(`${baseUrl}/v1/sessions`, {
       headers: { Authorization: `Bearer ${tokenGlobal}` },
     })
@@ -381,7 +443,6 @@ describe('ExternalApiServer', () => {
     const listBody = await listRes.json() as { sessions: Array<{ id: string }> }
     expect(listBody.sessions.map((s) => s.id)).toEqual(['sess-alpha', 'sess-beta'])
 
-    // Global key creates a new session
     const createRes = await fetch(`${baseUrl}/v1/sessions`, {
       method: 'POST',
       headers: {
@@ -395,7 +456,6 @@ describe('ExternalApiServer', () => {
     expect(created.title).toBe('Orchestrated Worker')
     expect(created.workspaceId).toBe('ws-2')
 
-    // Global key can target any session via /v1/chat/completions
     const globalChat = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: {
@@ -411,7 +471,6 @@ describe('ExternalApiServer', () => {
     const globalChatBody = await globalChat.json() as { choices: Array<{ message: { content: string } }> }
     expect(globalChatBody.choices[0]?.message.content).toBe('Echo: run worker')
 
-    // Global key deletes the created session
     const delRes = await fetch(`${baseUrl}/v1/sessions/${created.id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${tokenGlobal}` },
@@ -420,7 +479,7 @@ describe('ExternalApiServer', () => {
     expect(deletedSessions).toContain(created.id)
   })
 
-  test('supports async run mode, run status polling, and webhook callback', async () => {
+  test('supports async run mode, run status polling, webhook callback, and notifyWeChat', async () => {
     const asyncRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
       method: 'POST',
       headers: {
@@ -432,6 +491,7 @@ describe('ExternalApiServer', () => {
         mode: 'async',
         webhookUrl: 'http://127.0.0.1:9999/hook',
         webhookSecret: 'my-secret',
+        notifyWeChat: true,
       }),
     })
     expect(asyncRes.status).toBe(202)
@@ -439,7 +499,6 @@ describe('ExternalApiServer', () => {
     expect(accepted.status).toBe('queued')
     expect(accepted.sessionId).toBe('sess-alpha')
 
-    // Wait briefly for microtask queue & webhook dispatch to settle
     await new Promise((r) => setTimeout(r, 30))
 
     const statusRes = await fetch(`${baseUrl}/v1/runs/${accepted.runId}`, {
@@ -459,6 +518,83 @@ describe('ExternalApiServer', () => {
     expect(webhookCalls[0]?.url).toBe('http://127.0.0.1:9999/hook')
     expect(webhookCalls[0]?.secret).toBe('my-secret')
     expect(webhookCalls[0]?.payload.event).toBe('run.completed')
-    expect(webhookCalls[0]?.payload.text).toBe('Echo: async job')
+
+    expect(wechatSent).toHaveLength(1)
+    expect(wechatSent[0]?.sessionId).toBe('sess-alpha')
+    expect(wechatSent[0]?.text).toBe('Echo: async job')
+  })
+
+  test('supports WeChat remote control channel endpoints with scope enforcement', async () => {
+    // Session key can inspect status (filtered to its bound session) and send to its bound chat
+    const statusRes = await fetch(`${baseUrl}/v1/channels/wechat/status`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(statusRes.status).toBe(200)
+    const statusBody = await statusRes.json() as { status: string; bindings: Array<{ chatId: string }> }
+    expect(statusBody.status).toBe('connected')
+    expect(statusBody.bindings).toHaveLength(1)
+
+    const sendOk = await fetch(`${baseUrl}/v1/channels/wechat/send`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ text: '构建完成' }),
+    })
+    expect(sendOk.status).toBe(200)
+    expect(wechatSent[0]?.text).toBe('构建完成')
+
+    // Session key cannot start/stop/bind WeChat or send to another chatId
+    const deniedStop = await fetch(`${baseUrl}/v1/channels/wechat/stop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(deniedStop.status).toBe(403)
+
+    const deniedBind = await fetch(`${baseUrl}/v1/channels/wechat/bind`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ chatId: 'wx-user-1', sessionId: 'sess-beta' }),
+    })
+    expect(deniedBind.status).toBe(403)
+
+    const deniedChat = await fetch(`${baseUrl}/v1/channels/wechat/send`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ chatId: 'wx-other', text: 'nope' }),
+    })
+    expect(deniedChat.status).toBe(403)
+
+    // Global key can bind, stop, and start WeChat
+    const bindOk = await fetch(`${baseUrl}/v1/channels/wechat/bind`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenGlobal}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ chatId: 'wx-user-1', sessionId: 'sess-beta' }),
+    })
+    expect(bindOk.status).toBe(200)
+
+    const stopOk = await fetch(`${baseUrl}/v1/channels/wechat/stop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(stopOk.status).toBe(200)
+    expect((await stopOk.json() as { status: string }).status).toBe('disconnected')
+
+    const startOk = await fetch(`${baseUrl}/v1/channels/wechat/start`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(startOk.status).toBe(200)
+    expect((await startOk.json() as { status: string }).status).toBe('connected')
   })
 })

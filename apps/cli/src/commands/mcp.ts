@@ -47,6 +47,8 @@ export interface McpSessionBridge {
     durationMs: number
   }>
   stopSession: (sessionId: string) => Promise<unknown>
+  getWeChatStatus?: () => Promise<unknown>
+  sendWeChat?: (params: { text: string; chatId?: string; sessionId?: string }) => Promise<unknown>
 }
 
 const MCP_PROTOCOL_VERSION = '2024-11-05'
@@ -151,6 +153,36 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'proma_wechat_status',
+    description: '查询 Proma 微信远程控制 Bridge 的连接状态及微信聊天与 Proma 会话的绑定关系。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'proma_wechat_send',
+    description: '通过 Proma 微信远程控制通道主动向用户微信推送文本通知或任务汇报。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: '要发送到微信的文本内容',
+        },
+        sessionId: {
+          type: 'string',
+          description: '可选目标会话 ID（将发送至该会话绑定的微信聊天）',
+        },
+        chatId: {
+          type: 'string',
+          description: '可选目标微信 chatId（需使用全局编排 Key 或与当前会话绑定一致）',
+        },
+      },
+      required: ['text'],
+    },
+  },
 ] as const
 
 export async function handleMcpRequest(
@@ -241,6 +273,50 @@ export async function handleMcpRequest(
           ? toolArgs.workspaceId.trim()
           : undefined
         const data = await bridge.createSession({ title, workspaceId })
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
+      if (toolName === 'proma_wechat_status') {
+        if (!bridge.getWeChatStatus) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持微信通道查询' }] },
+          }
+        }
+        const data = await bridge.getWeChatStatus()
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
+      if (toolName === 'proma_wechat_send') {
+        if (!bridge.sendWeChat) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持微信消息推送' }] },
+          }
+        }
+        const text = typeof toolArgs.text === 'string' ? toolArgs.text.trim() : ''
+        if (!text) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '参数 text 不能为空' }] },
+          }
+        }
+        const chatId = typeof toolArgs.chatId === 'string' && toolArgs.chatId.trim() ? toolArgs.chatId.trim() : undefined
+        const targetSessionId = typeof toolArgs.sessionId === 'string' && toolArgs.sessionId.trim()
+          ? toolArgs.sessionId.trim()
+          : undefined
+        const data = await bridge.sendWeChat({ text, chatId, sessionId: targetSessionId })
         return {
           jsonrpc: '2.0',
           id,
@@ -379,6 +455,8 @@ register({
       getMessages: (sessionId, limit) => getClient().getMessages(sessionId, limit),
       sendMessage: (sessionId, message, timeoutMs) => getClient().runSync(sessionId, message, timeoutMs),
       stopSession: (sessionId) => getClient().stopSession(sessionId),
+      getWeChatStatus: () => getClient().getWeChatStatus(),
+      sendWeChat: (params) => getClient().sendWeChat(params),
     }
 
     const rl = createInterface({

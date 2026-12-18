@@ -84,6 +84,23 @@ export interface ApiTrackedRunStatus {
   webhookDelivered?: boolean
 }
 
+export interface ApiWeChatBinding {
+  chatId: string
+  sessionId: string
+  workspaceId: string
+  channelId: string
+  modelId?: string
+  hasContextToken: boolean
+}
+
+export interface ApiWeChatStatus {
+  status: string
+  connectedAt?: number
+  errorMessage?: string
+  hasQrCode: boolean
+  bindings: ApiWeChatBinding[]
+}
+
 export interface ApiSseEvent {
   event: string
   data: unknown
@@ -270,7 +287,13 @@ export class PromaApiClient {
   async runAsync(
     sessionId: string,
     message: string,
-    opts?: { timeoutMs?: number; webhookUrl?: string; webhookSecret?: string },
+    opts?: {
+      timeoutMs?: number
+      webhookUrl?: string
+      webhookSecret?: string
+      notifyWeChat?: boolean
+      notifyWeChatChatId?: string
+    },
   ): Promise<ApiAsyncRunAccepted> {
     return this.requestJson<ApiAsyncRunAccepted>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/runs`,
@@ -282,6 +305,8 @@ export class PromaApiClient {
           ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...(opts?.webhookUrl ? { webhookUrl: opts.webhookUrl } : {}),
           ...(opts?.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+          ...(opts?.notifyWeChat ? { notifyWeChat: true } : {}),
+          ...(opts?.notifyWeChatChatId ? { notifyWeChatChatId: opts.notifyWeChatChatId } : {}),
         },
       },
     )
@@ -289,6 +314,40 @@ export class PromaApiClient {
 
   async getRunStatus(runId: string): Promise<ApiTrackedRunStatus> {
     return this.requestJson<ApiTrackedRunStatus>(`/v1/runs/${encodeURIComponent(runId)}`)
+  }
+
+  async getWeChatStatus(): Promise<ApiWeChatStatus> {
+    return this.requestJson<ApiWeChatStatus>('/v1/channels/wechat/status')
+  }
+
+  async startWeChat(): Promise<{ ok: boolean; status: string }> {
+    return this.requestJson<{ ok: boolean; status: string }>('/v1/channels/wechat/start', { method: 'POST' })
+  }
+
+  async stopWeChat(): Promise<{ ok: boolean; status: string }> {
+    return this.requestJson<{ ok: boolean; status: string }>('/v1/channels/wechat/stop', { method: 'POST' })
+  }
+
+  async bindWeChat(chatId: string, sessionId: string): Promise<{
+    ok: boolean
+    binding: { chatId: string; sessionId: string; workspaceId: string }
+  }> {
+    return this.requestJson('/v1/channels/wechat/bind', {
+      method: 'POST',
+      body: { chatId, sessionId },
+    })
+  }
+
+  async sendWeChat(params: {
+    text: string
+    chatId?: string
+    sessionId?: string
+    contextToken?: string
+  }): Promise<{ ok: boolean; chatId: string; sessionId?: string }> {
+    return this.requestJson('/v1/channels/wechat/send', {
+      method: 'POST',
+      body: params,
+    })
   }
 
   async runStream(

@@ -104,6 +104,11 @@ import { startScheduler, stopScheduler } from './lib/automation-scheduler'
 import { startPlanningReminderScheduler, stopPlanningReminderScheduler } from './lib/planning-reminder-scheduler'
 import { startCuaCdnChecks } from './lib/computer-use-cdn-runtime'
 import { getConfigDir } from './lib/config-paths'
+import {
+  initializeAppLogging,
+  logMainDiagnostic,
+  logRendererConsoleMessage,
+} from './lib/app-diagnostics-logger'
 import { startPlanningNativeSyncCoordinator, stopPlanningNativeSyncCoordinator } from './lib/planning-native-sync-coordinator'
 import { recoverPendingMemoryArchives } from './lib/memory-service'
 import { feishuBridgeManager } from './lib/feishu-bridge-manager'
@@ -532,7 +537,22 @@ function createWindow(): void {
       mainWindow?.show()
     })
   }
+  mainWindow.webContents.on('console-message', (details) => {
+    logRendererConsoleMessage({
+      level: details.level,
+      message: details.message,
+      sourceId: details.sourceId,
+      lineNumber: details.lineNumber,
+    })
+  })
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    logMainDiagnostic('did-fail-load', {
+      errorCode,
+      errorDescription,
+      validatedURL,
+      isMainFrame,
+      windowId: mainWindow?.id,
+    })
     if (!isMainFrame || errorCode === -3) return
     console.error(`[启动] 主 Renderer 加载失败 (${errorCode}): ${errorDescription} (${validatedURL})`)
     showRendererFailure(errorDescription)
@@ -542,13 +562,7 @@ function createWindow(): void {
     if (!hasShownRendererFailure) rendererRecoveryAttempts = []
   })
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    // clean-exit 和应用退出不属于 Renderer 故障；避免退出过程中重新加载主窗口。
-    if (getIsQuitting() || details.reason === 'clean-exit') return
-
-    const now = Date.now()
-    rendererRecoveryAttempts = rendererRecoveryAttempts.filter(
-      (attemptAt) => now - attemptAt < RENDERER_RECOVERY_WINDOW_MS,
-    )
+    const isQuitting = getIsQuitting()
     const processId = (() => {
       try {
         return mainWindow?.webContents.getProcessId()
@@ -569,6 +583,20 @@ function createWindow(): void {
       url: rendererUrl,
       processId,
     }
+    // 先落盘再决定是否恢复：clean-exit / 退出流程也要留下事件供之后核对。
+    logMainDiagnostic('render-process-gone', {
+      ...crashContext,
+      isQuitting,
+      windowId: mainWindow?.id,
+    })
+
+    // clean-exit 和应用退出不属于 Renderer 故障；避免退出过程中重新加载主窗口。
+    if (isQuitting || details.reason === 'clean-exit') return
+
+    const now = Date.now()
+    rendererRecoveryAttempts = rendererRecoveryAttempts.filter(
+      (attemptAt) => now - attemptAt < RENDERER_RECOVERY_WINDOW_MS,
+    )
     console.error('[启动] 主 Renderer 进程异常退出:', crashContext)
 
     if (!hasShownRendererFailure && canRecoverRenderer(rendererRecoveryAttempts, now)) {
@@ -582,6 +610,19 @@ function createWindow(): void {
     }
 
     showRendererFailure(`Renderer 进程异常退出：${details.reason}\n退出码：${details.exitCode}`)
+  })
+
+  let unresponsiveStartedAt: number | null = null
+  mainWindow.on('unresponsive', () => {
+    unresponsiveStartedAt = Date.now()
+    console.error('[窗口] 主窗口未响应')
+    logMainDiagnostic('unresponsive', { windowId: mainWindow?.id })
+  })
+  mainWindow.on('responsive', () => {
+    const durationMs = unresponsiveStartedAt === null ? undefined : Date.now() - unresponsiveStartedAt
+    unresponsiveStartedAt = null
+    console.warn('[窗口] 主窗口已恢复响应')
+    logMainDiagnostic('responsive', { windowId: mainWindow?.id, durationMs })
   })
 
   // 窗口就绪后，按保存的状态决定是否最大化
@@ -707,6 +748,18 @@ app.whenReady().then(bootstrap).catch(handleBootstrapFailure)
  * 单点失败不应阻止窗口和托盘的创建（用户至少要能看到界面）。
  */
 async function bootstrap(): Promise<void> {
+  // 先把诊断日志落到 app.getPath('logs')；初始化失败也只告警，不阻断启动。
+  safeRun('initializeAppLogging', () => {
+    initializeAppLogging(app.getPath('logs'))
+    console.log('[诊断日志] 日志目录:', app.getPath('logs'))
+    logMainDiagnostic('app-started', {
+      version: app.getVersion(),
+      platform: process.platform,
+      isPackaged: app.isPackaged,
+      pid: process.pid,
+    })
+  })
+
   // 初始化 Proma 版本号（供 User-Agent 等全局标识使用）
   setPromaVersion(app.getVersion())
 
@@ -901,6 +954,10 @@ function handleBootstrapFailure(err: unknown): void {
   console.error('[启动] bootstrap 致命错误，进入降级模式:', err)
 
   try {
+    logMainDiagnostic('bootstrap-failure', {
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    })
     const message = err instanceof Error ? (err.stack ?? err.message) : String(err)
     dialog.showErrorBox(
       'Proma 启动遇到错误',

@@ -83,6 +83,8 @@ import { TabSwitcher } from './components/tabs/TabSwitcher'
 import { PromaLogo } from './lib/model-logo'
 import { initializePerformanceMonitor } from './lib/performance-monitor'
 import { createUpdateReminderScheduler, type UpdateReminderScheduler } from './lib/update-reminder-scheduler'
+import { AppErrorBoundary } from './components/AppErrorBoundary'
+import { installRendererDiagnostics } from './lib/renderer-diagnostics'
 import './styles/globals.css'
 import 'katex/dist/katex.min.css'
 
@@ -93,6 +95,7 @@ const isDetachedPreviewWindow = new URLSearchParams(window.location.search).get(
 const isWorkspaceMemoryWindow = new URLSearchParams(window.location.search).get('window') === 'workspace-memory'
 const isMainWindow = !isQuickTaskWindow && !isVoiceDictationIndicatorWindow && !isDetachedPreviewWindow && !isWorkspaceMemoryWindow
 
+installRendererDiagnostics()
 initializePerformanceMonitor()
 
 // 主窗口与记忆窗口均由内部面板管理滚动，避免页面本身出现第二层滚动。
@@ -961,50 +964,64 @@ function TabStatePersistenceInitializer(): null {
   return null
 }
 
+/**
+ * 统一挂载窗口根树。所有窗口类型都套顶层 AppErrorBoundary，
+ * 避免组件渲染 / effect 异常导致 React 整树卸载留下空白窗口。
+ */
+function renderWindowRoot(content: React.ReactNode): void {
+  const container = document.getElementById('root')
+  if (!container) throw new Error('缺少 #root 挂载节点')
+  ReactDOM.createRoot(container).render(
+    <React.StrictMode>
+      <AppErrorBoundary>{content}</AppErrorBoundary>
+    </React.StrictMode>
+  )
+}
+
 // ===== 快速任务窗口：轻量渲染 =====
 if (isQuickTaskWindow) {
   import('./components/quick-task/QuickTaskApp').then(({ QuickTaskApp }) => {
-    ReactDOM.createRoot(document.getElementById('root')!).render(
-      <React.StrictMode>
+    renderWindowRoot(
+      <>
         <ThemeInitializer />
         <QuickTaskApp />
-      </React.StrictMode>
+      </>
     )
   })
 } else if (isVoiceDictationIndicatorWindow) {
   import('./components/voice-dictation/VoiceDictationIndicatorApp').then(({ VoiceDictationIndicatorApp }) => {
-    ReactDOM.createRoot(document.getElementById('root')!).render(
-      <React.StrictMode>
+    renderWindowRoot(
+      <>
         <ThemeInitializer />
         <VoiceDictationIndicatorApp />
-      </React.StrictMode>
+      </>
     )
   })
 } else if (isDetachedPreviewWindow) {
   import('./components/diff/DetachedPreviewApp').then(({ DetachedPreviewApp }) => {
-    ReactDOM.createRoot(document.getElementById('root')!).render(
-      <React.StrictMode>
+    renderWindowRoot(
+      <>
         <ThemeInitializer />
         <MarkdownFontSizeInitializer />
         <DetachedPreviewApp />
         <Toaster position="top-right" offset={{ top: 58, right: 12 }} />
-      </React.StrictMode>
+      </>
     )
   })
 } else if (isWorkspaceMemoryWindow) {
   import('./components/agent-skills/WorkspaceMemoryWindowApp').then(({ WorkspaceMemoryWindowApp }) => {
-    ReactDOM.createRoot(document.getElementById('root')!).render(
-      <React.StrictMode>
+    renderWindowRoot(
+      <>
         <ThemeInitializer />
         <WorkspaceMemoryWindowApp />
         <Toaster position="top-right" offset={{ top: 58, right: 12 }} />
-      </React.StrictMode>
+      </>
     )
   })
 } else {
   // ===== 主窗口：完整渲染 =====
-  ReactDOM.createRoot(document.getElementById('root')!).render(
-    <React.StrictMode>
+  renderWindowRoot(
+    <>
       <ThemeInitializer />
       <AgentSettingsInitializer />
       <ChannelEventsInitializer />
@@ -1024,6 +1041,6 @@ if (isQuickTaskWindow) {
       <GlobalShortcuts />
       <TabSwitcher />
       <App />
-    </React.StrictMode>
+    </>
   )
 }

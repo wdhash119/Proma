@@ -12,6 +12,9 @@ export interface Workspace {
 // 运行时相关类型
 export * from './runtime'
 
+// 应用诊断日志与渲染进程异常上报相关类型
+export * from './diagnostics'
+
 // 渠道（AI 供应商）相关类型
 export * from './channel'
 

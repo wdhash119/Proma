@@ -31,7 +31,6 @@ export function resolveFsh2ExecOuterTimeoutMs(timeoutMs: number | undefined, req
 
 export const FSH2_FLAG_END = 0x01
 export const FSH2_FLAG_ERROR = 0x02
-export const FSH2_FLAG_BINARY = 0x04
 
 export const FSH2_MSG = {
   HELLO: 0x01,

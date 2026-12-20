@@ -863,11 +863,6 @@ export function getStewardConfigPath(): string {
   return join(getStewardDir(), 'config.json')
 }
 
-/** @returns ~/.proma/steward/assignments.json（历史台账；P3 起只读保留） */
-export function getStewardAssignmentsPath(): string {
-  return join(getStewardDir(), 'assignments.json')
-}
-
 /** @returns ~/.proma/steward/relays.json */
 export function getStewardRelaysPath(): string {
   return join(getStewardDir(), 'relays.json')

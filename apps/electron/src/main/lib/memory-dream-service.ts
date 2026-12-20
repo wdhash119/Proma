@@ -90,10 +90,6 @@ const activeDreamSessionProposals = new Map<string, string>()
 /** 每工作区单飞：同一工作区同一时间只允许一个 Dreaming 运行。 */
 const activeDreamRuns = new Map<string, Promise<MemoryDreamTriggerResult>>()
 
-export function isMemoryDreamRunning(workspaceSlug: string): boolean {
-  return activeDreamRuns.has(workspaceSlug.trim())
-}
-
 export function onMemoryDreamUpdated(listener: (event: MemoryDreamUpdatedEvent) => void): () => void {
   dreamUpdatedListeners.add(listener)
   return () => {

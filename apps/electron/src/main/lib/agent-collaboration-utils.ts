@@ -156,11 +156,6 @@ export const DEEP_RESEARCH_TRACKS: readonly DeepResearchTrack[] = [
   'deep_investigator',
 ]
 
-export const DEEP_RESEARCH_TRACK_LABELS: Record<DeepResearchTrack, string> = {
-  deep_coder: 'DeepCoder · 深度实现',
-  deep_investigator: 'DeepInvestigator · 深度根因排查',
-}
-
 export const DEEP_RESEARCH_TRACK_INSTRUCTIONS: Record<DeepResearchTrack, string> = {
   deep_coder: '当前轨道为 **DeepCoder（深度实现/重构）**：面向高难度缺陷、并发竞态、算法优化或复杂重构。请在隔离上下文中探索代码库、完成最小必要改动，并运行真实测试与边界检查。',
   deep_investigator: '当前轨道为 **DeepInvestigator（深度根因排查）**：面向跨代码库执行路径追踪与偶发故障定位。**严禁直接修改业务代码**，请通过调用链、状态与日志证据锁定精确根因与复现条件。',

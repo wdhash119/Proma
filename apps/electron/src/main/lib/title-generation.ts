@@ -1,9 +1,6 @@
 /** 标题生成 Prompt */
 export const TITLE_PROMPT = '根据用户的第一条消息，生成一个简短的对话标题（10字以内）。只输出标题，不要有任何其他内容、标点符号或引号。如果消息内容过短或无明确主题，直接使用原始消息作为标题。\n\n用户消息：'
 
-/** 短消息阈值：低于此长度直接使用原文作为标题 */
-export const SHORT_MESSAGE_THRESHOLD = 4
-
 /** 最大标题长度 */
 const MAX_TITLE_LENGTH = 20
 

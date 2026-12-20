@@ -123,12 +123,6 @@ export function updateStewardConfig(input: StewardUpdateConfigInput): StewardCon
   return writeStewardConfig(next)
 }
 
-/** 管家当前是否已启用且工作区仍然存在。 */
-export function isStewardAvailable(): boolean {
-  const config = getStewardConfig()
-  return config.enabled && Boolean(getStewardWorkspace())
-}
-
 function resolveSessionSource(session: AgentSessionMeta): { source: StewardSessionSource; sourceId?: string } {
   if (session.sourceAutomationId) {
     return { source: 'automation', sourceId: session.sourceAutomationId }

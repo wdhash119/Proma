@@ -1,7 +1,6 @@
 import type { ChannelPlanQuotaResult, ChannelPlanQuotaWindow } from '@proma/shared'
 import { resolveOpenAIModelsUrl } from '@proma/core'
 
-export const OPENCODE_GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 export const OPENCODE_GO_MODELS_URL = 'https://opencode.ai/inference/go/v1/models'
 export const OPENCODE_GO_PLAN_QUOTA_URL = 'https://opencode.ai/inference/go/v1/usage'
 

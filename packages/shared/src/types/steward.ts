@@ -33,19 +33,6 @@ export interface StewardConfig {
   updatedAt: number
 }
 
-/** 创建管家时的默认配置；scope 已确认为全部项目。 */
-export const DEFAULT_STEWARD_CONFIG: Omit<StewardConfig, 'createdAt' | 'updatedAt'> = {
-  version: 1,
-  enabled: false,
-  scope: 'all',
-  workspaceIds: [],
-  reviewPolicy: 'manual',
-  remote: {
-    directMessageOnly: true,
-    allowedSenderIds: [],
-  },
-}
-
 /** 会话来源分类；仅用于管家侧展示与过滤。 */
 export type StewardSessionSource = 'user' | 'automation' | 'delegation'
 

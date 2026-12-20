@@ -27,7 +27,6 @@ import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import {
   DATA_ROOT_POINTER_FILENAME,
   getConfigDir,
-  getDataRootPointerPath,
   getDefaultConfigDir,
   readDataRootPointer,
 } from './config-paths'
@@ -801,9 +800,4 @@ export async function rollbackDataRoot(
 
   console.log('[数据迁移] 已删除数据目录指针，重启后回到默认位置')
   return { success: true }
-}
-
-/** 供 IPC 使用的指针路径（避免 ipc.ts 重复拼接）。 */
-export function getDataRootPointerFilePath(): string {
-  return getDataRootPointerPath()
 }

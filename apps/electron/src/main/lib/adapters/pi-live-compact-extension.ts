@@ -65,7 +65,6 @@ import type {
   CallInfo,
   Engine,
   EngineResolution,
-  OfficialCompaction,
   ProviderListing,
   RecallItem,
   SpanEntry,
@@ -2285,15 +2284,4 @@ function buildRecallItems(span: SpanEntry[]): RecallItem[] {
         : 'tool',
       text: entry.text,
     }))
-}
-
-/**
- * 供 P2b 复用的辅助：读取当前条目投影里的官方压缩状态。
- * 暴露出来是为了让主进程在写 cut 日志时用与胶层完全相同的判定。
- */
-export function readLatestOfficialCompaction(
-  algorithm: LiveCompactAlgorithm,
-  projected: ProjectedSessionEntry[],
-): OfficialCompaction | null {
-  return algorithm.latestOfficialCompaction(projected)
 }

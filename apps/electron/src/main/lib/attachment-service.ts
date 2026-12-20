@@ -29,14 +29,6 @@ import { MAX_ATTACHMENT_SIZE } from '@proma/shared'
  */
 const LEGACY_CHAT_ATTACHMENTS_DIRNAME = 'attachments'
 
-/** 支持的图片 MIME 类型 */
-const IMAGE_MIME_TYPES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-])
-
 /** 扩展名 → MIME 类型映射 */
 const MIME_MAP: Record<string, string> = {
   '.png': 'image/png',
@@ -106,13 +98,6 @@ const FILE_FILTERS = [
     extensions: ['*'],
   },
 ]
-
-/**
- * 判断是否为图片附件
- */
-export function isImageAttachment(mediaType: string): boolean {
-  return IMAGE_MIME_TYPES.has(mediaType)
-}
 
 /**
  * 根据扩展名获取 MIME 类型

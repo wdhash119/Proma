@@ -22,6 +22,7 @@ import type {
   WslStatus,
 } from '@proma/shared'
 import { reclaimEnvMocks } from './test-support/env-mocks'
+import { readAppFile } from '../../test-support/read-app-file'
 import type { RuntimeProbeDeps } from './runtime-init'
 
 reclaimEnvMocks()
@@ -287,6 +288,24 @@ describe('运行时就绪控制器（runtimeReady）', () => {
     expect(status?.bun).toEqual(bunOk)
     expect(status?.git).toEqual(gitOk)
     expect(controller.getStatus()).toEqual(status)
+  })
+
+  test('Given index.ts bootstrap When 检查建窗前的启动顺序 Then 只后台触发运行时探测，不 await 且不含默认 Skills 同步', () => {
+    const index = readAppFile('src/main/index.ts')
+    const bootstrapStart = index.indexOf('async function bootstrap()')
+    expect(bootstrapStart).toBeGreaterThan(-1)
+    const createWindowCall = index.indexOf('  createWindow()', bootstrapStart)
+    expect(createWindowCall).toBeGreaterThan(bootstrapStart)
+
+    const preWindowChain = index.slice(bootstrapStart, createWindowCall)
+    // 建窗前只有后台触发（void），没有任何 await 运行时探测或同步默认 Skills 扫描。
+    expect(preWindowChain).toContain('void startRuntimeInitialization({ skipNodeDetection: true })')
+    expect(preWindowChain).not.toMatch(/await\s+startRuntimeInitialization/)
+    expect(preWindowChain).not.toMatch(/await\s+safeAwait\(\s*['"]initializeRuntime['"]/)
+    expect(preWindowChain).not.toContain('seedDefaultSkills')
+    expect(preWindowChain).not.toContain('upgradeDefaultSkillsInWorkspaces')
+    // 同步阻塞的旧 init 名称不再出现在调用链中（单例导出已移除）。
+    expect(preWindowChain).not.toMatch(/\binitializeRuntime\s*\(/)
   })
 
   test('Given 已就绪 When reinitialize Then 清空缓存并重新探测；探测失败时向调用方抛出', async () => {

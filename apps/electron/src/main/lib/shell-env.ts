@@ -12,10 +12,10 @@
  * 应用启动时运行用户的登录 Shell，提取完整的环境变量
  */
 
-import { execSync } from 'child_process'
 import { app } from 'electron'
 import type { ShellEnvResult } from '@proma/shared'
 import { loadWindowsEnv } from './windows-env'
+import { execFileAsync } from './async-command'
 
 /**
  * 获取用户默认 Shell 路径
@@ -90,21 +90,30 @@ async function getShellEnv(shell: string): Promise<Record<string, string>> {
   const marker = '__PROMA_ENV_START__'
   const command = `echo ${marker} && env`
 
-  const output = execSync(`${shell} -l -i -c '${command}'`, {
+  // 提供最小的初始环境（与旧 execSync 实现一致；未设置的变量不传给子进程）
+  const minimalEnv: Record<string, string> = {}
+  const envCandidates: Record<string, string | undefined> = {
+    HOME: process.env.HOME,
+    USER: process.env.USER,
+    SHELL: shell,
+    TERM: 'xterm-256color',
+    // 阻止 macOS 弹出 "安装命令行开发者工具" 对话框
+    APPLE_SUPPRESS_DEVELOPER_TOOL_POPUP: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  }
+  for (const [key, value] of Object.entries(envCandidates)) {
+    if (value !== undefined) minimalEnv[key] = value
+  }
+
+  // 必须异步执行（P0-5 B-1）：async 函数在首个 await 之前的同步段仍会阻塞调用栈，
+  // 旧 execSync 实现会让 macOS 打包启动时的登录 Shell 探测同步冻结主进程最多 10 秒，
+  // 进而推迟 createWindow。execFileAsync 不会在调用栈中停留等待子进程。
+  const { stdout } = await execFileAsync(shell, ['-l', '-i', '-c', command], {
     encoding: 'utf-8',
     timeout: 10000, // 10 秒超时
-    env: {
-      // 提供最小的初始环境
-      HOME: process.env.HOME,
-      USER: process.env.USER,
-      SHELL: shell,
-      TERM: 'xterm-256color',
-      // 阻止 macOS 弹出 "安装命令行开发者工具" 对话框
-      APPLE_SUPPRESS_DEVELOPER_TOOL_POPUP: '1',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
+    env: minimalEnv,
   })
+  const output = typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
 
   // 找到标记位置，只解析标记之后的内容
   const markerIndex = output.indexOf(marker)

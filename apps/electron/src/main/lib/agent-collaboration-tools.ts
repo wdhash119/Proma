@@ -44,7 +44,6 @@ import {
   buildDelegationPrompt,
   createToolCallIdempotencyCache,
   hasAbnormalDelegation,
-  waitForDelegationCompletion,
   normalizeDelegationStatus,
   resolveDelegationPermissionMode,
   type DeepResearchStage,
@@ -129,6 +128,20 @@ const GET_RESULT_DEFAULT_CHAR_LIMIT = 10_000
 const BOARD_NOTES_COMPACT_CHAR_LIMIT = 300
 const BOARD_GET_DEFAULT_MESSAGE_LIMIT = 15
 const DELEGATION_GOAL_CHAR_LIMIT = 1_000
+/** 自动唤醒消息里最多展开的看板动态条数，其余折叠为计数提示。 */
+const WAKE_BOARD_EVENT_LIST_LIMIT = 10
+const WAKE_BOARD_EVENT_SUMMARY_CHAR_LIMIT = 400
+/** 非协同模式唤醒消息中看板快照的 notes 截断长度。 */
+const WAKE_BOARD_SNAPSHOT_NOTES_CHAR_LIMIT = 300
+/** 单次唤醒消息中最多展开摘要的已完成子 Agent 数，其余只给 delegationId 提示按需读取。 */
+const WAKE_FINISHED_DELEGATION_PREVIEW_LIMIT = 20
+/** wait_for_delegations 返回的看板事件列表上限与单条摘要截断长度。 */
+const WAIT_WAKE_EVENT_LIST_LIMIT = 10
+const WAIT_WAKE_EVENT_SUMMARY_CHAR_LIMIT = 600
+/** 子 Agent 初始 prompt 中看板历史动态单条内容截断长度（完整内容可用 board_get 查看）。 */
+const DELEGATION_PROMPT_BOARD_MESSAGE_CHAR_LIMIT = 400
+/** get_delegation_results 单次调用的总字符预算，避免多条大结果一次性挤爆主会话上下文。 */
+const DELEGATION_RESULTS_TOTAL_CHAR_BUDGET = 60_000
 const coordinatorBoardMessageCursors = new Map<string, string>()
 
 export function resetCoordinatorBoardMessageCursor(parentSessionId: string): void {
@@ -147,8 +160,29 @@ const piDelegateAgentsCalls = createToolCallIdempotencyCache<PiBatchDelegationRe
 /** 合并短时间内的并发 worker/verifier 回复，避免连续触发多次协调器唤醒。 */
 const COORDINATOR_AUTO_WAKE_DEBOUNCE_MS = 800
 const activeWaiterCountBySession = new Map<string, number>()
+const activeWaitYieldResolvers = new Map<string, Set<() => void>>()
+const blockedEventWakeListeners = new Map<string, Set<() => void>>()
+/** 拥有委派记录（含已结束保留项）的父会话集合；避免唤醒资格判定每次遍历全部 delegations。 */
+const delegationParentSessions = new Set<string>()
 const stoppedByUserSessions = new Set<string>()
 const autoWakeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/**
+ * 当用户向正在 `wait_for_delegations` 阻塞等待的主会话发送新消息时，
+ * 立即优雅让出所有等待屏障（不取消/不中断任何运行中的子会话），
+ * 使主会话可即时响应用户对话；子会话完成后自动通过异步事件唤醒主会话跟进。
+ */
+export function yieldActiveDelegationWaiters(parentSessionId: string): boolean {
+  const resolvers = activeWaitYieldResolvers.get(parentSessionId)
+  if (!resolvers || resolvers.size === 0) return false
+  const pending = Array.from(resolvers)
+  resolvers.clear()
+  activeWaitYieldResolvers.delete(parentSessionId)
+  for (const resolve of pending) {
+    resolve()
+  }
+  return true
+}
 
 function isCollaborationWakeEligibleSession(parentSessionId: string): boolean {
   const parentMeta = getAgentSessionMeta(parentSessionId)
@@ -157,7 +191,44 @@ function isCollaborationWakeEligibleSession(parentSessionId: string): boolean {
     return true
   }
   const board = getCollaborationBoard(parentSessionId)
-  return board.tasks.length > 0 || (board.messages?.length ?? 0) > 0
+  if (board.tasks.length > 0 || (board.messages?.length ?? 0) > 0) {
+    return true
+  }
+  // 任意执行模式（标准 / 委派 / 协同 / 深研）只要存在本会话派发的委派记录，
+  // 子代理完成后均应作为异步事件自动唤醒主会话跟进处理。
+  return delegationParentSessions.has(parentSessionId)
+}
+
+/** 运行中委派进入阻塞（ask_user / permission）时，唤醒正停在等待屏障上的父会话。 */
+function notifyBlockedEventWakeListeners(parentSessionId: string): void {
+  const listeners = blockedEventWakeListeners.get(parentSessionId)
+  if (!listeners || listeners.size === 0) return
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[协作工具] 阻塞事件唤醒监听器执行失败:', error)
+    }
+  }
+}
+
+function subscribeBlockedEventWake(parentSessionId: string, listener: () => void): () => void {
+  const listeners = blockedEventWakeListeners.get(parentSessionId) ?? new Set<() => void>()
+  listeners.add(listener)
+  blockedEventWakeListeners.set(parentSessionId, listeners)
+  return () => {
+    const current = blockedEventWakeListeners.get(parentSessionId)
+    if (!current) return
+    current.delete(listener)
+    if (current.size === 0) blockedEventWakeListeners.delete(parentSessionId)
+  }
+}
+
+/** 等待屏障因阻塞事件返回时，把本次交付的阻塞事件标记为已通知，避免回合结束后重复自动唤醒。 */
+function markBlockedEventsNotified(parentSessionId: string): void {
+  for (const be of getUnnotifiedBlockedEvents(parentSessionId)) {
+    be.notifiedToCoordinator = true
+  }
 }
 
 function getUnacknowledgedFinishedDelegations(parentSessionId: string): DelegationRecord[] {
@@ -168,34 +239,76 @@ function getUnacknowledgedFinishedDelegations(parentSessionId: string): Delegati
   )
 }
 
+function getUnnotifiedBlockedEvents(parentSessionId: string): BlockedEvent[] {
+  const result: BlockedEvent[] = []
+  for (const be of blockedEvents.values()) {
+    if (be.resolved || be.notifiedToCoordinator) continue
+    const record = delegations.get(be.delegationId)
+    if (record && record.parentSessionId === parentSessionId && record.status === 'running') {
+      result.push(be)
+    }
+  }
+  return result
+}
+
 function buildCoordinatorAutoWakeMessage(
   parentSessionId: string,
   boardEvents: CollaborationBoardWakeEvent[],
   finishedDelegations: DelegationRecord[],
+  pendingBlockedEvents: BlockedEvent[] = [],
 ): string {
+  const parentMeta = getAgentSessionMeta(parentSessionId)
+  const executionMode = resolveAgentExecutionMode(parentMeta?.delegationPolicy)
+  const isCollaboration = executionMode === 'collaboration'
   const lines: string[] = [
-    '[协同模式自动唤醒] 你在中断或上下文压缩恢复后有新的 worker / verifier 进展，请立即基于以下最新动态继续协同调度：',
+    isCollaboration
+      ? '[协同模式异步事件] 后台子 Agent 或共享看板有新进展，请基于以下最新动态跟进处理：'
+      : '[异步委派事件] 后台子 Agent 返回了新结果或事件，请基于以下最新动态跟进处理并向用户同步：',
   ]
 
   if (boardEvents.length > 0) {
     lines.push('', '### 新看板动态')
-    for (const ev of boardEvents) {
+    const shownBoardEvents = boardEvents.slice(-WAKE_BOARD_EVENT_LIST_LIMIT)
+    const foldedBoardEvents = boardEvents.length - shownBoardEvents.length
+    if (foldedBoardEvents > 0) {
+      lines.push(`- 另有 ${foldedBoardEvents} 条较早动态已折叠，可用 board_get 分页查看。`)
+    }
+    for (const ev of shownBoardEvents) {
       const taskPart = ev.taskId ? ` [${ev.taskId}]` : ''
-      lines.push(`- (${ev.type})${taskPart} ${ev.summary}`)
+      lines.push(`- (${ev.type})${taskPart} ${truncateText(ev.summary, WAKE_BOARD_EVENT_SUMMARY_CHAR_LIMIT)}`)
     }
   }
 
   if (finishedDelegations.length > 0) {
-    lines.push('', '### 新完成的子 Agent')
-    for (const record of finishedDelegations) {
+    lines.push('', '### 已返回结果的子 Agent')
+    const orderedFinished = [...finishedDelegations].sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0))
+    const previewRecords = orderedFinished.slice(-WAKE_FINISHED_DELEGATION_PREVIEW_LIMIT)
+    const foldedRecords = orderedFinished.slice(0, -WAKE_FINISHED_DELEGATION_PREVIEW_LIMIT)
+    if (foldedRecords.length > 0) {
+      const foldedIds = foldedRecords.map((record) => `${record.delegationId}(${record.status})`).join(', ')
+      lines.push(`- 另有 ${foldedRecords.length} 个更早结束的子 Agent 未展开摘要，可用 get_delegation_results 按需读取: ${foldedIds}`)
+    }
+    for (const record of previewRecords) {
       const name = record.agentName ? `@${record.agentName}` : record.title
       const taskPart = record.boardTaskId ? ` [${record.boardTaskId}]` : ''
       const detail = record.error
-        ? `错误: ${truncateText(record.error, 400)}`
+        ? `错误: ${truncateText(record.error, 600)}`
         : record.resultSummary
-          ? `摘要: ${truncateText(record.resultSummary, 600)}`
+          ? `摘要: ${truncateText(record.resultSummary, 1200)}${record.resultSummary.length > 1200 ? '（完整内容可调用 get_delegation_results 读取）' : ''}`
           : '无摘要'
       lines.push(`- ${name}${taskPart} (delegationId=${record.delegationId}, status=${record.status}): ${detail}`)
+    }
+  }
+
+  if (pendingBlockedEvents.length > 0) {
+    lines.push('', '### 需要代答或审批的阻塞子 Agent')
+    for (const be of pendingBlockedEvents) {
+      const record = delegations.get(be.delegationId)
+      const name = record?.agentName ? `@${record.agentName}` : (record?.title ?? be.delegationId)
+      const detail = be.type === 'ask_user'
+        ? `提问: ${(be.askUserQuestions ?? []).map((q) => q.question).join(' / ')}`
+        : `权限请求: 工具 ${be.permissionToolName ?? 'unknown'}`
+      lines.push(`- ${name} (delegationId=${be.delegationId}, blockedEventId=${be.id}, type=${be.type}): ${detail}`)
     }
   }
 
@@ -203,7 +316,7 @@ function buildCoordinatorAutoWakeMessage(
     (item) => item.parentSessionId === parentSessionId && item.status === 'running',
   )
   if (running.length > 0) {
-    lines.push('', `### 仍在运行中的子 Agent（${running.length}）`)
+    lines.push('', `### 仍在后台异步运行的子 Agent（${running.length}，完成后将自动推送新事件，无需阻塞等待）`)
     for (const item of running) {
       const name = item.agentName ? `@${item.agentName}` : item.title
       const taskPart = item.boardTaskId ? ` [${item.boardTaskId}]` : ''
@@ -212,13 +325,21 @@ function buildCoordinatorAutoWakeMessage(
   }
 
   const board = getCollaborationBoard(parentSessionId)
-  if (board.tasks.length > 0) {
-    lines.push('', '### 当前协同看板快照', formatBoardSnapshotForPrompt(board))
+  // 协同模式下本轮动态上下文已经附带看板任务列表，唤醒消息不再重复整份快照；
+  // 其他执行模式若仍有看板任务，只保留 notes 截断后的压缩快照。
+  if (board.tasks.length > 0 && !isCollaboration) {
+    lines.push(
+      '',
+      '### 当前协同看板快照',
+      formatBoardSnapshotForPrompt(board, { notesLimit: WAKE_BOARD_SNAPSHOT_NOTES_CHAR_LIMIT }),
+    )
   }
 
   lines.push(
     '',
-    '请按协同模式规则处理以上反馈（可调用 `steer_delegation`、`delegate_agent`、`continue_delegation`、`board_update_task` 或 `wait_for_delegations` 继续推进）。',
+    isCollaboration
+      ? '请按协同模式规则处理以上反馈（可调用 `steer_delegation`、`delegate_agent`、`continue_delegation`、`answer_delegation_question`、`board_update_task` 继续推进；若有其余子 Agent 仍在运行，处理完本批动态后可直接结束本轮，等待后续异步事件唤醒，无需调用 `wait_for_delegations` 阻塞主会话）。'
+      : '请基于以上子 Agent 反馈跟进处理（必要时可调用 `get_delegation_results` 查看详情、`answer_delegation_question` 代答阻塞、`steer_delegation` 纠偏或 `continue_delegation` 续派；若仍有其他子 Agent 在后台运行，向用户简报当前进展后即可结束本轮，剩余子 Agent 完成后会自动再次唤醒）。',
   )
   return lines.join('\n')
 }
@@ -228,15 +349,22 @@ function flushCoordinatorAutoWake(parentSessionId: string): void {
   if (stoppedByUserSessions.has(parentSessionId)) return
   if ((activeWaiterCountBySession.get(parentSessionId) ?? 0) > 0) return
   if (hasActiveCollaborationBoardWakeListeners(parentSessionId)) return
-  // 协调器当前仍在运行（例如正在执行 /compact 或生成回复）：保留缓存，等待其调用 wait_for_delegations 或本轮结束时再唤醒
+  // 主会话当前仍在运行（例如正在与用户正常对话、执行 /compact 或生成回复）：保留事件缓冲，
+  // 绝不打断当前对话，待本轮结束后由 notifyCoordinatorRunEnded 自动唤醒跟进。
   if (isRegisteredSessionActive(parentSessionId)) return
   if (!isCollaborationWakeEligibleSession(parentSessionId)) return
 
   const pendingBoardEvents = peekPendingCollaborationBoardWakeEvents(parentSessionId)
   const finishedDelegations = getUnacknowledgedFinishedDelegations(parentSessionId)
-  if (pendingBoardEvents.length === 0 && finishedDelegations.length === 0) return
+  const unnotifiedBlocked = getUnnotifiedBlockedEvents(parentSessionId)
+  if (pendingBoardEvents.length === 0 && finishedDelegations.length === 0 && unnotifiedBlocked.length === 0) return
 
-  const message = buildCoordinatorAutoWakeMessage(parentSessionId, pendingBoardEvents, finishedDelegations)
+  const message = buildCoordinatorAutoWakeMessage(
+    parentSessionId,
+    pendingBoardEvents,
+    finishedDelegations,
+    unnotifiedBlocked,
+  )
   const dispatched = wakeRegisteredCoordinator({ sessionId: parentSessionId, message })
   if (!dispatched) return
 
@@ -244,6 +372,9 @@ function flushCoordinatorAutoWake(parentSessionId: string): void {
   drainPendingCollaborationBoardWakeEvents(parentSessionId)
   for (const record of finishedDelegations) {
     record.deliveredToCoordinator = true
+  }
+  for (const be of unnotifiedBlocked) {
+    be.notifiedToCoordinator = true
   }
 }
 
@@ -280,7 +411,8 @@ export function notifyCoordinatorRunEnded(sessionId: string, opts?: { stoppedByU
   // 或用户恢复时清除，避免早失败路径误清用户停止标记。
   const hasPendingBoard = peekPendingCollaborationBoardWakeEvents(sessionId).length > 0
   const hasUnackFinished = getUnacknowledgedFinishedDelegations(sessionId).length > 0
-  if (hasPendingBoard || hasUnackFinished) {
+  const hasUnnotifiedBlocked = getUnnotifiedBlockedEvents(sessionId).length > 0
+  if (hasPendingBoard || hasUnackFinished || hasUnnotifiedBlocked) {
     scheduleCoordinatorAutoWake(sessionId)
   }
 }
@@ -301,10 +433,24 @@ interface BlockedEvent {
   permissionRequestId?: string
   permissionToolName?: string
   resolved: boolean
+  notifiedToCoordinator?: boolean
   createdAt: number
 }
 
 const blockedEvents = new Map<string, BlockedEvent>()
+const MAX_RETAINED_BLOCKED_EVENTS = 200
+
+/** 清理内存中过多的过期阻塞事件：仅移除已解决或所属委派记录已被清理的条目。 */
+function pruneBlockedEvents(): void {
+  if (blockedEvents.size <= MAX_RETAINED_BLOCKED_EVENTS) return
+  const stale = Array.from(blockedEvents.values())
+    .filter((be) => be.resolved || !delegations.has(be.delegationId))
+    .sort((a, b) => a.createdAt - b.createdAt)
+  const excess = blockedEvents.size - MAX_RETAINED_BLOCKED_EVENTS
+  for (const be of stale.slice(0, excess)) {
+    blockedEvents.delete(be.id)
+  }
+}
 
 let _eventBusRegistered = false
 let _eventBusRef: import('./agent-event-bus').AgentEventBus | null = null
@@ -338,6 +484,7 @@ export function registerCollaborationEventBus(eventBus: import('./agent-event-bu
         createdAt: Date.now(),
       }
       blockedEvents.set(blocked.id, blocked)
+      pruneBlockedEvents()
 
       eventBus.emit(record.parentSessionId, {
         kind: 'proma_event',
@@ -347,6 +494,8 @@ export function registerCollaborationEventBus(eventBus: import('./agent-event-bu
           blockedEvent: blocked,
         } as import('@proma/shared').PromaEvent,
       })
+      notifyBlockedEventWakeListeners(record.parentSessionId)
+      scheduleCoordinatorAutoWake(record.parentSessionId)
     }
 
     if (event.type === 'permission_request') {
@@ -362,6 +511,7 @@ export function registerCollaborationEventBus(eventBus: import('./agent-event-bu
         createdAt: Date.now(),
       }
       blockedEvents.set(blocked.id, blocked)
+      pruneBlockedEvents()
 
       eventBus.emit(record.parentSessionId, {
         kind: 'proma_event',
@@ -371,6 +521,8 @@ export function registerCollaborationEventBus(eventBus: import('./agent-event-bu
           blockedEvent: blocked,
         } as import('@proma/shared').PromaEvent,
       })
+      notifyBlockedEventWakeListeners(record.parentSessionId)
+      scheduleCoordinatorAutoWake(record.parentSessionId)
     }
 
     if (event.type === 'ask_user_resolved' || event.type === 'permission_resolved') {
@@ -406,10 +558,18 @@ function pruneFinishedDelegations(): void {
   const finished = Array.from(delegations.values()).filter((item) => item.status !== 'running')
   const excess = finished.length - MAX_RETAINED_FINISHED_DELEGATIONS
   if (excess <= 0) return
+  const removedParents = new Set<string>()
   finished
     .sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0))
     .slice(0, excess)
-    .forEach((item) => delegations.delete(item.delegationId))
+    .forEach((item) => {
+      delegations.delete(item.delegationId)
+      removedParents.add(item.parentSessionId)
+    })
+  for (const parentSessionId of removedParents) {
+    const stillHasRecord = Array.from(delegations.values()).some((item) => item.parentSessionId === parentSessionId)
+    if (!stillHasRecord) delegationParentSessions.delete(parentSessionId)
+  }
 }
 
 
@@ -456,18 +616,30 @@ interface DelegateAgentArgs {
   thinkingLevel?: AgentThinkingLevel
 }
 
-function formatBoardSnapshotForPrompt(board: CollaborationBoardState): string {
+function formatBoardSnapshotForPrompt(
+  board: CollaborationBoardState,
+  options: { notesLimit?: number; omitNotesExceptTaskId?: string } = {},
+): string {
   if (board.tasks.length === 0) return '（看板暂无任务）'
   return board.tasks
     .map((task) => {
       const scopePart = task.ownedScope ? ` {${task.ownedScope}}` : ''
-      const notePart = task.notes ? ` — ${task.notes}` : ''
+      const notesVisible = options.omitNotesExceptTaskId === undefined || task.id === options.omitNotesExceptTaskId
+      const rawNotes = notesVisible ? task.notes : undefined
+      const clippedNotes = rawNotes && options.notesLimit != null
+        ? truncateText(rawNotes, options.notesLimit)
+        : rawNotes
+      const notePart = clippedNotes ? ` — ${clippedNotes}` : ''
       return `- ${task.id} [${task.status}] (@${task.assignee.replace(/^@+/, '')})${scopePart}: ${task.title}${notePart}`
     })
     .join('\n')
 }
 
-function formatBoardMessagesForPrompt(board: CollaborationBoardState, limit = 8): string | undefined {
+function formatBoardMessagesForPrompt(
+  board: CollaborationBoardState,
+  limit = 8,
+  options: { contentLimit?: number } = {},
+): string | undefined {
   const messages = board.messages ?? []
   if (messages.length === 0) return undefined
   return messages
@@ -477,9 +649,36 @@ function formatBoardMessagesForPrompt(board: CollaborationBoardState, limit = 8)
         ? ` → ${msg.mentions.map((m) => `@${m}`).join(' ')}`
         : ''
       const taskPart = msg.taskId ? ` [${msg.taskId}]` : ''
-      return `- ${msg.id} @${msg.author}${mentionPart}${taskPart}: ${msg.content}`
+      const content = options.contentLimit != null
+        ? truncateText(msg.content, options.contentLimit)
+        : msg.content
+      return `- ${msg.id} @${msg.author}${mentionPart}${taskPart}: ${content}`
     })
     .join('\n')
+}
+
+/** wait_for_delegations 返回看板事件时的紧凑视图：折叠完整 message 正文，避免一条消息带出数万字符。 */
+function compactBoardWakeEventForPayload(event: CollaborationBoardWakeEvent): Record<string, unknown> {
+  return {
+    type: event.type,
+    author: event.author,
+    ...(event.taskId ? { taskId: event.taskId } : {}),
+    ...(event.taskStatus ? { taskStatus: event.taskStatus } : {}),
+    timestamp: event.timestamp,
+    summary: truncateText(event.summary, WAIT_WAKE_EVENT_SUMMARY_CHAR_LIMIT),
+  }
+}
+
+function buildFoldedPendingWakeEventsPayload(events: CollaborationBoardWakeEvent[]): {
+  pendingWakeEvents: Array<Record<string, unknown>>
+  foldedBoardEventCount?: number
+} {
+  const shown = events.slice(-WAIT_WAKE_EVENT_LIST_LIMIT)
+  const folded = events.length - shown.length
+  return {
+    pendingWakeEvents: shown.map(compactBoardWakeEventForPayload),
+    ...(folded > 0 ? { foldedBoardEventCount: folded } : {}),
+  }
 }
 
 function assertExecutionModeDelegationArgs(
@@ -560,11 +759,11 @@ export function buildCollaborationBoardFeedback(parentSessionId: string): Record
     : counts.blocked > 0
       ? `阻塞任务 ${blockedTaskIds.join(', ')}：用 steer_delegation 纠偏或派空闲 worker 修复后复验。`
       : counts.in_review > 0 && hasActive
-        ? `待验任务 ${readyForVerificationTaskIds.join(', ')} 可立即并行派 verifier，同时继续 wait_for_delegations(mode:"any")。`
+        ? `待验任务 ${readyForVerificationTaskIds.join(', ')} 可立即并行派 verifier；其余成员完成或看板动态会异步唤醒你。`
         : counts.in_review > 0
           ? `待验任务 ${readyForVerificationTaskIds.join(', ')}：并行派 verifier 审查并更新为 done/blocked。`
           : hasActive
-            ? '仍有推进中任务，继续 wait_for_delegations(mode:"any", wakeOnBoardEvent:true) 监听。'
+            ? '仍有推进中任务：它们完成、发布看板动态或进入 in_review/blocked 时会自动异步唤醒你，无需阻塞等待（需要立刻查看可调用 wait_for_delegations）。'
             : '全部任务已 done，可汇总交付。'
 
   const allMessages = board.messages ?? []
@@ -1044,6 +1243,7 @@ function recoverDelegationRecordFromSession(
   if (record.status !== 'running') {
     record.resolveCompletion()
     delegations.set(delegationId, record)
+    delegationParentSessions.add(record.parentSessionId)
   }
   return record
 }
@@ -1105,7 +1305,7 @@ async function waitForLiveRecords(
   liveTarget: number,
   options?: { boardWakeSessionId?: string; signal?: AbortSignal; parentSessionId?: string },
 ): Promise<{
-  outcome: 'completed' | 'board_event' | 'timeout' | 'aborted'
+  outcome: 'completed' | 'board_event' | 'blocked_event' | 'timeout' | 'aborted' | 'yielded'
   wakeEvent?: CollaborationBoardWakeEvent
   pendingWakeEvents?: CollaborationBoardWakeEvent[]
 }> {
@@ -1122,6 +1322,10 @@ async function waitForLiveRecords(
       }
     }
   }
+  // 尚有关键阻塞事件（子 Agent 提问/权限请求）未交付给协调器：无需干等，先返回让协调器处理。
+  if (options?.parentSessionId && getUnnotifiedBlockedEvents(options.parentSessionId).length > 0) {
+    return { outcome: 'blocked_event' }
+  }
   if (getFinishedDelegationCount(records) >= liveTarget) {
     return { outcome: 'completed' }
   }
@@ -1133,11 +1337,13 @@ async function waitForLiveRecords(
 
   let timeout: ReturnType<typeof setTimeout> | undefined
   let unsubscribeBoard: (() => void) | undefined
+  let unsubscribeBlocked: (() => void) | undefined
   let onAbort: (() => void) | undefined
+  let yieldResolver: (() => void) | undefined
   try {
     const racers: Array<
       Promise<{
-        outcome: 'completed' | 'board_event' | 'timeout' | 'aborted'
+        outcome: 'completed' | 'board_event' | 'blocked_event' | 'timeout' | 'aborted' | 'yielded'
         wakeEvent?: CollaborationBoardWakeEvent
         pendingWakeEvents?: CollaborationBoardWakeEvent[]
       }>
@@ -1158,6 +1364,28 @@ async function waitForLiveRecords(
         timeout = setTimeout(() => resolve({ outcome: 'timeout' }), timeoutSeconds * 1000)
       }),
     ]
+
+    if (trackSessionId) {
+      racers.push(
+        new Promise((resolve) => {
+          yieldResolver = () => resolve({ outcome: 'yielded' })
+          const set = activeWaitYieldResolvers.get(trackSessionId) ?? new Set<() => void>()
+          set.add(yieldResolver)
+          activeWaitYieldResolvers.set(trackSessionId, set)
+        }),
+      )
+    }
+
+    if (options?.parentSessionId) {
+      const parentSessionId = options.parentSessionId
+      racers.push(
+        new Promise((resolve) => {
+          unsubscribeBlocked = subscribeBlockedEventWake(parentSessionId, () => {
+            resolve({ outcome: 'blocked_event' })
+          })
+        }),
+      )
+    }
 
     if (options?.signal) {
       racers.push(
@@ -1185,8 +1413,16 @@ async function waitForLiveRecords(
   } finally {
     if (timeout) clearTimeout(timeout)
     unsubscribeBoard?.()
+    unsubscribeBlocked?.()
     if (onAbort && options?.signal) {
       options.signal.removeEventListener('abort', onAbort)
+    }
+    if (trackSessionId && yieldResolver) {
+      const set = activeWaitYieldResolvers.get(trackSessionId)
+      if (set) {
+        set.delete(yieldResolver)
+        if (set.size === 0) activeWaitYieldResolvers.delete(trackSessionId)
+      }
     }
     if (trackSessionId) {
       const next = (activeWaiterCountBySession.get(trackSessionId) ?? 1) - 1
@@ -1200,7 +1436,7 @@ async function steerDelegation(
   ctx: CollaborationToolContext,
   delegationId: string,
   instruction: string,
-  interrupt = false,
+  interrupt = true,
 ): Promise<Record<string, unknown>> {
   const normalizedInstruction = assertNonBlank(instruction, 'instruction')
   const record = delegations.get(delegationId)
@@ -1221,7 +1457,7 @@ async function steerDelegation(
   }
 
   const formattedDirective = [
-    `[来自协调器的实时指令${interrupt ? '（紧急中断转向）' : ''}]`,
+    `[来自协调器的实时指令${interrupt ? '（立即转向）' : '（平滑调整）'}]`,
     normalizedInstruction,
     '请立即据此调整当前工作方向，避免继续无效工作；如影响其他成员或任务边界，请同步更新共享协同看板与动态。',
   ].join('\n')
@@ -1236,7 +1472,7 @@ async function steerDelegation(
       kind: 'directive',
       mentions: [targetName],
       taskId: record.boardTaskId,
-      content: `${interrupt ? '【紧急转向】' : ''}${normalizedInstruction}`,
+      content: `${interrupt ? '【即时转向】' : ''}${normalizedInstruction}`,
     })
   }
 
@@ -1249,8 +1485,8 @@ async function steerDelegation(
     steered: true,
     interrupt,
     note: interrupt
-      ? '已中断子会话当前输出并立即注入转向指令。'
-      : '已向运行中的子会话注入实时指令，将在当前工具步骤间隙立即生效。',
+      ? '已中断子会话当前步骤并立即注入转向指令，子会话会马上按新指令响应。'
+      : '已向运行中的子会话注入平滑指令，将在当前轮次工具执行完成后生效。',
   }
 }
 
@@ -1435,6 +1671,7 @@ function startDelegation(
     resolveCompletion,
   }
   delegations.set(delegationId, record)
+  delegationParentSessions.add(record.parentSessionId)
   pruneFinishedDelegations()
 
   let boardSnapshotText: string | undefined
@@ -1448,8 +1685,14 @@ function startDelegation(
       'coordinator',
     )
     boardOwnedScope = updatedBoard.task.ownedScope
-    boardSnapshotText = formatBoardSnapshotForPrompt(updatedBoard.board)
-    boardMessagesText = formatBoardMessagesForPrompt(updatedBoard.board)
+    // 子会话只需要本任务（含 notes）与其它任务的状态/归属边界，不重复整块看板 notes；
+    // 历史动态单条截断，完整内容可随时用 board_get 查看。
+    boardSnapshotText = formatBoardSnapshotForPrompt(updatedBoard.board, {
+      omitNotesExceptTaskId: modeCheck.boardTaskId,
+    })
+    boardMessagesText = formatBoardMessagesForPrompt(updatedBoard.board, 8, {
+      contentLimit: DELEGATION_PROMPT_BOARD_MESSAGE_CHAR_LIMIT,
+    })
   }
 
   const prompt = buildDelegationPrompt({
@@ -1706,7 +1949,7 @@ export function buildPiCollaborationTools(
           configuredThinkingLevel: result.configuredThinkingLevel,
           maxRunningDelegations: result.maxConcurrent,
           delegationPolicy: result.delegationPolicy,
-          note: '子会话已启动，尚未完成或回传结果。记录 delegationId；如果本轮回复、决策或交付依赖它，必须在回复前调用 wait_for_delegations 收敛。仅在父会话还有完全独立的工作时才继续推进。',
+          note: '子会话已在后台异步启动。委派是异步事件机制：无需调用 wait_for_delegations 阻塞主会话，你可以直接向用户简报已派发任务并结束本轮，以便用户随时正常对话；子会话完成、发布重要看板动态或遇阻塞时，系统会自动唤醒主会话跟进处理。',
         })
       },
     }),
@@ -1790,13 +2033,14 @@ export function buildPiCollaborationTools(
             mode: ctx.delegationPolicy?.effectiveMode ?? 'default',
             ...(ctx.delegationPolicy?.fallback ? { fallback: ctx.delegationPolicy.fallback } : {}),
           },
+          note: '批量子会话已在后台异步启动。无需调用 wait_for_delegations 阻塞主会话，可直接向用户简报分工并结束本轮；任意子会话完成或触发看板/阻塞事件时，系统会自动以异步事件唤醒主会话跟进处理。',
         })
       },
     }),
     sdk.defineTool({
       name: 'mcp__collaboration__wait_for_delegations',
       label: '等待子会话完成或动态唤醒',
-      description: '父会话用于收敛子会话结果与实时监控看板动态的等待屏障：等待指定的 Proma 协作子会话完成，或在协同模式下当任意子 Agent 发布重要发现/决策请求、或有任务率先进入 in_review/blocked 时立即唤醒返回（status="board_event"）。协同模式下默认 mode=any 且 wakeOnBoardEvent=true，以便协调器持续监控、实时调用 steer_delegation 纠偏，并在单个 worker 率先完成时立即派出 verifier 并行验证，而非干等所有 worker 完工。需要等待全部结果时可显式传入 mode=all。返回结果仅在本次等待目标中有子会话异常结束（failed/cancelled/interrupted）时标记为 isError；board_event 与 timeout 均为正常返回。',
+      description: '父会话可选的同步收敛与动态监控等待屏障：等待指定的 Proma 协作子会话完成，或在协同模式下当任意子 Agent 发布重要发现/决策请求、或有任务率先进入 in_review/blocked 时立即返回（status="board_event"）；子 Agent 进入提问/权限阻塞时返回 status="blocked_event"。委派默认是异步事件机制（子会话完成/阻塞会自动唤醒主会话），通常无需调用本工具；仅在当轮必须同步收敛时使用。等待期间用户发送新消息会立即优雅让出（status="yielded_to_user"，不中断任何子会话）。协同模式下默认 mode=any 且 wakeOnBoardEvent=true，需要等待全部结果时可显式传入 mode=all。返回结果仅在本次等待目标中有子会话异常结束（failed/cancelled/interrupted）时标记 isError；board_event、blocked_event、yielded_to_user 与 timeout 均为正常返回。',
       parameters: Type.Object({
         delegationIds: Type.Optional(Type.Array(Type.String(), { description: '要等待的委派 ID；省略时监听当前会话全部运行中委派' })),
         mode: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('any')], { description: '等待模式：协同模式默认 any（任一成员完工即唤醒以便流式验证/协调），其他模式默认 all' })),
@@ -1830,8 +2074,8 @@ export function buildPiCollaborationTools(
               return piJsonResult({
                 status: 'board_event',
                 mode: args.mode ?? 'any',
-                wakeEvent: pending[pending.length - 1],
-                ...(pending.length > 1 ? { pendingWakeEvents: pending } : {}),
+                wakeEvent: compactBoardWakeEventForPayload(pending[pending.length - 1]!),
+                ...(pending.length > 1 ? buildFoldedPendingWakeEventsPayload(pending) : {}),
                 completedCount: 0,
                 runningCount: 0,
                 delegations: [],
@@ -1862,7 +2106,7 @@ export function buildPiCollaborationTools(
             newlyFinishedIds.add(record.delegationId)
           }
         }
-        if (waitOutcome.outcome !== 'aborted') {
+        if (waitOutcome.outcome !== 'aborted' && waitOutcome.outcome !== 'yielded') {
           for (const record of liveRecords) {
             if (record.status !== 'running') record.deliveredToCoordinator = true
           }
@@ -1892,11 +2136,25 @@ export function buildPiCollaborationTools(
             ...settled.map((item) => normalizeDelegationStatus(item.status)),
           ].flatMap((status) => (status ? [{ status }] : [])),
         )
+        const blockedEventWake = waitOutcome.outcome === 'blocked_event'
+        // 阻塞唤醒可能来自不在本次等待目标里的其他委派：把本会话全部未通知的阻塞事件一并交付，
+        // 避免只凭 delegations 摘要漏掉事件却已标记已通知。
+        const notifiedBlockedEvents = blockedEventWake ? getUnnotifiedBlockedEvents(ctx.sessionId) : []
+        if (blockedEventWake) {
+          markBlockedEventsNotified(ctx.sessionId)
+        }
         const payload = {
-          status: waitOutcome.outcome,
+          status: waitOutcome.outcome === 'yielded' ? 'yielded_to_user' : waitOutcome.outcome,
           mode,
-          ...(waitOutcome.wakeEvent ? { wakeEvent: waitOutcome.wakeEvent } : {}),
-          ...(waitOutcome.pendingWakeEvents ? { pendingWakeEvents: waitOutcome.pendingWakeEvents } : {}),
+          ...(waitOutcome.outcome === 'yielded'
+            ? { note: '用户发来了新消息，当前等待已转为后台异步事件；运行中的子会话未被中断，完成后会自动唤醒主会话跟进处理。请立即处理用户的新消息，不要针对本等待结果单独输出说明。' }
+            : {}),
+          ...(blockedEventWake
+            ? { note: '有子 Agent 进入阻塞（提问或权限请求）：请查看 blockedEvents / delegations 中的 pendingBlockedEvents，用 answer_delegation_question 代答或处理权限；其余子 Agent 仍在后台运行。' }
+            : {}),
+          ...(notifiedBlockedEvents.length > 0 ? { blockedEvents: notifiedBlockedEvents } : {}),
+          ...(waitOutcome.wakeEvent ? { wakeEvent: compactBoardWakeEventForPayload(waitOutcome.wakeEvent) } : {}),
+          ...(waitOutcome.pendingWakeEvents ? buildFoldedPendingWakeEventsPayload(waitOutcome.pendingWakeEvents) : {}),
           completedCount: allDelegations.filter((item) => item.status !== 'running').length,
           runningCount: allDelegations.filter((item) => item.status === 'running').length,
           delegations: allDelegations,
@@ -1915,15 +2173,15 @@ export function buildPiCollaborationTools(
     sdk.defineTool({
       name: 'mcp__collaboration__steer_delegation',
       label: '向运行中子会话下达实时指令',
-      description: '在不停止子会话的前提下，向正在运行中的 Proma 协作子会话实时注入方向调整或决策指令（比等它完工再返工更快、更省 token）。默认 interrupt=false 在子会话当前工具调用间隙平滑生效；若发现其方向严重偏离或正在做无用功，可传 interrupt=true 立即中断当前输出并转向。协同模式下会自动在共享看板记录一条 directive 动态。',
+      description: '在不停止子会话的前提下，向正在运行中的 Proma 协作子会话实时注入方向调整或决策指令（比等它完工再返工更快、更省 token）。默认 interrupt=true 会立即中断子会话当前正在进行的思考/输出或工具步骤并马上转向响应新指令；若希望等待当前轮次工具全部执行完毕后再平滑生效，可显式传 interrupt=false。协同模式下会自动在共享看板记录一条 directive 动态。',
       parameters: Type.Object({
         delegationId: Type.String({ description: '目标运行中子会话的委派 ID' }),
         instruction: Type.String({ description: '要下达的实时指令、决策结论或方向调整说明' }),
-        interrupt: Type.Optional(Type.Boolean({ description: '是否立即中断子会话当前正在生成的步骤并强制转向；默认 false（在下一个工具间隙平滑注入）' })),
+        interrupt: Type.Optional(Type.Boolean({ description: '是否立即中断子会话当前正在进行的步骤并马上转向；默认 true（立即生效），传 false 则等待当前轮次工具执行完毕后平滑注入' })),
       }),
       async execute(_toolCallId: string, params: unknown) {
         const args = params as { delegationId: string; instruction: string; interrupt?: boolean }
-        const result = await steerDelegation(ctx, args.delegationId, args.instruction, Boolean(args.interrupt))
+        const result = await steerDelegation(ctx, args.delegationId, args.instruction, args.interrupt !== false)
         return piJsonResult(result)
       },
     }),
@@ -1957,10 +2215,35 @@ export function buildPiCollaborationTools(
       }),
       async execute(_toolCallId: string, params: unknown) {
         const args = params as { delegationIds: string[]; maxChars?: number }
+        const requestedMaxChars = Math.max(
+          200,
+          Math.min(args.maxChars ?? GET_RESULT_DEFAULT_CHAR_LIMIT, RESULT_SUMMARY_CHAR_LIMIT),
+        )
+        let remainingBudget = DELEGATION_RESULTS_TOTAL_CHAR_BUDGET
+        let budgetLimited = false
+        const delegations: Array<Record<string, unknown>> = []
+        for (const delegationId of args.delegationIds) {
+          if (remainingBudget < 200) {
+            budgetLimited = true
+            delegations.push({
+              delegationId,
+              omitted: true,
+              note: '已达单次读取总量预算，请分批读取',
+            })
+            continue
+          }
+          const item = getDelegationResult(ctx.sessionId, delegationId, {
+            maxChars: Math.min(requestedMaxChars, remainingBudget),
+          })
+          remainingBudget -= JSON.stringify(item).length
+          delegations.push(item)
+          if (remainingBudget <= 0) budgetLimited = true
+        }
         return piJsonResult({
-          delegations: args.delegationIds.map((delegationId) =>
-            getDelegationResult(ctx.sessionId, delegationId, { maxChars: args.maxChars }),
-          ),
+          delegations,
+          ...(budgetLimited
+            ? { note: `单次读取总量预算 ${DELEGATION_RESULTS_TOTAL_CHAR_BUDGET} 字符，超出部分已截断或省略；请减少 delegationIds 或降低 maxChars 后分批读取。` }
+            : {}),
         })
       },
     }),
@@ -2071,13 +2354,14 @@ export function buildPiCollaborationTools(
     sdk.defineTool({
       name: 'mcp__collaboration__continue_delegation',
       label: '追加后续指令',
-      description: '向已完成、已失败、已取消或已中断的协作子会话追加后续指令。子会话保留完整上下文继续执行。本工具会等待子会话完成（最长 1 小时）；超时或等待被取消时返回 running 状态，父会话应改用 wait_for_delegations 收敛结果。',
+      description: '向已完成、已失败、已取消或已中断的协作子会话追加后续指令。子会话保留完整上下文继续在后台异步执行，完成后会自动通过异步事件唤醒主会话（默认 wait=false 不阻塞主会话；仅在明确需要同步等待时传 wait=true）。',
       parameters: Type.Object({
         delegationId: Type.String({ description: '要继续操作的委派 ID' }),
         message: Type.String({ description: '追加给子 Agent 的后续指令' }),
+        wait: Type.Optional(Type.Boolean({ description: '是否同步阻塞等待子会话完成；默认 false（异步运行，完成后自动唤醒主会话）' })),
       }),
       async execute(_toolCallId: string, params: unknown, signal?: AbortSignal) {
-        const args = params as { delegationId: string; message: string }
+        const args = params as { delegationId: string; message: string; wait?: boolean }
         const record = getDelegationRecordForContinuation(ctx, args.delegationId)
         if (!record) throw new Error(`未找到当前会话下的委派: ${args.delegationId}`)
         if (record.status === 'running') {
@@ -2152,19 +2436,34 @@ export function buildPiCollaborationTools(
           })
         })
 
-        // 等待上限与 utility 侧请求预算（DEFAULT_DELEGATION_WAIT_SECONDS + 余量）一致；
-        // 桥接超时或用户取消会 abort signal，此时不再阻塞，按 running 状态交还控制权。
-        await waitForDelegationCompletion(record.completion, {
-          timeoutMs: DEFAULT_DELEGATION_WAIT_SECONDS * 1000,
-          signal,
-        })
+        if (args.wait === true) {
+          // 显式要求同步等待时：与 wait_for_delegations 一样支持在用户发消息时优雅让出。
+          const waitOutcome = await waitForLiveRecords([record], DEFAULT_DELEGATION_WAIT_SECONDS, 1, {
+            parentSessionId: ctx.sessionId,
+            signal,
+          })
+          const notifiedBlockedEvents = waitOutcome.outcome === 'blocked_event'
+            ? getUnnotifiedBlockedEvents(ctx.sessionId)
+            : []
+          if (waitOutcome.outcome === 'blocked_event') {
+            markBlockedEventsNotified(ctx.sessionId)
+          }
+          const stillRunning = record.status === 'running'
+          const note = waitOutcome.outcome === 'blocked_event'
+            ? '子会话进入阻塞（提问或权限请求）：请查看 blockedEvents / pendingBlockedEvents 并代答或处理权限；子会话仍在后台运行。'
+            : stillRunning
+              ? '等待已让出、被取消或超时，子会话仍在后台异步运行；完成后会自动唤醒主会话。'
+              : undefined
+          return piJsonResult({
+            delegation: getDelegationSummary(record),
+            ...(notifiedBlockedEvents.length > 0 ? { blockedEvents: notifiedBlockedEvents } : {}),
+            note,
+          })
+        }
 
-        const stillRunning = record.status === 'running'
         return piJsonResult({
           delegation: getDelegationSummary(record),
-          note: stillRunning
-            ? '等待被取消或超时，子会话仍在运行；请用 wait_for_delegations 收敛结果。'
-            : undefined,
+          note: '已向子会话追加后续指令并在后台异步启动；无需阻塞等待，完成后会自动通过异步事件唤醒主会话跟进处理。',
         })
       },
     }),

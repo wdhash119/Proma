@@ -2307,6 +2307,20 @@ export class PiAgentAdapter implements AgentProviderAdapter {
               // P1-B：在发出新请求前检测冷缓存窗口（如 >5 分钟闲置导致 TTL 过期），
               // 若满足压力条件则先无缓存惩罚地批量瘦身，再发请求重建轻前缀缓存。
               await active.liveCompactController?.runColdCachePreCompaction(session as never)
+              // 若在技能展开或冷缓存瘦身期间收到了抢占式 steering/interrupt 指令，
+              // 跳过本轮旧 prompt，并把挂起的抢占指令装入下一轮输入，
+              // 由 while 循环立即消费（不能只置 interrupting 就 continue，
+              // 此时 nextPrompt 已为空，循环会直接退出并丢单）。
+              if (active.pendingInterruptPrompts.length > 0 && !currentInterrupt) {
+                active.pendingSkillActivations.discard(skillActivationId)
+                active.interrupting = true
+                const preemptingInterrupt = active.pendingInterruptPrompts.shift()
+                if (preemptingInterrupt) {
+                  nextInterrupt = preemptingInterrupt
+                  nextPrompt = { content: preemptingInterrupt.content, skipSkillExpansion: true }
+                }
+                continue
+              }
               await session.prompt(prompt, { source: 'rpc' })
               persistPiEntryBindings()
               if (compactContextRequested) {
@@ -2443,10 +2457,12 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         })
       })
       accepted.catch(() => {})
-      if (session.isStreaming) {
-        // Pi 没有单独的 interrupt()；公开取消 API 是 abort()。
-        // 这里把 abort 产生的内部 aborted 终态压住，再由 query 的 prompt chain 发送新消息。
-        active.interrupting = true
+      // 无论当前处于流式输出、工具执行还是压缩中，只要未空闲就立即触发 abort，
+      // 确保 steering/interrupt 指令马上生效，而不是等待整轮结束。
+      active.interrupting = true
+      if (session.isStreaming || session.isCompacting) {
+        // Pi 没有单独的 interrupt()；公开取消 API 是 abort()（同时中止流、工具与压缩）。
+        // 这里把 abort 产生的内部 aborted 终态压住，再由 query 的 prompt chain 立即发送新消息。
         active.interruptAbortPromise ??= session.abort()
           .finally(() => {
             active.interruptAbortPromise = undefined

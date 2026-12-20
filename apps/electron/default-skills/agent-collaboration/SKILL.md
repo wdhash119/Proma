@@ -2,7 +2,7 @@
 name: agent-collaboration
 description: Proma 协作子 Agent Skill。当需要并行探索多个方向（多样性探索）、对抗性审查验证已有方案、或多个长耗时独立任务需要真实可见的子会话时触发。用于判断是否以及如何调用 Proma 内置 collaboration 工具创建协作子会话。简单搜索、短调研、单文件修改、一次性代码审查由父会话直接使用普通工具完成。
 group: proma
-version: "1.2.4"
+version: "1.2.5"
 ---
 
 # Proma Agent Collaboration
@@ -14,16 +14,16 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 可用工具：
 
 - `collaboration.list_available_agent_models`：查看父会话当前渠道下可用于协作子 Agent 的模型。
-- `collaboration.delegate_agent`：创建单个真实子会话；可选传入 `title`、`agentName`（具名工作 Agent 标识，如 `worker-core`、`verifier`、`critic`）、`role`（explore / research / implement / review / custom）、`expectedOutput`，以及 `thinkingLevel`（`off/minimal/low/medium/high/xhigh/max`）为子会话设置思考强度与产出约束。**返回只代表启动成功，不代表子任务完成**。记下返回的 `delegationId`，后续凡是需要该子任务结果才能回复、决策或交付，都必须调用 `collaboration.wait_for_delegations` 收敛；只有完全独立的主线可以先继续。
-- `collaboration.delegate_agents`：批量创建真实子会话，适合已经明确分片的大型并行任务；每个 `items[]` 可独立指定 `title`、`agentName`、`role`、`expectedOutput` 与 `thinkingLevel`。**批量创建成功也不等于批次完成**。保存返回的全部 `delegationIds`，需要完整批次结果时必须用 `wait_for_delegations(mode=all)`。
+- `collaboration.delegate_agent`：创建单个真实子会话；可选传入 `title`、`agentName`（具名工作 Agent 标识，如 `worker-core`、`verifier`、`critic`）、`role`（explore / research / implement / review / custom）、`expectedOutput`，以及 `thinkingLevel`（`off/minimal/low/medium/high/xhigh/max`）为子会话设置思考强度与产出约束。**返回只代表启动成功，不代表子任务完成**。记下返回的 `delegationId`；委派是**异步事件机制**：无需调用 `wait_for_delegations` 阻塞主会话，直接向用户简报已派发任务即可结束本轮，子会话完成、失败、取消或遇阻塞（提问/权限请求）时系统会自动唤醒主会话跟进处理。仅在当轮必须同步取得结果时，才显式调用 `collaboration.wait_for_delegations` 收敛。
+- `collaboration.delegate_agents`：批量创建真实子会话，适合已经明确分片的大型并行任务；每个 `items[]` 可独立指定 `title`、`agentName`、`role`、`expectedOutput` 与 `thinkingLevel`。**批量创建成功也不等于批次完成**。保存返回的全部 `delegationIds`；派发后默认异步——子会话完成、触发看板动态或阻塞时系统会自动唤醒主会话，需要当轮同步收敛完整批次结果时可显式调用 `wait_for_delegations(mode=all)`。
 - `collaboration.board_create_tasks` / `collaboration.board_get` / `collaboration.board_update_task` / `collaboration.board_post_message`：协同模式（Swarm 共享实时看板）专用工具。协调器用 `board_create_tasks` 按无冲突文件/模块边界（`ownedScope`）拆分看板任务并分配给具名工作 Agent 与独立 `verifier`；工作 Agent 执行中途遇到影响其他成员的重要发现或需协调器拍板时，立即用 `board_post_message(kind: "finding" | "decision_needed", mentions: ["coordinator"])` 实时唤醒协调器。
-- `collaboration.wait_for_delegations`：父会话的结果收敛与动态监控屏障。协同模式下默认 `mode=any` 且 `wakeOnBoardEvent=true`：一旦有成员率先完工、发布重要动态或任务进入 `in_review`/`blocked` 即刻唤醒协调器，便于实时纠偏与流式派发 `verifier` 并行验收，避免干等全部完工。其他模式完整交付使用 `mode=all`。
-- `collaboration.steer_delegation`：向正在运行中的子会话实时注入指令（`interrupt=false` 在工具间隙平滑生效，`interrupt=true` 立即中断当前输出并强制转向），在协同模式下会自动向共享看板写入 `directive` 动态。
+- `collaboration.wait_for_delegations`：可选的同步收敛与动态监控屏障（异步委派下通常不需要调用）。协同模式下默认 `mode=any` 且 `wakeOnBoardEvent=true`：一旦有成员率先完工、发布重要动态或任务进入 `in_review`/`blocked` 即刻返回，便于实时纠偏与流式派发 `verifier` 并行验收；子 Agent 进入提问/权限阻塞时返回 `status=blocked_event`；等待期间用户发送新消息会立即优雅让出（`status=yielded_to_user`，不中断任何子会话）。需要等待全部结果时显式传 `mode=all`。
+- `collaboration.steer_delegation`：向正在运行中的子会话实时注入指令。默认 `interrupt=true` 立即中断当前步骤并马上转向响应；仅在不想打断当前步骤时显式传 `interrupt=false`（等当前轮次工具执行完毕后平滑生效）。协同模式下会自动向共享看板写入 `directive` 动态。
 
 - `collaboration.list_delegations`：查看当前父会话创建的子会话状态。
 - `collaboration.get_delegation_results`：按委派 ID 读取一个或多个子会话结果摘要。
 - `collaboration.answer_delegation_question`：代答子会话的阻塞问题或权限请求；从 `pendingBlockedEvents` 取得 `blockedEventId` 后使用。
-- `collaboration.continue_delegation`：向已完成、失败、取消或中断的子会话追加指令；子会话保留完整上下文继续执行。
+- `collaboration.continue_delegation`：向已完成、失败、取消或中断的子会话追加指令；子会话保留完整上下文在后台异步继续执行，完成后自动唤醒主会话（默认 `wait=false`；仅在明确需要同步等待时传 `wait=true`）。
 - `collaboration.set_delegation_thinking_level`：父 Agent 按委派 ID 修改自己创建的子会话思考强度。当前已经运行的 turn 不会中途切换，新强度从下一轮或续跑开始生效。
 - `collaboration.stop_delegation` / `collaboration.stop_delegations`：停止一个或一批子会话。
 
@@ -32,7 +32,7 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 > **执行模式优先规则**：系统提示词会声明本会话当前的执行模式（在模型选择弹窗中切换）：
 > - **标准模式**：不额外干预，按下方规则自主判断是否使用子会话。
 > - **委派模式**：主模型负责规划、协调和审核，委派子会话负责具体实施；实质性执行工作默认委派给子会话，不受下方“仅并行探索或对抗审查才委派”的限制。
-> - **协同模式**：参考 Swarm 多 Agent 协同机制并升级为事件驱动流式协同——协调器不亲自实施，先按无冲突边界拆分看板任务；派发后用 `wait_for_delegations(mode: "any", wakeOnBoardEvent: true)` 持续监控，worker 中途有重要发现/需决策时立即发 `finding`/`decision_needed` 唤醒协调器，协调器通过 `steer_delegation` 实时纠偏运行中的 worker；当有任务率先进入 `in_review` 时，协调器可自主决定并行派出**一个或多个**具名 `verifier`（如 `verifier-1` / `verifier-api`）同步验收；当 `verifier` 返回需处理的结论或标记 `blocked` 时，协调器立即调配空闲 worker（续派原 worker 或新派空闲 worker）修复并复验，直至全部 `done`。
+> - **协同模式**：参考 Swarm 多 Agent 协同机制并升级为事件驱动流式协同——协调器不亲自实施，先按无冲突边界拆分看板任务；派发后直接向用户简报分工并结束本轮即可，成员完成、看板动态（`finding`/`decision_needed` 或任务进入 `in_review`/`blocked`）与阻塞事件都会自动以异步事件唤醒协调器；协调器通过 `steer_delegation` 实时纠偏运行中的 worker；当有任务率先进入 `in_review` 时，协调器可自主决定并行派出**一个或多个**具名 `verifier`（如 `verifier-1` / `verifier-api`）同步验收；当 `verifier` 返回需处理的结论或标记 `blocked` 时，协调器立即调配空闲 worker（续派原 worker 或新派空闲 worker）修复并复验，直至全部 `done`。
 > - **深研模式**：对齐 Boost 深度推理流水线——阶段 1 定性选轨（`DeepCoder` 深度实现 / `DeepInvestigator` 只读根因排查），阶段 2 在隔离上下文中多轮执行「首轮执行 → 对抗质疑 → 定向修复 → 独立重验」（支持 `track` 与 `round` 参数），阶段 3 由主控亲自独立抽检 diff/测试/根因证据后交付。
 
 处于标准模式时，优先按下面顺序判断，不要把所有复杂任务都拆成子会话。
@@ -122,11 +122,11 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 - 多样性探索可用于调研或实现比较；父 Agent 应明确各子会话的修改范围，并避免并发覆盖。
 - 收到所有方向结果后，父 Agent 先对比分析，再向用户呈现选项供决策
 
-- **委派后的强制收敛规则**：`delegate_agent` / `delegate_agents` 是异步启动工具，不会把结果自动注入父会话，也不表示子任务已经完成。每次委派后先保留返回的 ID；如果父会话没有可独立推进的工作，下一步应立即调用 `wait_for_delegations`。如果还有独立主线，可以先继续，但在生成依赖子会话结果的最终回复、方案、判断或交付前，必须等待并读取结果。
-- **默认等待全部**：需要把多个子会话整合成一个完整答案时，显式传入全部 `delegationIds` 并使用 `mode=all`。不要用 `mode=any` 代替全部等待；它只适合用户明确接受“先返回最早完成的 N 个结果”的场景。
+- **异步委派与自动唤醒**：`delegate_agent` / `delegate_agents` 是异步启动工具，返回只表示已启动，不表示子任务完成。派发后保存返回的 `delegationId`，直接向用户简报已派发任务并结束本轮即可，主会话保持可随时正常对话；子会话完成、失败、取消、进入提问/权限阻塞或发布重要看板动态时，系统会自动以异步事件唤醒主会话跟进处理。
+- **显式同步收敛（可选）**：仅当本轮回复、判断或交付必须立刻依赖子会话结果时，才调用 `wait_for_delegations`；需要把多个子会话整合成一个完整答案时，显式传入全部 `delegationIds` 并使用 `mode=all`（`mode=any` 只适合用户明确接受“先返回最早完成的 N 个结果”的场景）。等待期间用户发来新消息会返回 `status=yielded_to_user`（子会话未被中断），此时应立即处理用户消息，不得把未完成子任务当作已完成。
 - **超时不等于完成**：`wait_for_delegations` 返回 `status=timeout` 或 `runningCount>0` 时，父会话必须如实说明仍有未完成委派；可以继续等待、查询/处理阻塞事件，或在用户允许时停止，不得把未完成子任务当作已汇总结果，也不得无依据补全其结论。
-- **阻塞事件**：子会话可能因 `AskUserQuestion` 或权限请求停留在 `pendingBlockedEvents`。父会话应读取事件，用 `answer_delegation_question` 代答或处理权限，再继续等待；不要忽略阻塞直接宣称完成。
-- **续跑**：已结束、失败、取消或中断的子会话如需追加指令，使用 `continue_delegation`；它保留完整上下文继续执行。
+- **阻塞事件**：子会话可能因 `AskUserQuestion` 或权限请求停留在 `pendingBlockedEvents`（`wait_for_delegations` 会以 `status=blocked_event` 返回，主会话空闲或本轮对话结束时也会收到自动异步事件唤醒）。父会话应读取事件，用 `answer_delegation_question` 代答或处理权限，再继续推进；不要忽略阻塞直接宣称完成。
+- **续跑**：已结束、失败、取消或中断的子会话如需追加指令，使用 `continue_delegation`；它保留完整上下文在后台异步继续执行，完成后自动唤醒主会话。
 - **批量部分失败**：`delegate_agents` 返回 `failures` 时，等待成功创建的委派前，父会话应检查失败项；最终交付中说明缺失方向，必要时先修复委派或调整范围。
 
 ## 推荐工作流
@@ -137,8 +137,8 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
    - 方向不唯一 → 考虑多样性探索（并行派多个调研子 Agent）
    - 纯并行独立任务 → 按方向直接拆分派发
 3. 为每个独立方向调用 `collaboration.delegate_agent`；方向已清晰时用 `collaboration.delegate_agents` 批量创建。
-4. 有完全独立的父会话工作才先推进；不要因为“已启动”就结束本轮。
-5. 在任何依赖子任务的回复、判断或交付前，调用 `collaboration.wait_for_delegations`；完整汇总使用 `mode=all`，只需要早期部分结果时才使用 `mode=any`。
+4. 派发后直接向用户简报已派发的任务即可结束本轮（既不把“已启动”当成已完成，也不空等）；子会话完成或阻塞时系统会自动唤醒主会话跟进。
+5. 被异步事件唤醒后整合结果；仅当本轮必须同步收敛时才调用 `collaboration.wait_for_delegations`（完整汇总用 `mode=all`，只需要早期部分结果时才用 `mode=any`）。
 6. 检查 `status`、`completedCount`、`runningCount`、每个委派的终态和 `resultSummary`；超时、失败、取消、中断或存在 `pendingBlockedEvents` 时，先如实处理状态。
 7. 整合子会话发现，明确哪些结论来自哪个子会话；如某个子会话卡住、重复或方向错误，用 `collaboration.stop_delegation` / `collaboration.stop_delegations` 停止。
 
@@ -164,9 +164,9 @@ Proma 已提供内置 `collaboration` MCP 工具。你必须通过这些工具�
 
 ## 回复方式
 
-- 创建子会话后，不能只告诉用户“已创建”或仅复述委派计划：只要当轮目标依赖其结果，必须先调用 `wait_for_delegations` 并整合结果后再回复。
-- 等待结果后，整合关键发现，不要把多个子会话结果原样堆给用户。
-- 若等待超时或仍有子会话运行，明确说明未完成状态与下一步，而不是宣称已完成或虚构汇总。
+- 创建子会话后，可以直接向用户简报已派发的任务并结束本轮（异步委派）；但不得把“已启动”说成已完成，也不得在没有结果时虚构汇总。
+- 被异步事件唤醒或显式等待拿到结果后，整合关键发现，不要把多个子会话结果原样堆给用户。
+- 若仍有子会话在后台运行或被让出等待（`status=yielded_to_user`），如实说明进度与下一步，而不是宣称已完成。
 - 如果不建议创建子会话，直接说明原因，并使用普通工具完成。
 
 ## 简单 BDD 手动测试
@@ -185,7 +185,7 @@ Given 用户说：“帮我并行开几个 Agent，一个看主进程实现，�
 
 When Agent 判断多个方向互相独立、可以并行、用户需要看到子会话。
 
-Then Agent 应调用 `collaboration.delegate_agents` 或多次调用 `collaboration.delegate_agent` 创建真实子会话，并在合适时机调用 `collaboration.wait_for_delegations` 汇总结果。
+Then Agent 应调用 `collaboration.delegate_agents` 或多次调用 `collaboration.delegate_agent` 创建真实子会话，派发后可直接结束本轮等待系统自动唤醒，或在当轮需要同步收敛时显式调用 `collaboration.wait_for_delegations` 汇总结果。
 
 ### Scenario 3：短调研应由父会话直接完成
 
@@ -257,15 +257,19 @@ And 父 Agent 决定是否采纳建议，并由自己执行修改（子 Agent �
 
 And 父 Agent 向用户说明采纳了什么以及原因。
 
-### Scenario 9：派发后没有独立工作时必须等待
+### Scenario 9：派发后无需阻塞等待，完成后自动唤醒
 
 Given 用户说：“开两个子会话分别分析前端与主进程，等它们完成后给我结论。”
 
 When 父 Agent 已调用 `collaboration.delegate_agents`，且当前没有可独立推进的工作。
 
-Then 父 Agent 必须保存返回的全部 `delegationIds`，并在回复前调用 `collaboration.wait_for_delegations`、`mode=all`。
+Then 父 Agent 保存返回的全部 `delegationIds`，向用户简报已派发的任务后即可结束本轮，无需调用 `wait_for_delegations` 阻塞主会话。
 
-And 父 Agent 不得只报告“子会话已创建”就结束本轮，也不得把已启动视为已完成。
+And 子会话完成或进入阻塞时，系统会自动以异步事件唤醒主会话，整合结果后再交付。
+
+And 父 Agent 不得把已启动视为已完成；被唤醒后仍需核对每个子会话的终态与结果后再交付。
+
+And 若显式同步等待期间用户发来了新消息，`wait_for_delegations` 返回 `status=yielded_to_user`，父 Agent 应先响应用户，不得谎称已汇总。
 
 ### Scenario 10：等待超时不能伪造汇总
 

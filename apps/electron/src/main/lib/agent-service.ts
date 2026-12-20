@@ -76,14 +76,17 @@ export { eventBus as agentEventBus }
 // 注册协作子会话 EventBus 阻塞事件监听与协调器生命周期通知
 let onCoordinatorRunStarted: ((sessionId: string) => void) | null = null
 let onCoordinatorRunEnded: ((sessionId: string, opts?: { stoppedByUser?: boolean }) => void) | null = null
+let yieldDelegationWaitersForUser: ((sessionId: string) => boolean) | null = null
 import('./agent-collaboration-tools').then(({
   registerCollaborationEventBus,
   notifyCoordinatorRunStarted,
   notifyCoordinatorRunEnded,
+  yieldActiveDelegationWaiters,
 }) => {
   registerCollaborationEventBus(eventBus)
   onCoordinatorRunStarted = notifyCoordinatorRunStarted
   onCoordinatorRunEnded = notifyCoordinatorRunEnded
+  yieldDelegationWaitersForUser = yieldActiveDelegationWaiters
 }).catch(() => { /* collaboration 模块可能未加载 */ })
 
 /**
@@ -521,6 +524,14 @@ export async function runAgentHeadless(
   }
   const startedAt = runInput.startedAt!
   const route = wc ? registerWebContents(runInput.sessionId, wc) : undefined
+  // Headless（委派 / 外部 Bridge）运行同样占用「启动中」槽位：
+  // 从调用开始到 orchestrator 登记 activeSessions 之间存在异步启动窗口，
+  // steering / stop 需要能识别这段时间，而不是误判为未运行。
+  const ownsHeadlessStartSlot = !startingAgentSessions.has(runInput.sessionId)
+  if (ownsHeadlessStartSlot) startingAgentSessions.add(runInput.sessionId)
+  const releaseHeadlessStart = (): void => {
+    if (ownsHeadlessStartSlot) startingAgentSessions.delete(runInput.sessionId)
+  }
 
   try {
     await orchestrator.sendMessage(runInput, {
@@ -538,7 +549,6 @@ export async function runAgentHeadless(
         }
       },
       onComplete: (messages, opts) => {
-        onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: opts?.stoppedByUser === true })
         callbacks.onComplete(messages, {
           ...(opts?.stoppedByUser != null ? { stoppedByUser: opts.stoppedByUser } : {}),
           ...(opts?.startedAt != null ? { startedAt: opts.startedAt } : {}),
@@ -580,6 +590,7 @@ export async function runAgentHeadless(
           opts?.backgroundTasksPending === true,
           opts?.stoppedByUser === true,
         )
+        onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: opts?.stoppedByUser === true })
       },
       onTitleUpdated: (title) => {
         callbacks.onTitleUpdated(title)
@@ -598,6 +609,8 @@ export async function runAgentHeadless(
         }
       },
       onRunStarted: ({ startedAt: persistedStartedAt, runGeneration, userMessage, userMessageUuid }) => {
+        // orchestrator 已把会话登记进 activeSessions，启动槽位可以释放。
+        releaseHeadlessStart()
         onCoordinatorRunStarted?.(runInput.sessionId)
         // 与 STREAM_COMPLETE 使用同一脱敏投影：不要把 piEntryBindings 等主进程字段发给 renderer。
         const session = getSessionMetaForRenderer(runInput.sessionId)
@@ -652,6 +665,7 @@ export async function runAgentHeadless(
     agentQueueCoordinator.onRunComplete(runInput.sessionId, undefined, false, false)
     onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: false })
   } finally {
+    releaseHeadlessStart()
     if (route && streamRoutes.removeIfOwner(runInput.sessionId, route.ownerId)) {
       streamForwarder.clear(runInput.sessionId)
     }
@@ -683,13 +697,19 @@ export async function stopAgentAndDrain(sessionId: string): Promise<void> {
 setHeadlessAgentRunner(runAgentHeadless)
 setAgentStopper(stopAgent)
 setAgentSteerer(async (sessionId, message, opts) => {
+  // 子 Agent 刚启动的极短窗口内（startingAgentSessions 尚未进入 orchestrator.activeSessions），
+  // 短暂轮询等待其进入活跃态后再注入 steering 指令，避免瞬态报错。
+  const deadline = Date.now() + 3_000
+  while (!orchestrator.isActive(sessionId) && startingAgentSessions.has(sessionId) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
   await orchestrator.queueMessage(
     sessionId,
     message,
     message,
     'now',
     undefined,
-    { interrupt: opts?.interrupt },
+    { interrupt: opts?.interrupt ?? true },
   )
 })
 setSessionActivityChecker((sessionId) => isAgentSessionBusy(sessionId))
@@ -706,7 +726,7 @@ setCoordinatorWaker(({ sessionId, message }) => {
     queueMessageId: `collab-wake-${randomUUID()}`,
     startedAt: Date.now(),
     // 内部隐藏回合：模型可见但不会作为用户消息持久化/展示，也不触发乐观气泡或标题生成。
-    internalTurn: { kind: 'collaboration_wake', label: '协同看板自动唤醒' },
+    internalTurn: { kind: 'collaboration_wake', label: '子 Agent 异步事件唤醒' },
   })
   return disposition === 'started' || disposition === 'queued'
 })
@@ -826,7 +846,14 @@ export async function submitOrEnqueueAgentMessage(
 ): Promise<AgentSubmitOrEnqueueResult> {
   rebindWebContents(input.sessionId, webContents)
 
-  if (input.dispatch === 'now' && orchestrator.isActive(input.sessionId)) {
+  // 用户在主会话处于 wait_for_delegations 阻塞等待时发送新消息：
+  // 立即优雅让出等待屏障（不中断任何后台子 Agent），让主会话马上响应用户对话。
+  const yieldedWaiter = !input.internalTurn && (yieldDelegationWaitersForUser?.(input.sessionId) ?? false)
+  if (yieldedWaiter) {
+    console.log(`[Agent 服务] 用户发来新消息，已将等待中的 delegates 转为后台异步事件: sessionId=${input.sessionId}`)
+  }
+
+  if ((input.dispatch === 'now' || yieldedWaiter) && orchestrator.isActive(input.sessionId)) {
     try {
       await queueAgentMessage({
         sessionId: input.sessionId,

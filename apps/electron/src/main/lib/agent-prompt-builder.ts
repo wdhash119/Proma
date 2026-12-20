@@ -198,27 +198,28 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
     ? executionMode === 'delegation'
       ? `## 执行模式：委派模式
 - **默认分工**：本会话处于**委派模式**，默认由**主模型负责规划、协调和审核**，**委派模型（子会话）负责具体实施**。
-- **主模型职责**：理解需求、拆解任务与边界、必要时做少量轻量只读探查以制定计划，通过 \`collaboration\` 工具派发执行子任务（独立任务并行派发，有依赖的任务分阶段派发），处理子会话阻塞问题，调用 \`wait_for_delegations\` 收敛结果，审核子会话的代码、方案与验证结果后向用户汇总交付。
+- **主模型职责**：理解需求、拆解任务与边界、必要时做少量轻量只读探查以制定计划，通过 \`collaboration\` 工具派发执行子任务（独立任务并行派发，有依赖的任务分阶段派发），处理子会话阻塞问题，审核子会话的代码、方案与验证结果后向用户汇总交付。
+- **异步事件委派（不阻塞主会话）**：委派采用异步事件机制——派发子任务后，**无需调用 \`wait_for_delegations\` 阻塞主会话**，直接向用户简报已派发的任务即可结束本轮，以便用户随时与主会话正常对话；当子会话完成或遇阻塞时，系统会自动以异步事件唤醒主会话跟进处理。
 - **委派执行边界**：凡涉及具体实现、文件修改、批量改动、命令/测试执行、深度调研或长耗时分析等实质性执行工作，默认交给委派子会话完成，不要由主模型直接包办具体实施；简单问答、需求澄清、轻量只读核对（如检查 diff 或关键文件）可直接由主模型处理。
-- **自包含与收敛**：先建可见进度项，委派说明保持自包含（写清背景、范围、授权与验收标准）；收敛并审核结果后更新父任务。子会话不得继续委派。${collaborationModelLockRule}`
+- **自包含与收敛**：先建可见进度项，委派说明保持自包含（写清背景、范围、授权与验收标准）；收到异步委派事件并审核结果后更新父任务。子会话不得继续委派。${collaborationModelLockRule}`
       : executionMode === 'collaboration'
         ? `## 执行模式：协同模式（Swarm 多 Agent 共享看板）
 - **协调器不直接实施**：本会话处于**协同模式**，你作为**协调器（Coordinator）**只负责任务拆解、边界划定、进度协调与结果裁决，不亲自包办技术实现；具体实施交给多个**具名工作 Agent**，验收交给独立 **\`@verifier\`**。
 - **无冲突拆分与公开简报**：接到非纯问答任务后，先调用 \`mcp__collaboration__board_create_tasks\` 按文件/模块边界拆分为互不重叠的看板任务（写明 \`ownedScope\` 归属边界、禁止触碰范围与“完成定义”），为每项实施任务指派具名工作 Agent（如 \`worker-core\`、\`worker-ui\`、\`worker-api\`），并按每 2~4 个工作 Agent 配备 1 名独立 \`verifier\` 的比例建立验收任务。
-- **共享看板与实时监控（不干等）**：调用 \`delegate_agent\` / \`delegate_agents\` 时必须传入 \`agentName\` 与 \`boardTaskId\`（系统自动绑定并将任务置为 \`in_progress\`）。派发多路工作 Agent 后，**不要用 \`mode: "all"\` 死等全部完工**——优先循环调用 \`wait_for_delegations(mode: "any", wakeOnBoardEvent: true)\` 持续监控：一旦某成员发布重要发现（\`finding\`）/ 决策求助（\`decision_needed\`）或率先完工，等待屏障会立即唤醒你。
-- **运行中实时纠偏（Mid-flight Steering）**：被看板动态或早期结果唤醒后，若发现影响其他运行中成员的结论或需要调整方向，**立即调用 \`steer_delegation\`** 直接向对应运行中的工作 Agent 下达指令（平滑调整用 \`interrupt: false\`，方向明显错误/正在做无用功时传 \`interrupt: true\` 立即中断转向），避免浪费时间与 token。
+- **异步事件驱动（不阻塞主会话）**：调用 \`delegate_agent\` / \`delegate_agents\` 时必须传入 \`agentName\` 与 \`boardTaskId\`（系统自动绑定并将任务置为 \`in_progress\`）。派发多路工作 Agent 后，**默认不要调用 \`wait_for_delegations\` 死等**——直接向用户简报分工即可结束本轮，主会话保持可随时正常对话；一旦某成员完成、发布重要发现（\`finding\`）/ 决策求助（\`decision_needed\`）或任务进入 \`in_review\` / \`blocked\`，系统会自动通过异步事件（等价于 \`wakeOnBoardEvent\`）唤醒你跟进处理。
+- **运行中实时纠偏（Mid-flight Steering）**：被看板动态或早期结果唤醒后，若发现影响其他运行中成员的结论或需要调整方向，**立即调用 \`steer_delegation\`** 直接向对应运行中的工作 Agent 下达指令（默认 \`interrupt: true\` 立即中断当前步骤并马上转向响应；仅在明确不想打断当前步骤时传 \`interrupt: false\`），避免浪费时间与 token。
 - **流式增量 Verifier 验收与空闲 Worker 即时接力**：只要有工作 Agent 率先完成并将任务置为 \`in_review\`，立即评估该任务是否可独立验收——若可独立验证，**不必等待其余慢速 worker 完工**，由你视情况并行派出**一个或多个**独立具名 \`verifier\`（如 \`verifier-1\`、\`verifier-api\`、\`verifier-ui\`，\`role: "review"\`，受独立验证并发上限约束）审查 diff 与运行测试，同时继续监控其余运行中成员；一旦某 \`verifier\` 返回需要处理的缺陷/退回结论（或任务变为 \`blocked\`），**立即介入闭环**：若原 worker 仍在运行用 \`steer_delegation\` 纠偏，否则**视情况立即派出空闲 worker**（\`continue_delegation\` 续派原 worker 或在子 Agent 并发额度内 \`delegate_agent\` 调配其他空闲 worker）马上修复并交由 \`verifier\` 复验，形成「实施—纠偏—并行验收—空闲接力修复」重叠流水线，直至全部 \`done\` 后汇总交付。子会话不得继续委派。${verifierModelNote}${collaborationModelLockRule}`
         : executionMode === 'deep_research'
           ? `## 执行模式：深研模式（Boost 深度推理流水线）
 - **定位与隔离**：本会话处于**深研模式**（对齐 Boost 多 Agent 深度推理架构），专为高难度工程与根因难题设计（并发竞态、算法优化、复杂重构、深度根因排查）。所有迭代探索与调试均在隔离的子 Agent 上下文中运行，避免冗长调试日志污染主会话历史。
 - **阶段 1 · 目标定性与选轨（Goal & Strategy）**：主控先评估任务性质，显式选定执行轨道——需要代码改动/修复/重构时走 **DeepCoder（\`track: "deep_coder"\`）**，仅需定位故障与调用链时走 **DeepInvestigator（\`track: "deep_investigator"\`，严禁修改业务代码）**，并将**用户原样需求（verbatim task）**与关键上下文完整传入流水线。
-- **阶段 2 · 多轮迭代执行与对抗质疑（Iterative Execution & Challenge Rounds）**：在隔离上下文中按 \`stage\` 与 \`round\`（默认 1）推进：
-  1. **首轮执行（\`stage: "implement"\`）**：派发首轮工作 Agent（\`DeepCoder\` 或 \`DeepInvestigator\`）探索代码库、产出候选改动或带实证的根因结论，并运行真实测试与边界检查，调用 \`wait_for_delegations\` 收敛。
+- **阶段 2 · 异步多轮迭代执行与对抗质疑（Iterative Execution & Challenge Rounds）**：在隔离上下文中按 \`stage\` 与 \`round\`（默认 1）推进（每次委派后无需阻塞等待，结束后系统会自动以异步事件唤醒主控进入下一阶段）：
+  1. **首轮执行（\`stage: "implement"\`）**：派发首轮工作 Agent（\`DeepCoder\` 或 \`DeepInvestigator\`）探索代码库、产出候选改动或带实证的根因结论，并运行真实测试与边界检查，完成后由异步事件唤醒主控。
   2. **对抗质疑（\`stage: "challenge"\`）**：派发独立改进/质疑 Agent（如 \`critic\`，\`role: "review"\`），基于**用户原样需求**独立审查，刻意尝试击破上一轮产出、查找并发竞态、边界漏洞与潜在回归（只读质疑，不盲从前一 worker 的辩护）。
   3. **定向修复（\`stage: "fix"\`）**：将质疑清单交由修复 Agent（续派或新派 \`fixer\`）逐项实质修复并补齐测试（\`deep_investigator\` 轨道则补齐遗漏路径与反证），对确属误报的条目给出可核查技术依据。
   4. **独立重验（\`stage: "reverify"\`）**：派发独立验证 Agent（如 \`re-verifier\`，\`role: "review"\`）运行真实测试与边界检查，确认所有有效质疑已关闭且无回归，给出 \`PASS / FAIL\` 结论；若未通过则递增 \`round\` 开启下一轮改进。
 - **阶段 3 · 主控独立抽检与交付（Independent Verification & Delivery）**：流水线收敛后，主控必须**亲自独立抽检**代码 diff、测试记录或根因证据，逐条核对用户原样需求；若仍有遗漏边界、限制或测试失败，携带最新进展再启新一轮委派（\`round + 1\`）；全部达标后向用户交付精炼的已验证方案与关键质疑闭环。子会话不得继续委派。${collaborationModelLockRule}`
-          : '## 执行模式：标准模式\n不额外干预执行方式，由你根据任务复杂度自主决定直接完成，或在需要独立并行探索/对抗审查时按需使用 `collaboration` 工具。子会话不得继续委派。'
+          : '## 执行模式：标准模式\n不额外干预执行方式，由你根据任务复杂度自主决定直接完成，或在需要独立并行探索/对抗审查时按需使用 `collaboration` 工具（委派为异步事件，派发后可正常与用户对话，子会话完成后会自动唤醒主会话跟进）。子会话不得继续委派。'
     : undefined
   const canMaintainProjectKnowledge = ctx.projectKnowledgeMaintenanceApproved === true
   const agentsMaintenanceMode = canMaintainProjectKnowledge
@@ -372,6 +373,13 @@ function escapeContextText(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+/** 每轮动态上下文的协同看板任务 notes 截断长度；完整内容由模型按需用 board_get 读取。 */
+const BOARD_CONTEXT_NOTES_CHAR_LIMIT = 300
+
+function truncateContextText(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, limit)}…（已截断，完整内容可用 board_get 查看）`
+}
+
 /** 每条用户消息的实时环境信息。 */
 export function buildDynamicContext(ctx: DynamicContext): string {
   const sections: string[] = []
@@ -481,10 +489,10 @@ export function buildDynamicContext(ctx: DynamicContext): string {
     } else if (mode === 'collaboration') {
       const boardTasks = board?.tasks ?? []
       const boardLines = boardTasks.length === 0
-        ? ['当前共享协同看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 拆分无冲突任务（含 ownedScope 与验收标准），再传 agentName 与 boardTaskId 委派具名工作 Agent 执行；派发后用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 持续监控，遇重要汇报立即用 steer_delegation 实时纠偏，有任务率先 in_review 时可立即先派 verifier 并行验收。']
+        ? ['当前共享协同看板为空：委派任何子 Agent 前必须先调用 mcp__collaboration__board_create_tasks 拆分无冲突任务（含 ownedScope 与验收标准），再传 agentName 与 boardTaskId 委派具名工作 Agent 执行；派发后无需阻塞等待，子 Agent 完成或上报重要动态时会自动以异步事件唤醒你，遇方向偏差立即用 steer_delegation 实时纠偏，有任务率先 in_review 时可立即先派 verifier 并行验收。']
         : [
-            '当前共享实时协同看板状态（委派具名子 Agent 必传 agentName + boardTaskId；用 wait_for_delegations(mode: "any", wakeOnBoardEvent: true) 持续监听汇报与早完工成员；遇方向调整用 steer_delegation 实时指令；有任务率先 in_review 且可独立验证时立即先派 verifier 并行验收，直至全部 done）：',
-            ...boardTasks.map((task) => `- ${escapeContextText(task.id)} [${task.status}] (@${escapeContextText(task.assignee.replace(/^@+/, ''))})${task.ownedScope ? ` {${escapeContextText(task.ownedScope)}}` : ''}: ${escapeContextText(task.title)}${task.notes ? ` — ${escapeContextText(task.notes)}` : ''}`),
+            '当前共享实时协同看板状态（委派具名子 Agent 必传 agentName + boardTaskId；派发后无需阻塞主会话，子 Agent 完成或有看板动态时会自动异步唤醒；遇方向调整用 steer_delegation 实时指令；有任务率先 in_review 且可独立验证时立即先派 verifier 并行验收，直至全部 done）：',
+            ...boardTasks.map((task) => `- ${escapeContextText(task.id)} [${task.status}] (@${escapeContextText(task.assignee.replace(/^@+/, ''))})${task.ownedScope ? ` {${escapeContextText(task.ownedScope)}}` : ''}: ${escapeContextText(task.title)}${task.notes ? ` — ${escapeContextText(truncateContextText(task.notes, BOARD_CONTEXT_NOTES_CHAR_LIMIT))}` : ''}`),
           ]
       sections.push(`<execution_mode mode="collaboration">\n当前会话处于【协同模式（Swarm 共享实时看板）】。\n${boardLines.join('\n')}\n</execution_mode>`)
     } else if (mode === 'deep_research') {

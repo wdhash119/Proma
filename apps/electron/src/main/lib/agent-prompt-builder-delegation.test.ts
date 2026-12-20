@@ -233,4 +233,31 @@ describe('系统提示词的委派策略段', () => {
     expect(deepCtx).toContain('DeepInvestigator')
     expect(deepCtx).toContain('implement / challenge / fix / reverify')
   })
+
+  test('Given 协同看板任务 notes 超长 When 构建每轮动态上下文 Then 截断为 300 字符并提示按需读取', () => {
+    const longNotes = `开头标记${'N'.repeat(600)}尾部标记`
+    const ctx = buildDynamicContext({
+      executionContext: {
+        mode: 'collaboration',
+        board: {
+          sessionId: 's-long-notes',
+          updatedAt: 1,
+          tasks: [
+            {
+              id: 'T-1',
+              title: '长备注任务',
+              status: 'in_progress',
+              assignee: 'worker-a',
+              notes: longNotes,
+              updatedAt: 1,
+              updatedBy: 'worker-a',
+            },
+          ],
+        },
+      },
+    })
+    expect(ctx).toContain('开头标记')
+    expect(ctx).not.toContain('尾部标记')
+    expect(ctx).toContain('已截断')
+  })
 })

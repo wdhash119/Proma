@@ -1,6 +1,6 @@
-import automationDailyCodeQualityExample from '@/assets/onboarding/guide-automation-daily-code-quality.png'
-import automationYesterdayCommitReviewExample from '@/assets/onboarding/guide-automation-yesterday-commit-review.png'
-import automationCalendarExample from '@/assets/onboarding/guide-automation-calendar.png'
+import automationDailyCodeQualityExample from '@/assets/onboarding/guide-automation-daily-code-quality.webp'
+import automationYesterdayCommitReviewExample from '@/assets/onboarding/guide-automation-yesterday-commit-review.webp'
+import automationCalendarExample from '@/assets/onboarding/guide-automation-calendar.webp'
 
 /** 自动任务章节的真实工作流示例；由父页面负责放入章节容器和导航。 */
 export function AutomationGuideExamples() {

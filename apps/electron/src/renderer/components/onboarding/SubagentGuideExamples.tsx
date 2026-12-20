@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import guideSubagentDelegation from '@/assets/onboarding/guide-subagent-delegation.png'
-import guideSubagentWorkspace from '@/assets/onboarding/guide-subagent-workspace.png'
-import guideSubagentSummary from '@/assets/onboarding/guide-subagent-summary.png'
+import guideSubagentDelegation from '@/assets/onboarding/guide-subagent-delegation.webp'
+import guideSubagentWorkspace from '@/assets/onboarding/guide-subagent-workspace.webp'
+import guideSubagentSummary from '@/assets/onboarding/guide-subagent-summary.webp'
 
 interface ImageBounds {
   x: number

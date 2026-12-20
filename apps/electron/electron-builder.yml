@@ -65,6 +65,9 @@ files:
   - "!node_modules/@earendil-works/**/*.map"
   # 所有 node_modules 的 sourcemap 对最终用户零用途（pdfjs-dist 等单包即可达数十 MiB）。
   - "!node_modules/**/*.map"
+  # KaTeX 字体：Chromium 只需 woff2，ttf/woff 为旧浏览器回退，不随包分发。
+  - "!dist/renderer/assets/KaTeX_*.ttf"
+  - "!dist/renderer/assets/KaTeX_*.woff"
   # @napi-rs/canvas 是 pdfjs-dist 的可选原生依赖，仅用于 Node 侧 PDF 光栅化；
   # Proma 的 PDF 预览在 renderer 内用浏览器 canvas 绘制，不需要随包分发。
   - "!node_modules/@napi-rs/**"

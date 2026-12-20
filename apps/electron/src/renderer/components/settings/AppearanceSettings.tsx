@@ -42,7 +42,7 @@ import promaVeriPeriLogo from '@/assets/bots/proma-logos/proma-veri-peri.png'
 import promaVivaMagentaLogo from '@/assets/bots/proma-logos/proma-viva-magenta.png'
 import promaMochaMousseLogo from '@/assets/bots/proma-logos/proma-mocha-mousse.png'
 import promaEmeraldLogo from '@/assets/bots/proma-logos/proma-emerald.png'
-import proma8bitLogo from '@/assets/bots/proma-logos/proma-8bit.png'
+import proma8bitLogo from '@/assets/bots/proma-logos/proma-8bit.webp'
 import promaCyberpunkLogo from '@/assets/bots/proma-logos/proma-cyberpunk.png'
 import promaFuturisticLogo from '@/assets/bots/proma-logos/proma-futuristic.png'
 
@@ -53,7 +53,7 @@ import themeForestMorning from '@/assets/theme-previews/theme-forest-morning.web
 import themeOceanDark from '@/assets/theme-previews/theme-ocean-dark.webp'
 import themeForestNight from '@/assets/theme-previews/theme-forest-night.webp'
 import themeMorandiNight from '@/assets/theme-previews/theme-morandi-night.webp'
-import themeTerminalDark from '@/assets/theme-previews/theme-terminal-dark.png'
+import themeTerminalDark from '@/assets/theme-previews/theme-terminal-dark.webp'
 
 /** 主题选项 */
 const THEME_OPTIONS = [

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import sessionFilesExample from '@/assets/onboarding/guide-session-files-example.png'
-import projectFilesExample from '@/assets/onboarding/guide-project-files-example.png'
+import sessionFilesExample from '@/assets/onboarding/guide-session-files-example.webp'
+import projectFilesExample from '@/assets/onboarding/guide-project-files-example.webp'
 
 interface ImageSize {
   width: number

@@ -15,7 +15,7 @@ import { environmentCheckDialogOpenAtom } from './atoms/environment'
 import { onboardingReplayRequestedAtom } from './atoms/onboarding'
 import { settingsOpenAtom, settingsTabAtom } from './atoms/settings-tab'
 import { hasCompletedCurrentOnboarding } from '../types'
-import hopperSeasideWhiteHouse from './assets/onboarding/hopper-seaside-white-house.png'
+import hopperSeasideWhiteHouse from './assets/onboarding/hopper-seaside-white-house.webp'
 import promaMarkWhite from './assets/onboarding/proma-mark-white.svg'
 
 export default function App(): React.ReactElement {

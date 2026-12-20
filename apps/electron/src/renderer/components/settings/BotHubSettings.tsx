@@ -19,10 +19,10 @@ import { DingTalkSettings } from './DingTalkSettings'
 import { WeChatSettings } from './WeChatSettings'
 import { BotDefaultSettings } from './BotDefaultSettings'
 import { PromaLogoSettings } from './PromaLogoSettings'
-import feishuLogo from '@/assets/bots/feishu.png'
+import feishuLogo from '@/assets/bots/feishu.webp'
 import dingtalkLogo from '@/assets/bots/dingding.png'
 import slackLogo from '@/assets/bots/slack.png'
-import wechatLogo from '@/assets/bots/wechat.png'
+import wechatLogo from '@/assets/bots/wechat.webp'
 import promaLogo from '@/assets/models/proma.png'
 
 // ===== 类型 =====

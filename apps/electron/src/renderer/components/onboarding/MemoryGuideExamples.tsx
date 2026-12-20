@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import memoryGenerateExample from '@/assets/onboarding/guide-memory-generate.png'
-import memoryFilesExample from '@/assets/onboarding/guide-memory.png'
+import memoryGenerateExample from '@/assets/onboarding/guide-memory-generate.webp'
+import memoryFilesExample from '@/assets/onboarding/guide-memory.webp'
 
 interface ImageSize {
   width: number

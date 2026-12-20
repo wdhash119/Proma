@@ -30,7 +30,7 @@ import promaMochaMousseLogo from '@/assets/bots/proma-logos/proma-mocha-mousse.p
 import promaEmeraldLogo from '@/assets/bots/proma-logos/proma-emerald.png'
 
 // 科技风格
-import proma8bitLogo from '@/assets/bots/proma-logos/proma-8bit.png'
+import proma8bitLogo from '@/assets/bots/proma-logos/proma-8bit.webp'
 import promaCyberpunkLogo from '@/assets/bots/proma-logos/proma-cyberpunk.png'
 import promaFuturisticLogo from '@/assets/bots/proma-logos/proma-futuristic.png'
 

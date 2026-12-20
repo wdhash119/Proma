@@ -31,7 +31,7 @@ import { invalidateQianwenDerivedToken } from './qianwen-plan-quota'
 export const QIANWEN_AUTO_RENEW_COOLDOWN_MS = 15 * 60_000
 
 /** 静默续期的最大等待时长：超时说明网页登录态失效或页面卡住，静默放弃并进入冷却。 */
-export const QIANWEN_SILENT_RENEW_TIMEOUT_MS = 20_000
+const QIANWEN_SILENT_RENEW_TIMEOUT_MS = 20_000
 
 /**
  * 任意两次自动续期尝试的最小间隔。
@@ -42,7 +42,7 @@ export const QIANWEN_SILENT_RENEW_TIMEOUT_MS = 20_000
  */
 export const QIANWEN_AUTO_RENEW_MIN_INTERVAL_MS = 5 * 60_000
 
-export interface QianwenAutoRenewGateInput {
+interface QianwenAutoRenewGateInput {
   enabled: boolean
   requiresLogin: boolean
   inflight: boolean
@@ -61,7 +61,7 @@ export function shouldAutoRenew(input: QianwenAutoRenewGateInput, now: number): 
   return true
 }
 
-export interface QianwenAutoRenewDeps {
+interface QianwenAutoRenewDeps {
   login?: typeof loginQianwenOAuth
   /**
    * 打开授权窗口。必须接收 onClosed 并转发给窗口服务，否则用户关窗后

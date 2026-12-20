@@ -196,10 +196,10 @@ async function downloadAndVerify(asset: Asset, destination: string): Promise<voi
 }
 
 /** 本地 fl-bash 目录候选的来源，取值决定校验失败时的处理方式。 */
-export type LocalSourceOrigin = 'env' | 'git-common-dir' | 'relative'
+type LocalSourceOrigin = 'env' | 'git-common-dir' | 'relative'
 
 /** 一个本地 fl-bash 目录候选。 */
-export interface LocalSourceProbe {
+interface LocalSourceProbe {
   /** 候选 fl-bash 仓库根目录（绝对路径） */
   dir: string
   /** 候选来源，用于日志与排障 */
@@ -214,7 +214,7 @@ export interface LocalSourceProbe {
  * `Proma/.worktrees/<name>` 里的开发也能定位到主检出同级的 `fl-bash`。
  * 非 git 环境、git 未安装或命令失败时返回 null，由调用方静默跳过。
  */
-export function detectMainCheckoutRoot(repoDir: string = REPO_ROOT): string | null {
+function detectMainCheckoutRoot(repoDir: string = REPO_ROOT): string | null {
   try {
     const result = Bun.spawnSync(
       ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],

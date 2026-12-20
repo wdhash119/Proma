@@ -6,7 +6,7 @@
  */
 
 /** 供应商消息角色 */
-export type ProviderMessageRole = 'user' | 'assistant' | 'system'
+type ProviderMessageRole = 'user' | 'assistant' | 'system'
 
 /**
  * 传给供应商适配器的历史消息

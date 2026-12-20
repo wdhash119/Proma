@@ -18,12 +18,12 @@ import { normalizePathForCompare } from '@proma/shared'
 import { findAllGitRoots, getMainRepoRoot, normalizeGitRoot } from './git-diff-service'
 
 /** 判定通过所依据的规则，便于调用方给出可定位的失败原因。 */
-export type WorktreeAuthorizationMatch =
+type WorktreeAuthorizationMatch =
   | 'worktree-under-authorized-root'
   | 'authorized-repo'
   | 'registered-repo'
 
-export interface WorktreeAuthorizationResult {
+interface WorktreeAuthorizationResult {
   authorized: boolean
   matchedBy?: WorktreeAuthorizationMatch
   /** 由会话授权根解析出的主仓库根；判定失败时用于提示授权缺口。 */
@@ -32,7 +32,7 @@ export interface WorktreeAuthorizationResult {
   registeredMainRepoRoots: string[]
 }
 
-export interface AgentWorktreeAuthorizationInput {
+interface AgentWorktreeAuthorizationInput {
   /** 待绑定的 linked worktree 路径（绝对路径，允许未解析 symlink） */
   worktreePath: string
   /** 该 worktree 的主仓库根 */
@@ -46,7 +46,7 @@ export interface AgentWorktreeAuthorizationInput {
   loadRegisteredRepoRoots?: () => Promise<string[]>
 }
 
-export interface DedupedGitRepoRoot {
+interface DedupedGitRepoRoot {
   /** 对外可用的仓库目录；同一主仓库有多个来源时优先主仓库自身，其次其 linked worktree */
   repoRoot: string
   /** 归一化后的主仓库根，用于跨来源去重 */

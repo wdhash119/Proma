@@ -24,13 +24,13 @@ import { mergeRuntimeEnv } from '../agent-runtime-env'
 export const FLASH_SH_INLINE_SCRIPT_MAX_BYTES = 8_000
 
 /** flash-sh 超时退出码：`--timeout` 触发时它自己会以 124 退出。 */
-export const FLASH_SH_TIMEOUT_EXIT_CODE = 124
+const FLASH_SH_TIMEOUT_EXIT_CODE = 124
 
 /** 外层兜底宽限：等 flash-sh 自己杀完进程树，超过后由 Proma 补刀。 */
 const FLASH_SH_WATCHDOG_GRACE_MS = 5_000
 
 /** 适配器可选注入点：只用于测试覆盖「taskkill 失败且进程不 close」的收尾路径。 */
-export interface FlashShBashOperationDeps {
+interface FlashShBashOperationDeps {
   /** 进程启动函数；默认 `node:child_process.spawn`。 */
   spawnProcess?: (shellPath: string, args: string[], options: SpawnOptions) => ChildProcess
   /** 按进程树终止；默认 `taskkill /PID <pid> /T /F`。 */
@@ -40,7 +40,7 @@ export interface FlashShBashOperationDeps {
 }
 
 /** 一次 flash-sh 调用的参数与可选 stdin 脚本。 */
-export interface FlashShInvocation {
+interface FlashShInvocation {
   /** 传给 flash-sh 的参数（不含可执行文件路径）。 */
   args: string[]
   /** 需要写入 stdin 的脚本；undefined 表示用 `-c` 内联。 */

@@ -378,7 +378,7 @@ function parseTeamGroup(value: unknown): ChannelPlanQuotaWindow | undefined {
   }
 }
 
-export interface QianwenTeamQuota {
+interface QianwenTeamQuota {
   windows: ChannelPlanQuotaWindow[]
   message?: string
 }

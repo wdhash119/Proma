@@ -11,8 +11,8 @@ import * as React from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
-export const DEFAULT_COLLAPSIBLE_THRESHOLD = 3_000
-export const DEFAULT_COLLAPSIBLE_PREVIEW_LINES = 15
+const DEFAULT_COLLAPSIBLE_THRESHOLD = 3_000
+const DEFAULT_COLLAPSIBLE_PREVIEW_LINES = 15
 
 /** 与默认折叠视图一致的实际可见文本，供结果提示去重，避免引用折叠区外的正文。 */
 export function getCollapsiblePreviewContent(

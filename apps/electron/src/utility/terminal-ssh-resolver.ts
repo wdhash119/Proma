@@ -8,7 +8,7 @@
 import type { SshProjectTarget } from '@proma/shared'
 import { buildSshBaseArgs, quoteRemotePathForShell } from '../main/lib/ssh-config-parser'
 
-export interface ResolvedSshTerminalLaunch {
+interface ResolvedSshTerminalLaunch {
   /** 受控的系统 ssh 可执行文件名（Windows 为 ssh.exe，POSIX 为 ssh）。 */
   file: string
   /** 传给 node-pty 的 ssh 参数列表（含 -tt 与远端初始化命令）。 */

@@ -11,7 +11,7 @@ import { dirname } from 'node:path'
 /** 单文件上限：超过就轮转成 `.1`，避免长会话把事件文件堆成无界增长。 */
 const MAX_EVENTS_BYTES = 8 * 1024 * 1024
 
-export interface LiveCompactDecisionEvent {
+interface LiveCompactDecisionEvent {
   /** ISO 时间。 */
   at: string
   sessionId: string

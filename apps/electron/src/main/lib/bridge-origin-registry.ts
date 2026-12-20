@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import type { StewardRelayPlatform } from '@proma/shared'
 
 /** 一次 Agent run 的不可变来源快照。 */
-export interface BridgeRunOrigin {
+interface BridgeRunOrigin {
   platform: StewardRelayPlatform
   chatId: string
   /** 微信 iLink 等平台的回复上下文。 */

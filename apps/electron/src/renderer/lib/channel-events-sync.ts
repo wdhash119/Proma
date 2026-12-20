@@ -10,7 +10,7 @@
 
 import type { Channel } from '@proma/shared'
 
-export interface ChannelEventsSyncDeps {
+interface ChannelEventsSyncDeps {
   /** 订阅 channel:changed，返回取消订阅函数（对应 preload 的 onChannelChanged）。 */
   subscribe: (listener: (channelId: string) => void) => () => void
   /** 重新读取完整渠道列表。 */

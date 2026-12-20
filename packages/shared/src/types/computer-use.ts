@@ -73,7 +73,7 @@ export type ComputerUsePlatform = 'macos' | 'windows' | 'linux' | 'unsupported'
  * - `needs_attention`：找到驱动但版本输出异常，需要用户重新安装或修复；
  * - `unsupported`：当前平台不支持 Computer Use。
  */
-export type ComputerUseInstallationStatus = 'installed' | 'not_installed' | 'needs_attention' | 'unsupported'
+type ComputerUseInstallationStatus = 'installed' | 'not_installed' | 'needs_attention' | 'unsupported'
 
 /** 主进程返回给 renderer 的安装状态快照；不包含任何可执行内容。 */
 export interface ComputerUseInstallation {

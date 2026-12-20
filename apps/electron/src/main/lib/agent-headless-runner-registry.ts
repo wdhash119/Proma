@@ -12,7 +12,7 @@ import type {
 } from '@proma/shared'
 
 /** headless 完成回调；与 agent-service 的 AgentHeadlessCompleteOptions 保持同步。 */
-export interface HeadlessAgentCompleteOptions {
+interface HeadlessAgentCompleteOptions {
   stoppedByUser?: boolean
   startedAt?: number
   runGeneration?: number
@@ -43,7 +43,7 @@ type AgentSteerer = (
   opts?: { interrupt?: boolean },
 ) => Promise<void>
 
-export interface CoordinatorWakeRequest {
+interface CoordinatorWakeRequest {
   sessionId: string
   message: string
 }

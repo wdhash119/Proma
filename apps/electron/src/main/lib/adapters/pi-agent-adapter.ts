@@ -306,7 +306,7 @@ interface ActivePiSession {
 }
 
 /** Live Compact 开关引用；与 Pi extension 共享同一个对象，写入即生效于下一轮。 */
-export interface LiveCompactEnabledRef {
+interface LiveCompactEnabledRef {
   enabled: boolean
 }
 
@@ -1705,10 +1705,10 @@ function installRuntimeGuardHooks(session: AgentSession, guard: AgentRuntimeGuar
 }
 
 /** Live Compact 算法模块加载入口；测试注入以模拟打包失败或导出缺件。 */
-export type LiveCompactAlgorithmModuleLoader = () => Promise<unknown>
+type LiveCompactAlgorithmModuleLoader = () => Promise<unknown>
 
 /** 本轮 Live Compact 的实际运行态（请求开关 ≠ 算法就绪）。 */
-export interface LiveCompactRun {
+interface LiveCompactRun {
   /** 算法确实导入成功且通过形状闸时才有值；undefined 表示本会话不启用 Live Compact。 */
   algorithm?: LiveCompactAlgorithm
   /** 本轮初始的原生压缩保留线：只有算法可用时才取 Live Compact 停手线。 */
@@ -1722,7 +1722,7 @@ export interface LiveCompactRun {
  * 停手线（bigGate，约 90%）；否则一律走 `calculatePiAutoCompactionReserveTokens`（约 80%）。
  * 首轮初始化与运行中 toggle 共用这里，避免把请求开关误当成算法已加载。
  */
-export function resolveLiveCompactReserveTokens(input: {
+function resolveLiveCompactReserveTokens(input: {
   algorithmLoaded: boolean
   enabled: boolean
   contextWindow: number

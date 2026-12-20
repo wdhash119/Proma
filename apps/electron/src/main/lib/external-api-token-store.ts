@@ -251,7 +251,7 @@ export function removeTokensForDeletedSession(sessionId: string, configDir?: str
   return removed
 }
 
-export interface OrphanTokenSweepResult {
+interface OrphanTokenSweepResult {
   removed: number
   aborted: boolean
 }

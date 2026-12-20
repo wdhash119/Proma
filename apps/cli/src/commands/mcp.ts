@@ -18,14 +18,14 @@ import { PromaApiClient } from '../api-client'
 import { EXIT_OK } from '../output'
 import { register } from '../registry'
 
-export interface JsonRpcRequest {
+interface JsonRpcRequest {
   jsonrpc?: string
   id?: string | number | null
   method: string
   params?: Record<string, unknown>
 }
 
-export interface JsonRpcResponse {
+interface JsonRpcResponse {
   jsonrpc: '2.0'
   id: string | number | null
   result?: unknown

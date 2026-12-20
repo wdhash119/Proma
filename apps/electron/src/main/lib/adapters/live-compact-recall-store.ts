@@ -56,40 +56,40 @@ export const DEFAULT_RECALL_MAX_SIDECAR_BYTES = 64 * 1024 * 1024
 export const DEFAULT_RECALL_MAX_ITEM_BYTES = 8 * 1024 * 1024
 
 /** 记录完整性：v2 自洽记录为 verified，旧 v1 记录为 legacy（不声称完整性证明）。 */
-export type RecallIntegrity = 'verified' | 'legacy'
+type RecallIntegrity = 'verified' | 'legacy'
 
 /** 取回失败的原因：机器可判，直接进 `spine_recall` 的 details 与文案。 */
-export type RecallLookupReason = 'missing' | 'corrupt' | 'conflict' | 'unreadable'
+type RecallLookupReason = 'missing' | 'corrupt' | 'conflict' | 'unreadable'
 
 /** 写入失败的原因：调用方按此决定是否放弃当前刀并记短 reason。 */
-export type RecallStoreFailure = 'conflict' | 'corrupt' | 'capacity' | 'write_failed' | 'read_only'
+type RecallStoreFailure = 'conflict' | 'corrupt' | 'capacity' | 'write_failed' | 'read_only'
 
 /** 一次取回的结果；`found` 保留上游契约，`reason` 是新增的机器可判原因。 */
-export interface RecallStoreResult {
+interface RecallStoreResult {
   text: string
   found: boolean
   reason?: RecallLookupReason | 'write_failed'
 }
 
 /** 一次存档提交的结果。`ok: false` 时调用方必须放弃当前刀的草案。 */
-export type RecallStorePutResult =
+type RecallStorePutResult =
   | { ok: true; stored: number }
   | { ok: false; reason: RecallStoreFailure; detail?: string }
 
 /** 查表结果：命中时给条目，未命中时给原因。 */
-export interface RecallStoreLookup {
+interface RecallStoreLookup {
   item?: RecallItem
   reason?: RecallLookupReason
 }
 
 /** sidecar 的文件戳：用于发现「别人也写过这份档案」。 */
-export interface RecallSidecarStamp {
+interface RecallSidecarStamp {
   size: number
   mtimeMs: number
 }
 
 /** 适配器依赖注入面；缺省全部走真实实现。 */
-export interface LiveCompactRecallStoreOptions {
+interface LiveCompactRecallStoreOptions {
   /** 每会话 sidecar 上限（字节）。 */
   maxSidecarBytes?: number
   /** 单条存档上限（UTF-8 字节）。 */

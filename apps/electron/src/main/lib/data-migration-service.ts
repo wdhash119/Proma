@@ -57,7 +57,7 @@ export interface DataMigrationRootContext {
 const REQUIRED_FREE_SPACE_RATIO = 1.1
 
 /** 进度回调签名。 */
-export type DataMigrationProgressHandler = (progress: DataMigrationProgress) => void
+type DataMigrationProgressHandler = (progress: DataMigrationProgress) => void
 
 /** 数据根下这些名字属于指针文件及其原子写残留，既不算「旧数据」，也不参与复制。 */
 function isPointerArtifact(name: string): boolean {
@@ -470,7 +470,7 @@ function pathSize(targetPath: string): number {
 }
 
 /** preflight 的纯校验部分：不触碰文件系统，便于穷举拒绝分支。 */
-export interface MigrationTargetValidationInput {
+interface MigrationTargetValidationInput {
   target: string
   currentRoot: string
   defaultRoot: string

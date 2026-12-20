@@ -14,7 +14,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { getApiServerDiscoveryPath, type PathOptions } from './paths'
 
-export interface ApiDiscoveryInfo {
+interface ApiDiscoveryInfo {
   pid: number
   host: string
   port: number
@@ -22,18 +22,18 @@ export interface ApiDiscoveryInfo {
   startedAt: number
 }
 
-export interface ApiClientOptions {
+interface ApiClientOptions {
   baseUrl?: string
   token?: string
   pathOpts?: PathOptions
 }
 
-export interface ApiHealthResult {
+interface ApiHealthResult {
   ok: boolean
   service: string
 }
 
-export interface ApiSessionInfo {
+interface ApiSessionInfo {
   id: string
   title: string
   workspaceId: string | null
@@ -43,18 +43,18 @@ export interface ApiSessionInfo {
   updatedAt: number
 }
 
-export interface ApiMessageItem {
+interface ApiMessageItem {
   uuid?: string
   role: 'user' | 'assistant'
   text: string
 }
 
-export interface ApiMessagesResult {
+interface ApiMessagesResult {
   sessionId: string
   messages: ApiMessageItem[]
 }
 
-export interface ApiRunResult {
+interface ApiRunResult {
   runId: string
   sessionId: string
   status: 'completed' | 'failed' | 'timeout'
@@ -63,14 +63,14 @@ export interface ApiRunResult {
   durationMs: number
 }
 
-export interface ApiAsyncRunAccepted {
+interface ApiAsyncRunAccepted {
   runId: string
   sessionId: string
   status: 'queued'
   createdAt: number
 }
 
-export interface ApiTrackedRunStatus {
+interface ApiTrackedRunStatus {
   runId: string
   sessionId: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'timeout'
@@ -84,7 +84,7 @@ export interface ApiTrackedRunStatus {
   webhookDelivered?: boolean
 }
 
-export interface ApiWeChatBinding {
+interface ApiWeChatBinding {
   chatId: string
   sessionId: string
   workspaceId: string
@@ -93,7 +93,7 @@ export interface ApiWeChatBinding {
   hasContextToken: boolean
 }
 
-export interface ApiWeChatStatus {
+interface ApiWeChatStatus {
   status: string
   connectedAt?: number
   errorMessage?: string
@@ -101,7 +101,7 @@ export interface ApiWeChatStatus {
   bindings: ApiWeChatBinding[]
 }
 
-export interface ApiSseEvent {
+interface ApiSseEvent {
   event: string
   data: unknown
 }
@@ -192,7 +192,7 @@ async function readResponseTextLimited(res: Response, maxBytes: number): Promise
   }
 }
 
-export function resolveApiToken(explicitToken?: string): string {
+function resolveApiToken(explicitToken?: string): string {
   const token = explicitToken?.trim() || process.env.PROMA_API_TOKEN?.trim()
   if (!token) {
     throw new Error('缺少 API Token。请通过 --token 或环境变量 PROMA_API_TOKEN 提供会话 Key。')

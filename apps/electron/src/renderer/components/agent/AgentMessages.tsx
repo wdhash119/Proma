@@ -109,7 +109,7 @@ type LiveMessageApplyRecord =
   | { kind: 'replaced'; key: string; index: number; previous: SDKMessage }
 
 /** 持久化 + live 消息合并缓存：流式 delta 只重算公共前缀之后的尾部消息。 */
-export interface SDKMessagesMergeCache {
+interface SDKMessagesMergeCache {
   persistedInput: SDKMessage[] | null
   liveInput: SDKMessage[] | null
   working: SDKMessage[]
@@ -233,7 +233,7 @@ export function mergePersistedAndLiveSDKMessages(
 }
 
 /** 跨 turn task_notification 稳定签名缓存：流式 delta 只扫描消息末尾变化段。 */
-export interface TaskNotificationSignatureCache {
+interface TaskNotificationSignatureCache {
   messages: SDKMessage[] | null
   /** 每个消息下标处理完后累计的 notification key 数量，用于回退时 O(1) 截断 keys */
   cumulativeKeyCounts: number[]
@@ -305,7 +305,7 @@ interface SessionGroupingInput {
  * 「消息数组引用/内容 + sessionModelId + streaming」确定结果，内部通过数组与元素引用前缀校验
  * 发现变化并回退重算；因此按 sessionId 跨挂载保留不会返回陈旧结果。
  */
-export interface AgentMessagesSessionCache {
+interface AgentMessagesSessionCache {
   readonly sessionId: string
   readonly mergeCache: SDKMessagesMergeCache
   readonly notificationSignatureCache: TaskNotificationSignatureCache

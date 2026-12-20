@@ -21,12 +21,12 @@ const SECTION_STATUS = '__PROMA_SSH_GIT_STATUS__'
 const SECTION_DIFF = '__PROMA_SSH_GIT_DIFF__'
 const SECTION_CACHED = '__PROMA_SSH_GIT_CACHED__'
 
-export interface ParsedPorcelainEntry {
+interface ParsedPorcelainEntry {
   filePath: string
   status: ChangedFileStatus
 }
 
-export interface ParsedPorcelainStatus {
+interface ParsedPorcelainStatus {
   tracked: ParsedPorcelainEntry[]
   untracked: string[]
 }

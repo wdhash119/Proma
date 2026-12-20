@@ -36,7 +36,7 @@ import type { PiRetryUpdate } from './pi-retry-control'
  */
 
 /** `Retry-After` 的解析结果。非法或已过期一律不给等待秒数。 */
-export type ProviderRetryAfterHint =
+type ProviderRetryAfterHint =
   /** 响应没有该头，或 `Retry-After-MS` 非法且没有标准 `Retry-After`。 */
   | { readonly kind: 'absent' }
   /** 秒或毫秒数值形态：`Retry-After: 30` 或 `Retry-After-MS: 1500`。 */
@@ -48,10 +48,10 @@ export type ProviderRetryAfterHint =
   /** 非数值、负数、空串或无法解析为日期：安全行为是不猜测等待时间。 */
   | { readonly kind: 'unparseable' }
 
-export type ProviderResponseStatusClass = 'success' | 'client-error' | 'server-error' | 'other'
+type ProviderResponseStatusClass = 'success' | 'client-error' | 'server-error' | 'other'
 
 /** 上一条观测的最小子集，仅用于识别 provider 级重复响应；不保留 headers。 */
-export interface ProviderResponseSnapshot {
+interface ProviderResponseSnapshot {
   readonly status: number
   readonly retryAfterSeconds: number | undefined
   readonly observedAt: number
@@ -158,13 +158,13 @@ function retryAfterSecondsOf(hint: ProviderRetryAfterHint): number | undefined {
   return hint.kind === 'seconds' || hint.kind === 'http-date' ? hint.seconds : undefined
 }
 
-export interface ProviderResponseInput {
+interface ProviderResponseInput {
   readonly status: number
   readonly headers: Record<string, string> | undefined
 }
 
 /** 观测所需的本轮上下文；由工厂维护，不在模块内共享状态。 */
-export interface ProviderResponseSequence {
+interface ProviderResponseSequence {
   readonly runStartedAt: number
   readonly responseIndex: number
   readonly observedAt: number

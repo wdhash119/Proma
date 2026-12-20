@@ -54,7 +54,7 @@ export interface QianwenAuthWindowOptions {
   signal?: AbortSignal
 }
 
-export interface AutoConsentDeps extends QianwenAuthWindowOptions {
+interface AutoConsentDeps extends QianwenAuthWindowOptions {
   sleep?: (ms: number) => Promise<void>
 }
 

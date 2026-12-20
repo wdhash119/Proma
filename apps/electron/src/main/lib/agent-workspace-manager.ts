@@ -393,7 +393,7 @@ export async function createAgentWorkspace(input: string | CreateAgentWorkspaceI
   return createWorkspaceInternal(input)
 }
 
-export const STEWARD_WORKSPACE_SLUG = 'steward'
+const STEWARD_WORKSPACE_SLUG = 'steward'
 
 /** 读取管家工作区；不存在时返回 undefined。 */
 export function getStewardWorkspace(): AgentWorkspace | undefined {

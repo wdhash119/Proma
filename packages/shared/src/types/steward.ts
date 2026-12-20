@@ -8,10 +8,10 @@
 import type { AgentSessionMeta, AgentWorkspace, LocalProjectRootStatus } from './agent'
 
 /** 管辖范围：all=全部项目；selected=仅 workspaceIds 中的项目。 */
-export type StewardScope = 'all' | 'selected'
+type StewardScope = 'all' | 'selected'
 
 /** 验收权威：manual=必须人工确认；auto_low_risk=仅低风险变更自动通过。 */
-export type StewardReviewPolicy = 'manual' | 'auto_low_risk'
+type StewardReviewPolicy = 'manual' | 'auto_low_risk'
 
 export interface StewardRemoteConfig {
   /** 是否只接受私聊；群聊默认拒绝。 */
@@ -111,7 +111,7 @@ export type StewardRelayPlatform = 'wechat' | 'feishu' | 'dingtalk' | 'slack'
  * 同一会话可能被不同聊天复用，事后读取 session 级 map 会把结果发错聊天。
  * 敏感字段（contextToken / sessionWebhook）只进主进程持久化与投递，不进模型 DTO。
  */
-export interface StewardRelayOrigin {
+interface StewardRelayOrigin {
   /** 发起转发的管家会话。 */
   sessionId: string
   /** 来源 IM；桌面会话为空。 */
@@ -146,7 +146,7 @@ export interface StewardRelayResult {
   completedAt?: number
 }
 
-export type StewardRelayDeliveryStatus = 'not_required' | 'pending' | 'sent' | 'failed'
+type StewardRelayDeliveryStatus = 'not_required' | 'pending' | 'sent' | 'failed'
 
 /** 终态回传的持久化 outbox 状态；失败必须可见并可重试。 */
 export interface StewardRelayDelivery {

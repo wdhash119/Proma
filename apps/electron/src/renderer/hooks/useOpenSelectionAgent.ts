@@ -17,7 +17,7 @@ import { insertAgentInputQuote } from '@/lib/agent-input-quote'
 import { getOrCreateSelectionAgent } from '@/lib/selection-agent-session'
 import { useFocusAgentSessionInput } from './useFocusAgentSessionInput'
 
-export interface OpenSelectionAgentInput {
+interface OpenSelectionAgentInput {
   quote: QuotedSelection
   title: string
 }

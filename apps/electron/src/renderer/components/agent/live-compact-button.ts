@@ -18,7 +18,7 @@ export const LIVE_COMPACT_BUTTON_TOOLTIPS = {
   globalOff: '先在设置 → Live Compact 中启用全局开关',
 } as const
 
-export interface LiveCompactButtonInput {
+interface LiveCompactButtonInput {
   /** 全局主闸：settings.liveCompact.enabled */
   globalEnabled: boolean
   /** 会话 meta.liveCompact；undefined = 继承全局（默认启用） */
@@ -27,7 +27,7 @@ export interface LiveCompactButtonInput {
   pending?: boolean
 }
 
-export interface LiveCompactButtonState {
+interface LiveCompactButtonState {
   /** 当前会话是否实际生效 */
   effective: boolean
   /** 按钮是否禁用（全局关闭或提交中） */

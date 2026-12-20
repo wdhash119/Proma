@@ -10,7 +10,7 @@ import { BridgeManagerBase } from './bridge-manager-base'
  * 保证 Slack 专属差异（双 token 校验、异步并发 stopAll、不打启动汇总、状态 fallback 字段集）
  * 不被测试改写。生产调用方不传该参数。
  */
-export interface SlackBridgeManagerOverrides {
+interface SlackBridgeManagerOverrides {
   createBridge?: (bot: SlackBotConfig) => SlackBridge
 }
 

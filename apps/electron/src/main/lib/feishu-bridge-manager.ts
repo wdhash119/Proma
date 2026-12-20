@@ -32,7 +32,7 @@ import { BridgeManagerBase } from './bridge-manager-base'
  * 保证飞书专属差异（实例丢弃重建、先停后校验、状态 fallback activeBindings）不被测试改写。
  * 生产调用方不传该参数。
  */
-export interface FeishuBridgeManagerOverrides {
+interface FeishuBridgeManagerOverrides {
   createBridge?: (bot: FeishuBotConfig) => FeishuBridge
 }
 

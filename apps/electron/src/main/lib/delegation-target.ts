@@ -35,7 +35,7 @@ interface DelegationTargetRequest {
   modelId?: string
 }
 
-export interface DelegationTarget {
+interface DelegationTarget {
   channelId: string
   channelName: string
   provider: ProviderType
@@ -318,7 +318,7 @@ export function buildDelegationPolicySnapshot(
     : { policy, effectiveMode: 'specified', channelName, ...verifierMeta }
 }
 
-export interface DelegationPolicyTargetRequest {
+interface DelegationPolicyTargetRequest {
   parentChannelId: string
   parentModelId?: string
   /** Agent 工具传参 */

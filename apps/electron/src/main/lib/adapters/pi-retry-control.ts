@@ -16,7 +16,7 @@ const CANCELLED_RETRY_REASON = 'Retry cancelled'
  *   Pi 只在 `auto_retry_start` 里带 `maxAttempts`，`auto_retry_end` 不带，
  *   因此终态事件必须回退到这里，否则 UI 会把「第 6 次 / 上限 6 次」当成预算耗尽。
  */
-export interface PiRetryEventContext {
+interface PiRetryEventContext {
   runStartedAt: number
   maxAttempts: number
 }

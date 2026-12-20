@@ -1578,7 +1578,7 @@ export interface WorkspaceCapabilities {
  * Agent 发送消息的输入参数
  */
 /** 主进程内部隐藏回合的元信息；模型可见但不会作为用户消息展示/持久化。 */
-export interface AgentInternalTurnMeta {
+interface AgentInternalTurnMeta {
   /** 内部回合类型：协同看板自动唤醒 */
   kind: 'collaboration_wake'
   /** 可选：UI 可显示的轻量标签，不进入对话记录 */
@@ -2054,7 +2054,7 @@ export function migratePermissionMode(mode: string): PromaPermissionMode {
 }
 
 /** 危险等级 */
-export type DangerLevel = 'safe' | 'normal' | 'dangerous'
+type DangerLevel = 'safe' | 'normal' | 'dangerous'
 
 /**
  * 工具自带的行为注解（对应 MCP `Tool.annotations` 与 Pi `ToolDefinition.annotations`）。

@@ -18,7 +18,7 @@ import { redactSensitiveLogText } from './bridge-log-redaction'
 
 export const APP_LOG_FILE_NAME = 'app.log'
 export const APP_LOG_ROTATED_FILE_NAME = 'app.log.1'
-export const DEFAULT_APP_LOG_MAX_BYTES = 2 * 1024 * 1024
+const DEFAULT_APP_LOG_MAX_BYTES = 2 * 1024 * 1024
 
 const MAX_MESSAGE_CHARS = 8_000
 const MAX_STACK_CHARS = 16_000
@@ -33,7 +33,7 @@ const RENDERER_DIAGNOSTIC_KINDS: readonly RendererDiagnosticKind[] = [
   'react_error',
 ]
 
-export interface InitializeAppLoggingOptions {
+interface InitializeAppLoggingOptions {
   /** 单个日志文件轮转阈值；默认 2 MiB，测试可传较小值验证轮转。 */
   maxBytes?: number
 }
@@ -161,7 +161,7 @@ export function resetAppLoggingForTests(): void {
   writeFailureWarned = false
 }
 
-export type MainDiagnosticFieldValue = string | number | boolean | undefined
+type MainDiagnosticFieldValue = string | number | boolean | undefined
 
 /**
  * 记录一条主进程诊断事件。

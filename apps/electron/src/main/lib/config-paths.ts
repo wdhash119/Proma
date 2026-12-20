@@ -61,7 +61,7 @@ export function getConfigDirName(): string {
  */
 export const DATA_ROOT_POINTER_FILENAME = 'data-root.json'
 
-export interface DataRootPointer {
+interface DataRootPointer {
   version: 1
   /** 迁移后的数据根绝对路径 */
   target: string

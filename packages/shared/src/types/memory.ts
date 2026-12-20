@@ -191,7 +191,7 @@ export interface MemoryExportResult {
   message?: string
 }
 
-export interface MemoryImportPreviewProject {
+interface MemoryImportPreviewProject {
   name: string
   slug: string
   targetCount: number

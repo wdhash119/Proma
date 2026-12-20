@@ -50,13 +50,13 @@ export interface ToolResultData {
   fullOutputError?: string
 }
 
-export interface SubAgentMeta {
+interface SubAgentMeta {
   durationMs: number
   totalTokens: number
   toolUses: number
 }
 
-export interface ToolLookupMaps {
+interface ToolLookupMaps {
   toolResults: ReadonlyMap<string, ToolResultData>
   subAgentMetas: ReadonlyMap<string, SubAgentMeta>
 }

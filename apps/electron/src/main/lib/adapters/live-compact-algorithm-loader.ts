@@ -47,7 +47,7 @@ export const REQUIRED_ALGORITHM_CONSTANT_EXPORTS = [
   'MID_TURN_WINDOW',
 ] as const
 
-export type LiveCompactAlgorithmExportName =
+type LiveCompactAlgorithmExportName =
   | (typeof REQUIRED_ALGORITHM_EXPORTS)[number]
   | (typeof REQUIRED_ALGORITHM_CONSTANT_EXPORTS)[number]
 

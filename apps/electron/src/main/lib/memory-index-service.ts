@@ -40,19 +40,19 @@ const MAX_SECTION_CHUNK_CHARS = 3000
 const WATCHER_REINDEX_DEBOUNCE_MS = 300
 const SECTION_HEADING_RE = /^(#{2,3})\s+(.+?)\s*$/
 
-export interface MemorySectionChunk {
+interface MemorySectionChunk {
   heading: string
   startLine: number
   content: string
   linkedTargets: string[]
 }
 
-export interface MemoryHybridSearchHit extends MemorySearchResultItem {
+interface MemoryHybridSearchHit extends MemorySearchResultItem {
   heading?: string
   linkedTargets?: string[]
 }
 
-export interface MemorySemanticScorerInput {
+interface MemorySemanticScorerInput {
   query: string
   chunks: Array<{
     workspaceSlug: string
@@ -63,14 +63,14 @@ export interface MemorySemanticScorerInput {
   }>
 }
 
-export interface MemorySemanticScore {
+interface MemorySemanticScore {
   workspaceSlug: string
   target: string
   startLine: number
   score: number
 }
 
-export interface MemoryHybridSearchOptions {
+interface MemoryHybridSearchOptions {
   dbPath?: string
   openDatabase?: (dbPath: string) => TranscriptSqliteDatabase
   /** 可选语义打分器（默认关闭，仅在用户显式启用且已校验通道支持 Embedding 时注入）。 */

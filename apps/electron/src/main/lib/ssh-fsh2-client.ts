@@ -12,13 +12,13 @@
 
 import type { Readable, Writable } from 'node:stream'
 
-export const FSH2_MAGIC = Buffer.from('FSH2', 'ascii')
-export const FSH2_HEADER_LEN = 14
-export const FSH2_MAX_FRAME_LEN = 64 * 1024 * 1024
+const FSH2_MAGIC = Buffer.from('FSH2', 'ascii')
+const FSH2_HEADER_LEN = 14
+const FSH2_MAX_FRAME_LEN = 64 * 1024 * 1024
 /** 单次 exec 未提供回调时累计收集 stdout/stderr 的上限，防止长输出耗尽主进程内存。 */
-export const FSH2_MAX_COLLECT_OUTPUT_BYTES = 16 * 1024 * 1024
+const FSH2_MAX_COLLECT_OUTPUT_BYTES = 16 * 1024 * 1024
 /** exec 外层看门狗相对远端超时的宽限时长（毫秒）。 */
-export const FSH2_EXEC_WATCHDOG_GRACE_MS = 15_000
+const FSH2_EXEC_WATCHDOG_GRACE_MS = 15_000
 
 /**
  * 计算 exec 外层看门狗时长：显式 timeout_ms 优先，缺省时回落默认请求超时，
@@ -64,7 +64,7 @@ export const FSH2_MSG = {
   RESP: 0x80,
 } as const
 
-export interface Fsh2Hello {
+interface Fsh2Hello {
   protocol: string
   version: string
   os: string
@@ -74,14 +74,14 @@ export interface Fsh2Hello {
   capabilities: string[]
 }
 
-export interface Fsh2ExecRequest {
+interface Fsh2ExecRequest {
   cmd: string
   cwd?: string
   timeout_ms?: number
   env?: Record<string, string>
 }
 
-export interface Fsh2ExecResult {
+interface Fsh2ExecResult {
   exitCode: number
   timedOut: boolean
   cancelled: boolean
@@ -101,7 +101,7 @@ export interface Fsh2FsStatResult {
   resolved_path?: string
 }
 
-export interface Fsh2FsListEntry {
+interface Fsh2FsListEntry {
   name: string
   path: string
   is_dir: boolean
@@ -110,13 +110,13 @@ export interface Fsh2FsListEntry {
   mtime_ms: number | null
 }
 
-export interface Fsh2FsListResult {
+interface Fsh2FsListResult {
   current_path: string
   parent_path: string | null
   entries: Fsh2FsListEntry[]
 }
 
-export interface Fsh2FsReadResult {
+interface Fsh2FsReadResult {
   path: string
   encoding: 'utf8' | 'base64'
   content: string
@@ -127,25 +127,25 @@ export interface Fsh2FsReadResult {
   sha256: string
 }
 
-export interface Fsh2FsWriteResult {
+interface Fsh2FsWriteResult {
   path: string
   bytes_written: number
   sha256: string
 }
 
-export interface Fsh2FsEditItem {
+interface Fsh2FsEditItem {
   old_text: string
   new_text: string
   replace_all?: boolean
 }
 
-export interface Fsh2FsEditResult {
+interface Fsh2FsEditResult {
   path: string
   replacements: number
   sha256: string
 }
 
-export interface Fsh2SearchGrepMatch {
+interface Fsh2SearchGrepMatch {
   path: string
   line: number
   column: number
@@ -158,7 +158,7 @@ export interface Fsh2SearchGrepResult {
   truncated: boolean
 }
 
-export interface Fsh2SearchFindEntry {
+interface Fsh2SearchFindEntry {
   path: string
   rel_path: string
   is_dir: boolean
@@ -215,7 +215,7 @@ interface PendingRequest {
   timer?: ReturnType<typeof setTimeout>
 }
 
-export interface Fsh2ClientOptions {
+interface Fsh2ClientOptions {
   /** 握手等待超时（毫秒），默认 8000 */
   helloTimeoutMs?: number
   /** 普通 RPC 请求默认超时（毫秒），默认 30000 */

@@ -14,7 +14,7 @@ const CACHE_TTL_MS = 2 * 60 * 1000
 const MAX_INSTRUCTION_BYTES = 24 * 1024
 const PROBE_TIMEOUT_MS = 4_000
 
-export interface SshRemoteContextSnapshot {
+interface SshRemoteContextSnapshot {
   hostLabel: string
   remotePath: string
   osInfo?: string

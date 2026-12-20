@@ -155,7 +155,7 @@ const LIVE_COMPACT_OPERATION = 'live_compact'
 type LiveCompactEventFields = Record<string, string | number | boolean | undefined>
 
 /** 一次切段的记录，供主进程日志/未来的 UI 提示消费（v1 只做结构化日志）。 */
-export interface LiveCompactCutSpanRecord {
+interface LiveCompactCutSpanRecord {
   /** 承载卡片的条目 id（该段第一条被替换的条目）。 */
   cardEntryId: string
   /** 被这一段一并省略（replacement 置 null）的条目 id（含图条目也在其中：图片已并入卡片）。 */

@@ -17,7 +17,7 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000
 export const ONE_MILLION_CONTEXT_WINDOW = 1_000_000
 
 /** MiniMax M4 系列官方上下文窗口（512K）。 */
-export const MINIMAX_M4_CONTEXT_WINDOW = 524_288
+const MINIMAX_M4_CONTEXT_WINDOW = 524_288
 
 /** ChatGPT Codex 已验证的 GPT-5.x 上下文窗口；第三方同名模型沿用此展示基线。 */
 export const CODEX_GPT_54_55_CONTEXT_WINDOW = 272_000

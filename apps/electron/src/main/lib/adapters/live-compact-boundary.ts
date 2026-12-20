@@ -33,7 +33,7 @@ export const OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE = 'live-compact-output-recovery-f
 export const SELF_INJECTION_DETAILS_VERSION = 1
 
 /** 本扩展会注入的消息种类；后续新增种类时在这里扩展，并同步 `SELF_INJECTIONS`。 */
-export type SelfInjectedMessageKind = 'imitation-guard' | 'output-recovery' | 'output-recovery-final'
+type SelfInjectedMessageKind = 'imitation-guard' | 'output-recovery' | 'output-recovery-final'
 
 /**
  * 模仿拦截注入的纠正正文。
@@ -55,7 +55,7 @@ export const OUTPUT_RECOVERY_INSTRUCTION = '【系统恢复】上一条回复因
 export const OUTPUT_RECOVERY_FINAL_INSTRUCTION = '【系统恢复·收敛】本次运行已连续两次触顶输出上限。请先立刻做一个能推进任务的小工具调用（读一个文件、列一次目录或跑一条最小命令），拿到真实结果之后再继续；分析过程从简，不要长篇复述已知信息或重述计划。'
 
 /** 新注入消息携带的版本化 `details` 形状：三个键，没有额外字段。 */
-export interface SelfInjectedDetails {
+interface SelfInjectedDetails {
   producer: typeof SELF_INJECTED_PRODUCER
   kind: SelfInjectedMessageKind
   version: typeof SELF_INJECTION_DETAILS_VERSION
@@ -109,10 +109,10 @@ const SELF_INJECTIONS: readonly SelfInjectionSpec[] = [
 ]
 
 /** 分类结论：`self` 保留 custom 角色（可跨），`untrusted` 按 user 硬边界处理。 */
-export type CustomInjectionClassification = 'self' | 'untrusted'
+type CustomInjectionClassification = 'self' | 'untrusted'
 
 /** 只读取分类需要的字段，便于测试构造最小输入。 */
-export type BoundaryClassifiableEntry = Pick<ProjectedSessionEntry, 'sourceEntry' | 'messages'>
+type BoundaryClassifiableEntry = Pick<ProjectedSessionEntry, 'sourceEntry' | 'messages'>
 
 /**
  * 投影条目是否属于 custom 消息形态（会话条目声明 `custom_message`，或投影消息 role 已是 `custom`）。

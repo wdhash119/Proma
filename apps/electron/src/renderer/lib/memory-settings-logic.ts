@@ -18,7 +18,7 @@ export interface MemoryImportApplied {
   failedCount: number
 }
 
-export interface MemoryImportRefreshContext {
+interface MemoryImportRefreshContext {
   /** 当前正文是否有未保存修改。 */
   dirty: boolean
   /** 当前查看的来源项目 slug；查看全局画像时为空。 */

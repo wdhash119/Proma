@@ -74,12 +74,12 @@ export function sanitizeQianwenLoginError(error: unknown): string {
     : MESSAGES.failed
 }
 
-export interface QianwenLoginOptions {
+interface QianwenLoginOptions {
   /** device code 就绪后回调（先于打开浏览器），用于向渲染层展示授权链接。 */
   onDeviceCode?: (deviceCode: QianwenOAuthDeviceCode) => void
 }
 
-export interface QianwenOAuthDependencies {
+interface QianwenOAuthDependencies {
   createTransport?: typeof createManagedProxyFetch
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
   openExternal?: (url: string) => Promise<void>

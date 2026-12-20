@@ -561,12 +561,12 @@ export interface InjectedMemorySnapshot {
   themeCount: number
 }
 
-export interface InjectedMemoryOptions {
+interface InjectedMemoryOptions {
   profileBudgetChars?: number
   indexBudgetChars?: number
 }
 
-export const INJECTED_MEMORY_TIER_BUDGETS: Record<
+const INJECTED_MEMORY_TIER_BUDGETS: Record<
   InjectedMemoryTier,
   { profileBudgetChars: number; indexBudgetChars: number }
 > = {

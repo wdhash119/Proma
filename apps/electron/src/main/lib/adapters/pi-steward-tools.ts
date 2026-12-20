@@ -158,7 +158,7 @@ export function isEnabledStewardWorkspace(workspaceId: string | undefined): bool
 }
 
 /** 解析管辖范围内的项目；不存在、智能会话停用或超出 scope 都直接拒绝。 */
-export function resolveManagedWorkspace(workspaceId: string): AgentWorkspace {
+function resolveManagedWorkspace(workspaceId: string): AgentWorkspace {
   const config = getStewardConfig()
   if (!config.enabled) throw new Error('智能会话已停用，不能操作项目')
   const workspace = getAgentWorkspace(workspaceId)
@@ -168,7 +168,7 @@ export function resolveManagedWorkspace(workspaceId: string): AgentWorkspace {
 }
 
 /** 执行中的会话不允许改名、移动或归档：写入前统一拦截。 */
-export function assertSessionNotBusy(sessionId: string, action: string): void {
+function assertSessionNotBusy(sessionId: string, action: string): void {
   if (isAgentSessionBusy(sessionId)) {
     throw new Error(`会话正在执行，不能${action}；请先停止该会话或等待执行完成`)
   }
@@ -195,7 +195,7 @@ export function assertStewardOriginSession(originSessionId: unknown): AgentSessi
 }
 
 /** 归档管辖范围内的项目；IPC 与工具共用同一套校验。 */
-export function archiveManagedProject(workspaceId: string): AgentWorkspace {
+function archiveManagedProject(workspaceId: string): AgentWorkspace {
   const workspace = resolveManagedWorkspace(workspaceId)
   return archiveAgentWorkspace(workspace.id)
 }

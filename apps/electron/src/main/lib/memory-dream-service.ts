@@ -60,18 +60,18 @@ import { listRecentWorkspaceTranscriptSessions } from './transcript-search-servi
 import { getSettings } from './settings-service'
 import { listChannels } from './channel-manager'
 
-export const DREAMS_DIR_NAME = '.dreams'
-export const MAX_DREAM_PROPOSAL_BYTES = 256 * 1024
+const DREAMS_DIR_NAME = '.dreams'
+const MAX_DREAM_PROPOSAL_BYTES = 256 * 1024
 export const MAX_DREAM_PROPOSALS_PER_WORKSPACE = 20
-export const DREAM_GC_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
+const DREAM_GC_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 export const IDLE_DREAM_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000
-export const IDLE_DREAM_MIN_NEW_SESSIONS = 3
+const IDLE_DREAM_MIN_NEW_SESSIONS = 3
 /** 失败后的冷却时间：避免自动触发在模型/渠道持续失败时每个会话都重试。 */
 export const IDLE_DREAM_FAILURE_COOLDOWN_MS = 60 * 60 * 1000
 /** 单次 Dreaming 运行超时时间；超时后主动中止隐藏会话并记为失败。 */
-export const MEMORY_DREAM_TIMEOUT_MS = 10 * 60 * 1000
+const MEMORY_DREAM_TIMEOUT_MS = 10 * 60 * 1000
 /** 隐藏 Dreaming 会话的保留时间；超期后在下次整理开始时清理，避免会话索引与 JSONL 无限增长。 */
-export const DREAM_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+const DREAM_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 /** Dreaming 受控会话严格允许的工具白名单（严禁写入/命令/协同类工具）。 */
 export const MEMORY_DREAM_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
@@ -168,7 +168,7 @@ export function listDreamProposals(
   return proposals.sort((a, b) => b.createdAt - a.createdAt)
 }
 
-export function getDreamProposal(
+function getDreamProposal(
   workspaceSlug: string,
   proposalId: string,
   rootsOverride?: MemoryDreamRootsOverride,
@@ -232,7 +232,7 @@ export interface SubmitDreamProposalItemInput {
   confidence?: 'high' | 'medium'
 }
 
-export interface SubmitDreamProposalInput {
+interface SubmitDreamProposalInput {
   summary: string
   trigger?: MemoryDreamTrigger
   sourceSessionIds?: string[]
@@ -505,7 +505,7 @@ export function shouldTriggerIdleDream(
   return { eligible: true, reason: 'ok', newSessionIds }
 }
 
-export function buildMemoryDreamPrompt(
+function buildMemoryDreamPrompt(
   workspaceSlug: string,
   recentSessions: AgentSessionMeta[],
   pendingCandidates: Array<{ candidateId: string; target?: string; rule: string; evidence: string; pitfall?: string }> = [],
@@ -546,7 +546,7 @@ export function buildMemoryDreamPrompt(
 /**
  * 清理超期的隐藏 Dreaming 会话（会话索引 + JSONL），避免长期积累。
  */
-export function cleanupOldDreamSessions(now = Date.now()): number {
+function cleanupOldDreamSessions(now = Date.now()): number {
   let removed = 0
   for (const session of listAgentSessions()) {
     if (session.memoryDreamMode !== true) continue

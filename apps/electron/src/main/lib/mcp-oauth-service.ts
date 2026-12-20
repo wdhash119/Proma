@@ -33,7 +33,7 @@ interface OAuthClientRegistration {
   client_id?: unknown
 }
 
-export interface OAuthTokenSet {
+interface OAuthTokenSet {
   accessToken: string
   refreshToken?: string
   expiresAt?: number

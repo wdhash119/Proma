@@ -3,8 +3,8 @@
  * 用于外部 API 主动推送时复用用户最近一条入站消息的上下文令牌。
  */
 
-export const WECHAT_CONTEXT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000
-export const WECHAT_CONTEXT_TOKENS_MAX = 200
+const WECHAT_CONTEXT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000
+const WECHAT_CONTEXT_TOKENS_MAX = 200
 
 interface ContextTokenEntry {
   token: string

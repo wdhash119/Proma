@@ -7,7 +7,7 @@
  */
 
 /** 设备授权（device-code + PKCE）服务根地址。 */
-export const QIANWEN_AUTH_ORIGIN = 'https://t.qianwenai.com'
+const QIANWEN_AUTH_ORIGIN = 'https://t.qianwenai.com'
 
 /** 设备授权码申请地址。 */
 export const QIANWEN_DEVICE_CODE_URL = `${QIANWEN_AUTH_ORIGIN}/cli/device/code`
@@ -22,7 +22,7 @@ export const QIANWEN_CLI_API_URL = 'https://cli.qianwenai.com/data/v2/api.json'
 export const QIANWEN_CS_DATA_URL = 'https://cs-data.qianwenai.com/cli/api.json'
 
 /** 允许打开的授权页域名；打开浏览器前必须校验。 */
-export const QIANWEN_VERIFICATION_HOST = 'account.qianwenai.com'
+const QIANWEN_VERIFICATION_HOST = 'account.qianwenai.com'
 
 /** 官方 CLI 版本标识；部分网关按 UA 识别客户端。 */
 export const QIANWEN_CLI_USER_AGENT = 'qianwen-cli/1.12.0'

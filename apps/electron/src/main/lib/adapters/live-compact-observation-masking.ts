@@ -25,7 +25,7 @@ const MIN_ENTRY_NET_SAVED_TOKENS = 200
 const SMALL_WINDOW_BOUNDARY = 32_000
 const FAILURE_LINE_PATTERN = /\b(?:error|exception|traceback|failed|fatal|panic|typeerror|syntaxerror|referenceerror|enoent|eacces|exit code)\b|错误|失败|异常/i
 
-export interface EntryTokenBreakdown {
+interface EntryTokenBreakdown {
   total: number
   textTokens: number
   argTokens: number
@@ -34,7 +34,7 @@ export interface EntryTokenBreakdown {
   imageTokens: number
 }
 
-export interface ObservationMaskingSpan {
+interface ObservationMaskingSpan {
   entryId: string
   toolCallId: string | null
   toolName: string
@@ -45,7 +45,7 @@ export interface ObservationMaskingSpan {
   recalled: boolean
 }
 
-export interface ObservationMaskingPlanInput {
+interface ObservationMaskingPlanInput {
   projected: ProjectedSessionEntry[]
   hostTokens: number
   targetTokens: number
@@ -62,7 +62,7 @@ export interface ObservationMaskingPlanInput {
   callFilePath: (args: unknown) => string
 }
 
-export type ObservationMaskingPlanResult =
+type ObservationMaskingPlanResult =
   | {
       ok: true
       drafts: ContextEditEntryDraft[]

@@ -17,7 +17,7 @@ import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 /** 退役 artifact 的默认宽限期（7 天）。 */
 export const PI_ARTIFACT_RETIREMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** 清理周期（6 小时）。 */
-export const PI_ARTIFACT_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000
+const PI_ARTIFACT_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000
 const PI_ARTIFACT_SWEEP_INITIAL_DELAY_MS = 10_000
 const RETIRED_MANIFEST_VERSION = 1
 const MAX_RETIRED_ENTRIES = 500
@@ -35,18 +35,18 @@ interface RetiredPiArtifactManifest {
   entries: RetiredPiArtifactEntry[]
 }
 
-export interface PiArtifactRetirementPaths {
+interface PiArtifactRetirementPaths {
   manifestPath?: string
   sdkSessionsDir?: string
   sessionsIndexPath?: string
 }
 
-export interface SweepRetiredPiSessionArtifactsOptions extends PiArtifactRetirementPaths {
+interface SweepRetiredPiSessionArtifactsOptions extends PiArtifactRetirementPaths {
   now?: number
   ttlMs?: number
 }
 
-export interface SweepRetiredPiSessionArtifactsResult {
+interface SweepRetiredPiSessionArtifactsResult {
   scanned: number
   deletedArtifacts: number
   deletedSidecars: number

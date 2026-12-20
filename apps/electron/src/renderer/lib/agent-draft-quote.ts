@@ -27,7 +27,7 @@ type JotaiStore = ReturnType<typeof createStore>
 const QUOTE_MARKER_PREFIX = '&quote:'
 
 /** 一张草稿的两个视图；两者都必须与输入框当前契约保持一致。 */
-export interface AgentDraftSnapshot {
+interface AgentDraftSnapshot {
   markdown: string
   html: string
 }

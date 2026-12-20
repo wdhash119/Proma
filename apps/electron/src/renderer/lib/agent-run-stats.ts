@@ -22,7 +22,7 @@
  */
 
 /** 粗略字符/Token 换算系数，与主进程 thinking token 估算保持同一量级 */
-export const CHARS_PER_TOKEN_ESTIMATE = 4
+const CHARS_PER_TOKEN_ESTIMATE = 4
 
 /** 速率统计窗口 */
 export const RATE_WINDOW_MS = 6000
@@ -39,10 +39,10 @@ export function shouldRefreshRunMetrics(lastRefreshAt: number, nowMs: number, re
 }
 
 /** 窗口内至少要跨这么久才出速率，避免刚起头时把噪声放大 */
-export const RATE_MIN_SPAN_MS = 1000
+const RATE_MIN_SPAN_MS = 1000
 
 /** 单次模型调用的用量字段（主进程归一后的 snake_case） */
-export interface RunStatUsage {
+interface RunStatUsage {
   input_tokens?: number
   output_tokens?: number
   cache_read_input_tokens?: number
@@ -70,7 +70,7 @@ interface RunStatBlock {
 }
 
 /** 本轮累计用量（只统计上报了 usage 的主链 assistant 调用） */
-export interface RunUsageTotals {
+interface RunUsageTotals {
   input: number
   output: number
   cacheRead: number

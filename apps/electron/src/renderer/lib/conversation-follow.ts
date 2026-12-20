@@ -118,7 +118,7 @@ export function shouldForceFollowBottom(params: {
 }
 
 /** 单个元素的滚动状态快照（computed overflowY + 几何），供滚轮归属判定 */
-export interface FollowElementScrollState {
+interface FollowElementScrollState {
   overflowY: string
   scrollTop: number
   clientHeight: number

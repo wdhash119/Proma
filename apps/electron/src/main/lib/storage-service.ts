@@ -73,7 +73,7 @@ function getElectronTempDir(): string {
 }
 
 /** 存储根覆盖项：仅供测试注入临时目录。 */
-export interface StorageRoots {
+interface StorageRoots {
   configDir: string
 }
 
@@ -83,7 +83,7 @@ export interface StorageRoots {
  * 故意设为必填而非默认值：破坏性清理一旦忘记传参就会落到真实 home，
  * 这类事故在类型层就应该被拦住。
  */
-export type OrphanScanOptions = StorageRoots
+type OrphanScanOptions = StorageRoots
 
 // ─── 常量 ───
 
@@ -121,7 +121,7 @@ const NON_DELETABLE_ORPHAN_CATEGORIES = new Set<OrphanCategoryKey>(['session-att
 
 // ─── 工具函数 ───
 
-export function isUuidEntryName(name: string): boolean {
+function isUuidEntryName(name: string): boolean {
   return UUID_PATTERN.test(name)
 }
 
@@ -845,7 +845,7 @@ async function getRunningSessionIds(): Promise<Set<string>> {
   }
 }
 
-export interface ArchivedCleanupOptions {
+interface ArchivedCleanupOptions {
   /**
    * 数据根显式传入且必须完整：破坏性操作不接受「忘了传就用真实 home」的默认值。
    * 使用 StorageRoots（而非 Partial）让漏传 configDir 在类型检查阶段就失败。

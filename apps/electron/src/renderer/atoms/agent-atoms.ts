@@ -340,7 +340,7 @@ export const agentSessionInputStreamStateAtomFamily = atomFamily((sessionId: str
 )
 
 /** AgentMessages 仅订阅影响转录与恢复进度的控制字段，隔离 usage_update / thinking_tokens 刷新。 */
-export type AgentMessagesStreamState = Pick<
+type AgentMessagesStreamState = Pick<
   AgentStreamState,
   | 'running'
   | 'startedAt'
@@ -773,7 +773,7 @@ export function getExplorationSidePanelTab(branchSessionId: string): AgentSidePa
 }
 
 /** 文件或 Obsidian 选区打开的普通 Agent；key 为拥有右侧工作区的主会话。 */
-export interface AgentSelectionSessionTab {
+interface AgentSelectionSessionTab {
   sessionId: string
   sourceLabel: string
 }
@@ -850,7 +850,7 @@ export function getPreviewIdFromSidePanelTab(tab: AgentSidePanelTab | 'preview')
 }
 
 /** 终端仅在本次应用运行期存在，按 Agent 会话归属右侧工作区。 */
-export interface AgentTerminalTab {
+interface AgentTerminalTab {
   /** 若存在，则在受控终端中直接建立交互式 SSH PTY 连接。 */
   sshTarget?: SshProjectTarget
   /** 可选：SSH 终端初始远端目录（默认 sshTarget.remotePath）。 */

@@ -22,7 +22,7 @@ import type {
  * 「显示压缩事件」关闭时从顶层序列里隐藏的内容块：原文召回（spine_recall）工具块。
  * 它是 Live Compact 在转录里除切割通知外的唯一可见痕迹；切割通知本身不受开关影响。
  */
-export function isHiddenTopLevelBlock(block: SDKContentBlock): boolean {
+function isHiddenTopLevelBlock(block: SDKContentBlock): boolean {
   return block.type === 'tool_use' && block.name === 'spine_recall'
 }
 
@@ -338,7 +338,7 @@ export function areProcessChildrenEquivalent(previous: React.ReactNode, next: Re
   return true
 }
 
-export interface LiveProcessRenderWindow {
+interface LiveProcessRenderWindow {
   /** 需要折叠为展开入口的更早子项数量 */
   hiddenCount: number
   /** 首个参与渲染的子项下标 */

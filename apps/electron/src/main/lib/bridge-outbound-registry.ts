@@ -10,9 +10,9 @@
 
 import type { StewardRelayPlatform } from '@proma/shared'
 
-export type BridgeOutboundSender = (chatId: string, text: string, meta?: unknown) => Promise<void>
+type BridgeOutboundSender = (chatId: string, text: string, meta?: unknown) => Promise<void>
 
-export interface BridgeOutboundRegistration {
+interface BridgeOutboundRegistration {
   /** 平台连接 / bot 身份；省略时注册平台级 fallback。 */
   connectionId?: string
 }

@@ -46,7 +46,7 @@ const MAX_HITS_PER_SESSION = 3
 const CJK_RUN_RE = /[\u3400-\u9FFF\uF900-\uFAFF]+/g
 const ASCII_TOKEN_RE = /[a-zA-Z0-9_]+/g
 
-export interface TranscriptSqliteStatement {
+interface TranscriptSqliteStatement {
   all(...params: unknown[]): unknown[]
   get(...params: unknown[]): unknown
   run(...params: unknown[]): unknown

@@ -11,7 +11,7 @@ import type { VisionRelayMode, VisionRelaySettings } from '../../types/settings'
 export type { VisionRelayMode, VisionRelaySettings }
 
 /** 视觉助手可能出现的触发来源；automation / delegation 属于无人值守来源。 */
-export type VisionRelayTrigger = 'user' | 'automation' | 'delegation' | 'external'
+type VisionRelayTrigger = 'user' | 'automation' | 'delegation' | 'external'
 
 const VALID_MODES: readonly VisionRelayMode[] = ['off', 'auto', 'force']
 

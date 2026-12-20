@@ -491,7 +491,7 @@ export function getCollaborationBoard(sessionId: string): CollaborationBoardStat
   return cloneBoard(existing)
 }
 
-export interface CreateCollaborationBoardTaskInput {
+interface CreateCollaborationBoardTaskInput {
   title: string
   description?: string
   ownedScope?: string

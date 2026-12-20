@@ -6,7 +6,7 @@
  */
 
 /** 搜索结果里的消息角色 */
-export type SessionMessageSearchRole = 'user' | 'assistant' | 'system'
+type SessionMessageSearchRole = 'user' | 'assistant' | 'system'
 
 /**
  * 消息搜索结果

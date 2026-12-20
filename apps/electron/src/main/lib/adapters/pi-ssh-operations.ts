@@ -275,7 +275,7 @@ export function createSshLsOperations(
  * 创建路由到远端 SSH 主机的 Pi `grep` 工具定义。
  * Pi 的 `GrepOperations` 仅支持本地 ripgrep，因此沿用原生 schema/元信息并覆写 `execute()`。
  */
-export function createSshGrepToolDefinition(
+function createSshGrepToolDefinition(
   sdk: PiSdk,
   localWorkspaceCwd: string,
   target: SshProjectTarget,

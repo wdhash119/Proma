@@ -17,7 +17,7 @@ import { getAgentSessionMessagesPath } from './config-paths'
 import { searchWorkspaceTranscriptIndex } from './transcript-index-service'
 
 /** 当工作区符合条件的历史会话数达到该阈值时，优先使用派生 FTS5 索引（不可用时自动降级为流式扫描）。 */
-export const TRANSCRIPT_INDEX_AUTO_SESSION_THRESHOLD = 50
+const TRANSCRIPT_INDEX_AUTO_SESSION_THRESHOLD = 50
 
 const DEFAULT_SEARCH_LIMIT = 10
 const MAX_SEARCH_LIMIT = 30
@@ -53,21 +53,21 @@ export interface WorkspaceTranscriptSearchHit {
   score: number
 }
 
-export interface WorkspaceTranscriptReadInput {
+interface WorkspaceTranscriptReadInput {
   workspaceSlug: string
   sessionId: string
   aroundMessageId: string
   radius?: number
 }
 
-export interface WorkspaceTranscriptMessage {
+interface WorkspaceTranscriptMessage {
   messageId: string
   role: 'user' | 'assistant'
   createdAt: number
   text: string
 }
 
-export interface WorkspaceTranscriptReadResult {
+interface WorkspaceTranscriptReadResult {
   sessionId: string
   title: string
   totalMessages: number

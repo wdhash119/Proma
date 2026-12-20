@@ -25,9 +25,9 @@ const MAX_WAKE_PREVIEW_CANDIDATES = 8
 /** 已消费/已忽略候选的保留时间；超期后由 GC 清理。 */
 export const CANDIDATE_GC_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 /** 单个父会话候选文件的最大记录数；超出时优先丢弃最旧的已完结记录，再丢弃最旧的 pending。 */
-export const MAX_CANDIDATES_PER_FILE = 300
+const MAX_CANDIDATES_PER_FILE = 300
 
-export interface ProposeMemoryCandidateInput {
+interface ProposeMemoryCandidateInput {
   workspaceSlug: string
   parentSessionId: string
   childSessionId: string
@@ -44,7 +44,7 @@ function sanitizeSessionFileId(sessionId: string): string {
   return trimmed.replace(/[^a-zA-Z0-9._-]/g, '_')
 }
 
-export function getMemoryCandidatesDir(workspaceSlug: string): string {
+function getMemoryCandidatesDir(workspaceSlug: string): string {
   return join(peekWorkspaceMemoryDirectory(workspaceSlug), CANDIDATES_DIR_NAME)
 }
 

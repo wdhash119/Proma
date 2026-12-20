@@ -28,7 +28,7 @@ import {
 } from './adapters/live-compact-thresholds'
 
 /** 参与开关解析的最小元数据形状（便于 truth table 测试直接构造）。 */
-export interface LiveCompactMetaCarrier {
+interface LiveCompactMetaCarrier {
   /**
    * 会话级开关：只在全局启用（主闸打开）时参与解析。
    * undefined = 继承全局（默认启用）；false = 本会话单独关闭；true = 与继承等价。
@@ -39,7 +39,7 @@ export interface LiveCompactMetaCarrier {
 }
 
 /** 参与开关解析的最小设置形状。 */
-export interface LiveCompactSettingsCarrier {
+interface LiveCompactSettingsCarrier {
   liveCompact?: LiveCompactSettings
 }
 
@@ -96,7 +96,7 @@ export interface LiveCompactQueryInput {
 }
 
 /** 解析生效的压缩策略。origin 档位（完全复现上游）强制使用 spine_cards；其余默认 observation_masking。 */
-export function resolveLiveCompactStrategy(
+function resolveLiveCompactStrategy(
   settings: LiveCompactSettings | undefined,
 ): LiveCompactStrategy {
   if (settings?.lineMode === 'origin') return 'spine_cards'

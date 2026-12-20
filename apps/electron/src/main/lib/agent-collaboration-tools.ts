@@ -2513,7 +2513,7 @@ export function buildDelegationBoardTaskPatch(input: {
   }
 }
 
-export type CollaborationBoardActorRole = 'coordinator' | 'worker' | 'verifier'
+type CollaborationBoardActorRole = 'coordinator' | 'worker' | 'verifier'
 
 const WORKER_ALLOWED_BOARD_STATUSES = new Set<CollaborationBoardTaskStatus>(['in_progress', 'in_review', 'blocked'])
 const VERIFIER_ALLOWED_BOARD_STATUSES = new Set<CollaborationBoardTaskStatus>(['done', 'blocked'])
@@ -2528,7 +2528,7 @@ function normalizeBoardActorName(name: string): string {
  * - 工作 Agent 只能更新归属自己的任务，状态限 in_progress / in_review / blocked，禁止改归属与标题等字段；
  * - verifier 只能核验 in_review（或分配给自己的）任务并置为 done / blocked，禁止改归属与标题等字段。
  */
-export function assertCollaborationBoardTaskPatchAllowed(input: {
+function assertCollaborationBoardTaskPatchAllowed(input: {
   actorName: string
   actorRole: CollaborationBoardActorRole
   task: { id: string; status: CollaborationBoardTaskStatus; assignee: string }

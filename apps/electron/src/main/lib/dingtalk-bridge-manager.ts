@@ -26,7 +26,7 @@ import { BridgeManagerBase } from './bridge-manager-base'
  * 却无法顺手改写启动条件、错误文案、状态 fallback 等平台语义——这些必须由真实 spec 锁定
  * （差异清单见 bridge-manager-base.ts 头部说明）。生产调用方不传该参数，单例构造与行为不变。
  */
-export interface DingTalkBridgeManagerOverrides {
+interface DingTalkBridgeManagerOverrides {
   createBridge?: (bot: DingTalkBotConfig) => DingTalkBridge
 }
 

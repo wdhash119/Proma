@@ -69,7 +69,7 @@ export interface RetryPatternEntry {
  * `sample` 只是 `samples[0]` 的便捷别名，给只需要一条代表消息的调用方（分类矩阵测试）
  * 使用；判定上游覆盖一律用 `samples` 全集。
  */
-export interface RetryPatternEntryWithSample extends RetryPatternEntry {
+interface RetryPatternEntryWithSample extends RetryPatternEntry {
   sample: string
 }
 

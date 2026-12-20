@@ -602,8 +602,8 @@ function resolveAgentWorkbenchDir(
   return getAgentSessionWorkspacePath(workspace.slug, sessionId)
 }
 
-export const DEFAULT_AGENT_SESSION_TITLE = '新 Agent 会话'
-export const DEFAULT_STEWARD_SESSION_TITLE = '新智能会话'
+const DEFAULT_AGENT_SESSION_TITLE = '新 Agent 会话'
+const DEFAULT_STEWARD_SESSION_TITLE = '新智能会话'
 
 /** 判断标题是否仍为未自动更名的默认标题。 */
 export function isDefaultAgentSessionTitle(title: string | undefined): boolean {
@@ -1014,7 +1014,7 @@ export function extractSdkMessageText(message: SDKMessage): string {
  * 符合条件（默认 assistant/user 且正文非空）的消息即停止，据此准确判断是否截断。
  * 大工具输出行跨块时只保留当前行前缀，内存上界为该行本身。
  */
-export interface TailSdkMessagePage {
+interface TailSdkMessagePage {
   messages: SDKMessage[]
   /** 是否还有更早的可展示消息被省略。 */
   truncated: boolean

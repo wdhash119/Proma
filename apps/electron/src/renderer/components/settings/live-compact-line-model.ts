@@ -72,7 +72,7 @@ export const LINE_TOKENS_MAX = 10_000_000
 export const PREVIEW_WINDOW_DEFAULT = 200_000
 
 /** 上游 Origin 某个值能否被覆盖。 */
-export type LiveCompactOriginConfigurability = 'env' | 'fixed'
+type LiveCompactOriginConfigurability = 'env' | 'fixed'
 
 /** Origin 只读卡的一行。 */
 export interface LiveCompactOriginRow {
@@ -219,7 +219,7 @@ export type LiveCompactEffectiveGroup =
   | { mode: 'absolute'; absolute: LiveCompactLineAbsolute }
 
 /** 换算预览的一行。 */
-export interface LiveCompactConvertedLine {
+interface LiveCompactConvertedLine {
   key: LiveCompactLineKey
   label: string
   /** 比例列是百分数（50 = 50%），绝对值列是 token 数。 */
@@ -284,7 +284,7 @@ export function calculateConversionPreview(
 }
 
 /** 可编辑的取值模式：`origin` 是只读档，不参与草稿校验与换算预览。 */
-export type LiveCompactEditableLineMode = 'ratio' | 'absolute'
+type LiveCompactEditableLineMode = 'ratio' | 'absolute'
 
 /** 四条线输入框的字符串草稿（保存前才转成数值）。 */
 export interface LiveCompactLineDraft {
@@ -300,7 +300,7 @@ export interface LiveCompactLineDraft {
  * 用判别联合表示：`ok === true` 时必定只有当前模式那一组值，调用方不需要做非空断言，
  * 也就不会出现“校验通过却把 null 发出去”的缝隙。
  */
-export type LiveCompactLineValidation =
+type LiveCompactLineValidation =
   | {
       ok: true
       mode: 'ratio'

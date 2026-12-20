@@ -23,14 +23,14 @@ import { writeJsonFileAtomic } from './safe-file'
 
 // ===== secret/token 加解密 =====
 
-export interface SecretCipher {
+interface SecretCipher {
   /** 明文 → 密文（设置了 tag 时附加 tag 前缀） */
   encrypt(plain: string): string
   /** 密文 → 明文；空字符串直通；兼容无 tag 前缀的旧密文 */
   decrypt(cipherText: string): string
 }
 
-export interface SecretCipherOptions {
+interface SecretCipherOptions {
   /** 日志前缀，如 '飞书配置' */
   label: string
   /** 解密失败文案中的字段名，如 'App Secret' / 'Client Secret' / 'token' */

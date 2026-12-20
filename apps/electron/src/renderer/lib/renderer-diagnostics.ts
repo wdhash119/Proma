@@ -16,7 +16,7 @@ const MAX_STACK_CHARS = 12_000
 const MAX_NAME_CHARS = 200
 const MAX_URL_CHARS = 2_000
 
-export interface RendererErrorDescription {
+interface RendererErrorDescription {
   name?: string
   message: string
   stack?: string

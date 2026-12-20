@@ -208,9 +208,9 @@ export interface WeChatSyncState {
 }
 
 /** 已处理 message_id 环形缓冲容量：足够覆盖崩溃重放窗口，又不让游标文件无限增长。 */
-export const WECHAT_PROCESSED_ID_LIMIT = 200
+const WECHAT_PROCESSED_ID_LIMIT = 200
 
-export interface WeChatDeadLetterRecord {
+interface WeChatDeadLetterRecord {
   /** 服务端 message_id；缺失时标记为 (无 message_id) */
   messageId: string
   /** 实际尝试次数 */

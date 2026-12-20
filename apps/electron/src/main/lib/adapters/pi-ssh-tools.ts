@@ -15,7 +15,7 @@ import { sshSessionManager } from '../ssh-session-manager'
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 
-export interface SshWorkspaceToolsContext {
+interface SshWorkspaceToolsContext {
   workspaceId?: string
   /** 仅用于单元测试或显式覆盖目标 */
   targetOverride?: SshProjectTarget

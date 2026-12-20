@@ -7,7 +7,7 @@
 
 import type { AgentSessionMeta, AgentWorkspace } from '@proma/shared'
 
-export interface SidebarWorkspaceGroupLike<TWorkspace extends Pick<AgentWorkspace, 'id' | 'kind'> = AgentWorkspace> {
+interface SidebarWorkspaceGroupLike<TWorkspace extends Pick<AgentWorkspace, 'id' | 'kind'> = AgentWorkspace> {
   workspace: TWorkspace
   sessions: AgentSessionMeta[]
 }

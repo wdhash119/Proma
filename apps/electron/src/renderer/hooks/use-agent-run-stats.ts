@@ -15,7 +15,7 @@ import {
   type RunTokenSample,
 } from '@/lib/agent-run-stats'
 
-export interface AgentRunStats {
+interface AgentRunStats {
   /** 已运行毫秒数 */
   elapsedMs: number
   /** 当前事项标签（THINKING / TEXT / 工具名），未知为 null */

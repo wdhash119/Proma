@@ -16,7 +16,7 @@ export type SshConnectionTarget = Omit<SshProjectTarget, 'remotePath'> & {
   remotePath?: string
 }
 
-export interface BuildSshArgsOptions {
+interface BuildSshArgsOptions {
   /** 连接超时时间（秒），默认 10 */
   connectTimeoutSec?: number
   /** 是否强制非交互 BatchMode，默认 true（交互式终端设为 false） */
@@ -151,7 +151,7 @@ export function formatSshDisplayLabel(target: SshProjectTarget): string {
 }
 
 /** 生成用于 ControlMaster 复用的短路径（避免超出 Unix domain socket 104 字节上限）。 */
-export function buildSshControlPath(target: SshConnectionTarget): string {
+function buildSshControlPath(target: SshConnectionTarget): string {
   const key = [
     target.hostAlias ?? '',
     target.username ?? '',

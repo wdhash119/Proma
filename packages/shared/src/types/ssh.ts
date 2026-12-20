@@ -143,7 +143,7 @@ export interface SshExecResult {
 }
 
 /** SSH 本地端口转发状态 */
-export type SshPortForwardStatus = 'starting' | 'active' | 'error' | 'stopped'
+type SshPortForwardStatus = 'starting' | 'active' | 'error' | 'stopped'
 
 /** SSH 本地端口转发记录 */
 export interface SshPortForwardRecord {

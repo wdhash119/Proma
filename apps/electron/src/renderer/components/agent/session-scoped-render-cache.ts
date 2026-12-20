@@ -11,7 +11,7 @@
  * 容器本身不保存任何 UI 状态，读写只发生在渲染期的确定性派生计算中：
  * 同一输入重复执行结果一致，因此 StrictMode 双次渲染与并发渲染都可安全重入。
  */
-export interface SessionScopedRenderCacheStore<T> {
+interface SessionScopedRenderCacheStore<T> {
   /** 允许保留的最大会话数 */
   readonly limit: number
   /** 读取会话缓存并刷新其 LRU 热度；不存在时调用 create 建立新条目。 */

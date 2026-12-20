@@ -10,7 +10,7 @@ import * as React from 'react'
 import { AlertTriangle, RotateCw } from 'lucide-react'
 import { describeRendererError, reportRendererDiagnostic } from '@/lib/renderer-diagnostics'
 
-export interface AppErrorBoundaryProps {
+interface AppErrorBoundaryProps {
   children: React.ReactNode
   /** 测试或特殊窗口可注入自定义重载行为；默认刷新当前页面。 */
   onReload?: () => void
@@ -21,7 +21,7 @@ interface AppErrorBoundaryState {
   error: unknown
 }
 
-export interface AppErrorFallbackProps {
+interface AppErrorFallbackProps {
   message: string
   stack?: string
   onReload: () => void

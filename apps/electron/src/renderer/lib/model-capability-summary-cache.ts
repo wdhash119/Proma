@@ -10,7 +10,7 @@
 import * as React from 'react'
 import type { ModelCapabilitySummary, ProviderType } from '@proma/shared'
 
-export type ModelCapabilityBatchFetcher = (
+type ModelCapabilityBatchFetcher = (
   provider: ProviderType,
   modelIds: string[],
 ) => Promise<Record<string, ModelCapabilitySummary>>

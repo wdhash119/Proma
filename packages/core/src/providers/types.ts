@@ -29,7 +29,7 @@ type ImageAttachmentReader = (attachments?: FileAttachment[]) => ImageAttachment
 // ===== Tool Use（Function Calling）=====
 
 /** 工具参数属性定义 */
-export interface ToolParameterProperty {
+interface ToolParameterProperty {
   type: string
   description?: string
   enum?: string[]
@@ -62,7 +62,7 @@ export interface ToolCall {
 }
 
 /** 工具执行结果（传回给模型的下一轮请求） */
-export interface ToolResult {
+interface ToolResult {
   /** 对应的工具调用 ID */
   toolCallId: string
   /** 执行结果内容 */

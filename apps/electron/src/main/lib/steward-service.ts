@@ -41,7 +41,7 @@ const DEFAULT_MESSAGE_LIMIT = 10
 const MAX_MESSAGE_LIMIT = 50
 const MAX_MESSAGE_CHARS = 1_200
 
-export interface StewardProjectDetail {
+interface StewardProjectDetail {
   project: StewardProjectSummary
   /** 仅在显式指定 sessionId 时返回。 */
   messages?: Array<{

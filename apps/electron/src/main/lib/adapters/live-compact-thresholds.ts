@@ -106,7 +106,7 @@ export const DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE: LiveCompactLineAbsolute = {
 }
 
 /** 阈值数值本体（不含 env 记录）。 */
-export interface LiveCompactThresholdValues {
+interface LiveCompactThresholdValues {
   /** 触发线：上下文占用低于它时整个 turn 直接返回。 */
   minPressureTokens: number
   /** drain 收尾目标线（0.17 起不再是最新若干轮的总预算）。 */
@@ -149,7 +149,7 @@ export interface LiveCompactThresholdOverrides {
 }
 
 /** 单个阈值的定义：语义、env 键与求值方式。表内顺序即求值顺序。 */
-export interface LiveCompactThresholdSpec {
+interface LiveCompactThresholdSpec {
   field: LiveCompactThresholdField
   /** 算法层/上游胶层读取的 env 键；纯胶层阈值没有 env 键。 */
   envKey?: string
@@ -252,7 +252,7 @@ function toThresholdValue(field: LiveCompactThresholdField, raw: number): number
 }
 
 /** `computeLiveCompactThresholds` 的模式选项。 */
-export interface LiveCompactThresholdOptions {
+interface LiveCompactThresholdOptions {
   /** 四条线的取值模式；缺省 'ratio'（按窗口比例）。 */
   lineMode?: LiveCompactLineMode
 }

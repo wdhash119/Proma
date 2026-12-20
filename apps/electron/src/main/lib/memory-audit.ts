@@ -19,7 +19,7 @@ import {
   readMemoryFileAt,
 } from './memory-service'
 
-export type MemoryAuditFindingKind =
+type MemoryAuditFindingKind =
   | 'exact-duplicate'
   | 'near-duplicate'
   | 'possible-conflict'
@@ -28,7 +28,7 @@ export type MemoryAuditFindingKind =
   | 'broken-wikilink'
   | 'orphan-theme'
 
-export interface MemoryAuditFinding {
+interface MemoryAuditFinding {
   kind: MemoryAuditFindingKind
   /** 发现所在记忆目标；路由类发现指向提供路由的索引目标。 */
   target: string
@@ -42,7 +42,7 @@ export interface MemoryAuditFinding {
   route?: string
 }
 
-export interface MemoryAuditReport {
+interface MemoryAuditReport {
   findings: MemoryAuditFinding[]
   /** 因为超过候选上限而被截断的发现类型；只列出确实丢掉了更多候选的类型。 */
   truncatedKinds: MemoryAuditFindingKind[]

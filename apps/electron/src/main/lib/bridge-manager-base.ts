@@ -16,13 +16,13 @@
 import { redactSensitiveLogValue } from './bridge-log-redaction'
 
 /** 单个 Bot 的聚合状态 = 平台 Bridge 状态 + 身份字段（renderer 直接消费）。 */
-export type BridgeBotState<TStatus> = TStatus & {
+type BridgeBotState<TStatus> = TStatus & {
   botId: string
   botName: string
 }
 
 /** 公共骨架规格：平台差异全部从这里注入。 */
-export interface BridgeManagerSpec<TBot, TBridge, TStatus> {
+interface BridgeManagerSpec<TBot, TBridge, TStatus> {
   /** 完整日志前缀（含方括号），如 `[飞书 BridgeManager]`。用户靠它排障，不能变。 */
   logPrefix: string
   /** startAll 结束时是否打印「已启动 x/y 个 Bot」汇总（飞书/钉钉会打；Slack 历史上不打）。 */

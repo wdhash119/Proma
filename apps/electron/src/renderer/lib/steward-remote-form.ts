@@ -15,7 +15,7 @@
 import type { StewardRemoteConfig } from '@proma/shared'
 
 /** 弹窗内的可编辑草稿；白名单保持 textarea 的原始文本，保存时才解析。 */
-export interface StewardRemoteDraft {
+interface StewardRemoteDraft {
   directMessageOnly: boolean
   allowedSenderIdsText: string
 }

@@ -23,7 +23,7 @@ import {
   type ConversationFollowMode,
 } from '@/lib/conversation-follow'
 
-export interface ConversationFollowValue {
+interface ConversationFollowValue {
   /** 当前跟随意图；`detached` 表示用户主动离开底部，内容增长不再跟手 */
   mode: ConversationFollowMode
   /** 显式脱离跟随（如恢复非底部历史滚动位置时防止 ResizeObserver 拽回底部） */

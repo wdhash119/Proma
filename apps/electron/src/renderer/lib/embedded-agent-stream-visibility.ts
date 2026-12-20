@@ -31,7 +31,7 @@ export function reportEmbeddedAgentSessionsToMain(sessionIds: string[]): void {
   }
 }
 
-export interface EmbeddedAgentStreamVisibilityTracker {
+interface EmbeddedAgentStreamVisibilityTracker {
   /** 登记一个嵌入会话引用；返回幂等的释放函数。 */
   register: (sessionId: string) => () => void
   /** 当前仍有引用的会话 ID（去重、已排序）。 */

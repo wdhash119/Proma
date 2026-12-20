@@ -13,7 +13,7 @@ export interface WeChatBindingLike {
   sessionId?: string
 }
 
-export interface ResolveExternalWeChatTargetInput {
+interface ResolveExternalWeChatTargetInput {
   chatId?: string
   sessionId?: string
   getBindingBySessionId: (sessionId: string) => WeChatBindingLike | undefined
@@ -21,7 +21,7 @@ export interface ResolveExternalWeChatTargetInput {
   getFallbackUserId: () => string | undefined
 }
 
-export interface ResolvedExternalWeChatTarget {
+interface ResolvedExternalWeChatTarget {
   chatId: string
   sessionId?: string
 }

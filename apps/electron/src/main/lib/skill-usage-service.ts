@@ -11,8 +11,6 @@ import { getAgentWorkspacePath } from './config-paths'
 import { writeJsonFileAtomic } from './safe-file'
 
 const SKILL_USAGE_FILE = 'skill-usage.json'
-/** 超过该天数未使用即视为「长期未用」。 */
-export const SKILL_UNUSED_DAYS = 30
 
 interface SkillUsageEntry {
   lastUsedAt: number
@@ -92,27 +90,3 @@ export function recordSkillUsage(workspaceSlug: string, slugs: string[], now = D
   }
 }
 
-interface SkillUsageLike {
-  slug: string
-}
-
-/**
- * 计算长期未使用的 Skill slug 集合。
- *
- * 从未使用过的 Skill 也算未使用——这正是这个视图要暴露的情况；
- * 判定以「最后使用时间早于阈值」为准，不按安装时间推断。
- */
-export function getUnusedSkillSlugs(
-  skills: SkillUsageLike[],
-  usage: Record<string, SkillUsageEntry>,
-  now = Date.now(),
-  days = SKILL_UNUSED_DAYS,
-): string[] {
-  const threshold = now - days * 24 * 60 * 60 * 1000
-  return skills
-    .filter((skill) => {
-      const lastUsedAt = usage[skill.slug]?.lastUsedAt
-      return lastUsedAt === undefined || lastUsedAt < threshold
-    })
-    .map((skill) => skill.slug)
-}

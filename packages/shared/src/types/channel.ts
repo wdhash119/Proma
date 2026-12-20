@@ -393,18 +393,6 @@ export function isQianwenTokenPlanProvider(provider: ProviderType): boolean {
 }
 
 /**
- * 判断额度凭据是否已过期或即将过期。
- *
- * 默认预留 60s 时钟偏移余量，避免边界请求打出去才发现过期；与 Codex 凭据同一套语义。
- */
-export function isQianwenPlanQuotaCredentialExpired(
-  credentials: QianwenPlanQuotaCredentials,
-  skewMs = 60_000,
-): boolean {
-  return Date.now() >= credentials.expires - skewMs
-}
-
-/**
  * 模型类型分类：对话文本/多模态、图像生成、视频生成、音频处理。
  */
 export type ModelCategory = 'chat' | 'image' | 'video' | 'audio'

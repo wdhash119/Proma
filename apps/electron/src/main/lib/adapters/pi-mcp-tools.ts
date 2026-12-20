@@ -580,30 +580,6 @@ export function describePiMcpNamespace(
 }
 
 /**
- * MCP 工具的 tool_search 声明字段。
- *
- * - `deferForToolSearch !== true`：返回空对象，调用方展开后不带 `exposure` / `namespace`，
- *   与启用按需声明之前的行为完全一致（工具按 `direct` 默认曝光直接声明）。
- * - `deferForToolSearch === true`：工具注册但不声明（`exposure: 'deferred'`），
- *   由 `tool_search` 检索后通过激活进入声明列表；`namespace` 的 name 与工具名前缀
- *   `mcp__<server>` 一致，使 namespace 名与工具名共享词元。
- */
-export function buildPiMcpToolSearchFields(
-  serverName: string,
-  namespaceDescription: string | undefined,
-  deferForToolSearch?: boolean,
-): Pick<ToolDefinition, 'exposure' | 'namespace'> {
-  if (deferForToolSearch !== true) return {}
-  return {
-    exposure: 'deferred',
-    namespace: {
-      name: `mcp__${normalizeToolSegment(serverName)}`,
-      ...(namespaceDescription ? { description: namespaceDescription } : {}),
-    },
-  }
-}
-
-/**
  * 在 adapter 内给**用户 MCP 工具**补 deferred 曝光（任意模型）。
  *
  * tool_search 检索对任意模型可用：SDK 的 deferred 排除与 setActiveTools 激活都不受

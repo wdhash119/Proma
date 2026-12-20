@@ -49,8 +49,6 @@ const MESSAGES = {
   generic: '千问额度查询失败，请稍后重试',
   notSubscribed: '当前千问账号未订阅 Token Plan 个人版或团队版',
   partial: '部分千问额度暂不可用',
-  soloResponse: '千问个人版额度响应异常',
-  soloLogin: '千问个人版额度需要重新登录',
   teamResponse: '千问团队版额度响应异常',
   teamLogin: '千问团队版额度需要重新登录',
   teamPartial: '部分团队席位额度数据无法解析',
@@ -245,35 +243,10 @@ function soloMonthlyRatio(payload: JsonRecord | undefined): number | undefined {
   return value
 }
 
-export interface QianwenPersonalQuota {
+/** 已通过 envelope 校验后的个人版解析结果（仅本模块与查询路径使用）。 */
+interface QianwenPersonalQuota {
   planName?: string
   windows: ChannelPlanQuotaWindow[]
-  message?: string
-}
-
-/**
- * 解析个人版订阅与月度用量。
- *
- * 关键约束：
- * - `commodityCode` 必须是个人版商品码，`status` 必须是 VALID，且当前时间落在订阅窗口内；
- * - 只有 monthly 数据会生成窗口，遗留 weekly 不会被冒充为月度额度；
- * - 订阅窗口或用量 envelope 异常时只返回固定脱敏提示。
- */
-export function parseQianwenPersonalQuota(input: {
-  subscription: unknown
-  usage: unknown
-  now?: number
-}): QianwenPersonalQuota {
-  const now = input.now ?? Date.now()
-  const subscription = readCsDataEnvelope(input.subscription)
-  if (subscription.kind === 'not_logined') return { windows: [], message: MESSAGES.soloLogin }
-  if (subscription.kind === 'invalid') return { windows: [], message: MESSAGES.soloResponse }
-
-  const usage = readCsDataEnvelope(input.usage)
-  if (usage.kind === 'not_logined') return { windows: [], message: MESSAGES.soloLogin }
-  if (usage.kind === 'invalid') return { windows: [], message: MESSAGES.soloResponse }
-
-  return parsePersonalPayloads(subscription.payload, usage.payload, now)
 }
 
 /** 已通过 envelope 校验后的业务数据解析；查询路径复用同一函数，避免两份逻辑。 */

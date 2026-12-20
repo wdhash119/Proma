@@ -5,7 +5,6 @@ import {
 } from '@proma/shared'
 import {
   computeLiveCompactThresholds,
-  describeLiveCompactThresholds,
   LIVE_COMPACT_BIG_GATE_RATIO,
   LIVE_COMPACT_KEEP_ROUND_RATIO,
   LIVE_COMPACT_THRESHOLD_SPECS,
@@ -91,13 +90,6 @@ describe('Live Compact 阈值：语义键齐全', () => {
       'urgentTokens',
     ]
     expect(keys).toEqual([...expected, 'env'].sort())
-  })
-
-  test('Given 阈值描述 When 输出 Then 每行都是 键=值 形式', () => {
-    const description = describeLiveCompactThresholds(computeLiveCompactThresholds(200000))
-    expect(description).toContain('SPINE_MIN_TOKENS=100000')
-    expect(description).toContain('SPINE_KEEP_ROUND_TOKENS=70000')
-    expect(description).toContain('urgentTokens=150000')
   })
 })
 

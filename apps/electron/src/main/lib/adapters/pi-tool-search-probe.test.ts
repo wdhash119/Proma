@@ -24,7 +24,7 @@ import type { ExtensionFactory, ToolDefinition } from '@earendil-works/pi-coding
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessage, AssistantMessageEventStream } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
-import { buildPiMcpToolSearchFields, describePiMcpNamespace } from './pi-mcp-tools'
+import { deferMcpToolsForToolSearch } from './pi-mcp-tools'
 import { createPiToolSearchActivationExtension } from './pi-tool-search-extension'
 import { loadRealPiSdkWithToolSearch, probeModel } from '../test-support/pi-probe-harness'
 
@@ -105,20 +105,11 @@ function nonBuiltinRegistered(registeredNames: readonly string[]): string[] {
 
 /** 用生产导出构造 MCP 工具定义，保证探针验证的就是 adapter 将要用的字段。 */
 function mcpToolDefinitions(): { direct: ToolDefinition; github: ToolDefinition; slack: ToolDefinition } {
-  const githubNamespace = describePiMcpNamespace('github', [
-    { name: 'list_issues', description: 'List issues in a GitHub repository.' },
-    { name: 'create_issue', description: 'Create a GitHub issue.' },
-  ])
-  const slackNamespace = describePiMcpNamespace('slack', [
-    { name: 'post_message', description: 'Post a message to a Slack channel.' },
-  ])
-
   const direct = {
     name: DIRECT_TOOL,
     label: '探针直连工具',
     description: 'Echo a value. Always declared.',
     parameters: Type.Object({ value: Type.String() }),
-    ...buildPiMcpToolSearchFields('local', undefined, false),
     async execute() {
       return { content: [{ type: 'text' as const, text: 'echo' }], details: {} }
     },
@@ -129,7 +120,6 @@ function mcpToolDefinitions(): { direct: ToolDefinition; github: ToolDefinition;
     label: '探针 GitHub 工具',
     description: 'List issues in a GitHub repository.',
     parameters: Type.Object({ state: Type.Optional(Type.String()) }),
-    ...buildPiMcpToolSearchFields('github', githubNamespace, true),
     async execute() {
       return { content: [{ type: 'text' as const, text: 'listed' }], details: {} }
     },
@@ -140,13 +130,17 @@ function mcpToolDefinitions(): { direct: ToolDefinition; github: ToolDefinition;
     label: '探针 Slack 工具',
     description: 'Post a message to a Slack channel.',
     parameters: Type.Object({ text: Type.String() }),
-    ...buildPiMcpToolSearchFields('slack', slackNamespace, true),
     async execute() {
       return { content: [{ type: 'text' as const, text: 'posted' }], details: {} }
     },
   } as ToolDefinition
 
-  return { direct, github, slack }
+  // 生产路径：deferMcpToolsForToolSearch 给白名单内的用户 MCP 工具补 deferred 曝光与 mcp__<server> 命名空间描述。
+  const [deferredGithub, deferredSlack] = deferMcpToolsForToolSearch(
+    [github, slack],
+    new Set([GITHUB_TOOL, SLACK_TOOL]),
+  )
+  return { direct, github: deferredGithub!, slack: deferredSlack! }
 }
 
 async function runProbe(mode: ProbeMode): Promise<ProbeResult> {

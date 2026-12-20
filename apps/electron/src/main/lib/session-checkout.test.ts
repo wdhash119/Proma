@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendCheckoutEntry, checkoutFromActiveWorktree, isCurrentCheckout, listRestorableWorktrees, resolveSessionCheckout } from './session-checkout'
+import { appendCheckoutEntry, checkoutFromActiveWorktree, isCurrentCheckout, resolveSessionCheckout } from './session-checkout'
 import type { SessionCheckoutEntry } from '@proma/shared'
 
 const worktree: SessionCheckoutEntry = {
@@ -98,28 +98,5 @@ describe('检出日志维护', () => {
   test('Given worktree 选择 When 生成记录 Then 带上主仓库与分支', () => {
     expect(checkoutFromActiveWorktree({ path: '/repo/wt', mainRepoRoot: '/repo', branch: 'feat', selectedAt: 9 }, 'abc1234'))
       .toEqual({ kind: 'worktree', path: '/repo/wt', mainRepoRoot: '/repo', branch: 'feat', baseCommit: 'abc1234', since: 9 })
-  })
-})
-
-describe('可恢复 worktree 列表', () => {
-  test('Given 目录已删除 When 列出 Then 只包含 worktree 类型且缺失的目录', () => {
-    const history: SessionCheckoutEntry[] = [
-      { kind: 'workbench', path: '/workbench', since: 1 },
-      worktree,
-      { kind: 'worktree', path: '/repo/wt-alive', mainRepoRoot: '/repo', branch: 'alive', since: 300 },
-    ]
-
-    const restorable = listRestorableWorktrees(history, existingDirectories(['/repo/wt-alive']))
-
-    expect(restorable.map((entry) => entry.path)).toEqual([worktree.path])
-  })
-
-  test('Given 缺少分支或主仓库 When 列出 Then 不进入可恢复列表', () => {
-    const history: SessionCheckoutEntry[] = [
-      { kind: 'worktree', path: '/repo/wt-x', since: 1 },
-      { kind: 'worktree', path: '/repo/wt-y', branch: 'y', since: 2 },
-    ]
-
-    expect(listRestorableWorktrees(history, () => false)).toEqual([])
   })
 })

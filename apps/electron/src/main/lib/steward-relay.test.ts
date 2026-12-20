@@ -529,7 +529,8 @@ describe('管家中继', () => {
         `${JSON.stringify({ type: 'assistant', uuid: 'old-answer', message: { content: [{ type: 'text', text: '上一轮的旧答案' }] } })}\n`,
         'utf-8',
       )
-      expect(sessions.readLastAssistantText(relay.sessionId)).toBe('上一轮的旧答案')
+      // 用生产读取入口确认旧答案已写入会话历史：它不能成为本轮转发结果。
+      expect(sessions.getAgentSessionSDKMessages(relay.sessionId)).toHaveLength(1)
 
       completeRun(runnerCalls[0], undefined, { resultSubtype: 'success' })
       await settle()

@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  isQianwenPlanQuotaCredentialExpired,
   isQianwenTokenPlanProvider,
   parseQianwenPlanQuotaCredentials,
   serializeQianwenPlanQuotaCredentials,
@@ -71,30 +70,6 @@ describe('千问额度凭据解析', () => {
       token: 't',
     }))
     expect(parsed).toEqual({ access: 'a', expires: 1000 })
-  })
-})
-
-describe('千问额度凭据过期判定', () => {
-  test('Given 远期 expires When 判定 Then 未过期', () => {
-    const now = Date.now()
-    expect(isQianwenPlanQuotaCredentialExpired({ access: 'a', expires: now + 3_600_000 })).toBe(false)
-  })
-
-  test('Given 已过期 expires When 判定 Then 已过期', () => {
-    const now = Date.now()
-    expect(isQianwenPlanQuotaCredentialExpired({ access: 'a', expires: now - 1 })).toBe(true)
-  })
-
-  test('Given 剩余不足 60 秒 When 判定 Then 视为过期（预留时钟偏移）', () => {
-    const now = Date.now()
-    expect(isQianwenPlanQuotaCredentialExpired({ access: 'a', expires: now + 30_000 })).toBe(true)
-    expect(isQianwenPlanQuotaCredentialExpired({ access: 'a', expires: now + 120_000 })).toBe(false)
-  })
-
-  test('Given 自定义 skew When 判定 Then 按传入余量计算', () => {
-    const now = Date.now()
-    expect(isQianwenPlanQuotaCredentialExpired({ access: 'a', expires: now + 5_000 }, 0)).toBe(false)
-    expect(isQianwenPlanQuotaCredentialExpired({ access: 'a', expires: now + 5_000 }, 10_000)).toBe(true)
   })
 })
 

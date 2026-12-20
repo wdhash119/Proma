@@ -3,7 +3,6 @@ import {
   buildSshBaseArgs,
   buildSshDestination,
   formatSshDisplayLabel,
-  inferProjectNameFromRemotePath,
   normalizeRemotePath,
   normalizeSshProjectTarget,
   parseSshConfigContent,
@@ -149,7 +148,7 @@ describe('OpenSSH 参数与 Shell 转义构造', () => {
     expect(quoteRemotePathForShell('/srv/my app')).toBe("'/srv/my app'")
   })
 
-  test('应正确格式化展示标签与推断默认项目名', () => {
+  test('应正确格式化展示标签与 SSH 目标', () => {
     expect(
       buildSshDestination({ hostAlias: 'dev-gpu', host: '10.0.0.1', username: 'ubuntu' }),
     ).toBe('ubuntu@dev-gpu')
@@ -162,8 +161,5 @@ describe('OpenSSH 参数与 Shell 转义构造', () => {
         remotePath: '/srv/proma',
       }),
     ).toBe('dev@10.0.0.8:2222:/srv/proma')
-
-    expect(inferProjectNameFromRemotePath('/home/dev/my-service/', '10.0.0.8')).toBe('my-service')
-    expect(inferProjectNameFromRemotePath('~', 'gpu-box')).toBe('gpu-box')
   })
 })

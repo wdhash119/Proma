@@ -1,12 +1,12 @@
 /**
  * MCP 工具按需声明（阶段三 #9 Layer 1）的纯函数单元测试。
  *
- * 只覆盖 `buildPiMcpToolSearchFields` / `describePiMcpNamespace` 这两个显式导出：
+ * 覆盖 `deferMcpToolsForToolSearch` / `describePiMcpNamespace` 这两个显式导出：
  * 定义构造器 `createPiMcpToolDefinition` 是内部实现，运行时行为由
  * `pi-tool-search-probe.test.ts` 用真实 Pi SDK 验证。
  *
  * 这里钉住的核心契约是**两态**：
- * - 关闭态（`deferForToolSearch` 缺省/false）必须返回空对象，展开后连 `exposure` 键都不存在，
+ * - 关闭态（工具不在白名单）必须原样返回，不带 `exposure` / `namespace` 键，
  *   保证所有非 toolSearch 模型的 MCP 工具声明与启用本功能之前逐字节一致；
  * - 开启态必须带 `exposure: 'deferred'` 与 `mcp__<server>` 命名空间。
  */
@@ -14,56 +14,74 @@
 import { describe, expect, test } from 'bun:test'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
-import { buildPiMcpToolSearchFields, deferMcpToolsForToolSearch, describePiMcpNamespace, stripMcpToolSearchFields } from './pi-mcp-tools'
+import { deferMcpToolsForToolSearch, describePiMcpNamespace, stripMcpToolSearchFields } from './pi-mcp-tools'
+
+/** 构造最小 MCP 工具定义（生产由 adapter 的 createPiMcpToolDefinition 生成）。 */
+function toolOf(name: string, description = 'test'): ToolDefinition {
+  return {
+    name,
+    label: name,
+    description,
+    parameters: Type.Object({}),
+    async execute() { return { content: [{ type: 'text', text: 'ok' }], details: undefined } },
+  } as ToolDefinition
+}
 
 describe('MCP 工具按需声明开关：关闭态', () => {
-  test('Given 未传 deferForToolSearch When 构建设明字段 Then 返回空对象且没有 exposure 键', () => {
-    const fields = buildPiMcpToolSearchFields('github', undefined)
+  test('Given 空白名单 When 按白名单 defer Then 工具不带 exposure / namespace 键', () => {
+    const tools = [toolOf('mcp__github__list_issues')]
+    const result = deferMcpToolsForToolSearch(tools, new Set())
 
-    expect(fields).toEqual({})
-    expect(Object.getOwnPropertyNames(fields)).toHaveLength(0)
-    expect('exposure' in fields).toBe(false)
-    expect('namespace' in fields).toBe(false)
+    expect(result[0]).toBe(tools[0])
+    expect(Object.getOwnPropertyNames(result[0]!)).not.toContain('exposure')
+    expect(Object.getOwnPropertyNames(result[0]!)).not.toContain('namespace')
   })
 
-  test('Given deferForToolSearch 显式 false When 构建设明字段 Then 与未传时完全一致', () => {
-    const explicitFalse = buildPiMcpToolSearchFields('github', undefined, false)
-    const omitted = buildPiMcpToolSearchFields('github', undefined)
+  test('Given 非 mcp__ 工具 When 列入白名单 Then 仍不裁剪（无 exposure 字段）', () => {
+    const tools = [toolOf('Read')]
+    const result = deferMcpToolsForToolSearch(tools, new Set(['Read']))
 
-    expect(explicitFalse).toEqual(omitted)
-    expect(Object.getOwnPropertyNames(explicitFalse)).toHaveLength(0)
+    expect(result[0]).toBe(tools[0])
+    expect('exposure' in (result[0] ?? {})).toBe(false)
   })
 
-  test('Given 关闭态但已算出 namespace 描述 When 构建设明字段 Then 描述不会被带进定义', () => {
+  test('Given 关闭态但已算出 namespace 描述 When 按白名单 defer Then 描述不会被带进定义', () => {
     const namespaceDescription = describePiMcpNamespace('github', [{ name: 'list_issues', description: 'List issues' }])
+    const tool = toolOf('mcp__github__list_issues')
+    const result = deferMcpToolsForToolSearch([tool], new Set(['mcp__other__tool']))
 
-    expect(buildPiMcpToolSearchFields('github', namespaceDescription, false)).toEqual({})
+    expect(namespaceDescription).toContain('list_issues')
+    expect(result[0]).toBe(tool)
+    expect('namespace' in (result[0] ?? {})).toBe(false)
   })
 })
 
 describe('MCP 工具按需声明开关：开启态', () => {
-  test('Given deferForToolSearch 为 true When 构建设明字段 Then 标记 deferred 并挂 mcp__ 命名空间', () => {
-    const fields = buildPiMcpToolSearchFields('github', 'MCP server github: list_issues: List issues', true)
+  test('Given 工具在白名单 When 按白名单 defer Then 标记 deferred 并挂 mcp__ 命名空间', () => {
+    const tools = [toolOf('mcp__github__list_issues', 'List issues in a repository.')]
+    const result = deferMcpToolsForToolSearch(tools, new Set(['mcp__github__list_issues']))
 
-    expect(fields).toEqual({
-      exposure: 'deferred',
-      namespace: { name: 'mcp__github', description: 'MCP server github: list_issues: List issues' },
+    expect(result[0]?.exposure).toBe('deferred')
+    expect(result[0]?.namespace).toEqual({
+      name: 'mcp__github',
+      description: 'MCP server github: list_issues: List issues in a repository.',
     })
   })
 
-  test('Given 开启态但没有 namespace 描述 When 构建设明字段 Then 只保留 namespace.name', () => {
-    const fields = buildPiMcpToolSearchFields('github', undefined, true)
+  test('Given 同一服务器多个工具 When 按白名单 defer Then namespace 名与工具名前缀一致且描述列出全部工具', () => {
+    const tools = [
+      toolOf('mcp__github__list_issues', 'List issues'),
+      toolOf('mcp__github__create_issue', 'Create an issue'),
+    ]
+    const result = deferMcpToolsForToolSearch(tools, new Set(tools.map((tool) => tool.name)))
 
-    expect(fields.exposure).toBe('deferred')
-    expect(fields.namespace).toEqual({ name: 'mcp__github' })
-  })
-
-  test('Given 服务器名带非法字符 When 构建设明字段 Then namespace 名与工具名前缀使用同一套规范化', () => {
-    const fields = buildPiMcpToolSearchFields('My Server!', undefined, true)
-
-    expect(fields.namespace?.name).toBe('mcp__My_Server')
-    // 工具名由 mcpToolName() 生成：`mcp__<规范化服务器名>__<规范化工具名>`。
-    expect('mcp__My_Server__list_issues'.startsWith(`${fields.namespace?.name ?? ''}__`)).toBe(true)
+    for (const tool of result) {
+      expect(tool.exposure).toBe('deferred')
+      expect(tool.namespace?.name).toBe('mcp__github')
+      expect(tool.namespace?.description).toContain('list_issues')
+      expect(tool.namespace?.description).toContain('create_issue')
+      expect(tool.name.startsWith(`${tool.namespace?.name ?? ''}__`)).toBe(true)
+    }
   })
 })
 

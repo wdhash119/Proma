@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { getSkillUsage, getUnusedSkillSlugs, recordSkillUsage, setSkillUsageRootForTesting, SKILL_UNUSED_DAYS } from './skill-usage-service'
+import { getSkillUsage, recordSkillUsage, setSkillUsageRootForTesting } from './skill-usage-service'
 
 const workspaceSlug = 'usage-workspace'
 const root = mkdtempSync(join(tmpdir(), 'proma-skill-usage-'))
@@ -54,24 +54,5 @@ describe('Skill 使用记录', () => {
     recordSkillUsage(workspaceSlug, ['', '  '], 1_700_000_000_000)
 
     expect(getSkillUsage(workspaceSlug)).toEqual({})
-  })
-})
-
-describe('30 天未使用判定', () => {
-  test('Given 从未使用 When 判定 Then 视为未使用', () => {
-    const now = Date.UTC(2026, 10, 21)
-    expect(getUnusedSkillSlugs([{ slug: 'fresh' }], {}, now)).toEqual(['fresh'])
-  })
-
-  test('Given 30 天内用过 When 判定 Then 不算未使用', () => {
-    const now = Date.UTC(2026, 10, 21)
-    const recent = now - 10 * 24 * 60 * 60 * 1000
-    expect(getUnusedSkillSlugs([{ slug: 'recent' }], { recent: { lastUsedAt: recent, useCount: 3 } }, now)).toEqual([])
-  })
-
-  test('Given 超过 30 天未用 When 判定 Then 计为未使用', () => {
-    const now = Date.UTC(2026, 10, 21)
-    const stale = now - (SKILL_UNUSED_DAYS + 1) * 24 * 60 * 60 * 1000
-    expect(getUnusedSkillSlugs([{ slug: 'stale' }], { stale: { lastUsedAt: stale, useCount: 1 } }, now)).toEqual(['stale'])
   })
 })

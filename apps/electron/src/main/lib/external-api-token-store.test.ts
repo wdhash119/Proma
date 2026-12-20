@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { GLOBAL_EXTERNAL_API_SESSION_ID } from '@proma/shared'
 import {
   createSessionApiToken,
   DEFAULT_EXTERNAL_API_HOST,
@@ -9,7 +10,6 @@ import {
   getExternalApiConfig,
   hasAnyExternalApiTokens,
   hashApiToken,
-  listGlobalApiTokens,
   listSessionApiTokens,
   removeTokensForDeletedSession,
   revokeSessionApiToken,
@@ -63,7 +63,7 @@ describe('启动孤儿 Token 清扫与删除失败补偿', () => {
     expect(result).toEqual({ removed: 1, aborted: false })
     expect(listSessionApiTokens('sess-valid', dir)).toHaveLength(1)
     expect(listSessionApiTokens('sess-deleted', dir)).toHaveLength(0)
-    expect(listGlobalApiTokens(dir)).toHaveLength(1)
+    expect(listSessionApiTokens(GLOBAL_EXTERNAL_API_SESSION_ID, dir)).toHaveLength(1)
   })
 
   test('会话索引损坏时保守中止，不误删任何单会话 Key', () => {
@@ -162,7 +162,7 @@ describe('external-api-token-store', () => {
     expect(token.startsWith('pm_glob_')).toBe(true)
     expect(record.scope).toBe('global')
     expect(record.sessionId).toBe('*')
-    expect(listGlobalApiTokens(configDir)).toHaveLength(1)
+    expect(listSessionApiTokens(GLOBAL_EXTERNAL_API_SESSION_ID, configDir)).toHaveLength(1)
 
     const v1 = verifySessionApiToken(token, 'sess-alpha', configDir)
     expect(v1?.scopeMismatch).toBe(false)

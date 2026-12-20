@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  INTERFACE_MAY_HAVE_CHANGED_MESSAGE,
   STALE_ELEMENT_MESSAGE,
   extractErrorMessage,
   isDocumentNotRequestedError,
@@ -85,7 +84,4 @@ describe('错误归一化', () => {
     expect(normalizeCdpError(null).message).toBe('Proma 界面操作失败。')
   })
 
-  test('Given 等待用户后的提示 When 检查 Then 要求先重新观察', () => {
-    expect(INTERFACE_MAY_HAVE_CHANGED_MESSAGE).toContain('重新调用 PromaObserve')
-  })
 })

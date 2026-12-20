@@ -97,17 +97,3 @@ export function isCurrentCheckout(history: SessionCheckoutEntry[] | undefined, p
   const last = history?.[(history?.length ?? 0) - 1]
   return last?.path === path
 }
-
-/**
- * 列出可恢复的 worktree：日志里仍是 worktree 类型、但目录已经不存在。
- * 按最近使用排序，供「恢复已删除的 worktree」入口展示。
- */
-export function listRestorableWorktrees(
-  history: SessionCheckoutEntry[] | undefined,
-  isDirectory: (path: string) => boolean,
-): SessionCheckoutEntry[] {
-  return (history ?? [])
-    .filter((entry) => entry.kind === 'worktree' && !!entry.branch && !!entry.mainRepoRoot)
-    .filter((entry) => !isDirectory(entry.path))
-    .sort((left, right) => right.since - left.since)
-}

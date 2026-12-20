@@ -155,13 +155,13 @@ describe('Agent 会话 JSONL 读取', () => {
     expect(messages.map((message) => message.type)).toEqual(['user', 'assistant'])
   })
 
-  test('Given 会话 JSONL 存在损坏行 When 截断 SDKMessage Then 抛错避免重写不完整历史', () => {
-    writeAgentSessionJsonl('session-truncate-bad-line', [
+  test('Given 会话 JSONL 存在损坏行 When 严格解析后改写消息 Then 抛错避免重写不完整历史', () => {
+    writeAgentSessionJsonl('session-strict-bad-line', [
       JSON.stringify({ type: 'assistant', uuid: 'assistant-1', message: { content: [{ type: 'text', text: '完成' }] } }),
       '{ 这不是合法 JSON',
     ])
 
-    expect(() => manager.truncateSDKMessages('session-truncate-bad-line', 'assistant-1'))
+    expect(() => manager.removeSDKErrorMessage('session-strict-bad-line', 'assistant-1'))
       .toThrow('JSONL 第 2 行解析失败')
   })
 })

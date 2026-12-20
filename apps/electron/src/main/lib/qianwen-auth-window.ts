@@ -263,18 +263,3 @@ export async function openQianwenAuthWindow(
   await loadAuthUrlWithAbort(win, url, owner, deps.signal, silent || Boolean(deps.signal))
   return handle
 }
-
-/**
- * 强制关闭当前授权窗口（进程退出、测试清理等兜底场景）。
- *
- * 正常业务流程请使用 `openQianwenAuthWindow` 返回的句柄，只关自己打开的窗口。
- * 幂等，不触发 onClosed。
- */
-export function closeQianwenAuthWindow(): void {
-  closedHandler = undefined
-  windowOwner = null
-  activeFlow = null
-  const win = authWindow
-  authWindow = null
-  if (win && !win.isDestroyed()) win.destroy()
-}

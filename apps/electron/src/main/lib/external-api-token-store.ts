@@ -202,10 +202,6 @@ export function listSessionApiTokens(sessionId: string, configDir?: string): Ses
     .map(toSummary)
 }
 
-export function listGlobalApiTokens(configDir?: string): SessionApiTokenSummary[] {
-  return listSessionApiTokens(GLOBAL_EXTERNAL_API_SESSION_ID, configDir)
-}
-
 export function createSessionApiToken(
   input: CreateSessionApiTokenInput,
   configDir?: string,

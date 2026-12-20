@@ -14,10 +14,6 @@
 export const STALE_ELEMENT_MESSAGE
   = '该元素已随界面变化失效（可能因为界面被关闭、切换或重渲染）。请重新调用 PromaObserve 观察当前界面，再按现状继续，不要原样重试同一个 ref。'
 
-/** 用户在场时界面可能被改动的提示：常用于 AskUserQuestion 之后。 */
-export const INTERFACE_MAY_HAVE_CHANGED_MESSAGE
-  = '等待用户期间界面可能已被改动。继续操作前先重新调用 PromaObserve。'
-
 /** 判断是否为「节点已不存在」类 CDP 错误。 */
 export function isStaleNodeError(error: unknown): boolean {
   const message = extractErrorMessage(error).toLowerCase()

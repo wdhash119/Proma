@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
-import type { ChannelPlanQuotaWindow, QianwenPlanQuotaCredentials } from '@proma/shared'
+import type { ChannelPlanQuotaResult, ChannelPlanQuotaWindow, QianwenPlanQuotaCredentials } from '@proma/shared'
 import type { ManagedProxyFetch } from './proxy-fetch'
 import {
   invalidateQianwenDerivedToken,
-  parseQianwenPersonalQuota,
   parseQianwenTeamQuota,
   queryQianwenPlanQuota,
 } from './qianwen-plan-quota'
@@ -103,10 +102,11 @@ function labels(windows: ChannelPlanQuotaWindow[]): string[] {
   return windows.map((window) => window.label)
 }
 
-describe('千问个人版额度解析', () => {
-  test('Given 有效 Pro 订阅与 16% 月度用量 When 解析 Then 个人版本月剩余 84% 并带重置时间', () => {
-    const result = parseQianwenPersonalQuota({ subscription: soloSubscription(), usage: soloUsage(), now: NOW })
+describe('千问个人版额度解析（经公共查询入口）', () => {
+  test('Given 有效 Pro 订阅与 16% 月度用量 When 查询 Then 个人版本月剩余 84% 并带重置时间', async () => {
+    const result = await queryPersonal({ subscription: soloSubscription(), usage: soloUsage() }, 'solo-valid-pro')
 
+    expect(result.supported).toBe(true)
     expect(result.planName).toBe('千问 Token Plan 个人版 Pro')
     expect(result.windows).toEqual([{
       type: 'custom',
@@ -119,161 +119,155 @@ describe('千问个人版额度解析', () => {
     expect(result.message).toBeUndefined()
   })
 
-  test('Given 已用比例为 0 与 1 When 解析 Then 边界百分比正确', () => {
-    const zero = parseQianwenPersonalQuota({
-      subscription: soloSubscription(), usage: soloUsage({ per1MonthPercentage: 0 }), now: NOW,
-    })
+  test('Given 已用比例为 0 与 1 When 查询 Then 边界百分比正确', async () => {
+    const zero = await queryPersonal({
+      subscription: soloSubscription(), usage: soloUsage({ per1MonthPercentage: 0 }),
+    }, 'solo-boundary-zero')
     expect(zero.windows[0]).toMatchObject({ remainingPercent: 100, usedPercent: 0 })
 
-    const full = parseQianwenPersonalQuota({
-      subscription: soloSubscription(), usage: soloUsage({ per1MonthPercentage: 1 }), now: NOW,
-    })
+    const full = await queryPersonal({
+      subscription: soloSubscription(), usage: soloUsage({ per1MonthPercentage: 1 }),
+    }, 'solo-boundary-full')
     expect(full.windows[0]).toMatchObject({ remainingPercent: 0, usedPercent: 100 })
   })
 
-  test('Given 已用比例 0.1234 When 解析 Then 百分比保留两位小数', () => {
-    const result = parseQianwenPersonalQuota({
-      subscription: soloSubscription(), usage: soloUsage({ per1MonthPercentage: 0.1234 }), now: NOW,
-    })
+  test('Given 已用比例 0.1234 When 查询 Then 百分比保留两位小数', async () => {
+    const result = await queryPersonal({
+      subscription: soloSubscription(), usage: soloUsage({ per1MonthPercentage: 0.1234 }),
+    }, 'solo-round-two-decimals')
     expect(result.windows[0]).toMatchObject({ usedPercent: 12.34, remainingPercent: 87.66 })
   })
 
-  test('Given 缺少重置时间 When 解析 Then 仍展示百分比且不虚构时间', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 缺少重置时间 When 查询 Then 仍展示百分比且不虚构时间', async () => {
+    const result = await queryPersonal({
       subscription: soloSubscription(),
       usage: csData({ per1MonthPercentage: 0.5 }),
-      now: NOW,
-    })
+    }, 'solo-missing-reset-time')
     expect(result.windows).toHaveLength(1)
     expect(result.windows[0]!.resetAt).toBeUndefined()
   })
 
-  test('Given 只有 weekly 数据 When 解析 Then 不生成月度窗口', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 只有 weekly 数据 When 查询 Then 不生成月度窗口', async () => {
+    const result = await queryPersonal({
       subscription: soloSubscription(),
       usage: csData({ per1WeekPercentage: 0.4, per1WeekResetTime: MONTH_END }),
-      now: NOW,
-    })
+    }, 'solo-weekly-only')
     expect(result.windows).toEqual([])
   })
 
-  test('Given 月度比例越界、字符串或 NaN When 解析 Then 不生成窗口', () => {
-    for (const value of [1.2, -0.1, '0.3', null]) {
-      const result = parseQianwenPersonalQuota({
-        subscription: soloSubscription(), usage: csData({ per1MonthPercentage: value }), now: NOW,
-      })
+  test('Given 月度比例越界、字符串或 NaN When 查询 Then 不生成窗口', async () => {
+    const values: unknown[] = [1.2, -0.1, '0.3', null]
+    for (const [index, value] of values.entries()) {
+      const result = await queryPersonal({
+        subscription: soloSubscription(), usage: csData({ per1MonthPercentage: value }),
+      }, `solo-ratio-invalid-${index}`)
       expect(result.windows).toEqual([])
     }
   })
 
-  test('Given 缺少月度字段 When 解析 Then 不生成窗口', () => {
-    const result = parseQianwenPersonalQuota({
-      subscription: soloSubscription(), usage: csData({}), now: NOW,
-    })
+  test('Given 缺少月度字段 When 查询 Then 不生成窗口', async () => {
+    const result = await queryPersonal({
+      subscription: soloSubscription(), usage: csData({}),
+    }, 'solo-missing-monthly')
     expect(result.windows).toEqual([])
   })
 
-  test('Given 非法重置时间 When 解析 Then 丢弃 resetAt', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 非法重置时间 When 查询 Then 丢弃 resetAt', async () => {
+    const result = await queryPersonal({
       subscription: soloSubscription(),
       usage: csData({ per1MonthPercentage: 0.2, per1MonthResetTime: '2026-12-01 00:00:00' }),
-      now: NOW,
-    })
+    }, 'solo-invalid-reset-time')
     expect(result.windows[0]!.resetAt).toBeUndefined()
   })
 
-  test('Given 非 VALID 状态 When 解析 Then 不生成个人窗口', () => {
-    const result = parseQianwenPersonalQuota({
-      subscription: soloSubscription({ status: 'EXPIRED' }), usage: soloUsage(), now: NOW,
-    })
+  test('Given 非 VALID 状态 When 查询 Then 不生成个人窗口', async () => {
+    const result = await queryPersonal({
+      subscription: soloSubscription({ status: 'EXPIRED' }), usage: soloUsage(),
+    }, 'solo-not-valid')
     expect(result.windows).toEqual([])
   })
 
-  test('Given 当前时间不在订阅有效期 When 解析 Then 不生成个人窗口', () => {
-    const beforeStart = parseQianwenPersonalQuota({
+  test('Given 当前时间不在订阅有效期 When 查询 Then 不生成个人窗口', async () => {
+    const beforeStart = await queryPersonal({
       subscription: soloSubscription({ startTime: NOW + 86_400_000 }),
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-before-start')
     expect(beforeStart.windows).toEqual([])
 
-    const afterEnd = parseQianwenPersonalQuota({
+    const afterEnd = await queryPersonal({
       subscription: soloSubscription({ endTime: NOW - 86_400_000 }),
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-after-end')
     expect(afterEnd.windows).toEqual([])
   })
 
-  test('Given 响应未返回 commodityCode When 解析 Then 仍按其他真实字段展示个人窗口', () => {
-    const result = parseQianwenPersonalQuota({ subscription: soloSubscription(), usage: soloUsage(), now: NOW })
+  test('Given 响应未返回 commodityCode When 查询 Then 仍按其他真实字段展示个人窗口', async () => {
+    const result = await queryPersonal({ subscription: soloSubscription(), usage: soloUsage() }, 'solo-no-commodity-code')
     expect(result.windows).toHaveLength(1)
     expect(result.planName).toBe('千问 Token Plan 个人版 Pro')
   })
 
-  test('Given 显式 commodityCode 是团队版 When 解析 Then 拒绝当作个人版', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 显式 commodityCode 是团队版 When 查询 Then 拒绝当作个人版', async () => {
+    const result = await queryPersonal({
       subscription: soloSubscription({ commodityCode: QIANWEN_TEAM_COMMODITY_CODE }),
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-team-commodity-code')
     expect(result.windows).toEqual([])
   })
 
-  test('Given 未知档位 When 解析 Then 只显示个人版通用名称', () => {
-    const result = parseQianwenPersonalQuota({
-      subscription: soloSubscription({ specCode: 'mystery-tier' }), usage: soloUsage(), now: NOW,
-    })
+  test('Given 未知档位 When 查询 Then 只显示个人版通用名称', async () => {
+    const result = await queryPersonal({
+      subscription: soloSubscription({ specCode: 'mystery-tier' }), usage: soloUsage(),
+    }, 'solo-unknown-tier')
     expect(result.planName).toBe('千问 Token Plan 个人版')
   })
 
-  test('Given specCode 是 professional When 解析 Then 不归为 Pro', () => {
-    const result = parseQianwenPersonalQuota({
-      subscription: soloSubscription({ specCode: 'professional' }), usage: soloUsage(), now: NOW,
-    })
+  test('Given specCode 是 professional When 查询 Then 不归为 Pro', async () => {
+    const result = await queryPersonal({
+      subscription: soloSubscription({ specCode: 'professional' }), usage: soloUsage(),
+    }, 'solo-professional-spec-code')
     expect(result.planName).toBe('千问 Token Plan 个人版')
   })
 
-  test('Given 旧字段 spectype 是 professional When 解析 Then 不归为 Pro', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 旧字段 spectype 是 professional When 查询 Then 不归为 Pro', async () => {
+    const result = await queryPersonal({
       subscription: csData({ status: 'VALID', startTime: MONTH_START, endTime: MONTH_END, spectype: 'professional' }),
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-legacy-spectype')
     expect(result.planName).toBe('千问 Token Plan 个人版')
   })
 
-  test('Given 旧字段 planname 是 Pro套餐 When 解析 Then 按完整单词归为 Pro', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 旧字段 planname 是 Pro套餐 When 查询 Then 按完整单词归为 Pro', async () => {
+    const result = await queryPersonal({
       subscription: csData({ status: 'VALID', startTime: MONTH_START, endTime: MONTH_END, planname: 'Pro套餐' }),
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-legacy-planname')
     expect(result.planName).toBe('千问 Token Plan 个人版 Pro')
   })
 
-  test('Given 未登录 envelope When 解析 Then 提示重新登录且不展示窗口', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given 未登录 envelope When 查询 Then 提示重新登录且不展示窗口', async () => {
+    const result = await queryPersonal({
       subscription: {
         code: '200',
         successResponse: true,
         data: { success: false, errorCode: 'BailianGateway.Login.NotLogined' },
       },
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-not-logined')
     expect(result.windows).toEqual([])
-    expect(result.message).toBe('千问个人版额度需要重新登录')
+    expect(result.supported).toBe(false)
+    expect(result.requiresLogin).toBe(true)
+    expect(result.message).toBe('千问登录已失效，请重新登录')
   })
 
-  test('Given cs-data 外层业务失败 When 解析 Then 不采信 HTTP 200', () => {
-    const result = parseQianwenPersonalQuota({
+  test('Given cs-data 外层业务失败 When 查询 Then 不采信 HTTP 200', async () => {
+    const result = await queryPersonal({
       subscription: { code: '200', successResponse: true, data: { success: false } },
       usage: soloUsage(),
-      now: NOW,
-    })
+    }, 'solo-business-fail')
     expect(result.windows).toEqual([])
-    expect(result.message).toContain('响应异常')
+    expect(result.supported).toBe(false)
+    expect(result.message).toBe('千问额度查询失败，请稍后重试')
   })
 })
 
@@ -517,6 +511,25 @@ async function query(
     undefined,
     (() => transport) as unknown as typeof import('./proxy-fetch').createManagedProxyFetch,
   )
+}
+
+/**
+ * 只验证个人版解析：走公共查询入口 queryQianwenPlanQuota，团队版返回空组列表。
+ * 测的就是生产路径（envelope 校验 + parsePersonalPayloads），而不是内部解析函数。
+ */
+async function queryPersonal(
+  input: { subscription: unknown; usage: unknown },
+  channelId: string,
+): Promise<ChannelPlanQuotaResult> {
+  const fake = createQuotaTransport((call) => {
+    const action = actionOf(call)
+    if (action === GENERATE) return generateResponse('cli-access-token-1')
+    if (action === QIANWEN_SOLO_SUBSCRIPTION_API) return jsonResponse(input.subscription)
+    if (action === QIANWEN_SOLO_USAGE_API) return jsonResponse(input.usage)
+    if (action === TEAM_ACTION) return jsonResponse(teamBody([]))
+    return jsonResponse({ error: 'unexpected action' }, 500)
+  })
+  return query(fake.transport, CREDENTIALS, channelId)
 }
 
 beforeEach(() => {

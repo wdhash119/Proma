@@ -331,9 +331,3 @@ function assertThresholdInvariants(
   }
 }
 
-/** 便于日志与设置页展示：键 → 当前取值的紧凑描述。 */
-export function describeLiveCompactThresholds(thresholds: LiveCompactThresholds): string {
-  return LIVE_COMPACT_THRESHOLD_SPECS
-    .map((spec) => `${spec.envKey ?? spec.field}=${thresholds[spec.field]}`)
-    .join(' ')
-}

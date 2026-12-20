@@ -150,17 +150,6 @@ export function formatSshDisplayLabel(target: SshProjectTarget): string {
   return `${userPrefix}${hostPart}${portSuffix}:${target.remotePath}`
 }
 
-/** 从远端路径推断默认项目名称（例如 /home/dev/my-app → my-app）。 */
-export function inferProjectNameFromRemotePath(remotePath: string, fallbackHost: string): string {
-  const trimmed = remotePath.trim().replace(/\/+$/, '')
-  if (!trimmed || trimmed === '/' || trimmed === '~') {
-    return fallbackHost.trim() || 'ssh-project'
-  }
-  const parts = trimmed.split('/')
-  const last = parts[parts.length - 1]?.trim()
-  return last || fallbackHost.trim() || 'ssh-project'
-}
-
 /** 生成用于 ControlMaster 复用的短路径（避免超出 Unix domain socket 104 字节上限）。 */
 export function buildSshControlPath(target: SshConnectionTarget): string {
   const key = [

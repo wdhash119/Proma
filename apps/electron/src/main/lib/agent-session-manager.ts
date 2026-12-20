@@ -1007,71 +1007,6 @@ export function extractSdkMessageText(message: SDKMessage): string {
  */
 
 /**
- * 从会话 JSONL 尾部读取最后一条 assistant 文本。
- *
- * `getAgentSessionSDKMessages` 会全量读取并解析整个文件；在长会话里，
- * 仅为了拿最后一条回复会产生明显延迟。这里从文件末尾按块倒读，
- * 找到最后一条 assistant 即停止，找不到时返回 undefined（不回退全量）。
- */
-export function readLastAssistantText(id: string, maxBytes = 512 * 1024): string | undefined {
-  const filePath = getAgentSessionMessagesPath(id)
-  if (!existsSync(filePath)) return undefined
-
-  try {
-    const size = statSync(filePath).size
-    const start = Math.max(0, size - maxBytes)
-    const length = size - start
-    if (length <= 0) return undefined
-
-    const buffer = Buffer.alloc(length)
-    const fd = openSync(filePath, 'r')
-    try {
-      readSync(fd, buffer, 0, length, start)
-    } finally {
-      closeSync(fd)
-    }
-
-    let text = buffer.toString('utf-8')
-    if (start > 0) {
-      // 去掉可能被截断的首行
-      const firstNewline = text.indexOf('\n')
-      text = firstNewline >= 0 ? text.slice(firstNewline + 1) : ''
-    }
-
-    const lines = text.split('\n')
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index]!.trim()
-      if (!line) continue
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(line)
-      } catch {
-        continue
-      }
-      const record = parsed as { type?: unknown; role?: unknown; content?: unknown; message?: { content?: unknown } }
-      const isAssistant = record.type === 'assistant' || record.role === 'assistant'
-      if (!isAssistant) continue
-      // 兼容旧 AgentMessage 格式（role/content）与当前 SDKMessage 格式（type/message.content）。
-      const content = record.message?.content ?? record.content
-      if (typeof content === 'string' && content.trim()) return content.trim()
-      if (!Array.isArray(content)) continue
-      const parts = content
-        .map((part) => {
-          if (!part || typeof part !== 'object') return ''
-          const item = part as { type?: string; text?: string }
-          return item.type === 'text' && typeof item.text === 'string' ? item.text : ''
-        })
-        .filter(Boolean)
-      if (parts.length > 0) return parts.join('\n').trim()
-    }
-    return undefined
-  } catch (error) {
-    console.warn('[Agent 会话] 读取尾部 assistant 文本失败:', error)
-    return undefined
-  }
-}
-
-/**
  * 从会话 JSONL 尾部读取最近的可展示消息。
  *
  * 不先把整个文件读入内存再 slice：按块从文件末尾倒读，累计到 limit+1 条
@@ -1777,38 +1712,6 @@ function rewriteSourceToDest(content: string, sourceDir: string, destDir: string
   return rewritten
 }
 
-/**
- * 截断 Agent 会话的 SDK 消息到指定 UUID（inclusive）
- *
- * 保留 uuid 匹配消息及之前的所有消息，删除之后的消息。
- * 通过原子替换全量重写 JSONL 文件。
- *
- * @returns 截断后保留的消息列表
- */
-export function truncateSDKMessages(id: string, upToUuidInclusive: string): SDKMessage[] {
-  const filePath = getAgentSessionMessagesPath(id)
-  if (!existsSync(filePath)) {
-    throw new Error(`[Agent 会话] 截断失败: 会话消息文件不存在, sessionId=${id}`)
-  }
-
-  const raw = readFileSync(filePath, 'utf-8')
-  const lines = raw.split('\n').filter((line) => line.trim())
-  const messages = parseJsonlStrict<unknown>(lines, `截断读取 SDKMessage (${id})`).map(normalizePersistedSDKMessage)
-  const cutIndex = messages.findIndex(
-    (m) => 'uuid' in m && (m as { uuid?: string }).uuid === upToUuidInclusive,
-  )
-  if (cutIndex < 0) {
-    throw new Error(`[Agent 会话] 截断失败: 未找到 uuid=${upToUuidInclusive}, sessionId=${id}`)
-  }
-  const kept = messages.slice(0, cutIndex + 1)
-
-  const content = kept.map((m) => JSON.stringify(m)).join('\n') + (kept.length > 0 ? '\n' : '')
-  writeTextFileAtomic(filePath, content)
-  invalidateSdkMessagesCache(filePath)
-
-  console.log(`[Agent 会话] 消息已截断: sessionId=${id}, 保留 ${kept.length}/${messages.length} 条`)
-  return kept
-}
 
 /**
  * 删除指定 UUID 的持久化错误消息。

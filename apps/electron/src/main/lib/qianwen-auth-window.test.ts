@@ -106,14 +106,14 @@ const {
   QIANWEN_AUTO_CONSENT_SCRIPT,
   isQianwenAutoConsentUrl,
   openQianwenAuthWindow,
-  closeQianwenAuthWindow,
 } = await import('./qianwen-auth-window')
 
 /** 自动授权重试使用注入的即时 sleep，测试不等待真实定时器。 */
 const immediateDeps = { sleep: async () => undefined }
 
 beforeEach(() => {
-  closeQianwenAuthWindow()
+  // 上一用例遗留的窗口在模块里仍是单例；像用户关窗一样销毁它们以复位模块状态（不触发 onClosed 的业务关闭已由句柄覆盖）。
+  for (const win of FakeBrowserWindow.instances) win.destroy()
   FakeBrowserWindow.instances = []
   pageHasConsentButton = true
   // 窗口工厂钩子：交由本文件的假窗口接管 new BrowserWindow(opts)，每例显式设置一次
@@ -220,16 +220,16 @@ describe('千问授权窗口：关闭语义', () => {
 
   test('Given 登录完成 When 服务主动关闭 Then 不触发 onClosed 且幂等', async () => {
     let closed = 0
-    await openQianwenAuthWindow(TRUSTED_URL, () => { closed += 1 }, immediateDeps)
-    closeQianwenAuthWindow()
-    closeQianwenAuthWindow()
+    const handle = await openQianwenAuthWindow(TRUSTED_URL, () => { closed += 1 }, immediateDeps)
+    handle.close()
+    handle.close()
     expect(closed).toBe(0)
     expect(FakeBrowserWindow.instances[0]!.destroyed).toBe(true)
   })
 
   test('Given 窗口已关闭 When 再次打开 Then 创建新窗口', async () => {
-    await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
-    closeQianwenAuthWindow()
+    const handle = await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
+    handle.close()
     await openQianwenAuthWindow(TRUSTED_URL, undefined, immediateDeps)
     expect(FakeBrowserWindow.instances.length).toBe(2)
   })

@@ -36,7 +36,7 @@ function createHarness(): PreviewHarness {
     activate: async (target) => {
       activations.push(target)
     },
-  })
+  }, { finishedRetentionMs: 20 })
 
   return {
     service,
@@ -144,7 +144,7 @@ describe('预览状态机', () => {
     expect(harness.captures).toHaveLength(2)
   })
 
-  test('Given 运行中预览 When finish Then 状态结束且 2 秒后自动清理', async () => {
+  test('Given 运行中预览 When finish Then 状态结束且保留期后自动清理', async () => {
     const harness = createHarness()
     showWindow(harness.service)
     await harness.service.get(SESSION_ID, true)
@@ -154,7 +154,8 @@ describe('预览状态机', () => {
     expect(finished?.status).toBe('finished')
     expect(typeof finished?.finishedAt).toBe('number')
 
-    await Bun.sleep(2_200)
+    // 测试 harness 把保留期注入为 20ms（生产默认 2s）；等待超过保留期后应被清理。
+    await Bun.sleep(60)
 
     expect(await harness.service.get(SESSION_ID, false)).toBeNull()
   })

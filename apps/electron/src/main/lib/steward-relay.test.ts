@@ -252,7 +252,10 @@ function completeRun(call: RunnerCall | undefined, text?: string, opts: RunCompl
 
 /** 等待异步落库与回传完成（settle / outbox 都是异步的）。 */
 async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 80))
+  // onComplete 会同步落盘并 fire-and-forget 推进 outbox；只需让出事件循环两轮
+  // 让异步发送链落定，再显式推进一次，不再固定睡 80ms（省约 3s）。
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  await new Promise((resolve) => setImmediate(resolve))
   await relays.processRelayDeliveryOutbox()
 }
 

@@ -84,8 +84,14 @@ function isPositiveInteger(value: unknown): value is number {
 
 export class ComputerUsePreviewService {
   private readonly entries = new Map<string, PreviewEntry>()
+  private readonly finishedRetentionMs: number
 
-  constructor(private readonly dependencies: ComputerUsePreviewDependencies) {}
+  constructor(
+    private readonly dependencies: ComputerUsePreviewDependencies,
+    options?: { finishedRetentionMs?: number },
+  ) {
+    this.finishedRetentionMs = options?.finishedRetentionMs ?? FINISHED_RETENTION_MS
+  }
 
   /**
    * 登记或结束预览。
@@ -148,7 +154,7 @@ export class ComputerUsePreviewService {
     this.release(entry)
     entry.cleanupTimer = setTimeout(
       () => this.dismiss(entry.state.sessionId, entry.state.id),
-      FINISHED_RETENTION_MS,
+      this.finishedRetentionMs,
     )
     // 定时器不应阻止进程退出；不同运行时的 setTimeout 返回类型不同，这里只按可选能力调用。
     const timer = entry.cleanupTimer as { unref?: () => void }

@@ -2209,8 +2209,6 @@ export const AGENT_IPC_CHANNELS = {
   RELINK_WORKSPACE_PROJECT_ROOT: 'agent:relink-workspace-project-root',
   /** 在丢失的本地项目原路径重新创建空目录 */
   RESTORE_WORKSPACE_PROJECT_ROOT: 'agent:restore-workspace-project-root',
-  /** 更新 SSH 项目的远端连接或目录配置 */
-  UPDATE_WORKSPACE_SSH_TARGET: 'agent:update-workspace-ssh-target',
   /** 删除工作区 */
   DELETE_WORKSPACE: 'agent:delete-workspace',
   /** 重排工作区顺序 */

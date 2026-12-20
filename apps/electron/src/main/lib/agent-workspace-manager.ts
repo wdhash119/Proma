@@ -511,26 +511,6 @@ export async function restoreAgentWorkspaceProjectRoot(id: string): Promise<Agen
   return { ...latestWorkspace, projectRootStatus: 'available' }
 }
 
-/** 更新 SSH 项目的远端连接或目录配置，保留项目、会话与本地工作区配置。 */
-export function updateAgentWorkspaceSshTarget(id: string, sshTarget: SshProjectTarget): AgentWorkspace {
-  const normalizedSshTarget = normalizeSshProjectTarget(sshTarget)
-  const index = readIndex()
-  const idx = index.workspaces.findIndex((workspace) => workspace.id === id)
-  if (idx === -1) throw new Error(`项目不存在: ${id}`)
-
-  const existing = index.workspaces[idx]!
-  const { projectRootPath: _droppedLocalRoot, projectRootStatus: _droppedStatus, ...rest } = existing
-  const updated: AgentWorkspace = {
-    ...rest,
-    sshTarget: normalizedSshTarget,
-    updatedAt: Date.now(),
-  }
-  index.workspaces[idx] = updated
-  writeIndex(index)
-  console.log(`[Agent 工作区] 已更新 SSH 项目目标: ${updated.name} → ${normalizedSshTarget.host}:${normalizedSshTarget.remotePath}`)
-  return updated
-}
-
 /**
  * 归档项目：只写 archivedAt，保留目录、会话、记忆与技能。
  * 归档不等于删除，恢复时不需要重建任何数据。

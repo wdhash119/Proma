@@ -665,9 +665,6 @@ export interface ElectronAPI {
   /** 在丢失的本地项目原路径新建空目录。 */
   restoreAgentWorkspaceProjectRoot: (id: string) => Promise<AgentWorkspace>
 
-  /** 更新 SSH 项目的远端连接或目录配置。 */
-  updateAgentWorkspaceSshTarget: (id: string, sshTarget: SshProjectTarget) => Promise<AgentWorkspace>
-
   // ===== SSH 远端项目 =====
   listSshConfigHosts: () => Promise<SshConfigHostEntry[]>
   testSshConnection: (input: SshTestConnectionInput) => Promise<SshTestConnectionResult>
@@ -1936,10 +1933,6 @@ const electronAPI: ElectronAPI = {
 
   restoreAgentWorkspaceProjectRoot: (id: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.RESTORE_WORKSPACE_PROJECT_ROOT, id)
-  },
-
-  updateAgentWorkspaceSshTarget: (id: string, sshTarget: SshProjectTarget) => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.UPDATE_WORKSPACE_SSH_TARGET, id, sshTarget)
   },
 
   listSshConfigHosts: () => ipcRenderer.invoke(SSH_IPC_CHANNELS.LIST_CONFIG_HOSTS),

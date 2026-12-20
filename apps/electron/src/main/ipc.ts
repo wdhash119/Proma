@@ -390,7 +390,6 @@ import {
   updateAgentWorkspace,
   relinkAgentWorkspaceProjectRoot,
   restoreAgentWorkspaceProjectRoot,
-  updateAgentWorkspaceSshTarget,
   deleteAgentWorkspace,
   reorderAgentWorkspaces,
   ensureDefaultWorkspace,
@@ -2843,14 +2842,6 @@ export function registerIpcHandlers(): void {
       const updated = await restoreAgentWorkspaceProjectRoot(id)
       if (updated.projectRootPath) watchAttachedDirectory(updated.projectRootPath)
       return updated
-    }
-  )
-
-  // 更新 SSH 项目的远端连接或目录配置。
-  ipcMain.handle(
-    AGENT_IPC_CHANNELS.UPDATE_WORKSPACE_SSH_TARGET,
-    async (_, id: string, sshTarget: SshProjectTarget): Promise<AgentWorkspace> => {
-      return updateAgentWorkspaceSshTarget(id, sshTarget)
     }
   )
 

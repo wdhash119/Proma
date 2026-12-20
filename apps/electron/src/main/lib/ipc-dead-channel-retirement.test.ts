@@ -107,6 +107,16 @@ describe('无生产调用的 IPC 链路退役（T-1 B4）', () => {
     expect(existsSync(join(mainLib, '../../renderer/components/diff/DetachedPreviewApp.tsx'))).toBe(false)
   })
 
+  test('Given SSH 远端目标编辑链路 When 检查 Then 四层未接线结构已退役（X-05）', () => {
+    expect('UPDATE_WORKSPACE_SSH_TARGET' in AGENT_IPC_CHANNELS).toBe(false)
+    const preload = readFileSync(preloadPath, 'utf8')
+    expect(preload).not.toContain('updateAgentWorkspaceSshTarget')
+    const ipc = readFileSync(ipcPath, 'utf8')
+    expect(ipc).not.toContain('UPDATE_WORKSPACE_SSH_TARGET')
+    const manager = readFileSync(join(mainLib, 'agent-workspace-manager.ts'), 'utf8')
+    expect(manager).not.toContain('updateAgentWorkspaceSshTarget')
+  })
+
   test('Given 被退役入口对应的实现函数 When 检查 Then 有测试覆盖的能力仍保留', () => {
     const registry = readFileSync(join(mainLib, 'adapters/pi-model-registry.ts'), 'utf8')
     const sessionManager = readFileSync(join(mainLib, 'agent-session-manager.ts'), 'utf8')

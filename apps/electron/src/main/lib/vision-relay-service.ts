@@ -7,8 +7,8 @@
 
 import { basename, extname, isAbsolute, relative, resolve } from 'node:path'
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
-import sharp from 'sharp'
 import type { FileAttachment } from '@proma/shared'
+import type sharpFactory from 'sharp'
 import { getAdapter, streamSSE, type ImageAttachmentData } from '@proma/core'
 import { getChannelById, resolveChannelRuntimeApiKey } from './channel-manager'
 import { getSettings } from './settings-service'
@@ -16,6 +16,27 @@ import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { resolvePiVisionRelayRoute } from './adapters/pi-model-registry'
 import { isVisionRelayRouteConfigured, normalizeVisionRelaySettings } from './vision-relay-policy'
+
+type SharpFactory = typeof sharpFactory
+
+let sharpModulePromise: Promise<SharpFactory> | undefined
+
+/**
+ * 首次视觉中继需要解码图片时才加载 sharp（原生 libvips，冷加载约 0.13 s），
+ * 避免主进程启动时静态 require 该依赖；加载失败时清除缓存以允许后续重试。
+ */
+function loadSharp(): Promise<SharpFactory> {
+  if (!sharpModulePromise) {
+    sharpModulePromise = import('sharp').then((mod) => {
+      // sharp 使用 `export =` 导出函数：CJS 动态导入取 default，ESM 形态直接使用命名空间。
+      return ((mod as unknown as { default?: SharpFactory }).default ?? (mod as unknown as SharpFactory))
+    }).catch((error: unknown) => {
+      sharpModulePromise = undefined
+      throw error
+    })
+  }
+  return sharpModulePromise
+}
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_RESULT_CHARS = 12_000
@@ -59,6 +80,7 @@ function isPathWithinRoot(filePath: string, root: string): boolean {
 }
 
 async function normalizeImageContent(data: Buffer, mediaType: string): Promise<Buffer | undefined> {
+  const sharp = await loadSharp()
   // Sharp 使用 libvips 解码完整像素数据，避免将任意字节伪装成图片外发。
   const image = sharp(data, { animated: false, limitInputPixels: 20_000_000 })
   const metadata = await image.metadata()

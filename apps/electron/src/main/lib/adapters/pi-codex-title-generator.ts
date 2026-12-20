@@ -146,7 +146,7 @@ export async function generateCodexTitle(input: CodexTitleGenerationInput): Prom
     onCodexOAuthCredentialsRefreshed: input.onCredentialsRefreshed,
   })
   const connection = resolveCodexTitleConnectionSettings(input.proxyUrl)
-  const dispatcher = createPiRequestProxyDispatcher({
+  const dispatcher = await createPiRequestProxyDispatcher({
     proxyUrl: connection.proxyUrl,
     noProxy: connection.noProxy,
     httpIdleTimeoutMs: TITLE_REQUEST_TIMEOUT_MS,

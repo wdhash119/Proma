@@ -1903,7 +1903,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
 
     try {
       installPiRequestProxyFetch()
-      requestProxyDispatcher = createPiRequestProxyDispatcher({
+      requestProxyDispatcher = await createPiRequestProxyDispatcher({
         proxyUrl: resolvePiHttpProxy(input),
         noProxy: getCaseInsensitiveRuntimeEnvValue(input.runtimeEnv?.env, 'NO_PROXY'),
         httpIdleTimeoutMs: input.httpIdleTimeoutMs,

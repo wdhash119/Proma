@@ -4,25 +4,39 @@
  * Pi 的程序化 SDK 不会执行 CLI 入口的 configureHttpDispatcher()。这里用
  * AsyncLocalStorage 为每次模型 provider stream 绑定 dispatcher，避免进程级环境变量
  * 或 setGlobalDispatcher() 在并发会话间串线。
+ *
+ * undici 冷加载耗时约 0.35 s，且本模块经 pi-agent-adapter 静态进入主进程启动图，
+ * 因此改为首次真正需要代理（存在 proxyUrl 并创建 dispatcher）时才动态 import 并缓存。
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
-import {
-  Client,
-  EnvHttpProxyAgent,
-  Pool,
-  fetch as undiciFetch,
-  type Dispatcher,
-  type RequestInfo,
-  type RequestInit,
-} from 'undici'
+import type { Client, Dispatcher, Pool, RequestInfo, RequestInit } from 'undici'
+
+type UndiciModule = typeof import('undici')
 
 const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000
 const requestDispatcherStorage = new AsyncLocalStorage<Dispatcher>()
 const originalFetch = globalThis.fetch
 const ignoreUndiciDispatcherError = (_error: Error): void => {}
 let proxyFetchInstalled = false
+let undiciModule: UndiciModule | undefined
+let undiciModulePromise: Promise<UndiciModule> | undefined
+
+/** 首次需要代理 dispatcher 或代理转发时才加载 undici 并缓存；失败时清空缓存允许重试。 */
+function loadUndici(): Promise<UndiciModule> {
+  if (undiciModule) return Promise.resolve(undiciModule)
+  if (!undiciModulePromise) {
+    undiciModulePromise = import('undici').then((mod) => {
+      undiciModule = mod
+      return mod
+    }).catch((error: unknown) => {
+      undiciModulePromise = undefined
+      throw error
+    })
+  }
+  return undiciModulePromise
+}
 
 function withUndiciErrorListener<T extends Dispatcher>(dispatcher: T): T {
   if (dispatcher instanceof EventEmitter) {
@@ -31,17 +45,17 @@ function withUndiciErrorListener<T extends Dispatcher>(dispatcher: T): T {
   return dispatcher
 }
 
-function createUndiciClient(origin: string | URL, options: Client.Options): Client {
-  return withUndiciErrorListener(new Client(origin, options))
+function createUndiciClient(undici: UndiciModule, origin: string | URL, options: Client.Options): Client {
+  return withUndiciErrorListener(new undici.Client(origin, options))
 }
 
-function createUndiciOriginDispatcher(origin: string | URL, options: Pool.Options): Dispatcher {
+function createUndiciOriginDispatcher(undici: UndiciModule, origin: string | URL, options: Pool.Options): Dispatcher {
   if (options.connections === 1) {
-    return createUndiciClient(origin, options)
+    return createUndiciClient(undici, origin, options)
   }
-  return withUndiciErrorListener(new Pool(origin, {
+  return withUndiciErrorListener(new undici.Pool(origin, {
     ...options,
-    factory: createUndiciClient,
+    factory: (clientOrigin, clientOptions) => createUndiciClient(undici, clientOrigin, clientOptions),
   }))
 }
 
@@ -53,11 +67,19 @@ export function installPiRequestProxyFetch(): void {
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     const dispatcher = requestDispatcherStorage.getStore()
     if (!dispatcher) return (originalFetch as unknown as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>)(input, init)
-    return undiciFetch(input as Parameters<typeof undiciFetch>[0], {
-      ...init,
-      dispatcher,
-    } as Parameters<typeof undiciFetch>[1])
-  }) as typeof globalThis.fetch
+    // dispatcher 只能由本模块异步创建，此处模块缓存已就绪；仍保留动态加载兜底。
+    const undici = undiciModule
+    if (undici) {
+      return undici.fetch(
+        input as Parameters<UndiciModule['fetch']>[0],
+        { ...init, dispatcher } as Parameters<UndiciModule['fetch']>[1],
+      )
+    }
+    return loadUndici().then((mod) => mod.fetch(
+      input as Parameters<UndiciModule['fetch']>[0],
+      { ...init, dispatcher } as Parameters<UndiciModule['fetch']>[1],
+    ))
+  }) as unknown as typeof globalThis.fetch
 }
 
 interface PiRequestProxyOptions {
@@ -68,22 +90,24 @@ interface PiRequestProxyOptions {
 
 /**
  * 为单个 Pi 请求创建 dispatcher。调用者必须在请求结束时 close()，以释放连接池。
+ * 无 proxyUrl 时直接返回 undefined，不加载 undici。
  */
-export function createPiRequestProxyDispatcher(options: PiRequestProxyOptions): Dispatcher | undefined {
+export async function createPiRequestProxyDispatcher(options: PiRequestProxyOptions): Promise<Dispatcher | undefined> {
   const proxyUrl = options.proxyUrl?.trim()
   if (!proxyUrl) return undefined
 
+  const undici = await loadUndici()
   const timeoutMs = options.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS
   const normalizedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0
-  return withUndiciErrorListener(new EnvHttpProxyAgent({
+  return withUndiciErrorListener(new undici.EnvHttpProxyAgent({
     httpProxy: proxyUrl,
     httpsProxy: proxyUrl,
     ...(options.noProxy !== undefined && { noProxy: options.noProxy }),
     allowH2: false,
     headersTimeout: normalizedTimeoutMs,
     bodyTimeout: normalizedTimeoutMs,
-    clientFactory: createUndiciClient,
-    factory: createUndiciOriginDispatcher,
+    clientFactory: (clientOrigin, clientOptions) => createUndiciClient(undici, clientOrigin, clientOptions),
+    factory: (origin, poolOptions) => createUndiciOriginDispatcher(undici, origin, poolOptions),
   }))
 }
 
@@ -115,7 +139,8 @@ export async function runWithPiRequestProxyScope<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   installPiRequestProxyFetch()
-  return runWithManagedPiRequestProxy(createPiRequestProxyDispatcher(options), operation)
+  const dispatcher = await createPiRequestProxyDispatcher(options)
+  return runWithManagedPiRequestProxy(dispatcher, operation)
 }
 
 /** 用于测试及诊断：不会暴露或修改全局 dispatcher。 */

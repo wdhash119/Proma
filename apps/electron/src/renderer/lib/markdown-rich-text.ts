@@ -669,17 +669,3 @@ export function htmlToMarkdown(
 
   return processNode(div).trim()
 }
-
-/**
- * 将编辑器选区导出为系统剪贴板的纯文本。
- *
- * Markdown 持久化需要用空行区分段落；普通剪贴板文本只需要单个换行。
- * 这个专用出口避免把 Markdown 的段落分隔符带入其他编辑器，同时保留
- * 选区内显式空段落和全部内联 Markdown 语义。
- */
-export function htmlToClipboardText(html: string, options?: { skipMarkdownEscape?: boolean }): string {
-  return htmlToMarkdown(html, {
-    ...options,
-    paragraphSeparator: '\n',
-  }).replace(/\r\n?/g, '\n')
-}

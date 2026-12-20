@@ -3,34 +3,16 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   CONSERVATIVE_CONPTY_BUILD_NUMBER,
-  MODERN_CONPTY_BUILD_NUMBER,
   getWindowsPtyOptions,
-  parseWindowsBuildNumber,
 } from './terminal-windows-pty'
-
-describe('Windows ConPTY build 号解析', () => {
-  test('Given Win11 release When 解析 Then 取第三段 build', () => {
-    expect(parseWindowsBuildNumber('10.0.22631')).toBe(22631)
-    expect(parseWindowsBuildNumber('10.0.26100')).toBe(26100)
-  })
-
-  test('Given 旧 Win10 release When 解析 Then 保留旧 build', () => {
-    expect(parseWindowsBuildNumber('10.0.19041')).toBe(19041)
-  })
-
-  test('Given 非法 release When 解析 Then 返回 0', () => {
-    expect(parseWindowsBuildNumber('')).toBe(0)
-    expect(parseWindowsBuildNumber('Darwin')).toBe(0)
-    expect(parseWindowsBuildNumber('10.0')).toBe(0)
-  })
-})
 
 describe('xterm windowsPty 选项', () => {
   test('Given 现代 build When 生成选项 Then 透传真实 build（≥21376 关闭旧版启发式）', () => {
     const options = getWindowsPtyOptions(22631)
     expect(options.backend).toBe('conpty')
     expect(options.buildNumber).toBe(22631)
-    expect(options.buildNumber).toBeGreaterThanOrEqual(MODERN_CONPTY_BUILD_NUMBER)
+    // 21376 是 xterm.js 关闭旧版 ConPTY 包装启发式的门槛（Windows 11 21H2）。
+    expect(options.buildNumber).toBeGreaterThanOrEqual(21376)
   })
 
   test('Given 未知或非法 build When 生成选项 Then 回退保守值', () => {

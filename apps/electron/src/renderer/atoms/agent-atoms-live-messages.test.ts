@@ -3,7 +3,6 @@ import { createStore } from 'jotai'
 import type { SDKMessage } from '@proma/shared'
 import {
   agentLiveMessagesAtomFamily,
-  liveMessagesMapAtom,
   removeAgentLiveMessagesAtomFamilyEntry,
 } from './agent-atoms'
 
@@ -63,53 +62,17 @@ describe('liveMessages 分会话存储', () => {
     expect(notified).toBe(0)
   })
 
-  test('Given 会话存在实时消息 When 写入空数组 Then 会话从兼容 Map 移除', () => {
+  test('Given 会话存在实时消息 When 写入空数组 Then 切片清空并回退到共享的稳定空数组', () => {
     const store = createStore()
     const atomA = agentLiveMessagesAtomFamily('session-a')
+    const atomB = agentLiveMessagesAtomFamily('session-b')
     store.set(atomA, [liveMessage('msg-a')])
-    expect(store.get(liveMessagesMapAtom).has('session-a')).toBe(true)
 
     store.set(atomA, [])
 
     expect(store.get(atomA)).toEqual([])
-    expect(store.get(liveMessagesMapAtom).has('session-a')).toBe(false)
-  })
-
-  test('Given 兼容 Map 写入 When 更新目标会话 Then 只替换目标会话并保留其他会话', () => {
-    const store = createStore()
-    const atomA = agentLiveMessagesAtomFamily('session-a')
-    const atomB = agentLiveMessagesAtomFamily('session-b')
-    const messageA = liveMessage('msg-a')
-    const messageB = liveMessage('msg-b')
-    store.set(atomA, [messageA])
-
-    let notifyA = 0
-    store.sub(atomA, () => { notifyA += 1 })
-    store.set(liveMessagesMapAtom, (prev) => {
-      const next = new Map(prev)
-      next.set('session-b', [messageB])
-      return next
-    })
-
-    expect(notifyA).toBe(0)
-    expect(store.get(atomA)).toEqual([messageA])
-    expect(store.get(atomB)).toEqual([messageB])
-    expect(store.get(liveMessagesMapAtom).get('session-a')).toEqual([messageA])
-    expect(store.get(liveMessagesMapAtom).get('session-b')).toEqual([messageB])
-  })
-
-  test('Given 兼容 Map 删除会话 When 写入新 Map Then 对应会话 family 被清空', () => {
-    const store = createStore()
-    const atomA = agentLiveMessagesAtomFamily('session-a')
-    store.set(atomA, [liveMessage('msg-a')])
-    store.set(liveMessagesMapAtom, (prev) => {
-      const next = new Map(prev)
-      next.delete('session-a')
-      return next
-    })
-
-    expect(store.get(atomA)).toEqual([])
-    expect(store.get(liveMessagesMapAtom).size).toBe(0)
+    // 清空后回退到共享的稳定空数组引用，避免每次读取新建数组触发订阅者重渲染。
+    expect(store.get(atomA)).toBe(store.get(atomB))
   })
 
   test('Given 会话已被清空 When 调用 family 缓存清理 Then 后续重建为空数组', () => {

@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test'
 import { DOMParser } from '@xmldom/xmldom'
 import {
   hasRichClipboardMarkup,
-  htmlToClipboardText,
   htmlToMarkdown,
   looksLikeMarkdownText,
   markdownToHtml,
@@ -225,23 +224,11 @@ describe('Agent mention serialization', () => {
   })
 })
 
-describe('Clipboard 纯文本序列化', () => {
+describe('Markdown 段落分隔语义', () => {
   test('不改变 Markdown 持久化使用的段落分隔', () => {
     const markdown = withHtmlDocument(() => htmlToMarkdown('<p>第一段</p><p>第二段</p>'))
 
     expect(markdown).toBe('第一段\n\n第二段')
-  })
-
-  test('相邻段落复制为单换行，不带 Markdown 的空段落分隔', () => {
-    const text = withHtmlDocument(() => htmlToClipboardText('<p>第一段</p><p>第二段</p>'))
-
-    expect(text).toBe('第一段\n第二段')
-  })
-
-  test('显式空段落保留一个空行，Windows 换行统一为 LF', () => {
-    const text = withHtmlDocument(() => htmlToClipboardText('<p>第一行\r\n内容</p><p></p><p>第三段</p>'))
-
-    expect(text).toBe('第一行\n内容\n\n第三段')
   })
 })
 

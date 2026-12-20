@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  clearAgentMessagesRevision,
   getAgentMessagesRevision,
   setAgentMessagesRevision,
 } from './agent-messages-revision'
@@ -17,14 +16,6 @@ describe('会话持久化消息 revision 缓存', () => {
 
     setAgentMessagesRevision(sessionId, '200:24')
     expect(getAgentMessagesRevision(sessionId)).toBe('200:24')
-  })
-
-  test('Given 已记录 revision When 清除 Then 再次读取回退为 undefined', () => {
-    const sessionId = 'revision-clear-session'
-    setAgentMessagesRevision(sessionId, '300:36')
-    clearAgentMessagesRevision(sessionId)
-
-    expect(getAgentMessagesRevision(sessionId)).toBeUndefined()
   })
 
   test('Given 记录的会话数超过上限 When 写入新 revision Then 淘汰最旧条目', () => {

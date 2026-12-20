@@ -395,13 +395,11 @@ export const agentSessionRunActivityAtomFamily = atomFamily((sessionId: string) 
 )
 
 /**
- * 实时 SDKMessage 累积 — 按会话独立存储 + 活跃会话 id 集合。
+ * 实时 SDKMessage 累积 — 按会话独立存储。
  *
  * 高频 delta / sdk_message 更新只写入目标会话的 storage atom，
  * 不再每帧复制包含全部活跃会话的 Map，也不会唤醒其他会话的历史区。
- * liveMessagesMapAtom 仅作为低频兼容读写入口保留。
  */
-const liveMessagesIdsAtom = atom<Set<string>>(new Set<string>())
 const liveMessagesStorageAtomFamily = atomFamily((_sessionId: string) =>
   atom<SDKMessage[] | undefined>(undefined),
 )
@@ -421,50 +419,10 @@ export const agentLiveMessagesAtomFamily = atomFamily((sessionId: string) =>
       const next = typeof update === 'function' ? update(previous) : update
       if (Object.is(previous, next)) return
 
-      const cleared = next.length === 0
-      set(liveMessagesStorageAtomFamily(sessionId), cleared ? undefined : next)
-      set(liveMessagesIdsAtom, (prev) => {
-        const shouldContain = !cleared
-        if (prev.has(sessionId) === shouldContain) return prev
-        const ids = new Set(prev)
-        if (shouldContain) ids.add(sessionId)
-        else ids.delete(sessionId)
-        return ids
-      })
+      // 空数组等价于清除：直接回退到 storage 的 undefined 占位。
+      set(liveMessagesStorageAtomFamily(sessionId), next.length === 0 ? undefined : next)
     },
   ),
-)
-
-function readLiveMessagesMap(get: Getter): Map<string, SDKMessage[]> {
-  const map = new Map<string, SDKMessage[]>()
-  for (const sessionId of get(liveMessagesIdsAtom)) {
-    const messages = get(liveMessagesStorageAtomFamily(sessionId))
-    if (messages && messages.length > 0) map.set(sessionId, messages)
-  }
-  return map
-}
-
-/**
- * 兼容旧调用方的聚合视图。
- * 高频路径不要写入此 atom，请使用 agentLiveMessagesAtomFamily(sessionId)。
- */
-export const liveMessagesMapAtom = atom<
-  Map<string, SDKMessage[]>,
-  [Map<string, SDKMessage[]> | ((prev: Map<string, SDKMessage[]>) => Map<string, SDKMessage[]>)],
-  void
->(
-  (get) => readLiveMessagesMap(get),
-  (get, set, update) => {
-    const previous = readLiveMessagesMap(get)
-    const next = typeof update === 'function' ? update(previous) : update
-    const sessionIds = new Set([...previous.keys(), ...next.keys()])
-    for (const sessionId of sessionIds) {
-      const previousMessages = previous.get(sessionId) ?? EMPTY_LIVE_SDK_MESSAGES
-      const nextMessages = next.get(sessionId) ?? EMPTY_LIVE_SDK_MESSAGES
-      if (Object.is(previousMessages, nextMessages)) continue
-      set(agentLiveMessagesAtomFamily(sessionId), nextMessages)
-    }
-  },
 )
 
 /** 会话删除/归档后清理实时消息 atomFamily 缓存；调用前需先通过 family 写入空数组清除 id 集合。 */

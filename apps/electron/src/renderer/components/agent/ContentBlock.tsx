@@ -138,29 +138,6 @@ function getMessageToolLookupContribution(msg: SDKMessage): MessageToolLookupCon
   return contribution
 }
 
-/** 一次性扫描消息列表构建 O(1) 工具结果与子代理统计索引，避免每个 ToolUseBlock O(N) 重扫。 */
-export function buildToolLookupMaps(allMessages: SDKMessage[]): ToolLookupMaps {
-  const toolResults = new Map<string, ToolResultData>()
-  const subAgentMetas = new Map<string, SubAgentMeta>()
-  const seenSubAgentNotifications = new Set<string>()
-
-  for (const msg of allMessages) {
-    const contribution = getMessageToolLookupContribution(msg)
-    for (const entry of contribution.toolResults) {
-      if (toolResults.has(entry.toolUseId)) continue
-      toolResults.set(entry.toolUseId, entry.data)
-    }
-    for (const notification of contribution.notifications) {
-      if (seenSubAgentNotifications.has(notification.toolUseId)) continue
-      seenSubAgentNotifications.add(notification.toolUseId)
-      if (!notification.meta) continue
-      subAgentMetas.set(notification.toolUseId, notification.meta)
-    }
-  }
-
-  return { toolResults, subAgentMetas }
-}
-
 interface AppliedToolLookupContribution {
   toolUseIds: string[]
   notificationIds: string[]

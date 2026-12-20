@@ -23,7 +23,6 @@
  * 界面上不再出现 `0.075` 这类分数，也不会把 `50` 当成 50 倍窗口写进设置。
  */
 
-import { calculatePiAutoCompactionThresholdTokens } from '@proma/shared'
 import type {
   LiveCompactLineAbsolute,
   LiveCompactLineRatios,
@@ -71,8 +70,6 @@ export const LINE_TOKENS_MAX = 10_000_000
 
 /** 试算上下文长度的缺省值（200K，最常见的云端窗口）。 */
 export const PREVIEW_WINDOW_DEFAULT = 200_000
-/** 试算对照窗口（1M，最大级别窗口；上游 Origin 在这种窗口下会把上下文压到 32K）。 */
-export const PREVIEW_WINDOW_COMPARISON = 1_000_000
 
 /** 上游 Origin 某个值能否被覆盖。 */
 export type LiveCompactOriginConfigurability = 'env' | 'fixed'
@@ -189,12 +186,6 @@ export const LIVE_COMPACT_ORIGIN_KNOB_ROWS: readonly LiveCompactOriginRow[] = [
   },
 ]
 
-/** Origin 全表（四条线 + 五个选段旋钮），顺序即展示顺序。 */
-export const LIVE_COMPACT_ORIGIN_ROWS: readonly LiveCompactOriginRow[] = [
-  ...LIVE_COMPACT_ORIGIN_LINE_ROWS,
-  ...LIVE_COMPACT_ORIGIN_KNOB_ROWS,
-]
-
 /** token 数的可读格式（千分位）；写死 locale 保证测试与界面一致。 */
 export function formatTokenCount(value: number): string {
   return value.toLocaleString('en-US')
@@ -212,51 +203,6 @@ export function formatRatioPercent(ratio: number): string {
  */
 export function toThresholdValue(windowTokens: number, ratio: number): number {
   return Math.max(1, Math.round(windowTokens * ratio))
-}
-
-/** 试算结果里的一行。 */
-export interface LiveCompactPreviewRow {
-  key: LiveCompactLineKey
-  label: string
-  ratio: number
-  tokens: number
-}
-
-/** 比例模式的试算结果。 */
-export interface LiveCompactLinePreview {
-  windowTokens: number
-  rows: LiveCompactPreviewRow[]
-  /**
-   * **关闭** Live Compact 时的官方自动压缩线（窗口 − 预留 20%，即 0.8W）。
-   * 开启后这条线不再固定：官方压缩改按本会话停手线（`bigGate`，缺省 0.9W）接手，
-   * 见 `calculatePiAutoCompactionThresholdTokensWithLiveCompact`。
-   */
-  piAutoCompactionTokens: number
-}
-
-/**
- * 按某个窗口把四条比例线换算成 token 数，并附上关闭 Live Compact 时的官方自动压缩线作对比。
- *
- * 纯预览：结果不落盘、不影响生效值。调用方必须保证 `windowTokens` 为正有限数、
- * `ratios` 已通过 `validateLineDraft`（否则这里直接抛错，避免把 NaN 糊到界面上）。
- */
-export function calculateLinePreview(
-  windowTokens: number,
-  ratios: LiveCompactLineRatios,
-): LiveCompactLinePreview {
-  if (!Number.isFinite(windowTokens) || windowTokens <= 0) {
-    throw new TypeError(`试算需要正的有限窗口大小，收到 ${String(windowTokens)}`)
-  }
-  return {
-    windowTokens,
-    rows: LIVE_COMPACT_LINE_KEYS.map((key) => ({
-      key,
-      label: LIVE_COMPACT_LINE_LABELS[key],
-      ratio: ratios[key],
-      tokens: toThresholdValue(windowTokens, ratios[key]),
-    })),
-    piAutoCompactionTokens: calculatePiAutoCompactionThresholdTokens(windowTokens),
-  }
 }
 
 /** 四条线在绝对值组里的字段名，换算预览按它取值（顺序与 LIVE_COMPACT_LINE_KEYS 一致）。 */
@@ -297,7 +243,7 @@ export interface LiveCompactConversionPreview {
  * - 绝对值生效 → 预览比例列：`token / 窗口` 转百分比文案（最多一位小数）。
  *
  * 纯展示：不落盘、不影响生效值。`windowTokens` 非正或非有限时直接抛错，
- * 避免把 NaN 或 Infinity 渲染进灰框（与 `calculateLinePreview` 同语义）。
+ * 避免把 NaN 或 Infinity 渲染进灰框。
  */
 export function calculateConversionPreview(
   group: LiveCompactEffectiveGroup,

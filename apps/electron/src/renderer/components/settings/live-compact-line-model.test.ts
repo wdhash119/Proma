@@ -15,21 +15,18 @@ import { PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO } from '@proma/shared'
 import {
   absoluteToDraft,
   calculateConversionPreview,
-  calculateLinePreview,
   formatRatioPercent,
   formatTokenCount,
   LIVE_COMPACT_LINE_KEYS,
   LIVE_COMPACT_LINE_LABELS,
   LIVE_COMPACT_ORIGIN_KNOB_ROWS,
   LIVE_COMPACT_ORIGIN_LINE_ROWS,
-  LIVE_COMPACT_ORIGIN_ROWS,
   LINE_RATIO_MAX,
   LINE_RATIO_MIN,
   LINE_TOKENS_MAX,
   LINE_TOKENS_MIN,
   parseLineNumber,
   parsePreviewWindow,
-  PREVIEW_WINDOW_COMPARISON,
   PREVIEW_WINDOW_DEFAULT,
   RENDERER_DEFAULT_LINE_ABSOLUTE,
   RENDERER_DEFAULT_LINE_RATIOS,
@@ -128,7 +125,8 @@ describe('Live Compact 四条线：缺省值与主进程漂移守卫', () => {
   })
 
   test('Given Origin 每行 When 检查 Then 环境变量键都是主进程真实读取的 env 名', () => {
-    for (const row of LIVE_COMPACT_ORIGIN_ROWS) {
+    // 四条线 + 五个选段旋钮全部核对。
+    for (const row of [...LIVE_COMPACT_ORIGIN_LINE_ROWS, ...LIVE_COMPACT_ORIGIN_KNOB_ROWS]) {
       if (row.configurability === 'env') {
         expect(row.envKey).toBeDefined()
         expect(thresholdSource).toContain(row.envKey as string)
@@ -154,8 +152,10 @@ describe('Live Compact 四条线：缺省值与主进程漂移守卫', () => {
       expect(line).not.toContain('/main/')
       expect(line).not.toContain('src/main')
     }
-    // 唯一允许的跨包来源是 @proma/shared 桶（Pi 自动压缩线的来源）。
-    expect(modelSource).toContain("from '@proma/shared'")
+    // 模型不依赖任何跨包来源（原 @proma/shared 的自动压缩线试算已随死代码移除），
+    // 只 import 渲染层本地类型 @/types/settings。
+    expect(modelSource).toContain("from '@/types/settings'")
+    expect(modelSource).not.toContain('@proma/shared')
   })
 
   test('Given 四条线中文名 When 检查 Then 与设置页展示文案一致', () => {
@@ -169,38 +169,12 @@ describe('Live Compact 四条线：缺省值与主进程漂移守卫', () => {
   })
 })
 
-describe('Live Compact 四条线：试算取整', () => {
-  test('Given 200K 窗口与缺省比例 When 试算 Then 四线为 100K / 70K / 150K / 180K', () => {
-    const preview = calculateLinePreview(PREVIEW_WINDOW_DEFAULT, RENDERER_DEFAULT_LINE_RATIOS)
-
-    expect(preview.windowTokens).toBe(200_000)
-    expect(preview.rows.map((row) => row.tokens)).toEqual([100_000, 70_000, 150_000, 180_000])
-    expect(preview.rows.map((row) => row.key)).toEqual([...LIVE_COMPACT_LINE_KEYS])
-  })
-
-  test('Given 200K 窗口 When 对比 Pi 官方自动压缩线 Then 等于 80% 窗口', () => {
-    const preview = calculateLinePreview(PREVIEW_WINDOW_DEFAULT, RENDERER_DEFAULT_LINE_RATIOS)
-
-    expect(preview.piAutoCompactionTokens).toBe(160_000)
-  })
-
-  test('Given 1M 对照窗口 When 试算 Then 四线为 500K / 350K / 750K / 900K 且官方线 800K', () => {
-    const preview = calculateLinePreview(PREVIEW_WINDOW_COMPARISON, RENDERER_DEFAULT_LINE_RATIOS)
-
-    expect(preview.rows.map((row) => row.tokens)).toEqual([500_000, 350_000, 750_000, 900_000])
-    expect(preview.piAutoCompactionTokens).toBe(800_000)
-  })
-
+describe('Live Compact 四条线：阈值取整', () => {
   test('Given 会有小数尾巴的窗口 When 取整 Then 与主进程一致采用四舍五入且下限 1', () => {
     // 33333 × 0.35 = 11666.55 → 11667；与主进程 toThresholdValue 的 Math.round 一致。
     expect(toThresholdValue(33_333, 0.35)).toBe(11_667)
     expect(toThresholdValue(1, 0.01)).toBe(1)
     expect(toThresholdValue(0.5, 0.5)).toBe(1)
-  })
-
-  test('Given 非法窗口 When 试算 Then 直接抛错而不是返回 NaN', () => {
-    expect(() => calculateLinePreview(0, RENDERER_DEFAULT_LINE_RATIOS)).toThrow(TypeError)
-    expect(() => calculateLinePreview(Number.NaN, RENDERER_DEFAULT_LINE_RATIOS)).toThrow(TypeError)
   })
 })
 
@@ -416,7 +390,7 @@ describe('Live Compact 四条线：非生效列换算预览', () => {
   test('Given 绝对值生效 When 1M 窗口 Then 上游 Origin 被摊薄成个位数占比', () => {
     const preview = calculateConversionPreview(
       { mode: 'absolute', absolute: RENDERER_DEFAULT_LINE_ABSOLUTE },
-      PREVIEW_WINDOW_COMPARISON,
+      1_000_000,
     )
 
     expect(preview.rows.map((row) => row.value)).toEqual([2, 3.2, 4.8, 65])

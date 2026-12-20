@@ -26,8 +26,3 @@ export function setAgentMessagesRevision(sessionId: string, revision: string): v
     revisions.delete(oldest)
   }
 }
-
-/** 清除会话的 revision 记录，使下一次读取回退为全量同步。 */
-export function clearAgentMessagesRevision(sessionId: string): void {
-  revisions.delete(sessionId)
-}

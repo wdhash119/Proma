@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import type { SDKMessage } from '@proma/shared'
-import { buildToolLookupMaps } from './ContentBlock'
+import { createToolLookupMapsCache } from './ContentBlock'
 
-describe('buildToolLookupMaps', () => {
+describe('工具查找索引（增量缓存入口）', () => {
   test('Given 包含单个与多个 tool_result 及 task_notification 的消息历史 When 构建索引 Then O(1) 命中且遵守 fullOutputError 归属规则', () => {
     const messages = [
       {
@@ -43,7 +43,8 @@ describe('buildToolLookupMaps', () => {
       },
     ] as unknown as SDKMessage[]
 
-    const { toolResults, subAgentMetas } = buildToolLookupMaps(messages)
+    // 生产唯一入口是增量缓存；首次 update 即等价于一次性构建全表。
+    const { toolResults, subAgentMetas } = createToolLookupMapsCache().update(messages)
 
     expect(toolResults.get('call-single')).toEqual({
       result: 'line1\nline2',

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { SDKMessage } from '@proma/shared'
-import { buildToolLookupMaps, createToolLookupMapsCache } from './ContentBlock'
+import { createToolLookupMapsCache } from './ContentBlock'
 
 function userToolResult(
   id: string,
@@ -141,16 +141,19 @@ describe('增量工具结果索引缓存', () => {
     expect(rolledBack.subAgentMetas.has('agent-b')).toBe(false)
   })
 
-  test('给定示例消息 When 对比增量缓存与一次性构建 Then 结果一致', () => {
+  test('给定示例消息 When 增量缓存首次构建 Then 产出工具结果与子代理索引', () => {
     const messages = [
       userToolResult('call-a', 'a'),
       systemNotification('agent-a', { duration_ms: 1, total_tokens: 2, tool_uses: 3 }),
       assistantText('assistant-a', 'done'),
     ]
-    const expected = buildToolLookupMaps(messages)
     const actual = createToolLookupMapsCache().update(messages)
 
-    expect([...actual.toolResults.entries()]).toEqual([...expected.toolResults.entries()])
-    expect([...actual.subAgentMetas.entries()]).toEqual([...expected.subAgentMetas.entries()])
+    expect([...actual.toolResults.entries()]).toEqual([
+      ['call-a', { result: 'a', isError: false, fullOutputError: undefined }],
+    ])
+    expect([...actual.subAgentMetas.entries()]).toEqual([
+      ['agent-a', { durationMs: 1, totalTokens: 2, toolUses: 3 }],
+    ])
   })
 })

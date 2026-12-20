@@ -86,6 +86,7 @@ import { resolvePiReasoningCapability } from './adapters/pi-model-registry'
 import { generateCodexTitle } from './adapters/pi-codex-title-generator'
 import { createFallbackTitle, resolveGeneratedTitle, TITLE_PROMPT } from './title-generation'
 import { claimWorkspaceMemoryRefreshOpportunity } from './agent-memory-refresh-service'
+import { buildInjectedMemorySnapshot, type InjectedMemoryTier } from './memory-service'
 import { browserController } from './browser-controller'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
 import { isEnabledStewardWorkspace } from './adapters/pi-steward-tools'
@@ -1344,6 +1345,19 @@ export class AgentOrchestrator {
       const selfControlAvailable = input.triggeredBy !== 'automation'
         && input.triggeredBy !== 'delegation'
         && input.triggeredBy !== 'external'
+      const injectedMemoryTier: InjectedMemoryTier = input.triggeredBy === 'delegation'
+        ? 'subagent'
+        : (automationContext || input.triggeredBy === 'automation' || input.triggeredBy === 'external')
+          ? 'headless'
+          : 'main'
+      const injectedMemory = (() => {
+        try {
+          return buildInjectedMemorySnapshot(workspaceSlug, injectedMemoryTier)
+        } catch (error) {
+          console.warn('[Agent 编排] 构建预注入记忆快照失败，降级为空:', error)
+          return undefined
+        }
+      })()
       // 会话人设：显式选择优先，否则回退人设库默认；默认助手不注入产品提示词。
       const sessionPersona = resolveSessionPersona(getPersonaConfig(), sessionMeta?.personaId)
       const systemPromptAppend = buildSystemPrompt({
@@ -1360,6 +1374,7 @@ export class AgentOrchestrator {
         productivityTools,
         memoryGuidance,
         memoryRefreshOpportunity,
+        injectedMemory,
         selfControlAvailable,
         instructionContext,
         persona: sessionPersona,

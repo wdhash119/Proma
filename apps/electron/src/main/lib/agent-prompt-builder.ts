@@ -23,6 +23,7 @@ import type { DelegationPolicySnapshot } from './delegation-target'
 import type { VaultUserContextSnapshot } from './vault-service'
 import type { ProductivityToolsSettings } from '../../types'
 import type { StewardRouterRelaySnapshotItem } from './steward-relay-service'
+import type { InjectedMemorySnapshot } from './memory-service'
 
 /** 参考 DeepSeek Super Agent 的 Router 角色契约：轻量路由与协调，执行下沉到隔离 Worker。 */
 const STEWARD_ROUTER_PROMPT = `## 智能会话（跨项目调度中枢 / Router）
@@ -61,6 +62,8 @@ interface SystemPromptContext {
   memoryGuidance?: WorkspaceMemoryGuidance
   /** 惰性周检命中时才提供；它只邀请用户复查，绝不自动读写历史。 */
   memoryRefreshOpportunity?: { memoryUpdatedAt?: number; newestSessionAt: number; newerSessionCount: number }
+  /** 会话启动时按档位有界预注入的全局画像与主题路由快照（静态视图）。 */
+  injectedMemory?: InjectedMemorySnapshot
   /** 项目规则维护上下文；缺失时跳过首次维护与项目地图行动段。 */
   instructionContext?: ProjectInstructionContext
   /** 会话生效的人设；默认助手与空正文不注入，产品提示词契约始终保留。 */
@@ -113,6 +116,28 @@ function isRegularFile(path: string): boolean {
   } catch {
     return false
   }
+}
+
+function buildInjectedMemoryPromptSection(snapshot?: InjectedMemorySnapshot): string | undefined {
+  if (!snapshot || (!snapshot.profileBlock && !snapshot.indexBlock)) return undefined
+  const parts: string[] = ['## 当前记忆快照']
+  if (snapshot.profileBlock) {
+    parts.push(
+      `### 全局画像（global-profile）\n${snapshot.profileBlock}` +
+      (snapshot.profileTruncated ? '\n…（已按预算截断，完整内容请调用 `MemoryInspect(target="global-profile")` 查看）' : ''),
+    )
+  }
+  if (snapshot.indexBlock) {
+    const themeHint = snapshot.themeCount > 0 ? `，共 ${snapshot.themeCount} 个主题文件` : ''
+    parts.push(
+      `### 项目记忆索引（MEMORY.md${themeHint}）\n${snapshot.indexBlock}` +
+      (snapshot.indexTruncated ? '\n…（已按预算截断，完整内容请调用 `MemoryInspect(target="MEMORY.md")` 查看）' : ''),
+    )
+  }
+  parts.push(
+    '> 注意：以上快照为本会话启动时的静态视图，可能因本轮更新或外部编辑而过期；任何写入或核对冲突前，必须重新调用 `MemoryInspect` 读取最新正文与 `revision`。',
+  )
+  return parts.join('\n\n')
 }
 
 /** 构建 Pi Agent 的静态系统提示词。 */
@@ -253,6 +278,7 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
 - 配置 MCP 时，先调用 \`proma_workspace_list_mcp_servers\`，再用 \`proma_workspace_configure_mcp_server\` 写入和验证非敏感 transport；不要直接编辑 \`mcp.json\`。可依据官方文档传入公开 OAuth 元数据（endpoint、clientId、scopes），但绝不传 token 或 client secret；保存后由用户在 MCP 卡片上显式启动授权。Token、授权 Header 和环境变量密钥必须经 MCP 管理界面的安全凭据流程保存；同名 MCP 的连接配置不同，必须先向用户说明影响并取得确认后才传 \`replaceExisting=true\`。
 - 需要原文或更多细节时，再按当前任务读取两级 Context、记忆索引或 Skill 元数据；禁止无差别全量扫描。`
       : undefined,
+    buildInjectedMemoryPromptSection(ctx.injectedMemory),
     buildLegacyProjectMigrationRequirement({ sources: ctx.projectInstructions?.sources ?? [] }),
     `## 知识维护与访问边界
 Proma 将项目地图与用户协作记忆分开维护：前者让 Agent 少做重复探索，后者让 Agent 更好地服务用户。不得把它们混为同一个档案。
@@ -271,7 +297,7 @@ ${agentsMaintenanceRequirement}
 - 长期记忆根固定为工作区 \`memory/\`，不是项目根或会话工作台的 \`.claude/memory/\`。不要读取、创建或修改后者；旧目录仅由 Proma 的安全迁移处理。
 - 记忆有专门工具：MemorySearch 跨全局画像与项目记忆检索，MemoryInspect 读取正文与 revision，MemoryUpdate 按单条「- 」事实增删改并自带历史快照，MemoryHistory 查看历史版本，MemoryAudit 做只读审计。改写记忆一律走 MemoryUpdate，不要用 Edit/Write 直接覆盖记忆文件；单条增删改优先于整篇重写。
 - MemoryAudit 只给出字面启发式候选（完全重复、近似重复、疑似冲突、未登记主题、悬空路由），**不是语义结论**，也不判断哪条正确或更新。准备整理时先读命中的原文核对，删除、合并或改写仍需按正常流程逐步确认，不要把候选直接当成待执行清单。
-- 写入协作记忆前，先读取 \`MEMORY.md\`、\`collaboration.md\` 与相关主题文件；对用户直接表达、已验证或重复出现，且会影响未来协作判断的稳定知识做最小写入。若记忆时间敏感、状态会更新，或记录具有后续判断价值的阶段性进展，必须在对应正文相邻标注事实/状态的发生、生效或截至时间（至少日期；日内顺序、截止点或时区会影响判断时写明时间和时区）；不得以文件修改时间替代。稳定事实无需额外添加时间戳。普通写入直接完成后告知，不得先追问“要不要记住/是否更新”；不要从单次行为推断。`,
+- 记忆的目标是沉淀代码或界面中查不到、且会影响未来决策的稳定经验（用户偏好、纠错、已验证规则与踩坑陷阱），不记一次性过程、易变状态或未经验证的猜测。写入前先用 \`MemoryInspect\` 读取 \`MEMORY.md\`、\`collaboration.md\` 与相关主题文件的最新正文与 \`revision\`；推荐在主题文件内用 \`###\` 小节配合单行 \`- \` 条目记录「规则 / 依据 / 陷阱」（时间敏感事实需标注日期/时区，完整规范见 \`knowledge-maintenance\` Skill）。普通最小增量直接完成后告知，不要先追问“要不要记住/是否更新”。`,
     ctx.memoryGuidance?.needsCollaborationProfile && workspace
       ? `## 协作知识状态
 当前尚未建立 \`memory/collaboration.md\`。这是状态提醒，不要求你立即收集资料；仅在当前任务自然暴露出高价值协作信号时，按项目根 \`AGENTS.md\` 的知识演进约定渐进处理。`

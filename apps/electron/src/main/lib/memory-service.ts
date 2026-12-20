@@ -362,6 +362,14 @@ function peekProjectMemoryDir(workspaceSlug: string): string {
   return resolveWorkspaceAutoMemoryDir(workspaceSlug)
 }
 
+/** 只读解析全局画像路径，不创建目录。 */
+function peekGlobalMemoryFilePath(): string {
+  const dir = rootsOverride
+    ? rootsOverride.globalMemoryDir
+    : join(getConfigDir(), GLOBAL_MEMORY_DIR_NAME)
+  return join(dir, 'user_profile.md')
+}
+
 /** 概览与迁移用到的项目清单；生产环境来自 agent-workspaces.json。 */
 interface MemoryWorkspaceEntry {
   id: string
@@ -536,6 +544,127 @@ export function readMemoryDocument(target: string, workspaceSlug?: string): Memo
     chars: cached?.chars ?? 0,
     path: filePath,
     budgetChars: TARGET_BUDGET_CHARS[target],
+  }
+}
+
+// ===== Layer 4：会话启动分档预注入快照 =====
+
+export type InjectedMemoryTier = 'main' | 'subagent' | 'headless' | 'none'
+
+export interface InjectedMemorySnapshot {
+  tier: InjectedMemoryTier
+  profileBlock?: string
+  indexBlock?: string
+  profileTruncated: boolean
+  indexTruncated: boolean
+  /** 当前工作区有效主题文件数（不含 MEMORY.md）。 */
+  themeCount: number
+}
+
+export interface InjectedMemoryOptions {
+  profileBudgetChars?: number
+  indexBudgetChars?: number
+}
+
+export const INJECTED_MEMORY_TIER_BUDGETS: Record<
+  InjectedMemoryTier,
+  { profileBudgetChars: number; indexBudgetChars: number }
+> = {
+  main: { profileBudgetChars: 1200, indexBudgetChars: 1500 },
+  subagent: { profileBudgetChars: 0, indexBudgetChars: 600 },
+  headless: { profileBudgetChars: 400, indexBudgetChars: 600 },
+  none: { profileBudgetChars: 0, indexBudgetChars: 0 },
+}
+
+const SCAFFOLD_PLACEHOLDER_PREFIXES = [
+  '此文件记录换个新项目也成立的个人背景',
+  '此文件维护主题入口和适用条件',
+  '暂无已确认的项目记忆',
+] as const
+
+function isMeaningfulInjectedContent(content: string): boolean {
+  const lines = content.replace(/\r\n/g, '\n').split('\n')
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('#')) continue
+    if (SCAFFOLD_PLACEHOLDER_PREFIXES.some((prefix) => line.startsWith(prefix))) continue
+    return true
+  }
+  return false
+}
+
+function truncateMemoryByLines(content: string, budgetChars: number): { text: string; truncated: boolean } {
+  const normalized = content.replace(/\r\n/g, '\n').trim()
+  if (budgetChars <= 0 || !normalized) return { text: '', truncated: false }
+  if (normalized.length <= budgetChars) return { text: normalized, truncated: false }
+
+  const lines = normalized.split('\n')
+  const kept: string[] = []
+  let totalChars = 0
+  for (const line of lines) {
+    const nextLength = kept.length === 0 ? line.length : totalChars + 1 + line.length
+    if (nextLength > budgetChars) break
+    kept.push(line)
+    totalChars = nextLength
+  }
+  if (kept.length === 0) {
+    return { text: lines[0]!.slice(0, budgetChars), truncated: true }
+  }
+  return { text: kept.join('\n').trimEnd(), truncated: true }
+}
+
+/**
+ * 构建会话启动时的 Layer 4 有界预注入记忆快照（纯只读，不创建目录）。
+ * 按会话类型分档控制预算：主会话注入全局画像与主题路由表，子会话/自动化按更低预算裁剪。
+ */
+export function buildInjectedMemorySnapshot(
+  workspaceSlug?: string,
+  tier: InjectedMemoryTier = 'main',
+  options?: InjectedMemoryOptions,
+): InjectedMemorySnapshot {
+  const defaultBudget = INJECTED_MEMORY_TIER_BUDGETS[tier]
+  const profileBudget = Math.max(0, options?.profileBudgetChars ?? defaultBudget.profileBudgetChars)
+  const indexBudget = Math.max(0, options?.indexBudgetChars ?? defaultBudget.indexBudgetChars)
+
+  let profileBlock: string | undefined
+  let profileTruncated = false
+  if (profileBudget > 0) {
+    const cachedProfile = readCachedMemoryFile(peekGlobalMemoryFilePath())
+    if (cachedProfile && isMeaningfulInjectedContent(cachedProfile.content)) {
+      const sliced = truncateMemoryByLines(cachedProfile.content, profileBudget)
+      if (sliced.text) {
+        profileBlock = sliced.text
+        profileTruncated = sliced.truncated
+      }
+    }
+  }
+
+  let indexBlock: string | undefined
+  let indexTruncated = false
+  let themeCount = 0
+  if (workspaceSlug) {
+    const projectDir = peekProjectMemoryDir(workspaceSlug)
+    themeCount = themeTargetsIn(projectDir).length
+    if (indexBudget > 0) {
+      const cachedIndex = readCachedMemoryFile(join(projectDir, PROJECT_INDEX_TARGET))
+      if (cachedIndex && isMeaningfulInjectedContent(cachedIndex.content)) {
+        const sliced = truncateMemoryByLines(cachedIndex.content, indexBudget)
+        if (sliced.text) {
+          indexBlock = sliced.text
+          indexTruncated = sliced.truncated
+        }
+      }
+    }
+  }
+
+  return {
+    tier,
+    ...(profileBlock ? { profileBlock } : {}),
+    ...(indexBlock ? { indexBlock } : {}),
+    profileTruncated,
+    indexTruncated,
+    themeCount,
   }
 }
 

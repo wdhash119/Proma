@@ -16,13 +16,18 @@ directories:
 # 压缩配置
 compression: normal
 
+# Electron 自带语言包裁剪：Proma 自身文案由业务代码提供，只需简体中文与英文回退。
+# 其余 53 个 locales/*.pak 占安装包约 8 MiB，不随包分发。
+electronLanguages:
+  - zh-CN
+  - en-US
+
 # ASAR 打包配置
 # 启用 ASAR 归档，将 Pi native addon 与其它 native binary 解压到 app.asar.unpacked/ 避免路径问题
 asar: true
 asarUnpack:
   - "node_modules/@silvia-odwyer/**"
   - "node_modules/@mariozechner/**"
-  - "node_modules/@napi-rs/**"
   - "node_modules/@earendil-works/pi-tui/native/**"
   # Pi 0.85 的 chord 会在运行时加载 esbuild；其平台二进制必须位于 ASAR 外。
   - "**/node_modules/esbuild/**"
@@ -58,6 +63,24 @@ files:
   - "!node_modules/@earendil-works/*/examples/**"
   - "!node_modules/@earendil-works/*/docs/**"
   - "!node_modules/@earendil-works/**/*.map"
+  # 所有 node_modules 的 sourcemap 对最终用户零用途（pdfjs-dist 等单包即可达数十 MiB）。
+  - "!node_modules/**/*.map"
+  # @napi-rs/canvas 是 pdfjs-dist 的可选原生依赖，仅用于 Node 侧 PDF 光栅化；
+  # Proma 的 PDF 预览在 renderer 内用浏览器 canvas 绘制，不需要随包分发。
+  - "!node_modules/@napi-rs/**"
+  # 裁剪 node-pty 的构建中间产物与非宿主架构预编译，仅保留运行时会加载的
+  # lib/**、build/Release 下的 .node/.exe/.dll 以及 prebuilds/win32-x64 回退。
+  - "!node_modules/node-pty/build/deps/**"
+  - "!node_modules/node-pty/build/Release/obj/**"
+  - "!node_modules/node-pty/build/Release/*.{iobj,ipdb,tlog,lib,exp,pdb,obj}"
+  - "!node_modules/node-pty/build/Release/*.{vcxproj,vcxproj.filters}"
+  - "!node_modules/node-pty/third_party/**"
+  - "!node_modules/node-pty/deps/**"
+  - "!node_modules/node-pty/src/**"
+  - "!node_modules/node-pty/bin/**"
+  - "!node_modules/node-pty/prebuilds/win32-arm64/**"
+  - "!node_modules/node-pty/prebuilds/darwin-*/**"
+  - "!node_modules/node-pty/lib/*.test.js"
 
 # 通用额外资源
 extraResources:

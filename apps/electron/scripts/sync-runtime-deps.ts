@@ -54,6 +54,16 @@ const EXTERNAL_RUNTIME_PACKAGES: readonly string[] = [
   'node-pty',
 ]
 
+/**
+ * optionalDependencies 中明确不需要的包：既不参与主进程运行时，也不应被同步进打包目录。
+ * 跳过它们可避免每轮 sync 都把几十 MiB 的原生二进制带回 apps/electron/node_modules。
+ */
+export const SKIPPED_OPTIONAL_PACKAGES: ReadonlySet<string> = new Set([
+  // pdfjs-dist 的可选原生 canvas：renderer 内联预览走 build/pdf.min.mjs + 浏览器 canvas，
+  // officeparser 只做文本抽取，主进程不做 PDF 光栅化。
+  '@napi-rs/canvas',
+])
+
 const appDir = resolve(import.meta.dir, '..')
 const repoRoot = resolve(appDir, '../..')
 const repoNodeModules = join(repoRoot, 'node_modules')
@@ -170,6 +180,12 @@ function copyDependency(
   parentTargetDir: string,
   sourceAncestors: Set<string>,
 ): void {
+  // 命中跳过名单的 optional 依赖在解析前就放弃复制，计入 skippedOptionalPackages 便于日志核对。
+  if (dependency.optional && SKIPPED_OPTIONAL_PACKAGES.has(dependency.name)) {
+    ctx.skippedOptionalPackages.push(dependency.name)
+    return
+  }
+
   const sourceDir = resolvePackageSourceDir(ctx, dependency.name, parentSourceDir)
   if (!sourceDir) {
     if (dependency.optional) {
@@ -233,7 +249,7 @@ function prepareTargetNodeModules(sourceNodeModules: string, targetNodeModules: 
   mkdirSync(target, { recursive: true })
 }
 
-function syncRuntimeDeps(options: SyncRuntimeDepsOptions = {}): SyncRuntimeDepsResult {
+export function syncRuntimeDeps(options: SyncRuntimeDepsOptions = {}): SyncRuntimeDepsResult {
   const ctx: SyncContext = {
     sourceNodeModules: options.sourceNodeModules ?? defaultSourceNodeModules,
     targetNodeModules: options.targetNodeModules ?? defaultTargetNodeModules,

@@ -301,7 +301,9 @@ describe('Live Compact × Pi 宿主：输出触顶恢复的续轮契约（PORTIN
     // 因此没有额外的压缩条目，也就没有双恢复。
     expect(entries.filter((entry) => entry.type === 'compaction')).toHaveLength(0)
     probe.close()
-  })
+    // 首例首次动态加载真实 Pi SDK 模块 + JIT，并行负载下曾观测到 4.9 s；
+    // 显式放宽到 20 s，避免逼近 Bun 默认 5 s 超时。
+  }, 20_000)
 
   test('Given 连续三次打满上限 When turn_end 逐次注入 Then 第二次收敛、第三次到上限后结束 run', async () => {
     const probe = await runWithScript(['length-text', 'length-thinking', 'length-text', 'stop'])

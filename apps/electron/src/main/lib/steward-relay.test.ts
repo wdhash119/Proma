@@ -1416,4 +1416,94 @@ describe('管家中继', () => {
       }
     })
   })
+
+  describe('长错误脱敏与列表性能回归', () => {
+    test('Given 50 条 failed 长错误记录 When 列出 DTO Then 耗时合理且结果正确', async () => {
+      const { workspaceId } = await setupProject()
+      const now = Date.now()
+      const records = Array.from({ length: 50 }, (_, index) => ({
+        id: `failed-long-${index}`,
+        assignmentId: `assignment-${index}`,
+        workspaceId,
+        sessionId: `missing-session-${index}`,
+        sessionTitle: 't'.repeat(300),
+        // 带 IM 来源：normalizeRelayRecord 才会保留并脱敏 delivery.lastError；
+        // attempts 已达上限，避免 outbox 在列出时真的发送或排定时器。
+        origin: { sessionId: 'steward-session', platform: 'wechat', chatId: 'chat-long' },
+        message: '任务',
+        status: 'failed',
+        createdAt: now - index,
+        updatedAt: now - index,
+        completedAt: now - index,
+        result: {
+          outcome: 'failed',
+          error: 'e'.repeat(3_000),
+          truncated: false,
+          originalChars: 3_000,
+          messageCount: 0,
+          completedAt: now - index,
+        },
+        delivery: { status: 'failed', attempts: 5, lastError: 'd'.repeat(2_000) },
+      }))
+      const relayPath = configPaths.getStewardRelaysPath()
+      mkdirSync(dirname(relayPath), { recursive: true })
+      writeFileSync(relayPath, JSON.stringify({ version: 3, relays: records }), 'utf-8')
+
+      const startedAt = performance.now()
+      const dtos = relays.listStewardRelayDtos({ originSessionId: 'steward-session', limit: 50 })
+      const elapsed = performance.now() - startedAt
+
+      expect(dtos).toHaveLength(50)
+      expect(elapsed).toBeLessThan(1_000)
+      for (const dto of dtos) {
+        expect(dto.result?.error).toBe(`${'e'.repeat(500)}…`)
+        expect(dto.delivery.lastError).toBe(`${'d'.repeat(300)}…`)
+      }
+    })
+
+    test('Given 短错误含凭证与回传链接 When 列出 DTO Then 仍按原规则脱敏且不截断正常文本', async () => {
+      const { workspaceId } = await setupProject()
+      const now = Date.now()
+      const relayPath = configPaths.getStewardRelaysPath()
+      mkdirSync(dirname(relayPath), { recursive: true })
+      writeFileSync(relayPath, JSON.stringify({
+        version: 3,
+        relays: [{
+          id: 'short-secret-error',
+          assignmentId: 'assignment-short',
+          workspaceId,
+          sessionId: 'missing-session',
+          sessionTitle: '短错误任务',
+          origin: { sessionId: 'steward-session', platform: 'wechat', chatId: 'chat-short' },
+          message: '任务',
+          status: 'failed',
+          createdAt: now,
+          updatedAt: now,
+          completedAt: now,
+          result: {
+            outcome: 'failed',
+            error: '执行失败 token=secret-short-123',
+            truncated: false,
+            originalChars: 0,
+            messageCount: 0,
+            completedAt: now,
+          },
+          delivery: {
+            status: 'failed',
+            attempts: 5,
+            lastError: '回传失败 refresh_token=secret-delivery-456 https://secret.example/hook',
+          },
+        }],
+      }), 'utf-8')
+
+      const dto = relays.listStewardRelayDtos({ originSessionId: 'steward-session' })
+        .find((item) => item.relayId === 'short-secret-error')
+      if (!dto) throw new Error('DTO 不应为空')
+      expect(dto.result?.error).toBe('执行失败 token=[REDACTED]')
+      expect(dto.result?.error).not.toContain('secret-short-123')
+      expect(dto.delivery.lastError).toBe('回传失败 refresh_token=[REDACTED] [已隐藏链接]')
+      expect(dto.delivery.lastError).not.toContain('secret-delivery-456')
+      expect(dto.delivery.lastError).not.toContain('secret.example')
+    })
+  })
 })

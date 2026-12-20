@@ -56,6 +56,8 @@ const INDEX_VERSION = 3
 const DEFAULT_RELAY_TIMEOUT_MS = 2 * 60 * 60 * 1000
 const MAX_RESULT_CHARS = 1_500
 const MAX_PROMPT_CHARS = 12_000
+/** 错误脱敏前只取有界前缀：最终输出会截断到 500/300 字符，避免对超长错误全文跑正则。 */
+const MAX_SANITIZE_INPUT_CHARS = 2_000
 const NO_NEW_TEXT = '执行结束，但没有新的文本回复。'
 /** 全局运行中 relay 上限；达到后明确拒绝，避免无限 fan-out。 */
 const MAX_CONCURRENT_RELAYS = 8
@@ -365,14 +367,22 @@ function normalizeRelayRecord(relay: StewardRelay): StewardRelay {
   }
 }
 
+/** 脱敏前截取有界前缀；不超过上限的输入原样返回，短错误脱敏结果不变。 */
+function boundSanitizeInput(message: string): string {
+  return message.length > MAX_SANITIZE_INPUT_CHARS ? message.slice(0, MAX_SANITIZE_INPUT_CHARS) : message
+}
+
 /** 回传错误可能夹带 webhook URL 或凭证；持久化与 DTO 都只保留脱敏后的短原因。 */
 function sanitizeDeliveryError(message: string): string {
-  return truncate(redactSensitiveLogText(message).replace(/https?:\/\/\S+/gi, '[已隐藏链接]'), 300)
+  return truncate(
+    redactSensitiveLogText(boundSanitizeInput(message)).replace(/https?:\/\/\S+/gi, '[已隐藏链接]'),
+    300,
+  )
 }
 
 /** 执行错误同样可能回显凭证；统一脱敏后再进入 relay / DTO。 */
 function sanitizeRelayError(message: string): string {
-  return truncate(redactSensitiveLogText(message), 500)
+  return truncate(redactSensitiveLogText(boundSanitizeInput(message)), 500)
 }
 
 function isNonBlank(value: string | undefined): value is string {
@@ -708,10 +718,14 @@ async function attemptRelayDeliveryOnce(relayId: string): Promise<void> {
 
 /**
  * 推进所有到期 / 待重试的回传。启动、读取与 prune 都会调用，失败不会只留在日志里。
+ *
+ * `index` 可传入调用方已读的快照（listStewardRelays → pruneStewardRelays），
+ * 待投递为空时整个同步段不再重复读盘。
  */
-export async function processRelayDeliveryOutbox(): Promise<void> {
+export async function processRelayDeliveryOutbox(index?: StewardRelayIndex): Promise<void> {
   const now = Date.now()
-  const due = readIndex().relays
+  const snapshot = index ?? readIndex()
+  const due = snapshot.relays
     .filter((relay) => relay.status === 'completed' || relay.status === 'failed')
     .filter((relay) => Boolean(relay.origin.platform && relay.origin.chatId))
     .filter((relay) => {
@@ -727,7 +741,9 @@ export async function processRelayDeliveryOutbox(): Promise<void> {
 
   // 启动 / 读取恢复：为仍可重试但尚未到期的记录补安排定时器。
   // 旧进程可能在失败后退出，仅靠“下次读取时推进”会让回调永久悬空。
-  for (const relay of readIndex().relays) {
+  // 有实际投递时会 await 落盘，快照已过期；此时重新读一次，避免用旧状态清掉刚安排的退避定时器。
+  const latestRelays = (due.length > 0 ? readIndex() : snapshot).relays
+  for (const relay of latestRelays) {
     const delivery = relay.delivery
     if (!delivery || (relay.status !== 'completed' && relay.status !== 'failed') || !relay.origin.platform || !relay.origin.chatId) {
       clearDeliveryRetryTimer(relay.id)
@@ -750,9 +766,11 @@ export async function processRelayDeliveryOutbox(): Promise<void> {
  * - 终态记录按 200 条 / 30 天保留策略清理，不影响会话上的 assignment 元数据；
  * - 目标会话被删除或来源会话归档后，终态记录不再有阅读价值；
  * - 顺带处理重启遗留的 running、超时未收尾的记录与回传 outbox。
+ *
+ * `index` 可传入调用方已读的快照（listStewardRelays 复用同一份 index）；
+ * 函数会原地更新该对象的 relays，未传时自行读盘。
  */
-export function pruneStewardRelays(): number {
-  const index = readIndex()
+export function pruneStewardRelays(index: StewardRelayIndex = readIndex()): number {
   let changed = reconcileInterruptedRelays(index)
   const sessions = new Map(listAgentSessions().map((session) => [session.id, session]))
   const before = index.relays.length
@@ -812,10 +830,12 @@ export function pruneStewardRelays(): number {
     }
     const settled = applySettlement(id, settlement)
     if (!settled) continue
+    // applySettlement 写的是重新读出的副本；同步回调用方共享的 index，避免列表读到落终态前的旧状态。
+    index.relays = index.relays.map((relay) => (relay.id === settled.id ? settled : relay))
     stopRelayTarget(settled.sessionId)
   }
 
-  void processRelayDeliveryOutbox()
+  void processRelayDeliveryOutbox(index)
   return before - index.relays.length
 }
 
@@ -1154,12 +1174,14 @@ export function getStewardRelay(relayId: string, originSessionId?: string): Stew
 
 /** 列出中继记录；默认只返回最近 50 条，并按当前管家配置过滤范围。 */
 export function listStewardRelays(filter: StewardRelayListFilter = {}): StewardRelay[] {
-  pruneStewardRelays()
+  // 单次列表只读一次盘：同一份 index 依次用于 prune、outbox 调度与过滤。
+  const index = readIndex()
+  pruneStewardRelays(index)
   const config = getStewardConfig()
   if (!config.enabled) return []
 
   const scopeCache = new Map<string, boolean>()
-  let relays = readIndex().relays
+  let relays = index.relays
     .filter((relay) => isRelayWorkspaceInScope(relay.workspaceId, config, scopeCache))
   if (filter.status) relays = relays.filter((relay) => relay.status === filter.status)
   if (filter.workspaceId) relays = relays.filter((relay) => relay.workspaceId === filter.workspaceId)

@@ -149,3 +149,44 @@ describe('Bridge 日志脱敏 > 嵌套对象', () => {
     expect(redactSensitiveLogValue(input)).toEqual({ id: 'ding-client', self: '[Circular]' })
   })
 })
+
+describe('Bridge 日志脱敏 > 回溯与有界前缀回归', () => {
+  test('Given 长连续标识符 When 脱敏 Then 线性完成（<50ms）且不误改文本', () => {
+    // 修复前 `[a-z0-9_-]*token` 无界前缀在 3000 个连续字符上约 15 ms/次（超线性），
+    // 被 steward-relay 的多次 readIndex 放大成秒级；回归护栏取 50 ms 余量。
+    for (const input of ['e'.repeat(3000), 'd'.repeat(2000)]) {
+      const startedAt = performance.now()
+      const output = redactSensitiveLogText(input)
+      const elapsed = performance.now() - startedAt
+      expect(output).toBe(input)
+      expect(elapsed).toBeLessThan(50)
+    }
+  })
+
+  test('Given 常见 token 键名 When 脱敏 Then access_token/refresh_token/x-custom-token 仍被替换', () => {
+    expect(redactSensitiveLogText('access_token=a refresh_token=b x-custom-token=c')).toBe(
+      'access_token=[REDACTED] refresh_token=[REDACTED] x-custom-token=[REDACTED]',
+    )
+  })
+
+  test('Given 超长 *token 键名（超过有界前缀 48 字符）When 脱敏 Then 键值仍被识别并替换', () => {
+    const longKey = `${'x'.repeat(80)}token`
+    const keyValue = redactSensitiveLogText(`${longKey}=secret-value`)
+    expect(keyValue).not.toContain('secret-value')
+    expect(keyValue.endsWith('token=[REDACTED]')).toBe(true)
+    expect(keyValue.length).toBe(longKey.length + '=[REDACTED]'.length)
+
+    const json = redactSensitiveLogText(JSON.stringify({ [longKey]: 'secret-value' }))
+    expect(json).not.toContain('secret-value')
+    expect(json).toBe(`{"${longKey}":[REDACTED]}`)
+  })
+
+  test('Given 长连续字符后接 token 键值 When 脱敏 Then 仍线性且键值被替换', () => {
+    const input = `${'e'.repeat(3000)}token=secret-value`
+    const startedAt = performance.now()
+    const output = redactSensitiveLogText(input)
+    expect(output).not.toContain('secret-value')
+    expect(output.endsWith('token=[REDACTED]')).toBe(true)
+    expect(performance.now() - startedAt).toBeLessThan(50)
+  })
+})

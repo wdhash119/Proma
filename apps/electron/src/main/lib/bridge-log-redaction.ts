@@ -17,7 +17,9 @@ const REDACTED = '[REDACTED]'
 /** 占位符负向断言：值已经是 `[REDACTED]` 时不再重复替换。 */
 const PLACEHOLDER_GUARD = `(?!${REDACTED.replace(/[[\]]/g, '\\$&')})`
 
-const SENSITIVE_KEY_SOURCE = 'api[-_]?key|client[-_]?secret|app[-_]?secret|(?:access|refresh)[-_]?token|authorization|authentication|credential|password|session[-_]?webhook|webhook|download[-_]?code|[a-z0-9_-]*token'
+// `[a-z0-9_-]{0,48}token`：前缀长度必须有界。无界的 `*` 与字面量 `token` 字符集重叠，
+// 在长连续标识符上会逐位回溯成超线性（'e'×3000 约 15 ms/次）；48 覆盖常见 *token 键名。
+const SENSITIVE_KEY_SOURCE = 'api[-_]?key|client[-_]?secret|app[-_]?secret|(?:access|refresh)[-_]?token|authorization|authentication|credential|password|session[-_]?webhook|webhook|download[-_]?code|[a-z0-9_-]{0,48}token'
 const SENSITIVE_KEY_PATTERN = new RegExp(`(?:${SENSITIVE_KEY_SOURCE})`, 'i')
 const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(
   `((?:["']?(?:${SENSITIVE_KEY_SOURCE})["']?)\\s*[:=]\\s*)${PLACEHOLDER_GUARD}(?:"[^"]*"|'[^']*'|[^,\\s}\\]]+)`,

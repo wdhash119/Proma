@@ -23,7 +23,10 @@ function normalizeInlineText(line: string): string {
   // Protect code, raw HTML tags, and Markdown link/image destinations. The
   // visible link label remains eligible for correction; only its destination
   // must retain byte-for-byte semantics.
-  const protectedInline = /(`+)(.*?)\1|<\/?[A-Za-z][^>\r\n]*>|(!?\[[^\]\r\n]*\]\()((?:\\.|[^)\r\n])*)(\))/g
+  // 注意：链接目标分支的两个字符分支首字符互斥（`\\[^\r\n]` vs `[^)\r\n\\]`），
+  // 末尾 `\\?` 只至多回退一个孤立反斜杠，保持与原语义等价且对未闭合链接线性，
+  // 避免连续反斜杠或 `\a` 交替输入上的指数级回溯。改动时不得去掉 `\\?`。
+  const protectedInline = /(`+)(.*?)\1|<\/?[A-Za-z][^>\r\n]*>|(!?\[[^\]\r\n]*\]\()((?:\\[^\r\n]|[^)\r\n\\])*\\?)(\))/g
 
   for (const match of line.matchAll(protectedInline)) {
     const start = match.index ?? 0

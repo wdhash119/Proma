@@ -20,6 +20,9 @@ import {
 import { stabilizeMessageMarkdownStreamTail, demotedPreviewClassName } from '@/lib/message-markdown-stream-tail'
 import { cn } from '@/lib/utils'
 
+/** 流式期间 Markdown 解析的节流间隔：显示平滑仍由 useSmoothStream 驱动，解析保持约 12fps。 */
+const STREAM_PARSE_THROTTLE_MS = 80
+
 interface MessageMarkdownProps {
   /** Markdown 源码 */
   source: string
@@ -84,15 +87,52 @@ export const MessageMarkdown = React.memo(function MessageMarkdown({
   isStreaming = false,
 }: MessageMarkdownProps): React.ReactElement {
   const previousBlocksRef = React.useRef<readonly MessageMarkdownBlock[]>([])
+  const [streamParsedSource, setStreamParsedSource] = React.useState(source)
+  const latestSourceRef = React.useRef(source)
+  const lastParseAtRef = React.useRef(0)
+  const parseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  latestSourceRef.current = source
+
+  // 流式期间 source 每帧变化（useSmoothStream），但整条消息的 remark 解析降到约 12fps：
+  // 解析与显示平滑解耦，避免 60fps 全量解析吃满主线程；流式结束后立即用最终源同步解析。
+  React.useEffect(() => {
+    if (!isStreaming) {
+      if (parseTimerRef.current) {
+        clearTimeout(parseTimerRef.current)
+        parseTimerRef.current = null
+      }
+      return
+    }
+    const now = Date.now()
+    const elapsed = now - lastParseAtRef.current
+    if (elapsed >= STREAM_PARSE_THROTTLE_MS) {
+      lastParseAtRef.current = now
+      setStreamParsedSource(source)
+      return
+    }
+    if (parseTimerRef.current) return
+    parseTimerRef.current = setTimeout(() => {
+      parseTimerRef.current = null
+      lastParseAtRef.current = Date.now()
+      setStreamParsedSource(latestSourceRef.current)
+    }, STREAM_PARSE_THROTTLE_MS - elapsed)
+  }, [source, isStreaming])
+
+  React.useEffect(() => () => {
+    if (parseTimerRef.current) clearTimeout(parseTimerRef.current)
+  }, [])
+
+  // 非流式（含流式刚结束）始终用当前 source，行为与旧实现完全一致。
+  const effectiveSource = isStreaming ? streamParsedSource : source
 
   const blocks = React.useMemo(() => {
-    const parsed = parseMessageMarkdownBlocks(source)
+    const parsed = parseMessageMarkdownBlocks(effectiveSource)
     // 流式中先把未定型的尾块降级成纯文本，定型（被空行冻结或自身已闭合）后才换成真元素。
     const stabilized = isStreaming ? stabilizeMessageMarkdownStreamTail(parsed) : parsed
     const reconciled = reconcileMessageMarkdownBlocks(previousBlocksRef.current, stabilized, isStreaming)
     previousBlocksRef.current = reconciled
     return reconciled
-  }, [source, isStreaming])
+  }, [effectiveSource, isStreaming])
 
   return (
     <>

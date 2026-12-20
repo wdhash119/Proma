@@ -44,6 +44,10 @@ export interface MemorySearchResultItem {
   workspaceSlug?: string
   /** 跨项目检索时的项目显示名；全局画像不设置。 */
   projectName?: string
+  /** 命中小节标题（混合检索/小节分块命中时附带）。 */
+  heading?: string
+  /** 1-hop 双向链接关联主题文件列表（P2 轻量 Wiki 图谱扩展）。 */
+  linkedTargets?: string[]
 }
 
 /** 单个项目的记忆概况，用于「记忆来自哪个项目」的来源列表。 */
@@ -69,17 +73,37 @@ export interface MemoryOverviewPayload {
   projects: MemoryWorkspaceSummary[]
 }
 
-/** 单条事实操作；与服务层 MemoryEntryOperation 结构一致。 */
+/** 单条事实或块级小节操作；与服务层 MemoryEntryOperation 结构一致。 */
 export interface MemoryFactOperationPayload {
-  op: 'add' | 'update' | 'remove'
+  op: 'add' | 'update' | 'remove' | 'upsert-section' | 'remove-section'
   /** add / update 的新条目，必须是以 `- ` 开头的单行事实。 */
   entry?: string
   /** update / remove 的匹配文本；按行匹配，必须唯一命中。 */
   match?: string
   /** add 时插入到指定条目之后。 */
   after?: string
+  /** upsert-section / remove-section 的二级或三级标题（如 `### 经验：...`）。 */
+  heading?: string
+  /** upsert-section 的多行小节正文。 */
+  body?: string
   source?: string
   occurredAt?: string
+}
+
+/** 委派子会话提交的持久化候选记忆（P2 单写者协议，落盘于 memory/.candidates/<parentSessionId>.jsonl）。 */
+export interface MemoryCandidateRecord {
+  candidateId: string
+  parentSessionId: string
+  workspaceSlug: string
+  delegationId?: string
+  childSessionId: string
+  target?: string
+  rule: string
+  evidence: string
+  pitfall?: string
+  createdAt: number
+  status: 'pending' | 'consumed' | 'dismissed'
+  consumedAt?: number
 }
 
 /** 从设置页写入单个记忆目标；content 与 operations 只能二选一。 */

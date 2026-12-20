@@ -10,13 +10,17 @@ export class MemoryError extends Error {}
 export const MAX_MEMORY_ENTRY_CHARS = 1000
 
 export interface MemoryEntryOperation {
-  op: 'add' | 'update' | 'remove'
+  op: 'add' | 'update' | 'remove' | 'upsert-section' | 'remove-section'
   /** add / update 的新条目，必须是以 `- ` 开头的单行事实。 */
   entry?: string
   /** update / remove 的匹配文本；按行匹配，必须唯一命中。 */
   match?: string
   /** add 时插入到指定条目之后。 */
   after?: string
+  /** upsert-section / remove-section 的二级或三级标题（如 `### 经验：...`）。 */
+  heading?: string
+  /** upsert-section 的小节正文（支持多行结构化经验块）。 */
+  body?: string
   /** 可选来源说明，不代表服务已经核验来源内容。 */
   source?: string
   /** 可选发生时间：YYYY-MM-DD 或带时区的 ISO 日期时间。 */
@@ -240,8 +244,85 @@ function assertNoMetadataConflict(entry: string, parsed: ParsedEntry, explicit: 
   }
 }
 
+const SECTION_HEADING_PATTERN = /^(#{2,3})\s+(.+?)\s*$/
+
+function normalizeSectionHeading(heading: string | undefined): { level: number; title: string; line: string } {
+  const trimmed = heading?.trim() ?? ''
+  if (!trimmed) throw new MemoryError('heading 不能为空')
+  if (trimmed.includes('\n') || trimmed.includes('\r')) {
+    throw new MemoryError('heading 必须是单行二级或三级标题')
+  }
+  const match = trimmed.match(SECTION_HEADING_PATTERN)
+  if (match) {
+    const level = match[1]!.length
+    const title = match[2]!.trim()
+    if (!title) throw new MemoryError('heading 标题正文不能为空')
+    return { level, title, line: `${'#'.repeat(level)} ${title}` }
+  }
+  if (/^#+\s*/.test(trimmed)) {
+    throw new MemoryError('块级操作仅支持二级（##）或三级（###）标题')
+  }
+  return { level: 3, title: trimmed, line: `### ${trimmed}` }
+}
+
+function normalizeSectionBody(body: string | undefined): string[] {
+  if (typeof body !== 'string') throw new MemoryError('upsert-section 必须提供 body')
+  if (/\r(?!\n)/.test(body)) {
+    throw new MemoryError('body 包含独立的 CR 换行，请规范为 LF 或 CRLF 后再写入')
+  }
+  const normalized = body.replace(/\r\n/g, '\n').trim()
+  if (!normalized) throw new MemoryError('upsert-section 的 body 不能为空')
+  const bodyLines = normalized.split('\n')
+  for (const [idx, rawLine] of bodyLines.entries()) {
+    const trimmed = rawLine.trim()
+    if (!trimmed.startsWith('- ')) continue
+    assertEntryLength(trimmed, `小节第 ${idx + 1} 行条目`)
+    parseEntry(trimmed)
+  }
+  return bodyLines
+}
+
+function findSectionRanges(lines: string[], targetTitle: string): Array<{ start: number; end: number; level: number }> {
+  const normalizedTarget = targetTitle.trim().toLowerCase()
+  const ranges: Array<{ start: number; end: number; level: number }> = []
+  let inFence = false
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = (lines[i] ?? '').trim()
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const match = trimmed.match(SECTION_HEADING_PATTERN)
+    if (!match) continue
+    const level = match[1]!.length
+    const title = match[2]!.trim().toLowerCase()
+    if (title !== normalizedTarget) continue
+
+    let end = lines.length
+    let innerFence = false
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const nextTrimmed = (lines[j] ?? '').trim()
+      if (nextTrimmed.startsWith('```')) {
+        innerFence = !innerFence
+        continue
+      }
+      if (innerFence) continue
+      const nextHeading = nextTrimmed.match(/^(#{1,6})\s+/)
+      if (nextHeading && nextHeading[1]!.length <= level) {
+        end = j
+        break
+      }
+    }
+    ranges.push({ start: i, end, level })
+  }
+
+  return ranges
+}
+
 /**
- * 按单条事实修改正文。未涉及的标题、段落、条目顺序与原文换行保持不变。
+ * 按单条事实或二级/三级小节块修改正文。未涉及的标题、段落、条目顺序与原文换行保持不变。
  * `now` 仅供测试固定记录时间。
  */
 export function applyMemoryOperations(
@@ -255,6 +336,63 @@ export function applyMemoryOperations(
   let changed = false
 
   for (const operation of operations) {
+    if (operation.op === 'remove-section') {
+      const { title } = normalizeSectionHeading(operation.heading)
+      const ranges = findSectionRanges(lines, title)
+      if (ranges.length === 0) {
+        throw new MemoryError(`remove-section 找不到目标小节标题：${title}`)
+      }
+      if (ranges.length > 1) {
+        throw new MemoryError(`remove-section 命中了多个同名小节标题：${title}`)
+      }
+      const range = ranges[0]!
+      let deleteEnd = range.end
+      while (deleteEnd < lines.length && (lines[deleteEnd] ?? '').trim() === '') {
+        deleteEnd += 1
+      }
+      lines.splice(range.start, deleteEnd - range.start)
+      identities.splice(range.start, deleteEnd - range.start)
+      changed = true
+      continue
+    }
+
+    if (operation.op === 'upsert-section') {
+      const { line: headingLine, title } = normalizeSectionHeading(operation.heading)
+      const bodyLines = normalizeSectionBody(operation.body)
+      const replacement = [headingLine, ...bodyLines]
+      const ranges = findSectionRanges(lines, title)
+      if (ranges.length > 1) {
+        throw new MemoryError(`upsert-section 命中了多个同名小节标题：${title}`)
+      }
+      if (ranges.length === 1) {
+        const range = ranges[0]!
+        let contentEnd = range.end
+        while (contentEnd > range.start + 1 && (lines[contentEnd - 1] ?? '').trim() === '') {
+          contentEnd -= 1
+        }
+        const existingSlice = lines.slice(range.start, contentEnd)
+        if (
+          existingSlice.length === replacement.length
+          && existingSlice.every((line, idx) => line === replacement[idx])
+        ) {
+          continue
+        }
+        lines.splice(range.start, contentEnd - range.start, ...replacement)
+        identities.splice(range.start, contentEnd - range.start, ...new Array<string | undefined>(replacement.length))
+        changed = true
+        continue
+      }
+
+      // 新增小节：追加到文末，若前面有非空内容则保留一个空行分隔
+      let insertAt = lines.length
+      while (insertAt > 0 && (lines[insertAt - 1] ?? '').trim() === '') insertAt -= 1
+      const toInsert = insertAt > 0 ? ['', ...replacement] : replacement
+      lines.splice(insertAt, 0, ...toInsert)
+      identities.splice(insertAt, 0, ...new Array<string | undefined>(toInsert.length))
+      changed = true
+      continue
+    }
+
     if (operation.op === 'remove') {
       const index = findSingleMatchIndex(lines, operation.match ?? '', 'remove')
       lines.splice(index, 1)

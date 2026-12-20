@@ -25,6 +25,8 @@ export type MemoryAuditFindingKind =
   | 'possible-conflict'
   | 'unindexed-theme'
   | 'dangling-route'
+  | 'broken-wikilink'
+  | 'orphan-theme'
 
 export interface MemoryAuditFinding {
   kind: MemoryAuditFindingKind
@@ -69,6 +71,8 @@ const MAX_LIMIT = 50
 
 const ROUTE_FENCE = '```'
 const INDEX_ROUTE_PATTERN = /\[[^\]]*\]\(([^)]+)\)/g
+const WIKILINK_PATTERN = /\[\[([^\[\]\r\n]+)\]\]/g
+const SECTION_HEADING_AUDIT_PATTERN = /^(#{2,3})\s+(.+?)\s*$/
 const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 const CASE_INSENSITIVE_ROUTE_FS = process.platform === 'win32' || process.platform === 'darwin'
 function routeKey(name: string): string {
@@ -345,7 +349,20 @@ function parseIndexRoute(rawLink: string): string | undefined {
   return decoded
 }
 
-/** 收集索引里所有路由；跳过代码块、行内代码与转义示例。 */
+function parseWikiLinkTarget(rawInside: string): string | undefined {
+  let target = rawInside.trim()
+  if (!target) return undefined
+  // 支持 [[target.md|显示名]] 或 [[target|别名]]
+  const pipeIndex = target.indexOf('|')
+  if (pipeIndex >= 0) target = target.slice(0, pipeIndex).trim()
+  const hashIndex = target.indexOf('#')
+  if (hashIndex >= 0) target = target.slice(0, hashIndex).trim()
+  if (!target) return undefined
+  if (!target.toLowerCase().endsWith('.md')) target = `${target}.md`
+  return parseIndexRoute(target)
+}
+
+/** 收集索引或主题文件里的所有 Markdown 路由与 `[[...]]` 双向链接；跳过代码块、行内代码与转义示例。 */
 function collectRoutes(content: string): RouteRecord[] {
   const routes: RouteRecord[] = []
   const lines = content.split('\n')
@@ -358,6 +375,12 @@ function collectRoutes(content: string): RouteRecord[] {
       const matchIndex = match.index ?? 0
       if (raw === undefined || isEscapedLink(line, matchIndex)) continue
       routes.push({ line: index + 1, raw, themeName: parseIndexRoute(raw) })
+    }
+    for (const match of line.matchAll(WIKILINK_PATTERN)) {
+      const raw = match[1]
+      const matchIndex = match.index ?? 0
+      if (raw === undefined || isEscapedLink(line, matchIndex)) continue
+      routes.push({ line: index + 1, raw: `[[${raw}]]`, themeName: parseWikiLinkTarget(raw) })
     }
   }
 
@@ -379,6 +402,57 @@ function collectRoutes(content: string): RouteRecord[] {
     for (let index = fenceStart + 1; index < lines.length; index++) collectLine(index)
   }
   return routes
+}
+
+/** 提取文档中指向同目录其他主题文件的去重链接目标（供 P2 混合检索 1-hop 图谱扩展复用）。 */
+export function extractWikiLinks(content: string): string[] {
+  const seen = new Set<string>()
+  const targets: string[] = []
+  for (const route of collectRoutes(content)) {
+    if (!route.themeName) continue
+    const key = routeKey(route.themeName)
+    if (seen.has(key)) continue
+    seen.add(key)
+    targets.push(route.themeName)
+  }
+  return targets
+}
+
+/** 收集单个目标内的重复二级/三级小节标题（用于结构化经验块去重审计）。 */
+function findDuplicateSectionHeadings(target: string, content: string): PairCandidate[] {
+  if (NON_ENTRY_TARGETS.has(target)) return []
+  const byHeading = new Map<string, Array<{ line: number; text: string }>>()
+  const lines = content.split('\n')
+  let inFence = false
+
+  for (let index = 0; index < lines.length; index++) {
+    const trimmed = (lines[index] ?? '').trim()
+    if (trimmed.startsWith(ROUTE_FENCE)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const match = trimmed.match(SECTION_HEADING_AUDIT_PATTERN)
+    if (!match) continue
+    const title = match[2]!.trim()
+    const key = title.toLowerCase()
+    const list = byHeading.get(key) ?? []
+    list.push({ line: index + 1, text: trimmed })
+    byHeading.set(key, list)
+  }
+
+  const duplicates: PairCandidate[] = []
+  for (const group of byHeading.values()) {
+    if (group.length < 2) continue
+    duplicates.push({
+      kind: 'exact-duplicate',
+      target,
+      lines: group.map((item) => item.line),
+      texts: group.map((item) => item.text),
+      similarity: 1,
+    })
+  }
+  return duplicates
 }
 
 function isEscapedLink(line: string, bracketIndex: number): boolean {
@@ -442,6 +516,9 @@ export function auditMemory(workspaceSlug?: string, limit?: number): MemoryAudit
     for (const pair of findEntryPairs(document.target, entriesByTarget.get(document.target) ?? [])) {
       pairsByKind.get(pair.kind)?.push(pair)
     }
+    for (const headingDup of findDuplicateSectionHeadings(document.target, document.content)) {
+      pairsByKind.get(headingDup.kind)?.push(headingDup)
+    }
   }
 
   const findings: MemoryAuditFinding[] = []
@@ -496,6 +573,61 @@ export function auditMemory(workspaceSlug?: string, limit?: number): MemoryAudit
     const acceptedDangling = sortedDangling.slice(0, maxPerKind)
     findings.push(...acceptedDangling)
     if (sortedDangling.length > acceptedDangling.length) truncatedKinds.push('dangling-route')
+
+    // P2 轻量 Wiki 双向链接审计：扫描全部主题文件中的 [[target.md]] / [说明](target.md)
+    const brokenWikilinks: MemoryAuditFinding[] = []
+    const inboundLinkedThemes = new Set<string>()
+    const outboundLinkedThemes = new Set<string>()
+    let hasCrossThemeLinks = false
+
+    for (const document of plan) {
+      if (document.target === GLOBAL_PROFILE_TARGET || document.target === PROJECT_INDEX_TARGET) continue
+      const selfKey = routeKey(document.target)
+      const themeRoutes = collectRoutes(document.content)
+      for (const route of themeRoutes) {
+        if (!route.themeName) continue
+        const targetKey = routeKey(route.themeName)
+        if (targetKey === selfKey) continue
+        if (!themeNameKeys.has(targetKey)) {
+          brokenWikilinks.push({
+            kind: 'broken-wikilink',
+            target: document.target,
+            lines: [route.line],
+            texts: [route.raw],
+            route: route.themeName,
+          })
+        } else {
+          hasCrossThemeLinks = true
+          inboundLinkedThemes.add(targetKey)
+          outboundLinkedThemes.add(selfKey)
+        }
+      }
+    }
+
+    const sortedBroken = brokenWikilinks.sort(compareFindings)
+    const acceptedBroken = sortedBroken.slice(0, maxPerKind)
+    findings.push(...acceptedBroken)
+    if (sortedBroken.length > acceptedBroken.length) truncatedKinds.push('broken-wikilink')
+
+    // 孤立主题审计：当工作区存在主题互链且存在既未被 MEMORY.md 路由、也无任何主题互链入/出度的活跃主题时提示
+    if (hasCrossThemeLinks) {
+      const orphans: MemoryAuditFinding[] = []
+      for (const name of themeNames) {
+        const key = routeKey(name)
+        if (routedThemes.has(key) || inboundLinkedThemes.has(key) || outboundLinkedThemes.has(key)) continue
+        const entries = entriesByTarget.get(name) ?? []
+        if (entries.length === 0) continue
+        orphans.push({
+          kind: 'orphan-theme',
+          target: name,
+          lines: [entries[0]!.line],
+          texts: [entries[0]!.identity],
+        })
+      }
+      const acceptedOrphans = orphans.slice(0, maxPerKind)
+      findings.push(...acceptedOrphans)
+      if (orphans.length > acceptedOrphans.length) truncatedKinds.push('orphan-theme')
+    }
   }
 
   // 输出顺序稳定：类型顺序固定，同类内按目标、行号排序，便于跨次比较与人工复核。
@@ -511,6 +643,8 @@ const KIND_ORDER: MemoryAuditFindingKind[] = [
   'possible-conflict',
   'unindexed-theme',
   'dangling-route',
+  'broken-wikilink',
+  'orphan-theme',
 ]
 
 function compareLines(left: number[], right: number[]): number {

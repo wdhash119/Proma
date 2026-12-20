@@ -15,8 +15,9 @@ describe('记忆工具契约', () => {
     for (const toolName of ['MemorySearch', 'MemoryInspect', 'MemoryUpdate', 'MemoryHistory', 'MemoryAudit']) {
       expect(adapter).toContain(`name: '${toolName}'`)
     }
-    // 记忆工具需要工作区上下文才能定位项目记忆。
-    expect(adapter).toContain('buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId)')
+    // 记忆工具需要工作区上下文才能定位项目记忆，并透传 isDelegation 以落实 P2 单写者隔离。
+    expect(adapter).toContain('buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId, {')
+    expect(adapter).toContain("isDelegation: input.triggeredBy === 'delegation'")
   })
 
   test('Given 系统提示词 When 检查 Then 要求走 MemoryUpdate 而不是直接覆盖记忆文件', () => {

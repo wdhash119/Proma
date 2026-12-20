@@ -3,6 +3,7 @@ import { lstatSync, readdirSync, readFileSync, watch, type FSWatcher } from 'nod
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { WorkspaceMemoryFileChange } from '@proma/shared'
 import { getWorkspaceAutoMemoryDir } from './agent-workspace-manager'
+import { scheduleWorkspaceMemoryReindex } from './memory-index-service'
 
 const MAX_DIFF_FILE_BYTES = 96 * 1024
 const MAX_DIFF_LINES = 8
@@ -257,7 +258,12 @@ export function subscribeWorkspaceMemoryChanges(workspaceSlug: string, callback:
   const root = getWorkspaceAutoMemoryDir(workspaceSlug)
   let watcher = watchersByRoot.get(root)
   if (!watcher) { watcher = new WorkspaceMemoryWatcher(root); watchersByRoot.set(root, watcher) }
-  return watcher.subscribe(callback)
+  return watcher.subscribe((change) => {
+    if (change.relativePath.toLowerCase().endsWith('.md')) {
+      scheduleWorkspaceMemoryReindex(workspaceSlug)
+    }
+    callback(change)
+  })
 }
 
 /** 仅供单元测试：直接监听指定目录，不依赖真实工作区注册表。 */

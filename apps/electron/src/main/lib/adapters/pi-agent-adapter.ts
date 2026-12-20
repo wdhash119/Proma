@@ -70,11 +70,13 @@ import {
   listMemoryHistory,
   listMemoryTargets,
   readMemoryDocument,
-  searchMemory,
   updateMemory,
   type MemoryEntryOperation,
 } from '../memory-service'
 import { auditMemory } from '../memory-audit'
+import { searchMemoryHybrid } from '../memory-index-service'
+import { markMemoryCandidatesStatus, proposeMemoryCandidate } from '../memory-candidate-service'
+import { getAgentSessionMeta } from '../agent-session-manager'
 import {
   readWorkspaceTranscriptWindow,
   searchWorkspaceTranscripts,
@@ -224,6 +226,8 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
   transcriptSearchEnabled?: boolean
   /** 离线记忆整理（Dreaming）受控只读模式：仅暴露白名单工具并注入 SubmitDreamProposal。 */
   memoryDreamMode?: boolean
+  /** 触发来源：delegation 时启用 P2 单写者隔离（屏蔽 MemoryUpdate，改注 MemoryPropose）。 */
+  triggeredBy?: 'user' | 'automation' | 'delegation' | 'external'
   /** Workspace that owns `additionalSkillPaths`, used for relocatable Skill previews. */
   skillWorkspaceSlug?: string
   /** SSH 远端项目目标；设置时将全部 7 个 Pi 内置开发工具透明路由到远端 SSH 主机。 */
@@ -1002,7 +1006,9 @@ function buildPromaProductToolDefinitions(
   canUseTool: PiAgentQueryOptions['canUseTool'],
   workspaceSlug: string | undefined,
   sessionId: string,
+  options?: { isDelegation?: boolean },
 ): ToolDefinition[] {
+  const isDelegation = options?.isDelegation === true
   const definitions = [
     sdk.defineTool({
       name: 'AskUserQuestion',
@@ -1040,7 +1046,7 @@ function buildPromaProductToolDefinitions(
         const input = params as Record<string, unknown>
         const query = typeof input.query === 'string' ? input.query : ''
         const limit = typeof input.limit === 'number' ? input.limit : undefined
-        return createJsonToolResult({ hits: searchMemory(query, workspaceSlug, limit) })
+        return createJsonToolResult({ hits: searchMemoryHybrid(query, workspaceSlug, limit) })
       },
     }),
     sdk.defineTool({
@@ -1058,21 +1064,29 @@ function buildPromaProductToolDefinitions(
         return createJsonToolResult(readMemoryDocument(target, workspaceSlug))
       },
     }),
-    sdk.defineTool({
+    ...(isDelegation ? [] : [sdk.defineTool({
       name: 'MemoryUpdate',
       label: '更新记忆',
-      description: '带 revision 校验写入记忆。优先用 operations 增删改单条 "- " 事实，只有整篇重排时才传 content，content 与 operations 只能二选一。单条最长 1000 UTF-16 码元；重复 add 幂等跳过，其他写入不得制造完全重复条目。项目 user-profile.md 与 user_profile.md 仅供迁移读取，不能写入。update 省略 source/occurredAt 时保留原值；正文与元数据均无变化时幂等，不刷新记录时间。',
-      promptSnippet: '带版本校验地单条增删改记忆。',
+      description: '带 revision 校验写入记忆。优先用 operations 增删改单条 "- " 事实或按二级/三级标题块级增改小节（upsert-section / remove-section），只有整篇重排时才传 content，content 与 operations 只能二选一。单条最长 1000 UTF-16 码元；重复 add 幂等跳过，其他写入不得制造完全重复条目。项目 user-profile.md 与 user_profile.md 仅供迁移读取，不能写入。update 省略 source/occurredAt 时保留原值；正文与元数据均无变化时幂等，不刷新记录时间。',
+      promptSnippet: '带版本校验地单条增删改记忆或块级更新小节。',
       parameters: Type.Object({
         target: Type.String({ description: 'global-profile、MEMORY.md 或 memory/ 下的主题文件名。' }),
         revision: Type.String({ description: '最近一次 MemoryInspect 返回的 revision。' }),
         summary: Type.String({ description: '一句话说明这次改写做了什么，写入历史快照。' }),
         content: Type.Optional(Type.String({ description: '整篇新正文；仅在不适合单条操作时使用。其中的 "- " 条目同样受 1000 码元上限与完全重复校验。' })),
         operations: Type.Optional(Type.Array(Type.Object({
-          op: Type.Union([Type.Literal('add'), Type.Literal('update'), Type.Literal('remove')]),
+          op: Type.Union([
+            Type.Literal('add'),
+            Type.Literal('update'),
+            Type.Literal('remove'),
+            Type.Literal('upsert-section'),
+            Type.Literal('remove-section'),
+          ]),
           entry: Type.Optional(Type.String({ description: 'add / update 的新条目，必须以 "- " 开头、为单行且不超过 1000 UTF-16 码元。' })),
           match: Type.Optional(Type.String({ description: 'update / remove 的匹配文本，按整行匹配且必须唯一。' })),
           after: Type.Optional(Type.String({ description: 'add 时插入到该条目之后。' })),
+          heading: Type.Optional(Type.String({ description: 'upsert-section / remove-section 的二级或三级标题（如 "### 经验：..."）。' })),
+          body: Type.Optional(Type.String({ description: 'upsert-section 的多行小节正文。' })),
           source: Type.Optional(Type.String({ description: '可选溯源说明（session id、文件路径等），单行且不含〔〕｜。它只是调用方注记，不代表服务已验证内容；与 entry 自带后缀冲突时会被拒绝。' })),
           occurredAt: Type.Optional(Type.String({ description: '可选发生时间：YYYY-MM-DD，或带时区的 ISO 8601（会被规范成 UTC）。日期必须真实存在；不带时区的时间会被拒绝。记录时间由服务在实际写入时自动生成，entry 里的旧记录时间不会被直接采用。' })),
         }))),
@@ -1090,7 +1104,7 @@ function buildPromaProductToolDefinitions(
           ...(operations ? { operations } : {}),
         }, workspaceSlug))
       },
-    }),
+    })]),
     sdk.defineTool({
       name: 'MemoryHistory',
       label: '记忆历史',
@@ -1166,6 +1180,7 @@ function buildMemoryV2ToolDefinitions(
   options: {
     transcriptSearchEnabled: boolean
     memoryDreamMode: boolean
+    isDelegation: boolean
   },
 ): ToolDefinition[] {
   if (!workspaceSlug) return []
@@ -1249,10 +1264,18 @@ function buildMemoryV2ToolDefinitions(
               quote: Type.String(),
             }))),
             operations: Type.Optional(Type.Array(Type.Object({
-              op: Type.Union([Type.Literal('add'), Type.Literal('update'), Type.Literal('remove')]),
+              op: Type.Union([
+                Type.Literal('add'),
+                Type.Literal('update'),
+                Type.Literal('remove'),
+                Type.Literal('upsert-section'),
+                Type.Literal('remove-section'),
+              ]),
               entry: Type.Optional(Type.String()),
               match: Type.Optional(Type.String()),
               after: Type.Optional(Type.String()),
+              heading: Type.Optional(Type.String()),
+              body: Type.Optional(Type.String()),
               source: Type.Optional(Type.String()),
               occurredAt: Type.Optional(Type.String()),
             }))),
@@ -1272,6 +1295,67 @@ function buildMemoryV2ToolDefinitions(
             sessionId,
           })
           return createJsonToolResult({ proposalId: proposal.id, itemCount: proposal.items.length })
+        },
+      }),
+    )
+  }
+
+  // P2 单写者协议：委派子会话通过 MemoryPropose 提交持久化候选记忆；主会话通过 ConsumeMemoryCandidates 标记已消费
+  if (options.isDelegation && !options.memoryDreamMode) {
+    definitions.push(
+      sdk.defineTool({
+        name: 'MemoryPropose',
+        label: '提交候选记忆',
+        description: '委派子会话专用的持久化候选记忆提交工具（遵循单写者协议，不直接改写工作区记忆文件）。把高价值经验、决策或避坑点写入 memory/.candidates/<parentSessionId>.jsonl，供主控去重核实后统一落盘。',
+        promptSnippet: '向主控提交持久化候选记忆（不直接改写记忆文件）。',
+        parameters: Type.Object({
+          target: Type.Optional(Type.String({ description: '建议写入的目标记忆文件（如 lessons.md、collaboration.md）。' })),
+          rule: Type.String({ description: '提炼后的可执行规则或关键事实（<= 800 字符）。' }),
+          evidence: Type.String({ description: '支撑该规则的来源证据（文件路径、命令结果或对话依据，<= 800 字符）。' }),
+          pitfall: Type.Optional(Type.String({ description: '可选避坑说明或触发边界（<= 600 字符）。' })),
+        }),
+        async execute(_toolCallId, params) {
+          const input = params as Record<string, unknown>
+          const meta = getAgentSessionMeta(sessionId)
+          const parentSessionId = meta?.parentSessionId?.trim() || sessionId
+          const record = proposeMemoryCandidate({
+            workspaceSlug,
+            parentSessionId,
+            childSessionId: sessionId,
+            ...(meta?.sourceDelegationId ? { delegationId: meta.sourceDelegationId } : {}),
+            ...(typeof input.target === 'string' && input.target.trim() ? { target: input.target.trim() } : {}),
+            rule: String(input.rule ?? ''),
+            evidence: String(input.evidence ?? ''),
+            ...(typeof input.pitfall === 'string' && input.pitfall.trim() ? { pitfall: input.pitfall.trim() } : {}),
+          })
+          return createJsonToolResult({
+            candidateId: record.candidateId,
+            parentSessionId: record.parentSessionId,
+            status: record.status,
+          })
+        },
+      }),
+    )
+  } else if (!options.isDelegation && !options.memoryDreamMode) {
+    definitions.push(
+      sdk.defineTool({
+        name: 'ConsumeMemoryCandidates',
+        label: '标记候选记忆已吸收',
+        description: '主控在审核完子 Agent 提交的待吸收候选记忆（并用 MemoryUpdate 落盘或决定忽略）后，将对应 candidateId 标记为 consumed 或 dismissed，避免后续重复提醒。',
+        promptSnippet: '标记子 Agent 提交的候选记忆为已消费或忽略。',
+        parameters: Type.Object({
+          candidateIds: Type.Array(Type.String({ description: '要标记的 candidateId 列表。' })),
+          status: Type.Optional(Type.Union([Type.Literal('consumed'), Type.Literal('dismissed')])),
+        }),
+        async execute(_toolCallId, params) {
+          const input = params as Record<string, unknown>
+          const candidateIds = Array.isArray(input.candidateIds)
+            ? input.candidateIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            : []
+          const status = input.status === 'dismissed' ? 'dismissed' : 'consumed'
+          return createJsonToolResult(
+            markMemoryCandidatesStatus(workspaceSlug, sessionId, candidateIds, status),
+          )
         },
       }),
     )
@@ -1886,10 +1970,13 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           input.visionRelayRead,
           input.sshTarget,
         ),
-        ...buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId),
+        ...buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId, {
+          isDelegation: input.triggeredBy === 'delegation',
+        }),
         ...buildMemoryV2ToolDefinitions(sdk, input.skillWorkspaceSlug, input.sessionId, {
           transcriptSearchEnabled: input.transcriptSearchEnabled === true,
           memoryDreamMode: input.memoryDreamMode === true,
+          isDelegation: input.triggeredBy === 'delegation',
         }),
         ...wrapCustomToolDefinitions(
           input.customTools === undefined

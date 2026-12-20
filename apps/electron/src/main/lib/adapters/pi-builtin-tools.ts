@@ -1801,15 +1801,17 @@ export async function buildPiBuiltinTools(
   })
 
   // 记忆组补充工具：初始化、归档与旧画像整合都会写真实长期记忆，
-  // 因此需要工作区上下文；无人值守会话与外部 Bridge 不获得画像整合能力。
-  try {
-    tools.push(...buildMemoryExtraTools(sdk, {
-      workspaceSlug: ctx.workspaceSlug,
-      projectRoot: instructionContext?.projectRoot ?? ctx.agentCwd,
-      allowProfileMigration: instructionContext?.allowProfileMigration ?? selfControlAvailable,
-    }) as ToolDefinition[])
-  } catch (error) {
-    console.error('[Pi 桥接] 注入记忆补充工具失败:', error)
+  // 因此需要工作区上下文；委派子会话遵循 P2 单写者协议跳过写入工具，无人值守会话与外部 Bridge 不获得画像整合能力。
+  if (ctx.triggeredBy !== 'delegation') {
+    try {
+      tools.push(...buildMemoryExtraTools(sdk, {
+        workspaceSlug: ctx.workspaceSlug,
+        projectRoot: instructionContext?.projectRoot ?? ctx.agentCwd,
+        allowProfileMigration: instructionContext?.allowProfileMigration ?? selfControlAvailable,
+      }) as ToolDefinition[])
+    } catch (error) {
+      console.error('[Pi 桥接] 注入记忆补充工具失败:', error)
+    }
   }
 
   if (selfControlAvailable) {

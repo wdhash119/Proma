@@ -1475,6 +1475,7 @@ export class AgentOrchestrator {
         // 因此 pi 分支直接使用用户配置的原始模型 ID，不追加任何 `[1m]`。
         model: selectedModelId,
         cwd: isMemoryDreamMode ? join(tmpdir(), 'proma-memory-dream', workspaceSlug || 'default') : agentCwd,
+        ...(input.triggeredBy ? { triggeredBy: input.triggeredBy } : {}),
         ...(isMemoryDreamMode ? { memoryDreamMode: true } : {}),
         ...((isMemoryDreamMode || (workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug)))
           ? { transcriptSearchEnabled: true }

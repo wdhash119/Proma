@@ -25,6 +25,8 @@ import {
   listAgentSessions,
   updateAgentSessionMeta,
 } from './agent-session-manager'
+import { getAgentWorkspace } from './agent-workspace-manager'
+import { formatPendingCandidatesForWake } from './memory-candidate-service'
 import {
   isRegisteredSessionActive,
   runRegisteredHeadlessAgent,
@@ -325,6 +327,16 @@ function buildCoordinatorAutoWakeMessage(
   }
 
   const board = getCollaborationBoard(parentSessionId)
+  // P2 单写者协议：向主控透出子 Agent 提交的待吸收持久化候选记忆
+  const parentWorkspaceSlug = parentMeta?.workspaceId
+    ? (getAgentWorkspace(parentMeta.workspaceId)?.slug ?? parentMeta.workspaceId)
+    : undefined
+  if (parentWorkspaceSlug) {
+    const candidateSection = formatPendingCandidatesForWake(parentWorkspaceSlug, parentSessionId)
+    if (candidateSection) {
+      lines.push('', candidateSection)
+    }
+  }
   // 协同模式下本轮动态上下文已经附带看板任务列表，唤醒消息不再重复整份快照；
   // 其他执行模式若仍有看板任务，只保留 notes 截断后的压缩快照。
   if (board.tasks.length > 0 && !isCollaboration) {

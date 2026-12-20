@@ -127,7 +127,7 @@ import { slackBridgeManager } from './lib/slack-bridge-manager'
 import { getSlackConfig } from './lib/slack-config'
 import { wechatBridge } from './lib/wechat-bridge'
 import { getWeChatConfig } from './lib/wechat-config'
-import { createQuickTaskWindow, toggleQuickTaskWindow, destroyQuickTaskWindow } from './lib/quick-task-window'
+import { toggleQuickTaskWindow, destroyQuickTaskWindow } from './lib/quick-task-window'
 import {
   createVoiceDictationWindow,
   toggleVoiceDictationWindow,
@@ -848,8 +848,7 @@ async function bootstrap(): Promise<void> {
     safeRun('initAutoUpdater', () => initAutoUpdater(mainWindow!))
   }
 
-  // 预创建快速任务窗口（隐藏状态，首次唤起秒开）
-  safeRun('createQuickTaskWindow', createQuickTaskWindow)
+  // 快速任务窗口改为首次触发热键时按需创建，不在启动阶段预创建
   if (getSettings().voiceDictation?.enabled === true) {
     safeRun('createVoiceDictationWindow', createVoiceDictationWindow)
   }

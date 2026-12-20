@@ -1,13 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readAppFile } from '../../../test-support/read-app-file'
 import { normalizeSettingsTab } from '../../atoms/settings-tab'
-
-const appRoot = join(import.meta.dir, '../../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
 
 const SETTINGS_PAGE = 'src/renderer/components/settings/LiveCompactSettings.tsx'
 const SEGMENTED_CONTROL = 'src/renderer/components/settings/primitives/SettingsSegmentedControl.tsx'

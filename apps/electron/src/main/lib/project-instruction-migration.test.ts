@@ -10,7 +10,8 @@ import {
   replanProjectInstructions,
   resumeProjectInstructions,
 } from './project-instruction-migration'
-import { instructionPathKey, type ProjectInstructionContext } from './project-instruction-state'
+import { instructionPathKey } from './project-instruction-state'
+import { createMakeCtx } from './test-support/project-instruction-fixture'
 
 let root: string
 let projectRoot: string
@@ -33,15 +34,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function makeCtx(overrides: Partial<ProjectInstructionContext> = {}): ProjectInstructionContext {
-  return {
-    projectRoot,
-    canonicalProjectRoot: projectRoot,
-    workspaceSlug: 'default',
-    workspaceRoot,
-    ...overrides,
-  }
-}
+const makeCtx = createMakeCtx(() => ({ projectRoot, workspaceRoot }))
 
 function hash(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex')

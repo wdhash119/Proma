@@ -11,14 +11,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const appRoot = join(import.meta.dir, '../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
+import { readAppFile } from '../../test-support/read-app-file'
 
 const agentService = readAppFile('src/main/lib/agent-service.ts')
 const wechatBridge = readAppFile('src/main/lib/wechat-bridge.ts')

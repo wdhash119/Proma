@@ -10,9 +10,8 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { readAppFile } from '../../../test-support/read-app-file'
 import { PI_LIVE_COMPACT_NATIVE_THRESHOLD_RATIO } from '@proma/shared'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import {
   absoluteToDraft,
   calculateConversionPreview,
@@ -40,12 +39,6 @@ import {
   validateLineDraft,
   type LiveCompactLineDraft,
 } from './live-compact-line-model'
-
-const appRoot = join(import.meta.dir, '../../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
 
 /** 从主进程源码里读出某个模块级数值常量（支持 `export const` 与私有 `const`、数字分隔符）。 */
 function readMainConstant(source: string, name: string): number {

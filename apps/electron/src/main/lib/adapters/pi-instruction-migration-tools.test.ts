@@ -6,6 +6,7 @@ import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
 import { setMemoryRootsForTesting } from '../memory-service'
 import { hasMemoryAssociation, resetMemoryWriteLocksForTesting } from '../project-memory-scaffold'
 import type { ProjectInstructionContext } from '../project-instruction-state'
+import { createMakeCtx } from '../test-support/project-instruction-fixture'
 
 // 适配器链路会加载 Electron 主进程模块。electron / node:os 的 mock 统一由
 // ../test-support/env-mocks 注册（完整形状 + 行为句柄），本文件不依赖 app/dialog 的具体
@@ -56,15 +57,7 @@ afterEach(() => {
   resetEnvMocks()
 })
 
-function makeCtx(overrides: Partial<ProjectInstructionContext> = {}): ProjectInstructionContext {
-  return {
-    projectRoot,
-    canonicalProjectRoot: projectRoot,
-    workspaceSlug: 'default',
-    workspaceRoot,
-    ...overrides,
-  }
-}
+const makeCtx = createMakeCtx(() => ({ projectRoot, workspaceRoot }))
 
 /** Pi 只用到 defineTool；桩直接把定义原样返回。 */
 const sdk = { defineTool: (definition: unknown) => definition }

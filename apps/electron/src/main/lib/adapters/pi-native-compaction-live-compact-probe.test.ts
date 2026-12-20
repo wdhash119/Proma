@@ -20,94 +20,39 @@
  * 不靠它反推“是 spine 让官方压缩没触发”）。
  */
 import { afterAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 import type * as PiSdk from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
-import type { AssistantMessage, AssistantMessageEventStream, Message, Model, Usage } from '@earendil-works/pi-ai'
+import type { AssistantMessage, AssistantMessageEventStream, Message, Usage } from '@earendil-works/pi-ai'
 import {
   calculatePiAutoCompactionReserveTokens,
   calculatePiAutoCompactionReserveTokensWithLiveCompact,
 } from '@proma/shared'
 import { computeLiveCompactThresholds } from './live-compact-thresholds'
 import { createLiveCompactExtension, type LiveCompactCutRecord } from './pi-live-compact-extension'
+import {
+  createProbeRootTracker,
+  loadRealPiSdk,
+  probeModel,
+} from '../test-support/pi-probe-harness'
 
-interface RealPiSdk {
-  createAgentSession: typeof PiSdk.createAgentSession
-  DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader
-  SessionManager: typeof PiSdk.SessionManager
-  SettingsManager: typeof PiSdk.SettingsManager
-}
+/**
+ * 真实 Pi SDK 的加载、临时根目录与探针模型桩由 ../test-support/pi-probe-harness 统一提供：
+ * 加载器按绝对文件 URL 动态 import 真实 dist，绕开其他测试文件对包桶的跨文件 mock；
+ * 不要在本文件改回顶层静态 import `@earendil-works/pi-coding-agent`。
+ */
+const probeRoots = createProbeRootTracker('proma-live-compact-native-probe-')
+const createRoot = (): string => probeRoots.createRoot()
 
-let realSdkPromise: Promise<RealPiSdk> | undefined
-
-function findRealDistDir(): string {
-  let dir = import.meta.dir
-  for (let depth = 0; depth < 16; depth += 1) {
-    const candidate = join(dir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')
-    if (existsSync(candidate)) return candidate
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  throw new Error('找不到 @earendil-works/pi-coding-agent/dist：探针需要真实 Pi SDK')
-}
-
-function loadRealPiSdk(): Promise<RealPiSdk> {
-  if (realSdkPromise) return realSdkPromise
-  realSdkPromise = (async (): Promise<RealPiSdk> => {
-    const distDir = findRealDistDir()
-    const load = async <T>(file: string): Promise<T> => {
-      const url = pathToFileURL(join(distDir, file)).href
-      return (await import(url)) as unknown as T
-    }
-    const [sdkModule, settingsModule, sessionModule, resourceModule] = await Promise.all([
-      load<{ createAgentSession: typeof PiSdk.createAgentSession }>('core/sdk.js'),
-      load<{ SettingsManager: typeof PiSdk.SettingsManager }>('core/settings-manager.js'),
-      load<{ SessionManager: typeof PiSdk.SessionManager }>('core/session-manager.js'),
-      load<{ DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader }>('core/resource-loader.js'),
-    ])
-    return {
-      createAgentSession: sdkModule.createAgentSession,
-      DefaultResourceLoader: resourceModule.DefaultResourceLoader,
-      SessionManager: sessionModule.SessionManager,
-      SettingsManager: settingsModule.SettingsManager,
-    }
-  })()
-  return realSdkPromise
-}
-
-const roots: string[] = []
 afterAll(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  probeRoots.cleanup()
 })
-
-function createRoot(): string {
-  const root = mkdtempSync(join(tmpdir(), 'proma-live-compact-native-probe-'))
-  roots.push(root)
-  return root
-}
 
 /** 探针用的窗口与输出上限：固定值让 0.8W=80000 / 0.9W=90000 可直接断言。 */
 const WINDOW = 100_000
 const MAX_OUTPUT = 16_384
-
-function probeModel(baseUrl: string, maxTokens = MAX_OUTPUT): Model<'anthropic-messages'> {
-  return {
-    id: 'probe-model',
-    name: 'Probe Model',
-    provider: 'probe',
-    api: 'anthropic-messages',
-    baseUrl,
-    maxTokens,
-    contextWindow: WINDOW,
-    reasoning: false,
-    input: ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  } as unknown as Model<'anthropic-messages'>
-}
 
 function usageOf(contextTokens: number, output = 5): Usage {
   return {
@@ -202,7 +147,7 @@ async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   const cwd = createRoot()
   const agentDir = createRoot()
   const realSdk = await loadRealPiSdk()
-  const model = probeModel(options.baseUrl)
+  const model = probeModel({ baseUrl: options.baseUrl, maxTokens: MAX_OUTPUT, contextWindow: WINDOW })
   const liveCompactThresholds = computeLiveCompactThresholds(WINDOW)
   const reserveTokens = options.forcedReserveTokens
     ?? (options.liveCompact
@@ -401,7 +346,7 @@ describe('Pi SDK 1.10 会话目录契约（适配器的 piSessionDir 路径）',
     // `~/.pi/agent/sessions/<encoded-cwd>/` 顶掉。
     const realSdk = await loadRealPiSdk()
     const root = mkdtempSync(join(tmpdir(), 'proma-session-dir-'))
-    roots.push(root)
+    probeRoots.adopt(root)
     const customDir = join(root, 'custom-sessions')
     const cwd = join(root, 'project')
     const manager = realSdk.SessionManager.create(cwd, customDir)
@@ -421,7 +366,7 @@ describe('Pi SDK 1.10 会话目录契约（适配器的 piSessionDir 路径）',
   test('Given 内存态会话 When 取会话文件 Then 没有落盘文件（存档退化为内存态）', async () => {
     const realSdk = await loadRealPiSdk()
     const root = mkdtempSync(join(tmpdir(), 'proma-session-mem-'))
-    roots.push(root)
+    probeRoots.adopt(root)
     const manager = realSdk.SessionManager.inMemory(root)
     expect(manager.getSessionFile()).toBeUndefined()
     expect(manager.usesDefaultSessionDir()).toBe(true)

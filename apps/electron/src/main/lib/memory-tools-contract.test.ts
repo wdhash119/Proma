@@ -1,12 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const appRoot = join(import.meta.dir, '../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
+import { readAppFile } from '../../test-support/read-app-file'
 
 describe('记忆工具契约', () => {
   test('Given Agent 运行时 When 检查 Then 注册了五个记忆工具', () => {

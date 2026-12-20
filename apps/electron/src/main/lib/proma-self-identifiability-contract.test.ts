@@ -1,12 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const appRoot = join(import.meta.dir, '../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
+import { readAppFile } from '../../test-support/read-app-file'
 
 describe('自操作可辨识性契约', () => {
   // 侧栏折叠/展开按钮的 aria-label 对称性断言归属 renderer/lib/sidebar-layout.test.ts。

@@ -8,8 +8,8 @@ import {
   instructionRecordPath,
   readInstructionReadyRecord,
   writeInstructionReadyRecord,
-  type ProjectInstructionContext,
 } from './project-instruction-state'
+import { createMakeCtx } from './test-support/project-instruction-fixture'
 
 let root: string
 let projectRoot: string
@@ -32,15 +32,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function makeCtx(overrides: Partial<ProjectInstructionContext> = {}): ProjectInstructionContext {
-  return {
-    projectRoot,
-    canonicalProjectRoot: projectRoot,
-    workspaceSlug: 'default',
-    workspaceRoot,
-    ...overrides,
-  }
-}
+const makeCtx = createMakeCtx(() => ({ projectRoot, workspaceRoot }))
 
 /** 准备一份可记录完成的现场：项目 AGENTS.md 与两份记忆都非空。 */
 function prepareReadyFiles(): string {

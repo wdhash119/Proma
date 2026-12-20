@@ -9,7 +9,8 @@ import {
   instructionMaintenancePrompt,
   maintainProjectInstructions,
 } from './project-instruction-maintenance'
-import { readInstructionReadyRecord, type ProjectInstructionContext } from './project-instruction-state'
+import { readInstructionReadyRecord } from './project-instruction-state'
+import { createMakeCtx } from './test-support/project-instruction-fixture'
 
 let root: string
 let projectRoot: string
@@ -34,15 +35,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function makeCtx(overrides: Partial<ProjectInstructionContext> = {}): ProjectInstructionContext {
-  return {
-    projectRoot,
-    canonicalProjectRoot: projectRoot,
-    workspaceSlug: 'default',
-    workspaceRoot,
-    ...overrides,
-  }
-}
+const makeCtx = createMakeCtx(() => ({ projectRoot, workspaceRoot }))
 
 describe('项目能力维护', () => {
   test('Given 只有旧外层规则 When 维护 Then 自动迁移并记录完成', () => {

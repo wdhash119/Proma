@@ -11,60 +11,18 @@
  * 产品侧接线由 `pi-memory-archive-nested-tool.test.ts` 覆盖。
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 import type * as PiSdk from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessage, AssistantMessageEventStream, Message, Usage } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
+import { loadRealPiSdk, probeModel } from '../test-support/pi-probe-harness'
 
-interface RealPiSdk {
-  createAgentSession: typeof PiSdk.createAgentSession
-  DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader
-  SessionManager: typeof PiSdk.SessionManager
-  SettingsManager: typeof PiSdk.SettingsManager
-}
-
-let realSdkPromise: Promise<RealPiSdk> | undefined
-
-function findRealDistDir(): string {
-  let dir = import.meta.dir
-  for (let depth = 0; depth < 16; depth += 1) {
-    const candidate = join(dir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')
-    if (existsSync(candidate)) return candidate
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  throw new Error('找不到 @earendil-works/pi-coding-agent/dist：探针需要真实 Pi SDK')
-}
-
-function loadRealPiSdk(): Promise<RealPiSdk> {
-  if (realSdkPromise) return realSdkPromise
-  realSdkPromise = (async (): Promise<RealPiSdk> => {
-    const distDir = findRealDistDir()
-    const load = async <T>(file: string): Promise<T> => {
-      const url = pathToFileURL(join(distDir, file)).href
-      return (await import(url)) as unknown as T
-    }
-    const [sdkModule, settingsModule, sessionModule, resourceModule] = await Promise.all([
-      load<{ createAgentSession: typeof PiSdk.createAgentSession }>('core/sdk.js'),
-      load<{ SettingsManager: typeof PiSdk.SettingsManager }>('core/settings-manager.js'),
-      load<{ SessionManager: typeof PiSdk.SessionManager }>('core/session-manager.js'),
-      load<{ DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader }>('core/resource-loader.js'),
-    ])
-    return {
-      createAgentSession: sdkModule.createAgentSession,
-      DefaultResourceLoader: resourceModule.DefaultResourceLoader,
-      SessionManager: sessionModule.SessionManager,
-      SettingsManager: settingsModule.SettingsManager,
-    }
-  })()
-  return realSdkPromise
-}
+// 真实 Pi SDK 加载器与探针模型桩由 ../test-support/pi-probe-harness 统一提供；
+// 加载器按绝对文件 URL 动态 import 真实 dist，绕开其他测试文件对包桶的跨文件 mock。
 
 const INNER_TOOL = 'nested_probe_inner'
 const OUTER_TOOL = 'nested_probe_outer'
@@ -96,35 +54,6 @@ function assistantOf(params: {
   }
 }
 
-/** 探针只需要 Pi 用来解析请求的那几个字段；具体模型类型不对外导出，构造后按需断言。 */
-interface ProbeModel {
-  id: string
-  name: string
-  provider: string
-  api: string
-  baseUrl: string
-  reasoning: boolean
-  input: string[]
-  cost: { input: number; output: number; cacheRead: number; cacheWrite: number }
-  contextWindow: number
-  maxTokens: number
-}
-
-function probeModel(baseUrl: string): ProbeModel {
-  return {
-    id: 'probe-model',
-    name: 'Probe Model',
-    provider: 'probe',
-    api: 'anthropic-messages',
-    baseUrl,
-    reasoning: false,
-    input: ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 100_000,
-    maxTokens: 8_000,
-  }
-}
-
 interface NestedEventRecord {
   type: string
   toolName: string
@@ -153,7 +82,7 @@ async function runProbe(script: ProbeScript): Promise<ProbeResult> {
   const cwd = mkdtempSync(join(tmpdir(), 'proma-nested-probe-cwd-'))
   const agentDir = mkdtempSync(join(tmpdir(), 'proma-nested-probe-agent-'))
   const realSdk = await loadRealPiSdk()
-  const model = probeModel('http://127.0.0.1:1')
+  const model = probeModel({ baseUrl: 'http://127.0.0.1:1' })
   const settingsManager = realSdk.SettingsManager.inMemory({
     compaction: { enabled: false },
     retry: { enabled: false },
@@ -305,10 +234,6 @@ async function runProbe(script: ProbeScript): Promise<ProbeResult> {
     },
   }
 }
-
-afterAll(() => {
-  realSdkPromise = undefined
-})
 
 describe('ctx.executeTool 真实行为（真实 AgentSession）', () => {
   test('Given 内层调用成功 When 外层工具经管线调用 Then 事件带 parentToolCallId 且记录 nestedCalls', async () => {

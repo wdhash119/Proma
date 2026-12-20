@@ -1,36 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import type { SDKMessage } from '@proma/shared'
 import {
   computeTaskNotificationSignature,
   createSDKMessagesMergeCache,
   createTaskNotificationSignatureCache,
   mergePersistedAndLiveSDKMessages,
 } from './AgentMessages'
-
-function userMessage(uuid: string, text: string): SDKMessage {
-  return {
-    type: 'user',
-    uuid,
-    message: { content: [{ type: 'text', text }] },
-  } as unknown as SDKMessage
-}
-
-function assistantMessage(uuid: string, text: string): SDKMessage {
-  return {
-    type: 'assistant',
-    uuid,
-    message: { content: [{ type: 'text', text }] },
-  } as unknown as SDKMessage
-}
-
-function taskNotification(uuid: string, toolUseId: string): SDKMessage {
-  return {
-    type: 'system',
-    uuid,
-    subtype: 'task_notification',
-    tool_use_id: toolUseId,
-  } as unknown as SDKMessage
-}
+import { assistantMessage, taskNotification, userMessage } from './test-support/messages'
 
 describe('持久化 + live 消息增量合并缓存', () => {
   test('给定持久化历史与空 live When 合并 Then 输出历史顺序且相同输入复用快照', () => {

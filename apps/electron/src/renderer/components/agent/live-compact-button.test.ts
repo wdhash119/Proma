@@ -8,18 +8,11 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readAppFile } from '../../../test-support/read-app-file'
 import {
   LIVE_COMPACT_BUTTON_TOOLTIPS,
   resolveLiveCompactButtonState,
 } from './live-compact-button'
-
-const appRoot = join(import.meta.dir, '../../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
 
 describe('Live Compact 按钮状态机', () => {
   test('Given 全局开启且会话继承 When 解析 Then 生效并提示可关闭', () => {

@@ -1,12 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const appRoot = join(import.meta.dir, '../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
+import { readAppFile } from '../../test-support/read-app-file'
 
 const HOOK_PATH = 'src/renderer/hooks/useOpenSession.ts'
 

@@ -1,12 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const appRoot = join(import.meta.dir, '../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
+import { readAppFile } from '../../test-support/read-app-file'
 
 describe('变更请求追踪契约', () => {
   test('Given 主进程 When 检查 Then 注册了 action 通道并接入流观察', () => {

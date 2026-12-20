@@ -12,7 +12,7 @@ import {
   projectInstructionsPath,
   readInstructionFile,
 } from './project-instruction-inspect'
-import type { ProjectInstructionContext } from './project-instruction-state'
+import { createMakeCtx } from './test-support/project-instruction-fixture'
 
 let root: string
 let projectRoot: string
@@ -35,15 +35,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function makeCtx(overrides: Partial<ProjectInstructionContext> = {}): ProjectInstructionContext {
-  return {
-    projectRoot,
-    canonicalProjectRoot: projectRoot,
-    workspaceSlug: 'default',
-    workspaceRoot,
-    ...overrides,
-  }
-}
+const makeCtx = createMakeCtx(() => ({ projectRoot, workspaceRoot }))
 
 describe('项目规则检查', () => {
   test('Given 项目规则缺失 When 检查 Then 目标为空且不要求迁移', () => {

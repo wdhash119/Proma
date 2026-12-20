@@ -16,95 +16,20 @@
  * import `dist`，绕开其它测试文件对 `@earendil-works/pi-coding-agent` 的跨文件 `mock.module` 泄漏。
  */
 
-import { afterAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import type * as PiSdk from '@earendil-works/pi-coding-agent'
+import { join } from 'node:path'
 import type { ExtensionFactory, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessage, AssistantMessageEventStream } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
 import { buildPiMcpToolSearchFields, describePiMcpNamespace } from './pi-mcp-tools'
 import { createPiToolSearchActivationExtension } from './pi-tool-search-extension'
+import { loadRealPiSdkWithToolSearch, probeModel } from '../test-support/pi-probe-harness'
 
-interface RealPiSdk {
-  createAgentSession: typeof PiSdk.createAgentSession
-  DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader
-  SessionManager: typeof PiSdk.SessionManager
-  SettingsManager: typeof PiSdk.SettingsManager
-  createToolSearchExtension: () => ExtensionFactory
-}
-
-let realSdkPromise: Promise<RealPiSdk> | undefined
-
-function findRealDistDir(): string {
-  let dir = import.meta.dir
-  for (let depth = 0; depth < 16; depth += 1) {
-    const candidate = join(dir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')
-    if (existsSync(candidate)) return candidate
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  throw new Error('找不到 @earendil-works/pi-coding-agent/dist：探针需要真实 Pi SDK')
-}
-
-function loadRealPiSdk(): Promise<RealPiSdk> {
-  if (realSdkPromise) return realSdkPromise
-  realSdkPromise = (async (): Promise<RealPiSdk> => {
-    const distDir = findRealDistDir()
-    const load = async <T>(file: string): Promise<T> => {
-      const url = pathToFileURL(join(distDir, file)).href
-      return (await import(url)) as unknown as T
-    }
-    const [sdkModule, settingsModule, sessionModule, resourceModule, toolSearchModule] = await Promise.all([
-      load<{ createAgentSession: typeof PiSdk.createAgentSession }>('core/sdk.js'),
-      load<{ SettingsManager: typeof PiSdk.SettingsManager }>('core/settings-manager.js'),
-      load<{ SessionManager: typeof PiSdk.SessionManager }>('core/session-manager.js'),
-      load<{ DefaultResourceLoader: typeof PiSdk.DefaultResourceLoader }>('core/resource-loader.js'),
-      load<{ createToolSearchExtension: () => ExtensionFactory }>('extensions/tool-search/index.js'),
-    ])
-    return {
-      createAgentSession: sdkModule.createAgentSession,
-      DefaultResourceLoader: resourceModule.DefaultResourceLoader,
-      SessionManager: sessionModule.SessionManager,
-      SettingsManager: settingsModule.SettingsManager,
-      createToolSearchExtension: toolSearchModule.createToolSearchExtension,
-    }
-  })()
-  return realSdkPromise
-}
-
-/** 探针只需要 Pi 用来解析请求的那几个字段；具体模型类型不对外导出，构造后按需断言。 */
-interface ProbeModel {
-  id: string
-  name: string
-  provider: string
-  api: string
-  baseUrl: string
-  reasoning: boolean
-  input: string[]
-  cost: { input: number; output: number; cacheRead: number; cacheWrite: number }
-  contextWindow: number
-  maxTokens: number
-}
-
-function probeModel(): ProbeModel {
-  return {
-    id: 'probe-model',
-    name: 'Probe Model',
-    provider: 'probe',
-    api: 'anthropic-messages',
-    baseUrl: 'http://127.0.0.1:1',
-    reasoning: false,
-    input: ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 100_000,
-    maxTokens: 8_000,
-  }
-}
+// 真实 Pi SDK 加载器（含 dist 的 tool_search 扩展工厂）与探针模型桩由 ../test-support/pi-probe-harness 统一提供；
+// 加载器按绝对文件 URL 动态 import 真实 dist，绕开其他测试文件对包桶的跨文件 mock。
 
 function assistantOf(params: {
   content: AssistantMessage['content']
@@ -227,7 +152,7 @@ function mcpToolDefinitions(): { direct: ToolDefinition; github: ToolDefinition;
 async function runProbe(mode: ProbeMode): Promise<ProbeResult> {
   const cwd = mkdtempSync(join(tmpdir(), 'proma-tool-search-probe-cwd-'))
   const agentDir = mkdtempSync(join(tmpdir(), 'proma-tool-search-probe-agent-'))
-  const realSdk = await loadRealPiSdk()
+  const realSdk = await loadRealPiSdkWithToolSearch()
   const model = probeModel()
   const definitions = mcpToolDefinitions()
 
@@ -349,10 +274,6 @@ async function runProbe(mode: ProbeMode): Promise<ProbeResult> {
     },
   }
 }
-
-afterAll(() => {
-  realSdkPromise = undefined
-})
 
 describe('MCP 按需声明 × 真实 Pi：tool_search 路径（任意模型，探针用 anthropic-messages 非 toolSearch 模型）', () => {
   test('Given 非 toolSearch 模型 + deferred MCP 工具 When 首轮请求 Then 不在声明列表但仍可被检索', async () => {

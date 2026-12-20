@@ -11,22 +11,7 @@ import {
   removeAgentMessagesSessionCache,
   resolveSessionMessageGroups,
 } from './AgentMessages'
-
-function userMessage(uuid: string, text: string): SDKMessage {
-  return {
-    type: 'user',
-    uuid,
-    message: { content: [{ type: 'text', text }] },
-  } as unknown as SDKMessage
-}
-
-function assistantMessage(uuid: string, text: string): SDKMessage {
-  return {
-    type: 'assistant',
-    uuid,
-    message: { content: [{ type: 'text', text }] },
-  } as unknown as SDKMessage
-}
+import { assistantMessage, taskNotification, userMessage } from './test-support/messages'
 
 function userToolResult(id: string, content: string): SDKMessage {
   return {
@@ -45,14 +30,6 @@ function userToolResult(id: string, content: string): SDKMessage {
   } as unknown as SDKMessage
 }
 
-function taskNotification(uuid: string, toolUseId: string): SDKMessage {
-  return {
-    type: 'system',
-    uuid,
-    subtype: 'task_notification',
-    tool_use_id: toolUseId,
-  } as unknown as SDKMessage
-}
 
 function uuidsOf(messages: SDKMessage[]): string[] {
   return messages.map((message) => (message as unknown as { uuid: string }).uuid)

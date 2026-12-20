@@ -1,13 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { appRoot, readAppFile } from '../../../test-support/read-app-file'
 import { normalizeSettingsTab } from '../../atoms/settings-tab'
-
-const appRoot = join(import.meta.dir, '../../../..')
-
-function readAppFile(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
-}
 
 const SETTINGS_DIR = 'src/renderer/components/settings'
 

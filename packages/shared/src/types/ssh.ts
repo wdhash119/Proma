@@ -218,8 +218,6 @@ export const SSH_IPC_CHANNELS = {
   READ_REMOTE_FILE: 'ssh:read-remote-file',
   /** 写入远端文本文件 */
   WRITE_REMOTE_FILE: 'ssh:write-remote-file',
-  /** 在远端执行命令 */
-  EXEC_REMOTE: 'ssh:exec-remote',
   /** 查询当前目标的 FSH2 / OpenSSH 运行时通道状态 */
   GET_RUNTIME_STATUS: 'ssh:get-runtime-status',
   /** 列出远端托管后台任务 */

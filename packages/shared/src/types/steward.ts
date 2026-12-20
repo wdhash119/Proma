@@ -86,8 +86,6 @@ export const STEWARD_IPC_CHANNELS = {
   ENABLE: 'steward:enable',
   /** 更新管辖范围、验收策略与远程边界。 */
   UPDATE_CONFIG: 'steward:update-config',
-  /** 配置或工作区发生变化，通知渲染进程刷新。 */
-  CHANGED: 'steward:changed',
 } as const
 export const STEWARD_PROJECT_IPC_CHANNELS = {
   /** 项目或会话归属变化（归档/恢复/移动只经管家工具执行，不再暴露专用 IPC）。 */
@@ -250,7 +248,6 @@ export interface StewardRelayDto {
 
 export const STEWARD_RELAY_IPC_CHANNELS = {
   LIST: 'steward:list-relays',
-  GET: 'steward:get-relay',
   CANCEL: 'steward:cancel-relay',
   CHANGED: 'steward:relays-changed',
   /** 转发进入终态（completed / failed）时推送脱敏 DTO，供桌面端即时提醒。 */

@@ -2158,8 +2158,6 @@ export const AGENT_IPC_CHANNELS = {
   COUNT_ARCHIVED_SESSIONS: 'agent:count-archived-sessions',
   /** 创建会话 */
   CREATE_SESSION: 'agent:create-session',
-  /** 以源会话的会话级设定（人设/委派策略/cwd 模式/工作台布局）为模板创建空会话 */
-  CREATE_SESSION_LIKE_SOURCE: 'agent:create-session-like-source',
   /** 获取当前主进程仍在执行的 Agent 会话快照 */
   ACTIVE_SESSIONS_SNAPSHOT: 'agent:active-sessions-snapshot',
   /** 获取指定会话中仍由主进程持有的 deferred queue 快照。 */

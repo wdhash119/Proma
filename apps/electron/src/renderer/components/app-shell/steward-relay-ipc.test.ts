@@ -22,26 +22,24 @@ const sidebarSource = readAppFile('src/renderer/components/app-shell/LeftSidebar
 const listenersSource = readAppFile('src/renderer/hooks/useGlobalAgentListeners.ts')
 
 describe('智能会话中继 IPC main handler', () => {
-  test('LIST / GET / CANCEL 都先校验来源会话属于已启用智能会话', () => {
+  test('LIST / CANCEL 都先校验来源会话属于已启用智能会话', () => {
     const listIndex = ipcSource.indexOf('STEWARD_RELAY_IPC_CHANNELS.LIST')
-    const getIndex = ipcSource.indexOf('STEWARD_RELAY_IPC_CHANNELS.GET')
     const cancelIndex = ipcSource.indexOf('STEWARD_RELAY_IPC_CHANNELS.CANCEL')
     expect(listIndex).toBeGreaterThan(-1)
-    expect(getIndex).toBeGreaterThan(-1)
     expect(cancelIndex).toBeGreaterThan(-1)
 
     const listBody = ipcSource.slice(listIndex, listIndex + 700)
-    const getBody = ipcSource.slice(getIndex, getIndex + 700)
     const cancelBody = ipcSource.slice(cancelIndex, cancelIndex + 700)
     expect(listBody).toContain('assertStewardOriginSession(originSessionId)')
-    expect(getBody).toContain('assertStewardOriginSession(originSessionId)')
     expect(cancelBody).toContain('assertStewardOriginSession(originSessionId)')
     // 必须使用主进程已校验的 origin.id，不能回传调用方原始字符串。
     expect(listBody).toContain('originSessionId: origin.id')
-    expect(getBody).toContain('getStewardRelayDto(relayId, origin.id)')
     expect(cancelBody).toContain('cancelStewardRelay(relayId, origin.id, reason)')
     expect(listBody).toContain('listStewardRelayDtos')
-    expect(getBody).toContain('getStewardRelayDto')
+  })
+
+  test('单条 GET 链路已退役：ipc 不再注册 STEWARD_RELAY_IPC_CHANNELS.GET handler', () => {
+    expect(ipcSource).not.toMatch(/STEWARD_RELAY_IPC_CHANNELS\.GET\b/)
   })
 
   test('changed / settled 广播订阅中继事件通道，并在启动阶段先 prune 再恢复 outbox', () => {
@@ -57,17 +55,20 @@ describe('智能会话中继 IPC main handler', () => {
 })
 
 describe('智能会话中继 preload API', () => {
-  test('暴露 typed list/get/cancel/changed/settled 方法并转发 originSessionId', () => {
+  test('暴露 typed list/cancel/changed/settled 方法并转发 originSessionId', () => {
     expect(preloadSource).toContain('listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter)')
-    expect(preloadSource).toContain('getStewardRelay: (originSessionId: string, relayId: string)')
     expect(preloadSource).toContain('cancelStewardRelay: (originSessionId: string, relayId: string, reason?: string)')
     expect(preloadSource).toContain('onStewardRelaysChanged: (callback: () => void)')
     expect(preloadSource).toContain('onStewardRelaySettled: (callback: (relay: StewardRelayDto) => void)')
     expect(preloadSource).toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.LIST, originSessionId, filter)')
-    expect(preloadSource).toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.GET, originSessionId, relayId)')
     expect(preloadSource).toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.CANCEL, originSessionId, relayId, reason)')
     expect(preloadSource).toContain("ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.CHANGED, listener)")
     expect(preloadSource).toContain("ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.SETTLED, listener)")
+  })
+
+  test('单条 GET 链路已退役：preload 不再暴露 getStewardRelay 桥接', () => {
+    expect(preloadSource).not.toContain('getStewardRelay:')
+    expect(preloadSource).not.toContain('ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.GET')
   })
 })
 

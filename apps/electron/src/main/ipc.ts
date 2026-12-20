@@ -74,8 +74,6 @@ import type {
   AgentWorkspace,
   SshConfigHostEntry,
   SshCreateDirInput,
-  SshExecInput,
-  SshExecResult,
   SshListDirInput,
   SshListDirResult,
   SshProjectTarget,
@@ -233,7 +231,7 @@ import { loginXaiOAuth, cancelXaiOAuthLogin } from './lib/xai-oauth-service'
 import { loginQianwenOAuth, cancelQianwenOAuthLogin, sanitizeQianwenLoginError } from './lib/qianwen-oauth-service'
 import { openQianwenAuthWindow } from './lib/qianwen-auth-window'
 import type { QianwenAuthWindowHandle } from './lib/qianwen-auth-window'
-import { resolvePiReasoningCapability, resolveModelCapabilitySummariesBatch, resolveModelCapabilitySummary } from './lib/adapters/pi-model-registry'
+import { resolvePiReasoningCapability, resolveModelCapabilitySummariesBatch } from './lib/adapters/pi-model-registry'
 import { serializeCodexCredentials, serializeGithubCopilotCredentials, serializeQianwenPlanQuotaCredentials, serializeXaiCredentials } from '@proma/shared'
 import type { ChangeRequestsActionInput } from '@proma/shared'
 import type { CodexOAuthLoginMethod, QianwenOAuthDeviceCode } from '@proma/shared'
@@ -350,7 +348,6 @@ import {
   listArchivedAgentSessions,
   countArchivedAgentSessions,
   createAgentSession,
-  createAgentSessionLikeSource,
   getAgentSessionMeta,
   getAgentSessionSDKMessagesAsync,
   getAgentSessionSDKMessagesVersioned,
@@ -370,7 +367,7 @@ import { normalizeVisibleEmbeddedSessionIds } from './lib/agent-stream-forwarder
 import { deleteAgentSessionCompletely, releaseAttachedFileWatchers, releaseDirectoryWatcherIfUnreferenced } from './lib/agent-session-delete'
 import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
 import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled } from './lib/steward-events'
-import { cancelStewardRelay, getStewardRelayDto, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
+import { cancelStewardRelay, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
 import {
   assertStewardOriginSession,
 } from './lib/adapters/pi-steward-tools'
@@ -1777,17 +1774,6 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // 解析模型能力自动检测摘要（供模型设置界面展示默认值与识别状态）
-  ipcMain.handle(
-    CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES,
-    async (_, provider: import('@proma/shared').ProviderType, modelId: string): Promise<import('@proma/shared').ModelCapabilitySummary> => {
-      if (typeof provider !== 'string' || !provider || typeof modelId !== 'string' || !modelId.trim()) {
-        throw new Error('解析模型能力需要有效的供应商与模型 ID')
-      }
-      return resolveModelCapabilitySummary(provider, modelId.trim())
-    }
-  )
-
   // 批量解析模型能力自动检测摘要（单次 IPC，去重后逐项返回；单项失败仅跳过）
   ipcMain.handle(
     CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES_BATCH,
@@ -2312,26 +2298,6 @@ export function registerIpcHandlers(): void {
     async (_, title?: string, channelId?: string, workspaceId?: string, modelId?: string, isDraft?: boolean): Promise<AgentSessionMeta> => {
       if (isDraft !== undefined && typeof isDraft !== 'boolean') throw new Error('Agent 草稿状态非法')
       const session = createAgentSession(title, channelId, workspaceId, modelId, undefined, undefined, isDraft)
-      feishuBridgeManager.ensureSessionMirror(session).catch((error) => {
-        console.error('[飞书 Session 镜像] 新会话建群失败:', error)
-      })
-      return session
-    }
-  )
-
-  // 以源会话的会话级设定为模板创建空会话（「从此处重新问」首条消息场景）
-  ipcMain.handle(
-    AGENT_IPC_CHANNELS.CREATE_SESSION_LIKE_SOURCE,
-    async (
-      _,
-      sourceSessionId: string,
-      title?: string,
-      channelId?: string,
-      workspaceId?: string,
-      modelId?: string,
-    ): Promise<AgentSessionMeta> => {
-      if (!sourceSessionId) throw new Error('缺少源会话 ID')
-      const session = createAgentSessionLikeSource(sourceSessionId, title, channelId, workspaceId, modelId)
       feishuBridgeManager.ensureSessionMirror(session).catch((error) => {
         console.error('[飞书 Session 镜像] 新会话建群失败:', error)
       })
@@ -2925,10 +2891,6 @@ export function registerIpcHandlers(): void {
     return sshSessionManager.writeFileText(input.target, input.filePath, input.content)
   })
 
-  ipcMain.handle(SSH_IPC_CHANNELS.EXEC_REMOTE, async (_, input: SshExecInput): Promise<SshExecResult> => {
-    return sshSessionManager.exec(input.target, input.command, { cwd: input.cwd, timeoutMs: input.timeoutMs })
-  })
-
   ipcMain.handle(SSH_IPC_CHANNELS.GET_RUNTIME_STATUS, async (_, target: SshProjectTarget): Promise<SshRuntimeStatus> => {
     const runtime = sshSessionManager.getRuntimeStatus(target)
     return {
@@ -3080,12 +3042,6 @@ export function registerIpcHandlers(): void {
 
   // ===== 管家（Steward） =====
 
-  const broadcastStewardChanged = (): void => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send(STEWARD_IPC_CHANNELS.CHANGED)
-    }
-  }
-
   ipcMain.handle(
     STEWARD_IPC_CHANNELS.GET_CONFIG,
     async (): Promise<import('@proma/shared').StewardConfig> => getStewardConfig()
@@ -3101,7 +3057,6 @@ export function registerIpcHandlers(): void {
         .sort((a, b) => b.updatedAt - a.updatedAt)[0]
       // 启用智能会话：创建工作区并复用或新建首个默认标题会话（新智能会话，首条消息后自动命名）。
       const session = existingSession ?? createAgentSession(undefined, channelId, workspace.id, modelId)
-      broadcastStewardChanged()
       return { config, workspace, session }
     }
   )
@@ -3110,7 +3065,6 @@ export function registerIpcHandlers(): void {
     STEWARD_IPC_CHANNELS.UPDATE_CONFIG,
     async (_, input: import('@proma/shared').StewardUpdateConfigInput): Promise<import('@proma/shared').StewardConfig> => {
       const config = updateStewardConfig(input)
-      broadcastStewardChanged()
       return config
     }
   )
@@ -3146,14 +3100,6 @@ export function registerIpcHandlers(): void {
       const origin = assertStewardOriginSession(originSessionId)
       // 使用主进程已校验的会话 ID，避免调用方尾随空格等导致过滤失效。
       return listStewardRelayDtos({ ...filter, originSessionId: origin.id })
-    }
-  )
-
-  ipcMain.handle(
-    STEWARD_RELAY_IPC_CHANNELS.GET,
-    async (_, originSessionId: string, relayId: string): Promise<import('@proma/shared').StewardRelayDto | undefined> => {
-      const origin = assertStewardOriginSession(originSessionId)
-      return getStewardRelayDto(relayId, origin.id)
     }
   )
 

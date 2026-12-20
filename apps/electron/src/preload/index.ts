@@ -18,7 +18,6 @@ import type {
   ChannelDirectTestInput,
   FetchModelsInput,
   FetchModelsResult,
-  ModelCapabilitySummary,
   ProviderType,
   ChannelPlanQuotaResult,
   CodexOAuthLoginResult,
@@ -43,13 +42,11 @@ import type {
   AgentWorkspace,
   SshConfigHostEntry,
   SshCreateDirInput,
-  SshExecInput,
   ExternalApiServerStatus,
   SessionApiTokenSummary,
   CreateSessionApiTokenInput,
   CreateSessionApiTokenResult,
   UpdateExternalApiConfigInput,
-  SshExecResult,
   SshListDirInput,
   SshListDirResult,
   SshProjectTarget,
@@ -382,9 +379,6 @@ export interface ElectronAPI {
   /** 从供应商拉取可用模型列表（直接传入凭证，无需已保存渠道） */
   fetchModels: (input: FetchModelsInput) => Promise<FetchModelsResult>
 
-  /** 解析模型能力自动检测摘要（供模型设置界面展示默认值与识别状态） */
-  resolveModelCapabilities: (provider: ProviderType, modelId: string) => Promise<ModelCapabilitySummary>
-
   /** 批量解析模型能力自动检测摘要（单次 IPC，失败项不出现在 summaries 中） */
   resolveModelCapabilitiesBatch: (
     provider: ProviderType,
@@ -561,9 +555,6 @@ export interface ElectronAPI {
   /** 创建 Agent 会话；草稿会话在首条消息发送前不会出现在侧栏。 */
   createAgentSession: (title?: string, channelId?: string, workspaceId?: string, modelId?: string, isDraft?: boolean) => Promise<AgentSessionMeta>
 
-  /** 以源会话的人设/委派策略/cwd 模式/工作台布局为模板创建空会话（首条消息重问使用）。 */
-  createAgentSessionLikeSource: (sourceSessionId: string, title?: string, channelId?: string, workspaceId?: string, modelId?: string) => Promise<AgentSessionMeta>
-
   /** 获取当前主进程仍在执行的 Agent 会话，供 renderer 重载后恢复运行态 */
   listActiveAgentSessionSnapshots: () => Promise<AgentActiveSessionSnapshot[]>
 
@@ -687,7 +678,6 @@ export interface ElectronAPI {
   createSshRemoteDir: (input: SshCreateDirInput) => Promise<string>
   readSshRemoteFile: (input: SshReadFileInput) => Promise<string>
   writeSshRemoteFile: (input: SshWriteFileInput) => Promise<void>
-  execSshRemote: (input: SshExecInput) => Promise<SshExecResult>
   getSshRuntimeStatus: (target: SshProjectTarget) => Promise<SshRuntimeStatus>
   listSshBgJobs: (target: SshProjectTarget) => Promise<SshBgJobSummary[]>
   getSshBgLogs: (input: { target: SshProjectTarget; jobId: string; offset?: number; tailLines?: number; maxBytes?: number }) => Promise<SshBgLogsPayload>
@@ -720,17 +710,11 @@ export interface ElectronAPI {
   /** 更新管辖范围、验收策略与远程边界 */
   updateStewardConfig: (input: StewardUpdateConfigInput) => Promise<StewardConfig>
 
-  /** 管家配置或工作区变化 */
-  onStewardChanged: (callback: () => void) => () => void
-
   /** 项目或会话归属变化 */
   onStewardProjectsChanged: (callback: () => void) => () => void
 
   /** 读取管家中继列表（脱敏 DTO）；originSessionId 必须是管家会话。 */
   listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter) => Promise<StewardRelayDto[]>
-
-  /** 读取单条智能会话中继（脱敏 DTO）。 */
-  getStewardRelay: (originSessionId: string, relayId: string) => Promise<StewardRelayDto | undefined>
 
   /** 取消运行中的转发任务（脱敏 DTO）；originSessionId 必须是智能会话。 */
   cancelStewardRelay: (originSessionId: string, relayId: string, reason?: string) => Promise<StewardRelayDto>
@@ -1595,10 +1579,6 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.FETCH_MODELS, input)
   },
 
-  resolveModelCapabilities: (provider: ProviderType, modelId: string) => {
-    return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES, provider, modelId)
-  },
-
   resolveModelCapabilitiesBatch: (provider: ProviderType, modelIds: string[]) => {
     return ipcRenderer.invoke(CHANNEL_IPC_CHANNELS.RESOLVE_MODEL_CAPABILITIES_BATCH, { provider, modelIds })
   },
@@ -1820,10 +1800,6 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.CREATE_SESSION, title, channelId, workspaceId, modelId, isDraft)
   },
 
-  createAgentSessionLikeSource: (sourceSessionId: string, title?: string, channelId?: string, workspaceId?: string, modelId?: string) => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.CREATE_SESSION_LIKE_SOURCE, sourceSessionId, title, channelId, workspaceId, modelId)
-  },
-
   listActiveAgentSessionSnapshots: () => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.ACTIVE_SESSIONS_SNAPSHOT)
   },
@@ -1988,7 +1964,6 @@ const electronAPI: ElectronAPI = {
   createSshRemoteDir: (input: SshCreateDirInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.CREATE_REMOTE_DIR, input),
   readSshRemoteFile: (input: SshReadFileInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.READ_REMOTE_FILE, input),
   writeSshRemoteFile: (input: SshWriteFileInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.WRITE_REMOTE_FILE, input),
-  execSshRemote: (input: SshExecInput) => ipcRenderer.invoke(SSH_IPC_CHANNELS.EXEC_REMOTE, input),
   getSshRuntimeStatus: (target: SshProjectTarget) => ipcRenderer.invoke(SSH_IPC_CHANNELS.GET_RUNTIME_STATUS, target),
   listSshBgJobs: (target: SshProjectTarget) => ipcRenderer.invoke(SSH_IPC_CHANNELS.BG_LIST, target),
   getSshBgLogs: (input: { target: SshProjectTarget; jobId: string; offset?: number; tailLines?: number; maxBytes?: number }) => ipcRenderer.invoke(SSH_IPC_CHANNELS.BG_LOGS, input),
@@ -2018,12 +1993,6 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(STEWARD_IPC_CHANNELS.UPDATE_CONFIG, input)
   },
 
-  onStewardChanged: (callback: () => void) => {
-    const listener = (): void => callback()
-    ipcRenderer.on(STEWARD_IPC_CHANNELS.CHANGED, listener)
-    return () => { ipcRenderer.removeListener(STEWARD_IPC_CHANNELS.CHANGED, listener) }
-  },
-
   onStewardProjectsChanged: (callback: () => void) => {
     const listener = (): void => callback()
     ipcRenderer.on(STEWARD_PROJECT_IPC_CHANNELS.CHANGED, listener)
@@ -2032,10 +2001,6 @@ const electronAPI: ElectronAPI = {
 
   listStewardRelays: (originSessionId: string, filter?: StewardRelayListFilter) => {
     return ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.LIST, originSessionId, filter)
-  },
-
-  getStewardRelay: (originSessionId: string, relayId: string) => {
-    return ipcRenderer.invoke(STEWARD_RELAY_IPC_CHANNELS.GET, originSessionId, relayId)
   },
 
   cancelStewardRelay: (originSessionId: string, relayId: string, reason?: string) => {

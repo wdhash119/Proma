@@ -705,8 +705,6 @@ export const CHANNEL_IPC_CHANNELS = {
   DECRYPT_KEY: 'channel:decrypt-key',
   /** 从供应商拉取可用模型列表 */
   FETCH_MODELS: 'channel:fetch-models',
-  /** 解析模型能力自动检测摘要（供设置界面展示默认值与识别状态） */
-  RESOLVE_MODEL_CAPABILITIES: 'channel:resolve-model-capabilities',
   /** 批量解析模型能力自动检测摘要（单次 IPC，去重后逐项返回） */
   RESOLVE_MODEL_CAPABILITIES_BATCH: 'channel:resolve-model-capabilities-batch',
   /** 直接测试连接（无需已保存渠道，传入明文凭证） */

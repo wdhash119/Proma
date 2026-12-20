@@ -317,4 +317,24 @@ describe('transcript-index-service (Memory v2 P1-b)', () => {
     expect(hits).toHaveLength(1)
     expect(hits[0]!.sessionId).toBe('sess-alpha-2')
   })
+
+  test('会话归属工作区变化后清理旧工作区孤儿 chunk，不泄露旧片段', () => {
+    const deps = createDeps()
+    // 先索引 alpha
+    const before = searchWorkspaceTranscriptIndex({ workspaceSlug: 'alpha', query: '增量同步' }, deps)
+    expect(before).toHaveLength(1)
+
+    // 把 sess-alpha-2 改归 beta，并在 beta 同步一次
+    sessions = sessions.map((session) =>
+      session.id === 'sess-alpha-2' ? { ...session, workspaceId: 'ws-beta-id' } : session,
+    )
+    const betaHits = searchWorkspaceTranscriptIndex({ workspaceSlug: 'beta', query: '我们决定将主控端口' }, deps)
+    expect(betaHits).toHaveLength(1)
+    expect(betaHits![0]!.sessionId).toBe('sess-alpha-2')
+
+    // alpha 侧同步后不应再搜到已迁走的会话片段
+    const alphaHits = searchWorkspaceTranscriptIndex({ workspaceSlug: 'alpha', query: '我们决定将主控端口' }, deps)
+    expect(alphaHits).not.toBeNull()
+    expect(alphaHits!.map((h) => h.sessionId)).not.toContain('sess-alpha-2')
+  })
 })

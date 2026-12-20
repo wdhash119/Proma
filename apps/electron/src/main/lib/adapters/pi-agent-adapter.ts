@@ -1036,8 +1036,8 @@ function buildPromaProductToolDefinitions(
     sdk.defineTool({
       name: 'MemorySearch',
       label: '检索记忆',
-      description: '按词法跨全局画像与项目记忆逐行检索，返回来源、行号、命中片段与得分。中文按 2-gram、英文与版本号/路径按完整 token 及其子段匹配，按命中权重与查询覆盖率排序；不做同义词与语义联想。用于写入前确认已有事实，避免重复记账；结果只是词法候选，冲突事实必须读取原文核对，不能只按分数裁决。',
-      promptSnippet: '跨全局画像与项目记忆检索已有事实（中文按 2-gram、英文/版本号/路径按完整 token 与子段，词法匹配不做语义联想）。',
+      description: '跨全局画像与项目记忆检索，返回来源、行号、命中片段与得分：保留原有逐行词法匹配（中文 2-gram、英文/版本号/路径按完整 token 与子段匹配，按命中权重与查询覆盖率排序），并在派生索引可用时融合 Markdown 小节 FTS5 检索与 1-hop 双向链接提示；不做同义词与语义联想。用于写入前确认已有事实，避免重复记账；结果只是检索候选，冲突事实必须读取原文核对，不能只按分数裁决。',
+      promptSnippet: '跨全局画像与项目记忆检索已有事实（词法逐行 + 小节 FTS5 + 1-hop 链接提示，不做语义联想）。',
       parameters: Type.Object({
         query: Type.String({ description: '检索文本；中文按 2-gram 分词，英文短语、版本号与路径按完整 token 及子段匹配，重复词不会加权。' }),
         limit: Type.Optional(Type.Number({ description: '最多返回条数，默认 20。' })),
@@ -1123,8 +1123,8 @@ function buildPromaProductToolDefinitions(
     sdk.defineTool({
       name: 'MemoryAudit',
       label: '记忆审计',
-      description: '只读启发式审计当前工作区记忆，按 exact-duplicate、near-duplicate、possible-conflict、unindexed-theme、dangling-route 五类列出候选。候选基于字面相似度与索引链接，不是语义结论，也不判断哪条正确、哪条更新，不自动合并或删除：每条命中都必须读取原文人工确认，删除、合并或改写仍要按正常记忆流程逐步确认。审计过程不修改任何文件、不产生历史快照。',
-      promptSnippet: '只读审计记忆重复与路由候选。',
+      description: '只读启发式审计当前工作区记忆，按 exact-duplicate、near-duplicate、possible-conflict、unindexed-theme、dangling-route、broken-wikilink、orphan-theme 七类列出候选（含重复小节标题）。候选基于字面相似度与索引/链接结构，不是语义结论，也不判断哪条正确、哪条更新，不自动合并或删除：每条命中都必须读取原文人工确认，删除、合并或改写仍要按正常记忆流程逐步确认。审计过程不修改任何文件、不产生历史快照。',
+      promptSnippet: '只读审计记忆重复、路由与主题互链候选。',
       parameters: Type.Object({
         limit: Type.Optional(Type.Number({ description: '每类发现最多返回条数，默认 20，范围 1–50。' })),
       }),
@@ -1937,7 +1937,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       // 仅当会话配了用户 MCP 工具（orchestrator 显式传入的白名单）才启用 deferred + 检索回退；
       // 内置 planning/automation 产品工具虽用 mcp__ 前缀但永不裁剪，无用户 MCP 的会话零变化。
       const deferrableMcpNames = new Set(input.mcpToolNames ?? [])
-      const useToolSearch = deferrableMcpNames.size > 0
+      // Dreaming 只读整理模式完全不注册 MCP 工具与 tool_search，白名单只面向受信任的产品工具。
+      const isDreamMode = input.memoryDreamMode === true
+      const useToolSearch = !isDreamMode && deferrableMcpNames.size > 0
       const piContextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW
       const liveCompactBigGateTokens = input.liveCompact?.thresholds.bigGateTokens
       // 先拿真实加载结果，再决定原生压缩保留线：请求开关本身不构成“算法就绪”。
@@ -1978,16 +1980,19 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           memoryDreamMode: input.memoryDreamMode === true,
           isDelegation: input.triggeredBy === 'delegation',
         }),
-        ...wrapCustomToolDefinitions(
-          input.customTools === undefined
-            ? undefined
-            : useToolSearch
-              ? deferMcpToolsForToolSearch(input.customTools, deferrableMcpNames)
-              : stripMcpToolSearchFields(input.customTools),
-          input.canUseTool,
-        ),
+        // Dreaming 模式下不注册任何 MCP 自定义工具，避免同名工具绕过按名称过滤的白名单。
+        ...(isDreamMode
+          ? []
+          : wrapCustomToolDefinitions(
+              input.customTools === undefined
+                ? undefined
+                : useToolSearch
+                  ? deferMcpToolsForToolSearch(input.customTools, deferrableMcpNames)
+                  : stripMcpToolSearchFields(input.customTools),
+              input.canUseTool,
+            )),
       ]
-      const customTools = input.memoryDreamMode === true
+      const customTools = isDreamMode
         ? rawCustomTools.filter((tool) => MEMORY_DREAM_ALLOWED_TOOLS.has(tool.name))
         : rawCustomTools
 

@@ -14,6 +14,7 @@ import {
   dismissDreamProposal,
   gcDreamProposals,
   getWorkspaceDreamsDir,
+  IDLE_DREAM_FAILURE_COOLDOWN_MS,
   IDLE_DREAM_MIN_INTERVAL_MS,
   isSafeAutoApplyDreamItem,
   listDreamProposals,
@@ -125,6 +126,74 @@ describe('memory-dream-service (Memory v2 P1-a)', () => {
     expect(docAfter.content).not.toContain('构建工具：Vite')
   })
 
+  test('同一目标文件的多条增量提案项按顺序应用，不会因首项改写 revision 而全部 stale', async () => {
+    const docBefore = readMemoryDocument('MEMORY.md', workspaceSlug)
+    const proposal = submitDreamProposal(
+      workspaceSlug,
+      {
+        summary: '同目标多条新增',
+        items: [
+          {
+            kind: 'add',
+            target: 'MEMORY.md',
+            baseRevision: docBefore.revision,
+            rationale: '新增第一条',
+            operations: [{ op: 'add', entry: '- 第一条整理规则。' }],
+          },
+          {
+            kind: 'add',
+            target: 'MEMORY.md',
+            baseRevision: docBefore.revision,
+            rationale: '新增第二条',
+            operations: [{ op: 'add', entry: '- 第二条整理规则。' }],
+          },
+        ],
+      },
+      roots,
+    )
+
+    const applied = await applyDreamProposalItems({ workspaceSlug, proposalId: proposal.id }, roots)
+    expect(applied.appliedItemIds).toHaveLength(2)
+    expect(applied.staleItemIds).toHaveLength(0)
+    expect(applied.proposal.status).toBe('applied')
+    const docAfter = readMemoryDocument('MEMORY.md', workspaceSlug)
+    expect(docAfter.content).toContain('第一条整理规则')
+    expect(docAfter.content).toContain('第二条整理规则')
+  })
+
+  test('同目标首项已应用后，后续整篇 content 覆盖项判 stale 避免抹掉前项修改', async () => {
+    const docBefore = readMemoryDocument('MEMORY.md', workspaceSlug)
+    const proposal = submitDreamProposal(
+      workspaceSlug,
+      {
+        summary: '增量后接整篇覆盖',
+        items: [
+          {
+            kind: 'add',
+            target: 'MEMORY.md',
+            baseRevision: docBefore.revision,
+            rationale: '先增量',
+            operations: [{ op: 'add', entry: '- 增量规则。' }],
+          },
+          {
+            kind: 'correct',
+            target: 'MEMORY.md',
+            baseRevision: docBefore.revision,
+            rationale: '整篇重写',
+            content: '# 重写后的索引\n\n- 只剩重写内容\n',
+          },
+        ],
+      },
+      roots,
+    )
+
+    const applied = await applyDreamProposalItems({ workspaceSlug, proposalId: proposal.id }, roots)
+    expect(applied.appliedItemIds).toHaveLength(1)
+    expect(applied.staleItemIds).toHaveLength(1)
+    expect(applied.proposal.items[1]?.status).toBe('stale')
+    expect(readMemoryDocument('MEMORY.md', workspaceSlug).content).toContain('增量规则')
+  })
+
   test('单份提案超过 256 KiB 被拒绝，GC 限制每工作区最多保留 20 份', () => {
     const doc = readMemoryDocument('MEMORY.md', workspaceSlug)
     expect(() =>
@@ -230,5 +299,28 @@ describe('memory-dream-service (Memory v2 P1-a)', () => {
     })
     expect(ok.eligible).toBe(true)
     expect(ok.newSessionIds).toHaveLength(3)
+
+    // 失败冷却：1 小时内不重试，超过冷却后可再次触发
+    expect(
+      shouldTriggerIdleDream(workspaceSlug, now, {
+        getDreamState: () => ({
+          autoMode: 'idle_propose',
+          lastDreamedAt: now - IDLE_DREAM_MIN_INTERVAL_MS - 1000,
+          lastFailedAt: now - 60 * 1000,
+        }),
+        listRecentSessions: () => fakeSessions,
+      }).eligible,
+    ).toBe(false)
+
+    expect(
+      shouldTriggerIdleDream(workspaceSlug, now, {
+        getDreamState: () => ({
+          autoMode: 'idle_propose',
+          lastDreamedAt: now - IDLE_DREAM_MIN_INTERVAL_MS - 1000,
+          lastFailedAt: now - IDLE_DREAM_FAILURE_COOLDOWN_MS - 1000,
+        }),
+        listRecentSessions: () => fakeSessions,
+      }).eligible,
+    ).toBe(true)
   })
 })

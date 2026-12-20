@@ -50,7 +50,7 @@ import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { recordSkillUsage } from './skill-usage-service'
 import { appendSDKMessages, updateAgentSessionMeta, getAgentSessionMeta, getAgentSessionMessages, removeSDKErrorMessage, updateSDKUserMessageSkillActivations, rewindPiAgentSession, resolveAgentCwd, getActiveWorktreePath, getAgentCwdMode, getSessionWorkbenchLayout, isAgentSessionDeleting, isDefaultAgentSessionTitle } from './agent-session-manager'
 import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved, isWorkspaceTranscriptSearchEnabled } from './agent-workspace-manager'
-import { MEMORY_DREAM_ALLOWED_TOOLS } from './memory-dream-service'
+import { MEMORY_DREAM_ALLOWED_TOOLS, maybeTriggerIdleDream } from './memory-dream-service'
 import { getLocalProjectRootStatus } from './project-root-health'
 import { getMcpApiKeyEnvironment, getMcpOAuthHeaders } from './mcp-oauth-service'
 import { existsSync } from 'node:fs'
@@ -971,6 +971,12 @@ export class AgentOrchestrator {
     ): void => {
       releaseActiveRun()
       callbacks.onComplete(messages, { ...opts, runGeneration })
+      // 前台会话正常完成后，按工作区设置异步检查是否满足空闲 Dreaming 条件；
+      // 自动化/委派/外部桥接与 Dreaming 自身不触发，避免递归与无人值守副作用。
+      const isDreamCompletion = input.memoryDreamMode === true || sessionMeta?.memoryDreamMode === true
+      if (!isDreamCompletion && !input.triggeredBy && workspaceSlug && opts?.stoppedByUser !== true) {
+        maybeTriggerIdleDream(workspaceSlug)
+      }
     }
     const failRun = (
       error: string,
@@ -1387,6 +1393,8 @@ export class AgentOrchestrator {
         memoryGuidance,
         memoryRefreshOpportunity,
         injectedMemory,
+        memoryProposeOnly: input.triggeredBy === 'delegation',
+        transcriptSearchEnabled: !isMemoryDreamMode && !!workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug),
         selfControlAvailable,
         instructionContext,
         persona: sessionPersona,

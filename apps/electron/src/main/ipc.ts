@@ -2279,7 +2279,7 @@ export function registerIpcHandlers(): void {
   // 获取 Agent 会话列表
   ipcMain.handle(
     AGENT_IPC_CHANNELS.LIST_SESSIONS,
-    async (): Promise<AgentSessionMeta[]> => listAgentSessions()
+    async (): Promise<AgentSessionMeta[]> => listAgentSessions().filter((session) => session.memoryDreamMode !== true)
   )
 
   // 获取未归档会话列表（侧栏 active 视图）

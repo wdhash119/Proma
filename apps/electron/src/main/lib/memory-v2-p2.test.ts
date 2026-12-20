@@ -10,7 +10,9 @@ import {
   splitMarkdownSections,
 } from './memory-index-service'
 import {
+  CANDIDATE_GC_MAX_AGE_MS,
   formatPendingCandidatesForWake,
+  gcMemoryCandidates,
   getParentCandidatesFilePath,
   listPendingMemoryCandidates,
   markMemoryCandidatesStatus,
@@ -111,6 +113,27 @@ describe('Memory v2 P2: 块级操作 + Wiki 审计 + 混合检索 + 单写者候
         { op: 'upsert-section', heading: '# 非法一级标题', body: '- 测试' },
       ]),
     ).toThrow(MemoryError)
+
+    // upsert-section 不允许制造重复的 - 条目（body 内部或与文件其他位置）
+    expect(() =>
+      applyMemoryOperations(initial, [
+        {
+          op: 'upsert-section',
+          heading: '### 经验：重复条目',
+          body: ['- 结论：新增一条', '- 结论：新增一条'].join('\n'),
+        },
+      ]),
+    ).toThrow(/重复/)
+
+    expect(() =>
+      applyMemoryOperations(initial, [
+        {
+          op: 'upsert-section',
+          heading: '### 经验：与已有条目重复',
+          body: '- 结论：优先使用单行锚点',
+        },
+      ]),
+    ).toThrow(/重复/)
   })
 
   test('§6.1 轻量 Wiki 双向链接审计检出 broken-wikilink、orphan-theme 与重复小节标题', () => {
@@ -252,6 +275,12 @@ describe('Memory v2 P2: 块级操作 + Wiki 审计 + 混合检索 + 单写者候
 
     const remaining = listPendingMemoryCandidates(workspaceSlug, parentId)
     expect(remaining.map((item) => item.candidateId)).toEqual([c2.candidateId])
+
+    // GC：已消费记录超过保留期后清理，pending 保留
+    markMemoryCandidatesStatus(workspaceSlug, parentId, [c2.candidateId], 'dismissed')
+    const removed = gcMemoryCandidates(workspaceSlug, Date.now() + CANDIDATE_GC_MAX_AGE_MS + 1000)
+    expect(removed).toBeGreaterThanOrEqual(1)
+    expect(listPendingMemoryCandidates(workspaceSlug, parentId)).toHaveLength(0)
   })
 
   test('§6.3 契约：委派子会话屏蔽 MemoryUpdate 与 buildMemoryExtraTools，改为注入 MemoryPropose', () => {

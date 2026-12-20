@@ -10,10 +10,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { MemoryCandidateRecord } from '@proma/shared'
 import { peekWorkspaceMemoryDirectory } from './memory-service'
+import { writeTextFileAtomic } from './safe-file'
 
 const CANDIDATES_DIR_NAME = '.candidates'
 const MAX_RULE_CHARS = 800
@@ -21,6 +22,10 @@ const MAX_EVIDENCE_CHARS = 800
 const MAX_PITFALL_CHARS = 600
 const MAX_TARGET_CHARS = 120
 const MAX_WAKE_PREVIEW_CANDIDATES = 8
+/** 已消费/已忽略候选的保留时间；超期后由 GC 清理。 */
+export const CANDIDATE_GC_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
+/** 单个父会话候选文件的最大记录数；超出时优先丢弃最旧的已完结记录，再丢弃最旧的 pending。 */
+export const MAX_CANDIDATES_PER_FILE = 300
 
 export interface ProposeMemoryCandidateInput {
   workspaceSlug: string
@@ -89,6 +94,8 @@ export function proposeMemoryCandidate(input: ProposeMemoryCandidateInput): Memo
   const filePath = getParentCandidatesFilePath(workspaceSlug, parentSessionId)
   mkdirSync(getMemoryCandidatesDir(workspaceSlug), { recursive: true })
   appendFileSync(filePath, `${JSON.stringify(record)}\n`, 'utf-8')
+  // 追加式写入保持低开销；每次追加后顺手做一次轻量 GC，防止候选文件无限增长。
+  try { gcMemoryCandidates(workspaceSlug) } catch { /* ignore */ }
   return record
 }
 
@@ -184,11 +191,85 @@ export function markMemoryCandidatesStatus(
 
   if (updatedCount > 0) {
     const content = nextRecords.map((item) => JSON.stringify(item)).join('\n')
-    writeFileSync(filePath, content ? `${content}\n` : '', 'utf-8')
+    // 压缩回写走 safe-file 原子写，避免直接 writeFileSync 截断或崩溃时丢记录。
+    writeTextFileAtomic(filePath, content ? `${content}\n` : '')
   }
 
   const remainingPendingCount = nextRecords.filter((item) => item.status === 'pending').length
   return { updatedCount, remainingPendingCount }
+}
+
+/**
+ * 清理工作区 `.candidates/` 下的过期记录与超量记录。
+ * - 已完结（consumed/dismissed）超过 30 天的记录删除；
+ * - 单文件超过 MAX_CANDIDATES_PER_FILE 时，优先丢弃最旧的已完结记录，再丢弃最旧的 pending；
+ * - 空文件直接删除。
+ */
+export function gcMemoryCandidates(workspaceSlug: string, now = Date.now()): number {
+  const slug = workspaceSlug.trim()
+  if (!slug) return 0
+  const dir = getMemoryCandidatesDir(slug)
+  if (!existsSync(dir)) return 0
+
+  let entries: string[] = []
+  try {
+    entries = readdirSync(dir).filter((name) => name.endsWith('.jsonl'))
+  } catch {
+    return 0
+  }
+
+  let removed = 0
+  for (const name of entries) {
+    const filePath = join(dir, name)
+    try {
+      if (statSync(filePath).size === 0) {
+        rmSync(filePath, { force: true })
+        continue
+      }
+    } catch {
+      continue
+    }
+
+    const records = readCandidatesFile(filePath)
+    if (records.length === 0) continue
+
+    const kept = records.filter((record) => {
+      if (record.status === 'pending') return true
+      const finishedAt = record.consumedAt ?? record.createdAt
+      if (now - finishedAt <= CANDIDATE_GC_MAX_AGE_MS) return true
+      removed += 1
+      return false
+    })
+
+    if (kept.length > MAX_CANDIDATES_PER_FILE) {
+      const overflow = kept.length - MAX_CANDIDATES_PER_FILE
+      // 优先淘汰已完结的最旧记录；仍超量时再淘汰最旧的 pending。
+      const ordered = [...kept].sort((a, b) => {
+        const aTerminal = a.status !== 'pending' ? 0 : 1
+        const bTerminal = b.status !== 'pending' ? 0 : 1
+        if (aTerminal !== bTerminal) return aTerminal - bTerminal
+        return a.createdAt - b.createdAt
+      })
+      const dropIds = new Set(ordered.slice(0, overflow).map((item) => item.candidateId))
+      removed += dropIds.size
+      const filtered = kept.filter((item) => !dropIds.has(item.candidateId))
+      kept.length = 0
+      kept.push(...filtered)
+    }
+
+    if (kept.length === 0) {
+      try {
+        rmSync(filePath, { force: true })
+      } catch { /* ignore */ }
+      continue
+    }
+
+    if (kept.length !== records.length) {
+      const content = kept.sort((a, b) => a.createdAt - b.createdAt).map((item) => JSON.stringify(item)).join('\n')
+      writeTextFileAtomic(filePath, `${content}\n`)
+    }
+  }
+  return removed
 }
 
 /**

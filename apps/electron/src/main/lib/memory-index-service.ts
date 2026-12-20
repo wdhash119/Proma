@@ -95,6 +95,8 @@ interface MemoryFtsRow {
 
 const nodeRequire = createRequire(import.meta.url)
 const pendingReindexTimers = new Map<string, ReturnType<typeof setTimeout>>()
+/** 已成功探测 FTS5 并建表的 dbPath；后续检索跳过重复探测与 DDL。 */
+const initializedIndexDbPaths = new Set<string>()
 
 function defaultMemoryIndexDbPath(): string {
   return join(getConfigDir(), 'cache', 'memory-index.sqlite')
@@ -146,6 +148,7 @@ function openReadyMemoryIndexDb(
   let db: TranscriptSqliteDatabase | null = null
   try {
     db = openDatabase(dbPath)
+    if (initializedIndexDbPaths.has(dbPath)) return db
     db.exec('CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(x);')
     db.exec('DROP TABLE temp._fts5_probe;')
     db.exec(`
@@ -206,8 +209,10 @@ function openReadyMemoryIndexDb(
         VALUES (new.id, new.heading, new.content, new.tokens_cjk);
       END;
     `)
+    initializedIndexDbPaths.add(dbPath)
     return db
   } catch (error) {
+    initializedIndexDbPaths.delete(dbPath)
     try { db?.close?.() } catch { /* ignore */ }
     console.warn('[MemoryIndex] 派生 FTS5 记忆索引不可用，自动降级为词法检索:', error)
     return null
@@ -217,6 +222,21 @@ function openReadyMemoryIndexDb(
 /**
  * 按 Markdown 二级/三级标题将记忆文件切分为结构化小节块，并提取 1-hop 双向链接目标。
  */
+/** 在小节内容中定位与查询匹配的行，使 FTS 命中的行号与词法命中的行号尽量对齐、便于融合去重。 */
+function locateMatchingLine(content: string, queryLower: string, tokens: string[]): { offset: number; text: string } {
+  const lines = content.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    const lower = line.toLowerCase()
+    if (lower.includes(queryLower) || tokens.some((token) => lower.includes(token))) {
+      const text = line.trim()
+      if (text) return { offset: i, text }
+    }
+  }
+  const first = lines.find((line) => line.trim())?.trim() ?? ''
+  return { offset: 0, text: first }
+}
+
 export function splitMarkdownSections(content: string): MemorySectionChunk[] {
   const normalized = content.replace(/\r\n/g, '\n')
   const lines = normalized.split('\n')
@@ -476,6 +496,8 @@ export function searchMemoryHybrid(
   }> = []
 
   const matchQuery = buildFts5MatchQuery(trimmed)
+  const queryLower = trimmed.toLowerCase()
+  const queryTokens = queryLower.split(/[\s,，。；;、]+/).filter((token) => token.length > 0)
   const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
   if (matchQuery) {
     const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
@@ -512,17 +534,20 @@ export function searchMemoryHybrid(
           } catch {
             // ignore malformed JSON
           }
-          const firstNonEmpty = row.content.split('\n').find((line) => line.trim())?.trim() ?? row.heading
+          const located = locateMatchingLine(row.content, queryLower, queryTokens)
+          const line = (Number(row.start_line) || 1) + located.offset
           ftsHits.push({
             workspaceSlug: row.workspace_slug,
             target: row.target,
             heading: row.heading,
-            line: Number(row.start_line) || 1,
-            text: firstNonEmpty.slice(0, 300),
+            line,
+            text: (located.text || row.heading).slice(0, 300),
             linkedTargets,
           })
         }
       } catch (error) {
+        // 索引损坏/被外部删除时重置初始化标记，下次调用重新探测并建表。
+        initializedIndexDbPaths.delete(dbPath)
         console.warn('[MemoryIndex] FTS5 小节检索异常，自动降级为词法检索:', error)
       } finally {
         try { db.close?.() } catch { /* ignore */ }
@@ -530,8 +555,10 @@ export function searchMemoryHybrid(
     }
   }
 
-  // 1-hop 双向链接映射（确保降级路径同样支持关联主题提示）
-  const linkMap = buildTargetLinkMap(slug)
+  // 1-hop 双向链接映射（确保降级路径同样支持关联主题提示）；无命中时跳过读取全部主题文件。
+  const linkMap = (lexicalHits.length > 0 || ftsHits.length > 0)
+    ? buildTargetLinkMap(slug)
+    : new Map<string, string[]>()
 
   // RRF 融合：Σ 1 / (60 + rank_i)
   const fused = new Map<string, MemoryHybridSearchHit & { rrf: number }>()
@@ -637,6 +664,7 @@ export function scheduleWorkspaceMemoryReindex(workspaceSlug: string, dbPath?: s
  */
 export function clearMemoryIndex(dbPath?: string): void {
   const targetPath = dbPath ?? defaultMemoryIndexDbPath()
+  initializedIndexDbPaths.delete(targetPath)
   for (const suffix of ['', '-wal', '-shm']) {
     const file = `${targetPath}${suffix}`
     if (!existsSync(file)) continue

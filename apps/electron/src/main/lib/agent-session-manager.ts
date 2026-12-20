@@ -1983,7 +1983,9 @@ export async function searchAgentSessionMessages(query: string): Promise<AgentMe
   const results: AgentMessageSearchResult[] = []
   let matchedSessionCount = 0
 
-  const sortedSessions = [...index.sessions].sort((a, b) => b.updatedAt - a.updatedAt)
+  const sortedSessions = [...index.sessions]
+    .filter((session) => session.memoryDreamMode !== true)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
   for (const session of sortedSessions) {
     if (matchedSessionCount >= MAX_SEARCH_SESSIONS) break
 

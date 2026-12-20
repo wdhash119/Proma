@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 /**
- * Proma 记忆架构 v2 本地离线记忆增益评测脚本（docs/memory-architecture-v2.md §7.2）。
+ * Proma 记忆架构 v2 本地夹具回归评测脚本（docs/memory-architecture-v2.md §7.2）。
+ *
+ * 定位说明：本脚本是确定性夹具校验，不调用真实模型、不运行 runMemoryDream / SubmitDreamProposal /
+ * applyDreamProposalItems 的 LLM 闭环；它直接驱动检索与块级操作代码路径，用于回归指标口径与
+ * 夹具行为。结果不代表线上真实记忆增益，不能作为 Dreaming 效果结论。
  *
  * 在完全隔离的临时工作区中，基于真实生产代码路径对比三种配置：
  * 1. Baseline（无预注入、无 Dreaming、仅基础逐行词法检索）
@@ -463,7 +467,9 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
 
 function formatMarkdownTable(report: MemoryV2EvalReport): string {
   const lines = [
-    `# Proma Memory v2 本地记忆增益评测报告 (${report.generatedAt})`,
+    `# Proma Memory v2 本地夹具回归报告 (${report.generatedAt})`,
+    '',
+    '> 定位：确定性夹具模拟（直接调用检索与块级操作），不运行真实模型或 Dreaming 闭环；仅用于回归指标口径，不代表线上记忆增益。',
     '',
     `覆盖场景：${report.scenarios.join(', ')}（共 ${report.scenarioCount} 条探针）`,
     '',

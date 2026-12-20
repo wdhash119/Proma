@@ -2018,6 +2018,7 @@ interface WorkspaceConfig {
   memoryDreamState?: {
     autoMode?: import('@proma/shared').MemoryDreamAutoMode
     lastDreamedAt?: number
+    lastFailedAt?: number
     lastDreamedSessionCursor?: string
   }
 }
@@ -2064,20 +2065,24 @@ function readWorkspaceConfig(workspaceSlug: string): WorkspaceConfig {
       memoryDreamState: (() => {
         const raw = data.memoryDreamState
         if (!raw || typeof raw !== 'object') return undefined
-        const state = raw as { autoMode?: unknown; lastDreamedAt?: unknown; lastDreamedSessionCursor?: unknown }
+        const state = raw as { autoMode?: unknown; lastDreamedAt?: unknown; lastFailedAt?: unknown; lastDreamedSessionCursor?: unknown }
         const autoMode = state.autoMode === 'idle_propose' || state.autoMode === 'idle_auto_safe' || state.autoMode === 'off'
           ? state.autoMode
           : undefined
         const lastDreamedAt = typeof state.lastDreamedAt === 'number' && Number.isFinite(state.lastDreamedAt)
           ? state.lastDreamedAt
           : undefined
+        const lastFailedAt = typeof state.lastFailedAt === 'number' && Number.isFinite(state.lastFailedAt)
+          ? state.lastFailedAt
+          : undefined
         const lastDreamedSessionCursor = typeof state.lastDreamedSessionCursor === 'string' && state.lastDreamedSessionCursor.trim()
           ? state.lastDreamedSessionCursor.trim()
           : undefined
-        if (!autoMode && lastDreamedAt === undefined && !lastDreamedSessionCursor) return undefined
+        if (!autoMode && lastDreamedAt === undefined && lastFailedAt === undefined && !lastDreamedSessionCursor) return undefined
         return {
           ...(autoMode ? { autoMode } : {}),
           ...(lastDreamedAt !== undefined ? { lastDreamedAt } : {}),
+          ...(lastFailedAt !== undefined ? { lastFailedAt } : {}),
           ...(lastDreamedSessionCursor ? { lastDreamedSessionCursor } : {}),
         }
       })(),
@@ -2146,12 +2151,14 @@ export function isWorkspaceTranscriptSearchEnabled(workspaceSlug: string): boole
 export function getWorkspaceMemoryDreamState(workspaceSlug: string): {
   autoMode: import('@proma/shared').MemoryDreamAutoMode
   lastDreamedAt?: number
+  lastFailedAt?: number
   lastDreamedSessionCursor?: string
 } {
   const state = readWorkspaceConfig(workspaceSlug).memoryDreamState
   return {
     autoMode: state?.autoMode ?? 'off',
     ...(state?.lastDreamedAt !== undefined ? { lastDreamedAt: state.lastDreamedAt } : {}),
+    ...(state?.lastFailedAt !== undefined ? { lastFailedAt: state.lastFailedAt } : {}),
     ...(state?.lastDreamedSessionCursor ? { lastDreamedSessionCursor: state.lastDreamedSessionCursor } : {}),
   }
 }
@@ -2203,7 +2210,21 @@ export function recordWorkspaceMemoryDreamRun(
       ...(config.memoryDreamState ?? {}),
       autoMode: config.memoryDreamState?.autoMode ?? 'off',
       lastDreamedAt: at,
+      lastFailedAt: undefined,
       ...(cursor ? { lastDreamedSessionCursor: cursor } : {}),
+    },
+  })
+}
+
+/** Record a failed Dreaming attempt so idle auto-trigger backs off instead of retrying every session. */
+export function recordWorkspaceMemoryDreamFailure(workspaceSlug: string, at: number): void {
+  const config = readWorkspaceConfig(workspaceSlug)
+  writeWorkspaceConfig(workspaceSlug, {
+    ...config,
+    memoryDreamState: {
+      ...(config.memoryDreamState ?? {}),
+      autoMode: config.memoryDreamState?.autoMode ?? 'off',
+      lastFailedAt: at,
     },
   })
 }

@@ -64,6 +64,10 @@ interface SystemPromptContext {
   memoryRefreshOpportunity?: { memoryUpdatedAt?: number; newestSessionAt: number; newerSessionCount: number }
   /** 会话启动时按档位有界预注入的全局画像与主题路由快照（静态视图）。 */
   injectedMemory?: InjectedMemorySnapshot
+  /** 委派子会话遵循单写者协议：无 MemoryUpdate，只能用 MemoryPropose 提交候选。 */
+  memoryProposeOnly?: boolean
+  /** 当前工作区已开启 TranscriptSearch / TranscriptRead 只读历史检索授权。 */
+  transcriptSearchEnabled?: boolean
   /** 项目规则维护上下文；缺失时跳过首次维护与项目地图行动段。 */
   instructionContext?: ProjectInstructionContext
   /** 会话生效的人设；默认助手与空正文不注入，产品提示词契约始终保留。 */
@@ -296,8 +300,11 @@ ${agentsMaintenanceRequirement}
 - 两份 \`AGENTS.md\` 的职责不得重叠。项目事实写项目根；Proma 特有规则写工作区文件并链接项目根。工作区 \`AGENTS.md\` 不得枚举已安装或可用的 Skills：它们已由系统提示词动态注入。优先维护已有 \`<!-- proma:... -->\` 受管区块；没有时只追加紧凑区块，绝不整体重写或覆盖用户手写规则。
 - 长期记忆根固定为工作区 \`memory/\`，不是项目根或会话工作台的 \`.claude/memory/\`。不要读取、创建或修改后者；旧目录仅由 Proma 的安全迁移处理。
 - 记忆有专门工具：MemorySearch 跨全局画像与项目记忆检索，MemoryInspect 读取正文与 revision，MemoryUpdate 按单条「- 」事实增删改并自带历史快照，MemoryHistory 查看历史版本，MemoryAudit 做只读审计。改写记忆一律走 MemoryUpdate，不要用 Edit/Write 直接覆盖记忆文件；单条增删改优先于整篇重写。
-- MemoryAudit 只给出字面启发式候选（完全重复、近似重复、疑似冲突、未登记主题、悬空路由），**不是语义结论**，也不判断哪条正确或更新。准备整理时先读命中的原文核对，删除、合并或改写仍需按正常流程逐步确认，不要把候选直接当成待执行清单。
-- 记忆的目标是沉淀代码或界面中查不到、且会影响未来决策的稳定经验（用户偏好、纠错、已验证规则与踩坑陷阱），不记一次性过程、易变状态或未经验证的猜测。写入前先用 \`MemoryInspect\` 读取 \`MEMORY.md\`、\`collaboration.md\` 与相关主题文件的最新正文与 \`revision\`；推荐在主题文件内用 \`###\` 小节配合单行 \`- \` 条目记录「规则 / 依据 / 陷阱」（时间敏感事实需标注日期/时区，完整规范见 \`knowledge-maintenance\` Skill）。普通最小增量直接完成后告知，不要先追问“要不要记住/是否更新”。`,
+- MemoryAudit 只给出字面启发式候选（完全重复、近似重复、疑似冲突、未登记主题、悬空路由、断链与孤立主题），**不是语义结论**，也不判断哪条正确或更新。准备整理时先读命中的原文核对，删除、合并或改写仍需按正常流程逐步确认，不要把候选直接当成待执行清单。
+${ctx.memoryProposeOnly
+      ? `- 当前为委派子会话：没有 \`MemoryUpdate\` 等写入工具；发现值得长期记忆的规则、纠错或陷阱时，调用 \`MemoryPropose\` 提交候选（rule/evidence/target/pitfall），由主控去重核实后统一落盘。不要直接编辑 \`memory/\` 文件，也不要按 \`knowledge-maintenance\` Skill 中的 MemoryUpdate 指引尝试写入。`
+      : `- 记忆的目标是沉淀代码或界面中查不到、且会影响未来决策的稳定经验（用户偏好、纠错、已验证规则与踩坑陷阱），不记一次性过程、易变状态或未经验证的猜测。写入前先用 \`MemoryInspect\` 读取 \`MEMORY.md\`、\`collaboration.md\` 与相关主题文件的最新正文与 \`revision\`；推荐在主题文件内用 \`###\` 小节配合单行 \`- \` 条目记录「规则 / 依据 / 陷阱」（时间敏感事实需标注日期/时区，完整规范见 \`knowledge-maintenance\` Skill）。普通最小增量直接完成后告知，不要先追问“要不要记住/是否更新”。`}${ctx.transcriptSearchEnabled ? `
+- 当前工作区已由用户开启只读历史检索授权：可用 \`TranscriptSearch\` / \`TranscriptRead\` 检索当前工作区历史主会话（自动排除委派子会话与 Dreaming 会话）；未开启授权时不得读取历史会话。` : ''}`,
     ctx.memoryGuidance?.needsCollaborationProfile && workspace
       ? `## 协作知识状态
 当前尚未建立 \`memory/collaboration.md\`。这是状态提醒，不要求你立即收集资料；仅在当前任务自然暴露出高价值协作信号时，按项目根 \`AGENTS.md\` 的知识演进约定渐进处理。`

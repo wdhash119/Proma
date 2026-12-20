@@ -282,6 +282,36 @@ function normalizeSectionBody(body: string | undefined): string[] {
   return bodyLines
 }
 
+function collectEntryIdentityForSection(line: string): string | undefined {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('- ')) return undefined
+  try {
+    return entryIdentity(trimmed)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * upsert-section 的重复条目校验：小节 body 内部不能重复，也不能与文件其他位置的 `- ` 条目重复。
+ * 只在写入新小节/更新已有小节时检查 otherLines（不含被替换的旧小节），避免旧文件历史重复阻断正常更新。
+ */
+function assertSectionEntriesUnique(title: string, bodyLines: string[], otherLines: string[]): void {
+  const seen = new Set<string>()
+  for (const line of otherLines) {
+    const identity = collectEntryIdentityForSection(line)
+    if (identity) seen.add(identity)
+  }
+  for (const line of bodyLines) {
+    const identity = collectEntryIdentityForSection(line)
+    if (!identity) continue
+    if (seen.has(identity)) {
+      throw new MemoryError(`upsert-section 小节「${title}」包含重复的 "- " 条目：${line.trim()}`)
+    }
+    seen.add(identity)
+  }
+}
+
 function findSectionRanges(lines: string[], targetTitle: string): Array<{ start: number; end: number; level: number }> {
   const normalizedTarget = targetTitle.trim().toLowerCase()
   const ranges: Array<{ start: number; end: number; level: number }> = []
@@ -377,6 +407,11 @@ export function applyMemoryOperations(
         ) {
           continue
         }
+        assertSectionEntriesUnique(
+          title,
+          bodyLines,
+          [...lines.slice(0, range.start), ...lines.slice(contentEnd)],
+        )
         lines.splice(range.start, contentEnd - range.start, ...replacement)
         identities.splice(range.start, contentEnd - range.start, ...new Array<string | undefined>(replacement.length))
         changed = true
@@ -384,6 +419,7 @@ export function applyMemoryOperations(
       }
 
       // 新增小节：追加到文末，若前面有非空内容则保留一个空行分隔
+      assertSectionEntriesUnique(title, bodyLines, lines)
       let insertAt = lines.length
       while (insertAt > 0 && (lines[insertAt - 1] ?? '').trim() === '') insertAt -= 1
       const toInsert = insertAt > 0 ? ['', ...replacement] : replacement

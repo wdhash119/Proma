@@ -395,8 +395,9 @@ function syncWorkspaceWithDb(
     existingMap.set(row.session_id, row)
   }
 
+  // 按 session_id 删除全部旧 chunk（不限定 workspace）：会话归属工作区变化时避免旧工作区残留孤儿片段。
   const deleteChunksStmt = db.prepare(
-    'DELETE FROM transcript_chunks WHERE workspace_slug = ? AND session_id = ?',
+    'DELETE FROM transcript_chunks WHERE session_id = ?',
   )
   const deleteSessionStmt = db.prepare(
     'DELETE FROM indexed_sessions WHERE workspace_slug = ? AND session_id = ?',
@@ -429,7 +430,7 @@ function syncWorkspaceWithDb(
     if (!meta || !filePath || !existsSync(filePath)) {
       db.exec('BEGIN')
       try {
-        deleteChunksStmt.run(canonicalSlug, existing.session_id)
+        deleteChunksStmt.run(existing.session_id)
         deleteSessionStmt.run(canonicalSlug, existing.session_id)
         db.exec('COMMIT')
         removedSessions += 1
@@ -465,7 +466,7 @@ function syncWorkspaceWithDb(
 
     db.exec('BEGIN')
     try {
-      deleteChunksStmt.run(canonicalSlug, session.id)
+      deleteChunksStmt.run(session.id)
       for (const msg of messages) {
         const clean = sanitizeTranscriptText(msg.text, MAX_CHUNK_CHARS)
         if (!clean) continue

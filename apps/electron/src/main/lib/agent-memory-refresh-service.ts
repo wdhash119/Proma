@@ -40,6 +40,7 @@ export function claimWorkspaceMemoryRefreshOpportunity(
   let newerSessionCount = 0
   let newestSessionAt = 0
   for (const session of listAgentSessions()) {
+    if (session.memoryDreamMode === true) continue
     const belongsToWorkspace = session.workspaceId === workspaceSlug
       || (workspaceId !== undefined && session.workspaceId === workspaceId)
     if (!belongsToWorkspace || session.updatedAt <= threshold) continue

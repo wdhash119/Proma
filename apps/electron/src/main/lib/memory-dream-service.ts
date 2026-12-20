@@ -17,9 +17,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -47,9 +45,17 @@ import {
   getAgentWorkspaceBySlug,
   getWorkspaceAutoMemoryDir,
   getWorkspaceMemoryDreamState,
+  recordWorkspaceMemoryDreamFailure,
   recordWorkspaceMemoryDreamRun,
 } from './agent-workspace-manager'
-import { createAgentSession, updateAgentSessionMeta } from './agent-session-manager'
+import {
+  createAgentSession,
+  deleteAgentSession,
+  listAgentSessions,
+  updateAgentSessionMeta,
+} from './agent-session-manager'
+import { gcMemoryCandidates, listPendingMemoryCandidates } from './memory-candidate-service'
+import { writeTextFileAtomic } from './safe-file'
 import { listRecentWorkspaceTranscriptSessions } from './transcript-search-service'
 import { getSettings } from './settings-service'
 import { listChannels } from './channel-manager'
@@ -60,6 +66,12 @@ export const MAX_DREAM_PROPOSALS_PER_WORKSPACE = 20
 export const DREAM_GC_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 export const IDLE_DREAM_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000
 export const IDLE_DREAM_MIN_NEW_SESSIONS = 3
+/** 失败后的冷却时间：避免自动触发在模型/渠道持续失败时每个会话都重试。 */
+export const IDLE_DREAM_FAILURE_COOLDOWN_MS = 60 * 60 * 1000
+/** 单次 Dreaming 运行超时时间；超时后主动中止隐藏会话并记为失败。 */
+export const MEMORY_DREAM_TIMEOUT_MS = 10 * 60 * 1000
+/** 隐藏 Dreaming 会话的保留时间；超期后在下次整理开始时清理，避免会话索引与 JSONL 无限增长。 */
+export const DREAM_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 /** Dreaming 受控会话严格允许的工具白名单（严禁写入/命令/协同类工具）。 */
 export const MEMORY_DREAM_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
@@ -75,6 +87,12 @@ const dreamUpdatedListeners = new Set<(event: MemoryDreamUpdatedEvent) => void>(
 
 /** 追踪一次 Dreaming headless 会话提交的提案 ID（sessionId -> proposalId）。 */
 const activeDreamSessionProposals = new Map<string, string>()
+/** 每工作区单飞：同一工作区同一时间只允许一个 Dreaming 运行。 */
+const activeDreamRuns = new Map<string, Promise<MemoryDreamTriggerResult>>()
+
+export function isMemoryDreamRunning(workspaceSlug: string): boolean {
+  return activeDreamRuns.has(workspaceSlug.trim())
+}
 
 export function onMemoryDreamUpdated(listener: (event: MemoryDreamUpdatedEvent) => void): () => void {
   dreamUpdatedListeners.add(listener)
@@ -123,9 +141,8 @@ function writeProposalAtomic(filePath: string, proposal: MemoryDreamProposal): v
     throw new Error(`Dreaming 提案体积超限（${byteLength} bytes > ${MAX_DREAM_PROPOSAL_BYTES} bytes）`)
   }
   mkdirSync(join(filePath, '..'), { recursive: true })
-  const tempPath = `${filePath}.${randomUUID()}.tmp`
-  writeFileSync(tempPath, serialized, 'utf-8')
-  renameSync(tempPath, filePath)
+  // 统一走 safe-file 原子写：私有临时文件 + rename，避免直接 writeFileSync 截断或可预测临时文件风险。
+  writeTextFileAtomic(filePath, serialized)
 }
 
 function readProposalFile(filePath: string): MemoryDreamProposal | null {
@@ -343,14 +360,25 @@ export async function applyDreamProposalItems(
     const appliedItemIds: string[] = []
     const staleItemIds: string[] = []
     const errors: Array<{ itemId: string; message: string }> = []
+    /**
+     * 同一目标文件在同一次审批中可能有多条提案项：
+     * - 首项按 item.baseRevision 校验用户是否中途改动；
+     * - 后续增量项（operations）沿用本次审批已写入的新 revision，避免同批第二条必然 stale；
+     * - 后续整篇 content 覆盖仍判 stale，因为它的正文基于旧 revision，写入会抹掉前一项的修改。
+     */
+    const expectedRevisions = new Map<string, string>()
 
     for (const item of proposal.items) {
       if (targetItemIds && !targetItemIds.has(item.itemId)) continue
       if (item.status !== 'pending') continue
 
       try {
+        const targetModifiedInRun = expectedRevisions.has(item.target)
+        const expectedRevision = targetModifiedInRun
+          ? expectedRevisions.get(item.target)!
+          : item.baseRevision
         const current = readMemoryDocument(item.target, workspaceSlug)
-        if (current.revision !== item.baseRevision) {
+        if (current.revision !== expectedRevision) {
           item.status = 'stale'
           staleItemIds.push(item.itemId)
           continue
@@ -369,23 +397,31 @@ export async function applyDreamProposalItems(
           const archiveRes = archiveMemoryTheme(
             workspaceSlug,
             item.target,
-            item.baseRevision,
+            expectedRevision,
             item.indexRevision,
             item.indexContent,
           )
+          expectedRevisions.delete(item.target)
           item.status = 'applied'
           item.appliedSnapshotId = archiveRes.snapshotId
           appliedItemIds.push(item.itemId)
         } else {
+          if (targetModifiedInRun && !item.operations?.length) {
+            // 整篇 content 基于旧 revision，同批已有写入时放弃覆盖，交给用户重新整理。
+            item.status = 'stale'
+            staleItemIds.push(item.itemId)
+            continue
+          }
           const updateRes = updateMemory(
             {
               target: item.target,
-              revision: item.baseRevision,
+              revision: expectedRevision,
               summary: `Dreaming 整理：${item.rationale}`.slice(0, 160),
               ...(item.operations?.length ? { operations: item.operations } : { content: item.content }),
             },
             workspaceSlug,
           )
+          expectedRevisions.set(item.target, updateRes.revision)
           item.status = 'applied'
           item.appliedSnapshotId = updateRes.snapshotId
           appliedItemIds.push(item.itemId)
@@ -437,6 +473,7 @@ export function dismissDreamProposal(
  * 判断工作区当前是否满足空闲自动 Dreaming 条件：
  * - autoMode 必须为 'idle_propose' 或 'idle_auto_safe'（默认 'off' 不触发）；
  * - 距上次 Dreaming >= 24h；
+ * - 距上次失败 >= 1h（失败冷却，避免持续失败时每个会话都重试）；
  * - 自上次 Dreaming 以来新增 >= 3 个已完成主会话。
  */
 export function shouldTriggerIdleDream(
@@ -453,6 +490,9 @@ export function shouldTriggerIdleDream(
   }
   if (state.lastDreamedAt !== undefined && now - state.lastDreamedAt < IDLE_DREAM_MIN_INTERVAL_MS) {
     return { eligible: false, reason: 'cooldown active (<24h)', newSessionIds: [] }
+  }
+  if (state.lastFailedAt !== undefined && now - state.lastFailedAt < IDLE_DREAM_FAILURE_COOLDOWN_MS) {
+    return { eligible: false, reason: 'failure cooldown active (<1h)', newSessionIds: [] }
   }
   const recent = (deps?.listRecentSessions ?? listRecentWorkspaceTranscriptSessions)(workspaceSlug, {
     sinceMs: state.lastDreamedAt,
@@ -472,10 +512,21 @@ export function shouldTriggerIdleDream(
 export function buildMemoryDreamPrompt(
   workspaceSlug: string,
   recentSessions: AgentSessionMeta[],
+  pendingCandidates: Array<{ candidateId: string; target?: string; rule: string; evidence: string; pitfall?: string }> = [],
 ): string {
   const sessionList = recentSessions.length > 0
     ? recentSessions.slice(0, 15).map((s) => `- ${s.id} | ${s.title} | updatedAt=${new Date(s.updatedAt).toISOString()}`).join('\n')
     : '（近期无新增主会话，仅针对现有记忆做审计与去重检查）'
+  const candidateSection = pendingCandidates.length > 0
+    ? [
+        '',
+        `## 待吸收的委派候选记忆（共 ${pendingCandidates.length} 条）`,
+        '以下是委派子 Agent 通过 MemoryPropose 提交、尚未被主控吸收的候选。请用 MemoryInspect / TranscriptSearch 核实；确认有价值的纳入提案（在 rationale 中注明 candidateId），无价值的不要写入：',
+        ...pendingCandidates.slice(0, 20).map((item) =>
+          `- (${item.candidateId})${item.target ? ` [建议目标: ${item.target}]` : ''} 规则: ${item.rule} | 证据: ${item.evidence}${item.pitfall ? ` | 避坑: ${item.pitfall}` : ''}`,
+        ),
+      ].join('\n')
+    : ''
 
   return [
     `你正在对工作区 \`${workspaceSlug}\` 执行离线只读记忆整理（Memory Dreaming）。`,
@@ -485,6 +536,7 @@ export function buildMemoryDreamPrompt(
     '2. 调用 `MemoryAudit` 检查重复、冲突、未索引主题或悬空路由。',
     '3. 结合以下近期主会话列表，按需调用 `TranscriptSearch` / `TranscriptRead` 核实关键决策、用户纠错与新出现的长期事实（所有证据必须记录准确的 `sessionId` 和稳定 `messageId`）：',
     sessionList,
+    candidateSection,
     '4. 如果发现值得更新、纠错、去重或归档的项，调用 `SubmitDreamProposal` 提交一份结构化提案：',
     '   - 优先使用 `operations`（单行 `- ` 条目增删改）；仅在整篇重排时使用 `content`。',
     '   - 每条提案项必须附带 `baseRevision`（来自刚才 `MemoryInspect` 的原文 revision）、`rationale` 与 `evidence`。',
@@ -493,6 +545,44 @@ export function buildMemoryDreamPrompt(
     '## 安全约束',
     '- 你处于只读整理模式，不能直接写入记忆文件或执行命令，只能通过 `SubmitDreamProposal` 输出待审提案。',
   ].join('\n')
+}
+
+/**
+ * 清理超期的隐藏 Dreaming 会话（会话索引 + JSONL），避免长期积累。
+ */
+export function cleanupOldDreamSessions(now = Date.now()): number {
+  let removed = 0
+  for (const session of listAgentSessions()) {
+    if (session.memoryDreamMode !== true) continue
+    if (now - session.updatedAt < DREAM_SESSION_RETENTION_MS) continue
+    try {
+      deleteAgentSession(session.id)
+      removed += 1
+    } catch (error) {
+      console.warn('[MemoryDream] 清理超期 Dreaming 会话失败:', session.id, error)
+    }
+  }
+  return removed
+}
+
+/**
+ * 前台会话完成后的空闲 Dreaming 入口：条件满足时异步触发一次整理。
+ * 不阻塞当前会话完成，任何异常只记录日志。
+ */
+export function maybeTriggerIdleDream(workspaceSlug: string | undefined): void {
+  const slug = workspaceSlug?.trim()
+  if (!slug) return
+  if (activeDreamRuns.has(slug)) return
+  try {
+    const decision = shouldTriggerIdleDream(slug)
+    if (!decision.eligible) return
+  } catch (error) {
+    console.warn('[MemoryDream] 检查空闲整理条件失败:', error)
+    return
+  }
+  void runMemoryDream({ workspaceSlug: slug, trigger: 'idle' }).catch((error) => {
+    console.warn('[MemoryDream] 空闲整理触发失败:', error)
+  })
 }
 
 function resolveDreamChannelAndModel(input: MemoryDreamTriggerInput): { channelId: string; modelId?: string } {
@@ -527,6 +617,22 @@ export async function runMemoryDream(
   if (!workspaceSlug) {
     return { status: 'error', message: 'workspaceSlug 必填' }
   }
+  if (activeDreamRuns.has(workspaceSlug)) {
+    return { status: 'error', message: '当前工作区已有记忆整理在运行，请稍后再试' }
+  }
+  const run = runMemoryDreamInternal(input, workspaceSlug)
+  activeDreamRuns.set(workspaceSlug, run)
+  try {
+    return await run
+  } finally {
+    activeDreamRuns.delete(workspaceSlug)
+  }
+}
+
+async function runMemoryDreamInternal(
+  input: MemoryDreamTriggerInput,
+  workspaceSlug: string,
+): Promise<MemoryDreamTriggerResult> {
   const workspace = getAgentWorkspaceBySlug(workspaceSlug)
   if (!workspace) {
     return { status: 'error', message: `未找到工作区: ${workspaceSlug}` }
@@ -542,12 +648,18 @@ export async function runMemoryDream(
     return { status: 'error', message: error instanceof Error ? error.message : String(error) }
   }
 
+  // 超期隐藏会话与候选记忆清理：不阻塞主流程，失败只告警。
+  try { cleanupOldDreamSessions() } catch (error) { console.warn('[MemoryDream] 清理超期会话失败:', error) }
+  try { gcMemoryCandidates(workspaceSlug) } catch (error) { console.warn('[MemoryDream] 清理候选记忆失败:', error) }
+
   const dreamState = getWorkspaceMemoryDreamState(workspaceSlug)
   const trigger: MemoryDreamTrigger = input.trigger ?? 'manual'
   const recentSessions = listRecentWorkspaceTranscriptSessions(workspaceSlug, {
     sinceMs: trigger === 'idle' ? dreamState.lastDreamedAt : undefined,
     limit: 20,
   })
+  let pendingCandidates: ReturnType<typeof listPendingMemoryCandidates> = []
+  try { pendingCandidates = listPendingMemoryCandidates(workspaceSlug) } catch { /* ignore */ }
 
   // 创建隔离的临时只读目录，避免影响用户项目工作区
   const dreamCwd = join(tmpdir(), 'proma-memory-dream', workspaceSlug)
@@ -561,11 +673,26 @@ export async function runMemoryDream(
   )
   updateAgentSessionMeta(session.id, { memoryDreamMode: true })
 
-  const prompt = buildMemoryDreamPrompt(workspaceSlug, recentSessions)
-  const { runAgentHeadless } = await import('./agent-service')
+  const prompt = buildMemoryDreamPrompt(workspaceSlug, recentSessions, pendingCandidates)
+  const { runAgentHeadless, stopAgent } = await import('./agent-service')
 
   let runError: string | undefined
+  let timedOut = false
   await new Promise<void>((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolve()
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      try { stopAgent(session.id) } catch { /* ignore */ }
+      finish()
+    }, MEMORY_DREAM_TIMEOUT_MS)
+    timer.unref?.()
     void runAgentHeadless(
       {
         sessionId: session.id,
@@ -580,23 +707,28 @@ export async function runMemoryDream(
       {
         onError: (err) => {
           runError = err
-          resolve()
+          finish()
         },
         onComplete: () => {
-          resolve()
+          finish()
         },
         onTitleUpdated: () => { /* Dreaming 禁用自动标题 */ },
       },
-    ).catch((err) => {
+    ).then(() => finish()).catch((err) => {
       runError = err instanceof Error ? err.message : String(err)
-      resolve()
+      finish()
     })
   })
 
   const proposalId = activeDreamSessionProposals.get(session.id)
   activeDreamSessionProposals.delete(session.id)
 
+  if (timedOut && !runError) {
+    runError = `记忆整理超时（超过 ${Math.round(MEMORY_DREAM_TIMEOUT_MS / 60000)} 分钟），已中止`
+  }
+
   if (runError) {
+    try { recordWorkspaceMemoryDreamFailure(workspaceSlug, Date.now()) } catch { /* ignore */ }
     return { status: 'error', sessionId: session.id, message: runError }
   }
 
@@ -633,6 +765,8 @@ export async function runMemoryDream(
       proposal = applied.proposal
     }
   }
+
+  try { gcMemoryCandidates(workspaceSlug) } catch { /* ignore */ }
 
   return {
     status: 'completed',

@@ -169,17 +169,10 @@ describe('Live Compact 接线契约（源码级）', () => {
     expect(settingsTypes).toContain('showEvents?: boolean')
   })
 
-  test('Given 设置服务 When 读取旧配置 Then Live Compact 缺省关闭且新字段被保留', () => {
+  test('Given 设置服务 When 读取旧配置 Then 归一化是唯一入口', () => {
     const source = readFileSync(join(import.meta.dir, '../settings-service.ts'), 'utf8')
-    expect(source).toContain('liveCompact: { enabled: false }')
+    // 归一化是读取侧唯一入口：各字段的缺省与回退行为由 settings-normalization.test.ts 行为覆盖。
     expect(source).toContain('liveCompact: normalizeLiveCompactSettings(data.liveCompact)')
-    // 归一化是读取侧唯一入口：新字段没被返回就会在“读取 → 保存”里蒸发。
-    expect(source).toContain('protectCurrentTurn: raw.protectCurrentTurn !== false')
-    expect(source).toContain('midTurn: raw.midTurn !== false')
-    expect(source).toContain('showEvents: raw.showEvents !== false')
-    expect(source).toContain('ratios: normalizeLiveCompactLineRatios(raw.ratios)')
-    expect(source).toContain('absolute: normalizeLiveCompactLineAbsolute(raw.absolute)')
-    expect(source).toContain("lineMode: raw.lineMode === 'absolute' || raw.lineMode === 'origin' ? raw.lineMode : 'ratio'")
   })
 
   test('Given 组装层 When 换算四条线 Then 绝对值模式直传 token、比例模式乘窗口，lineMode 随阈值一起求值', () => {

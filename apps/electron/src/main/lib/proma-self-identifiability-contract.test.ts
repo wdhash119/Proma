@@ -9,13 +9,7 @@ function readAppFile(relativePath: string): string {
 }
 
 describe('自操作可辨识性契约', () => {
-  test('Given 侧栏折叠按钮 When 检查 Then 与展开按钮一样带 aria-label', () => {
-    const sidebar = readAppFile('src/renderer/components/app-shell/LeftSidebar.tsx')
-
-    // 两个按钮必须对称命名，否则 AX 树里收起按钮无名，Agent 只能靠位置猜。
-    expect(sidebar).toContain('aria-label="收起项目列表"')
-    expect(sidebar).toContain('aria-label="展开项目列表"')
-  })
+  // 侧栏折叠/展开按钮的 aria-label 对称性断言归属 renderer/lib/sidebar-layout.test.ts。
 
   test('Given 其它纯图标按钮 When 检查 Then 都带 aria-label', () => {
     const automation = readAppFile('src/renderer/components/automation/AutomationFormView.tsx')

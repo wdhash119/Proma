@@ -101,10 +101,5 @@ describe('Live Compact 中途生效链路', () => {
     expect(shared).toContain("QUERY_SET_LIVE_COMPACT: 'agent.query.setLiveCompactEnabled'")
   })
 
-  test('Given Pi adapter When 查询起点 When 检查 Then 用本次解析值刷新同一引用', () => {
-    const adapter = readApp('src/main/lib/adapters/pi-agent-adapter.ts')
-    expect(adapter).toContain('applyLiveCompactEnabled(active, input.liveCompact?.enabled === true)')
-    // 工厂仍读共享引用的 enabled 字段（不是快照值）。
-    expect(adapter).toContain('isEnabled: () => enabledRef.enabled')
-  })
+  // Pi adapter 的 applyLiveCompactEnabled / isEnabled 源码断言归属 adapters/live-compact-wiring.test.ts，避免两处逐字重复。
 })

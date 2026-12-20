@@ -475,4 +475,11 @@ describe('管家工作区对 Bridge 默认路由不可见', () => {
     expect(sent[0]).toContain('stranger-9')
     expect(sent[0]).toContain('智能会话远程设置')
   })
+
+  test('Given 拒答来源缺少发送者 ID When 生成拒答 Then 提示无法识别', async () => {
+    const { stewardRemoteDeniedReply } = await import('./bridge-steward-remote-guard')
+    const reply = stewardRemoteDeniedReply(undefined)
+    expect(reply).toContain('⛔')
+    expect(reply).toContain('无法识别')
+  })
 })

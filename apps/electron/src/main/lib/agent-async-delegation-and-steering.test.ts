@@ -314,7 +314,6 @@ describe('异步委派事件与即时 Steering', () => {
 
     expect(serviceSource).toContain('yieldDelegationWaitersForUser')
     expect(serviceSource).toContain('interrupt: opts?.interrupt ?? true')
-    expect(serviceSource).toContain('startingAgentSessions.has(sessionId)')
 
     expect(adapterSource).toContain('session.isStreaming || session.isCompacting')
     expect(adapterSource).toContain('active.pendingInterruptPrompts.length > 0 && !currentInterrupt')

@@ -56,7 +56,7 @@ describe('信息流离屏隔离：不改变滚动几何', () => {
   test('Given ProcessBlockGroup 源码 When 检查样式类 Then 视口与子项包装已挂接隔离类且保留滚动配置', () => {
     const source = readFileSync(join(agentDirectory, 'ProcessBlockGroup.tsx'), 'utf8')
     expect(source).toContain("'agent-process-viewport overflow-hidden focus:outline-none'")
-    expect(source).toContain("keepProgressViewport && 'overflow-y-auto overscroll-contain scrollbar-hover-thin'")
+    // 内层视口滚动条类断言归属 conversation-scrollbar-layout.test.ts。
     expect(source).toContain("cn('agent-process-item', dimmed && 'opacity-80')")
   })
 

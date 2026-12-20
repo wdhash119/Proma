@@ -97,7 +97,9 @@ interface CountRow {
   latest?: number | null
 }
 
-const nodeRequire = createRequire(import.meta.url)
+// Electron 主进程打包为 CJS 时 import.meta.url 为 undefined；优先使用 CJS 的 __filename，
+// 仅在 Bun/ESM 测试环境回退到 import.meta.url。
+const nodeRequire = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
 
 function defaultDbPath(): string {
   return join(getConfigDir(), 'cache', 'transcript-index.sqlite')

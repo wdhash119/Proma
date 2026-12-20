@@ -12,9 +12,6 @@
  * - MessageAction — 单个操作按钮（可选 Tooltip）
  * - MessageResponse — react-markdown 渲染
  * - UserMessageContent — 长文本自动折叠
- * - MessageLoading — 3 个弹跳点加载动画
- * - MessageStopped — "已停止生成" 状态标记
- * - StreamingIndicator — 流式呼吸脉冲点
  */
 
 import * as React from 'react'
@@ -22,20 +19,18 @@ import { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import { CalendarDays, ChevronDown, ChevronUp, Paperclip, FileText, ListTodo, Sparkles, Server, Download, MessageSquareText, Quote } from 'lucide-react'
+import { CalendarDays, ChevronDown, ChevronUp, FileText, ListTodo, Sparkles, Server, MessageSquareText, Quote } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { shouldInspectMermaidCodeBlock, shouldRenderMermaidCodeBlock } from '@/lib/mermaid-detection'
 import { normalizeLatexDelimiters } from '@/lib/normalize-latex'
 import { normalizeMalformedStrongDelimiters } from '@/lib/markdown-emphasis'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
-import { ImageLightbox, type LightboxImage } from '@/components/ui/image-lightbox'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { LoadingIndicator } from '@/components/ui/loading-indicator'
 import { CodeBlock, MermaidBlock } from '@proma/ui'
 import { detectLanguage } from '@proma/core'
 import { FilePathChip, ResolvableFilePathChip, isAbsoluteFilePath, isImageFilePath, isLocalFileReference, isRelativeFilePath } from './file-path-chip'
@@ -46,7 +41,6 @@ import { resolveSkillMentionName } from '@/lib/skill-mention-name'
 import { useSkillMentionNames } from '@/components/agent/SkillMentionNamesProvider'
 import { useAgentBrowserLink } from '@/components/browser/AgentBrowserLinkProvider'
 import type { HTMLAttributes, ComponentProps, ReactNode } from 'react'
-import type { FileAttachment } from '@proma/shared'
 import type { QuotedSelection } from '@/atoms/preview-atoms'
 
 // ===== Message 根容器 =====
@@ -935,237 +929,3 @@ export const UserMessageContent = React.memo(
     prevProps.children === nextProps.children
       && prevProps.onAgentHistoryQuoteClick === nextProps.onAgentHistoryQuoteClick
 )
-
-// ===== MessageLoading 加载动画 =====
-
-type MessageLoadingProps = HTMLAttributes<HTMLDivElement> & { startedAt?: number }
-
-/** 等待首个 chunk 的加载动画 */
-export function MessageLoading({ className, startedAt, ...props }: MessageLoadingProps): React.ReactElement {
-  return (
-    <div className={cn('mt-0', className)} {...props}>
-      <LoadingIndicator
-        label="正在思考..."
-        size="sm"
-        showElapsed={startedAt || true}
-        className="text-muted-foreground/60"
-      />
-    </div>
-  )
-}
-
-// ===== MessageStopped 已停止生成 =====
-
-type MessageStoppedProps = HTMLAttributes<HTMLDivElement>
-
-/** "已停止生成" 状态标记 */
-export function MessageStopped({ className, ...props }: MessageStoppedProps): React.ReactElement {
-  return (
-    <div
-      className={cn('flex items-center gap-1.5 text-sm text-muted-foreground mt-2', className)}
-      {...props}
-    >
-      <span className="size-2 rounded-full bg-muted-foreground/40" />
-      <span>已停止生成</span>
-    </div>
-  )
-}
-
-// ===== MessageAttachments 消息附件展示 =====
-
-interface MessageAttachmentsProps extends HTMLAttributes<HTMLDivElement> {
-  /** 附件列表 */
-  attachments: FileAttachment[]
-  /** 图片编辑完成回调 */
-  onImageEditComplete?: (editedDataUrl: string) => void
-}
-
-/** 消息附件容器 */
-export function MessageAttachments({
-  attachments,
-  onImageEditComplete,
-  className,
-  ...props
-}: MessageAttachmentsProps): React.ReactElement {
-  const imageAttachments = attachments.filter((att) => att.mediaType.startsWith('image/'))
-  const fileAttachments = attachments.filter((att) => !att.mediaType.startsWith('image/'))
-  const isSingleImage = imageAttachments.length === 1 && fileAttachments.length === 0
-
-  // 共享大图预览状态（多图可左右翻页）
-  const [lightboxOpen, setLightboxOpen] = React.useState(false)
-  const [lightboxIndex, setLightboxIndex] = React.useState(0)
-  // 各图加载好的 src（key = attachment.id）——缩略图渲染时已加载，翻页复用不再触发 IO
-  const [loadedSrcs, setLoadedSrcs] = React.useState<Record<string, string>>({})
-
-  const handleLoaded = React.useCallback((id: string, src: string): void => {
-    setLoadedSrcs((prev) => (prev[id] ? prev : { ...prev, [id]: src }))
-  }, [])
-
-  const openLightbox = React.useCallback((index: number): void => {
-    setLightboxIndex(index)
-    setLightboxOpen(true)
-  }, [])
-
-  // lightbox 图片列表（索引与 imageAttachments 对齐，每张带自己的保存/编辑回调）
-  const lightboxImages = React.useMemo<LightboxImage[]>(
-    () => imageAttachments.map((att) => ({
-      src: loadedSrcs[att.id] ?? '',
-      alt: att.filename,
-      onSave: () => window.electronAPI.saveImageAs(att.localPath, att.filename),
-      onEditComplete: onImageEditComplete,
-    })),
-    [imageAttachments, loadedSrcs, onImageEditComplete]
-  )
-
-  return (
-    <div className={cn('flex flex-col gap-2 mb-2', className)} {...props}>
-      {/* 图片附件 */}
-      {imageAttachments.length > 0 && (
-        <div className="flex flex-wrap gap-2.5">
-          {imageAttachments.map((att, index) => (
-            <MessageAttachmentImage
-              key={att.id}
-              attachment={att}
-              isSingle={isSingleImage}
-              index={index}
-              onOpen={openLightbox}
-              onLoaded={handleLoaded}
-            />
-          ))}
-        </div>
-      )}
-      {/* 文件附件 */}
-      {fileAttachments.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {fileAttachments.map((att) => (
-            <MessageAttachmentFile key={att.id} attachment={att} />
-          ))}
-        </div>
-      )}
-      {/* 共享大图预览 — 单图时无翻页，行为同以前 */}
-      {imageAttachments.length > 0 && (
-        <ImageLightbox
-          open={lightboxOpen}
-          onOpenChange={setLightboxOpen}
-          images={lightboxImages}
-          index={lightboxIndex}
-          onIndexChange={setLightboxIndex}
-        />
-      )}
-    </div>
-  )
-}
-
-// ===== MessageAttachmentImage 图片附件展示 =====
-
-interface MessageAttachmentImageProps {
-  attachment: FileAttachment
-  /** 是否为唯一附件（单图模式） */
-  isSingle?: boolean
-  /** 该图在同批图片中的索引 */
-  index: number
-  /** 点击缩略图打开大图预览（第 index 张） */
-  onOpen: (index: number) => void
-  /** 图片 src 加载完成上报父组件（供共享 lightbox 翻页使用） */
-  onLoaded: (id: string, src: string) => void
-}
-
-/** 图片附件展示（单图: max 500px，多图: 280px 方块），点击可预览大图 */
-function MessageAttachmentImage({ attachment, isSingle = false, index, onOpen, onLoaded }: MessageAttachmentImageProps): React.ReactElement {
-  const [imageSrc, setImageSrc] = React.useState<string | null>(null)
-
-  React.useEffect(() => {
-    window.electronAPI
-      .readAttachment(attachment.localPath)
-      .then((base64) => {
-        const src = `data:${attachment.mediaType};base64,${base64}`
-        setImageSrc(src)
-        onLoaded(attachment.id, src)
-      })
-      .catch((error) => {
-        console.error('[MessageAttachmentImage] 读取附件失败:', error)
-      })
-  }, [attachment.id, attachment.localPath, attachment.mediaType, onLoaded])
-
-  /** 保存图片到本地 */
-  const handleSave = React.useCallback((): void => {
-    window.electronAPI.saveImageAs(attachment.localPath, attachment.filename)
-  }, [attachment.localPath, attachment.filename])
-
-  if (!imageSrc) {
-    return (
-      <div className={cn(
-        'rounded-lg bg-muted/30 animate-pulse shrink-0',
-        isSingle ? 'w-[280px] h-[200px]' : 'size-[280px]'
-      )} />
-    )
-  }
-
-  const imgElement = isSingle ? (
-    <img
-      src={imageSrc}
-      alt={attachment.filename}
-      className="max-w-[500px] max-h-[min(500px,50vh)] rounded-lg object-contain cursor-pointer"
-      onClick={() => onOpen(index)}
-    />
-  ) : (
-    <img
-      src={imageSrc}
-      alt={attachment.filename}
-      className="size-[280px] rounded-lg object-cover shrink-0 cursor-pointer"
-      onClick={() => onOpen(index)}
-    />
-  )
-
-  return (
-    <div className="relative group inline-block">
-      {imgElement}
-      <button
-        type="button"
-        onClick={handleSave}
-        className="absolute bottom-2 right-2 p-1.5 rounded-md bg-black/50 text-white opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black/70"
-        title="保存图片"
-      >
-        <Download className="size-4" />
-      </button>
-    </div>
-  )
-}
-
-// ===== MessageAttachmentFile 文件附件展示 =====
-
-interface MessageAttachmentFileProps {
-  attachment: FileAttachment
-}
-
-/** 文件附件展示（标签样式，teal 色调） */
-function MessageAttachmentFile({ attachment }: MessageAttachmentFileProps): React.ReactElement {
-  /** 截断文件名 */
-  const displayName = attachment.filename.length > 20
-    ? attachment.filename.slice(0, 17) + '...'
-    : attachment.filename
-
-  return (
-    <div className="flex items-center gap-2 rounded-lg bg-[#37a5aa]/10 border border-[#37a5aa]/20 px-3 py-1.5 text-[13px] text-[#37a5aa] shrink-0">
-      <Paperclip className="size-4" />
-      <span>{displayName}</span>
-    </div>
-  )
-}
-
-// ===== StreamingIndicator 流式呼吸脉冲点 =====
-
-type StreamingIndicatorProps = HTMLAttributes<HTMLSpanElement>
-
-/** 流式生成中的呼吸脉冲点指示器 */
-export function StreamingIndicator({ className, ...props }: StreamingIndicatorProps): React.ReactElement {
-  return (
-    <span
-      className={cn(
-        'inline-block size-2 rounded-full bg-primary/60 animate-pulse ml-1 align-middle',
-        className
-      )}
-      {...props}
-    />
-  )
-}

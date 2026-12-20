@@ -6,7 +6,6 @@
 
 import { atom } from 'jotai'
 import { atomWithStorage } from 'jotai/utils'
-import { currentAgentSessionIdAtom } from './agent-atoms'
 
 // ===== 类型定义 =====
 
@@ -109,10 +108,3 @@ export interface QuotedSelection {
  * Agent 主输入框的多条引用由 RichTextInput 内联 chip 持久化在草稿中。
  */
 export const quotedSelectionMapAtom = atom<Map<string, QuotedSelection>>(new Map())
-
-/** 当前会话的引用选中文本（派生） */
-export const currentQuotedSelectionAtom = atom<QuotedSelection | null>((get) => {
-  const sessionId = get(currentAgentSessionIdAtom)
-  if (!sessionId) return null
-  return get(quotedSelectionMapAtom).get(sessionId) ?? null
-})

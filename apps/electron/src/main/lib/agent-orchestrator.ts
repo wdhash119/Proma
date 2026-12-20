@@ -55,7 +55,8 @@ import { getLocalProjectRootStatus } from './project-root-health'
 import { getMcpApiKeyEnvironment, getMcpOAuthHeaders } from './mcp-oauth-service'
 import { existsSync } from 'node:fs'
 import { getAgentWorkspacePath, getAgentSessionWorkspacePath, getConfigDir, getSdkConfigDir, getWorkspaceSkillsDir, getUserAgentsSkillsDir } from './config-paths'
-import { getRuntimeStatus } from './runtime-init'
+import { getRuntimeReady } from './runtime-init'
+import { ensureDefaultSkillsReady } from './default-skills-startup'
 import { getSettings } from './settings-service'
 import { buildLiveCompactQueryInput } from './live-compact-settings'
 import { buildSystemPrompt, buildDynamicContext } from './agent-prompt-builder'
@@ -989,10 +990,15 @@ export class AgentOrchestrator {
     }
 
     // 3. 构建 Pi runtime 环境（代理与 Windows shell 配置）。
+    // 运行时探测与默认 Skills 同步均已后置到建窗之后：首次/早期请求在这里等待完成
+    // （就绪后零开销，同一 Promise 幂等复用），确保首条消息仍能拿到正确的 Shell/Bun/Git 选择
+    // 与升级完成的默认 Skills。
+    const runtimeStatus = await getRuntimeReady()
+    await ensureDefaultSkillsReady()
     const proxyUrl = await getEffectiveProxyUrl()
     const runtimeEnv = buildAgentRuntimeEnv({
       proxyUrl,
-      runtimeStatus: getRuntimeStatus(),
+      runtimeStatus,
       windowsShellPreference: appSettings.windowsShellPreference,
     })
 

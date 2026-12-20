@@ -14,8 +14,8 @@
 
 import { existsSync } from 'fs'
 import { join } from 'path'
-import { execSync, spawnSync } from 'child_process'
 import { app } from 'electron'
+import { execFileAsync } from './async-command'
 import type { BunRuntimeStatus, PlatformArch } from '@proma/shared'
 
 /**
@@ -113,17 +113,16 @@ function getVendorBunPath(): string | null {
  *
  * @returns Bun 二进制路径，如果未找到返回 null
  */
-function getSystemBunPath(): string | null {
+async function getSystemBunPath(): Promise<string | null> {
   try {
-    // 使用 which/where 命令查找 bun
-    const command = process.platform === 'win32' ? 'where bun' : 'which bun'
+    // 使用 which/where 命令查找 bun；异步执行避免阻塞主进程事件循环（原 execSync 会冻结启动期首个窗口的绘制）
+    const command = process.platform === 'win32' ? 'where' : 'which'
 
-    const result = execSync(command, {
+    const { stdout } = await execFileAsync(command, ['bun'], {
       encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
       timeout: 5000,
     })
-
+    const result = typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
     const bunPath = result.trim().split('\n')[0]
 
     if (bunPath && existsSync(bunPath)) {
@@ -142,21 +141,21 @@ function getSystemBunPath(): string | null {
  * @param bunPath - Bun 二进制路径
  * @returns 版本号，如果无效返回 null
  */
-function validateBunExecutable(bunPath: string): string | null {
+async function validateBunExecutable(bunPath: string): Promise<string | null> {
   if (!existsSync(bunPath)) {
     return null
   }
 
   try {
-    // 使用 spawnSync 执行，更可靠
-    const result = spawnSync(bunPath, ['--version'], {
+    // 异步执行，避免阻塞主进程事件循环
+    const { stdout } = await execFileAsync(bunPath, ['--version'], {
       encoding: 'utf-8',
       timeout: 5000,
-      stdio: ['pipe', 'pipe', 'pipe'],
     })
+    const output = typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
 
-    if (result.status === 0 && result.stdout) {
-      return result.stdout.trim()
+    if (output.trim()) {
+      return output.trim()
     }
   } catch {
     // 执行失败
@@ -182,7 +181,7 @@ export async function detectBunRuntime(): Promise<BunRuntimeStatus> {
   console.log('[Bun 检测] 开始检测 Bun 运行时（可选组件）...')
 
   const candidates: Array<{
-    getPath: () => string | null
+    getPath: () => string | null | Promise<string | null>
     source: 'bundled' | 'system' | 'vendor'
   }> = [
     { getPath: getBundledBunPath, source: 'bundled' },
@@ -191,10 +190,10 @@ export async function detectBunRuntime(): Promise<BunRuntimeStatus> {
   ]
 
   for (const { getPath, source } of candidates) {
-    const bunPath = getPath()
+    const bunPath = await getPath()
     if (!bunPath) continue
 
-    const version = validateBunExecutable(bunPath)
+    const version = await validateBunExecutable(bunPath)
     if (!version) {
       console.warn(`[Bun 检测] ${source} 位置的 Bun 无法执行: ${bunPath}`)
       continue

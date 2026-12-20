@@ -189,7 +189,8 @@ import type {
   AgentDelegationPolicy,
 } from '@proma/shared'
 import type { UserProfile, AppSettings, AppSettingsPatch } from '../types'
-import { getRuntimeStatus, getGitRepoStatus, reinitializeRuntime } from './lib/runtime-init'
+import { getRuntimeReady, getRuntimeStatus, getGitRepoStatus, reinitializeRuntime } from './lib/runtime-init'
+import { ensureDefaultSkillsReady } from './lib/default-skills-startup'
 import { browserController } from './lib/browser-controller'
 import { computerUsePreview } from './lib/computer-use-preview'
 import { getComputerUseInstallationStatus } from './lib/computer-use-installation'
@@ -1494,10 +1495,14 @@ export function registerIpcHandlers(): void {
   // ===== 运行时相关 =====
 
   // 获取运行时状态
+  // 运行时探测已后置到建窗之后后台执行：尚未完成时在这里等待同一个 runtimeReady Promise
+  // （ipcMain.handle 本就异步，不阻塞主进程事件循环与 UI；设置页在收到结果前显示“正在检测”态）。
+  // 探测失败时 Promise 为 null，此处退化回缓存读取（同样为 null）。
   ipcMain.handle(
     IPC_CHANNELS.GET_RUNTIME_STATUS,
     async (): Promise<RuntimeStatus | null> => {
-      return getRuntimeStatus()
+      const status = await getRuntimeReady()
+      return status ?? getRuntimeStatus()
     }
   )
 
@@ -2793,6 +2798,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.CREATE_PROJECT,
     async (_, input: import('@proma/shared').CreateAgentWorkspaceInput, channelId?: string, modelId?: string): Promise<import('@proma/shared').CreateAgentProjectResult> => {
+      // 新建项目会从 ~/.proma/default-skills 复制默认 Skills：先等后置的默认 Skills 同步完成。
+      await ensureDefaultSkillsReady()
       const workspace = await createAgentWorkspace(input)
       if (workspace.projectRootPath) watchAttachedDirectory(workspace.projectRootPath)
 
@@ -3325,6 +3332,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_SKILLS,
     async (_, workspaceSlug: string): Promise<SkillMeta[]> => {
+      // 默认 Skills 同步与工作区升级已后置：首次读取列表前等它完成，避免展示升级前的旧版本。
+      await ensureDefaultSkillsReady()
       const workspaceSkills = getAllWorkspaceSkills(workspaceSlug)
       // 同名时工作区 Skill 优先，避免列表出现重复 slug；全局项仍可在设置层单独禁用。
       const workspaceSlugs = new Set(workspaceSkills.map((skill) => skill.slug))
@@ -3413,6 +3422,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_OTHER_WORKSPACE_SKILLS,
     async (_, currentSlug: string) => {
+      await ensureDefaultSkillsReady()
       return getOtherWorkspaceSkills(currentSlug)
     }
   )
@@ -3421,6 +3431,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_DEFAULT_SKILL_SLUGS,
     async () => {
+      await ensureDefaultSkillsReady()
       return getDefaultSkillSlugs()
     }
   )

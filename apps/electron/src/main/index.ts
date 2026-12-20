@@ -67,7 +67,7 @@ process.stderr?.on?.('error', (err: NodeJS.ErrnoException) => {
 
 // 清理本地环境中的 ANTHROPIC_* 变量，防止干扰应用的认证流程
 // Electron 桌面应用通过渠道系统管理 API Key，不应受终端环境变量影响
-// 注意：此操作必须在 initializeRuntime()（loadShellEnv）之前执行
+// 注意：此操作必须在运行时初始化（startRuntimeInitialization → loadShellEnv）之前执行
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('ANTHROPIC_')) {
     delete process.env[key]
@@ -77,9 +77,8 @@ for (const key of Object.keys(process.env)) {
 import { createApplicationMenu } from './menu'
 import { registerIpcHandlers } from './ipc'
 import { createTray, destroyTray, getTray } from './tray'
-import { initializeRuntime } from './lib/runtime-init'
-import { seedDefaultSkills } from './lib/config-paths'
-import { upgradeDefaultSkillsInWorkspaces } from './lib/agent-workspace-manager'
+import { startRuntimeInitialization } from './lib/runtime-init'
+import { startDefaultSkillsSync } from './lib/default-skills-startup'
 import { hasActiveAgentSessions, stopAllAgents } from './lib/agent-service'
 import { flushCollaborationBoardPersistenceSync } from './lib/agent-collaboration-board'
 import { startRetiredPiSessionArtifactSweep } from './lib/pi-artifact-retirement'
@@ -770,15 +769,15 @@ async function bootstrap(): Promise<void> {
   // 协议只接受主进程签发的 opaque token，不解析 renderer 提供的绝对路径。
   protocol.handle('proma-file', handlePromaFileRequest)
 
-  // 初始化运行时环境。Node.js 仅由 npx / npm 型 MCP 在实际连接时使用，
-  // 或由用户从设置手动检测；启动时不应将其作为 Agent 的前置要求。
-  await safeAwait('initializeRuntime', () => initializeRuntime({ skipNodeDetection: true }))
-
-  // 同步默认 Skills 模板到 ~/.proma/default-skills/
-  safeRun('seedDefaultSkills', seedDefaultSkills)
-
-  // 升级所有工作区中版本过旧的默认 Skills
-  safeRun('upgradeDefaultSkillsInWorkspaces', upgradeDefaultSkillsInWorkspaces)
+  // 运行时探测（Shell 环境加载 + Node/Bun/Git + Windows Shell 检测）含多次外部命令调用，
+  // 不再在 createWindow 之前 await：这里只后台启动，需要结果的消费者（首次 Agent 请求、
+  // GET_RUNTIME_STATUS）通过 runtime-init 的 getRuntimeReady() 等待同一个 Promise。
+  // 探测失败时 Promise 解析为 null（已记录日志），窗口与降级路径不受影响。
+  // Node.js 仅由 npx / npm 型 MCP 在实际连接时使用，或由用户从设置手动检测；
+  // 启动时不应将其作为 Agent 的前置要求。
+  safeRun('startRuntimeInitialization', () => {
+    void startRuntimeInitialization({ skipNodeDetection: true })
+  })
 
   // Create application menu
   const menu = createApplicationMenu()
@@ -821,6 +820,11 @@ async function bootstrap(): Promise<void> {
 
   // Create main window (will be shown when ready)
   createWindow()
+
+  // 默认 Skills 同步（seedDefaultSkills + upgradeDefaultSkillsInWorkspaces）原先在
+  // createWindow 之前同步扫描全部工作区与模板目录，现后置到主窗口首帧就绪之后；
+  // 首次发消息/读取 Skill 列表/创建项目前由 ensureDefaultSkillsReady() 等待完成。
+  scheduleDefaultSkillsSync()
 
   // Create system tray icon
   createTray({
@@ -925,6 +929,27 @@ async function bootstrap(): Promise<void> {
       showAndFocusMainWindow()
     }
   })
+}
+
+/** 主窗口 ready-to-show 未触发时的兜底延迟（毫秒），保证默认 Skills 同步最终一定执行 */
+const DEFAULT_SKILLS_SYNC_FALLBACK_DELAY_MS = 3000
+
+/**
+ * 默认 Skills 同步后置触发：优先等主窗口 ready-to-show 后执行，另设兜底定时器，
+ * 避免加载失败或窗口被提前销毁时永不触发（消费方 ensureDefaultSkillsReady 仍会按需启动）。
+ * 触发本身幂等，多次调用只会执行一次目录同步。
+ */
+function scheduleDefaultSkillsSync(): void {
+  const trigger = (): void => {
+    safeRun('startDefaultSkillsSync', () => {
+      void startDefaultSkillsSync()
+    })
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.once('ready-to-show', trigger)
+  }
+  const fallback = setTimeout(trigger, DEFAULT_SKILLS_SYNC_FALLBACK_DELAY_MS)
+  fallback.unref()
 }
 
 /** 同步启动钩子隔离：单点失败仅记录日志，不阻断启动链。 */

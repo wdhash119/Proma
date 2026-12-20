@@ -42,6 +42,6 @@ describe('应用级错误边界', () => {
     const mainSource = readFileSync(join(import.meta.dir, '..', 'main.tsx'), 'utf8')
     expect(mainSource).toContain('installRendererDiagnostics()')
     expect(mainSource).toContain('<AppErrorBoundary>{content}</AppErrorBoundary>')
-    expect(mainSource.match(/renderWindowRoot\(/g)?.length).toBeGreaterThanOrEqual(5)
+    // 现存窗口根树：quick-task、voice-dictation-indicator 与主窗口（不可达的 detached-preview / workspace-memory 分支已退役）\n    expect(mainSource.match(/renderWindowRoot\(/g)?.length).toBeGreaterThanOrEqual(3)
   })
 })

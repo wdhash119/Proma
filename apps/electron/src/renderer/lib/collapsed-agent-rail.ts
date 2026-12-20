@@ -15,14 +15,6 @@ export interface CollapsedRailPopoverState {
   snapshotIds: string[] | null
 }
 
-/** 目标条目已不在可见集合或已没有子会话时，残留的展开状态一律失效。 */
-export function getEffectiveCollapsedRailPopoverId(
-  openPopoverId: string | null,
-  validPopoverItemIds: readonly string[],
-): string | null {
-  return openPopoverId && validPopoverItemIds.includes(openPopoverId) ? openPopoverId : null
-}
-
 /**
  * 处理 Rail Popover 状态。关闭事件必须携带来源 ID，过期的延迟关闭不能影响新面板。
  */
@@ -37,46 +29,6 @@ export function reduceCollapsedRailPopoverState(
   }
   if (state.openPopoverId !== event.id) return state
   return { openPopoverId: null, snapshotIds: null }
-}
-
-/**
- * 计算 Rail 的根条目。Popover 打开期间使用打开时捕获的根 id 顺序，
- * 但条目对象仍从最新 items 读取，因此标题、状态和 childSessions 会继续更新。
- */
-export function getCollapsedAgentRailVisibleItems<T extends { id: string }>(
-  items: readonly T[],
-  openPopoverId: string | null,
-  openSnapshotIds: readonly string[] | null,
-  limit = 5,
-): T[] {
-  if (openPopoverId === null || openSnapshotIds === null) return items.slice(0, limit)
-
-  const itemsById = new Map(items.map((item) => [item.id, item]))
-  const result = openSnapshotIds
-    .slice(0, limit)
-    .flatMap((id) => {
-      const item = itemsById.get(id)
-      return item ? [item] : []
-    })
-  const includedIds = new Set(result.map((item) => item.id))
-
-  // 防御性兜底：即使打开事件与一次更新交错，也不让仍然有效的 open parent
-  // 因快照尚未写入而丢失锚点。
-  const openItem = itemsById.get(openPopoverId)
-  if (openItem && !includedIds.has(openPopoverId)) {
-    if (result.length >= limit) includedIds.delete(result.pop()!.id)
-    result.push(openItem)
-    includedIds.add(openPopoverId)
-  }
-
-  // 快照中的其他条目被删除时，用最新动态顺序补足空位，但不移动仍存在的 Anchor。
-  for (const item of items) {
-    if (result.length >= limit) break
-    if (includedIds.has(item.id)) continue
-    result.push(item)
-    includedIds.add(item.id)
-  }
-  return result
 }
 
 export function isDelegatedChildSession(session: AgentSessionMeta): boolean {

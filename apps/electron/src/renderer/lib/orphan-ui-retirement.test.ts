@@ -17,9 +17,31 @@ describe('渲染层孤儿组件与死 barrel 退役', () => {
       'src/renderer/atoms/index.ts',
       'src/renderer/components/settings/index.ts',
       'src/renderer/components/tabs/index.ts',
+      // 折叠态旧侧栏岛与 Chat 退役后的 ai-elements 死组件（无任何导入）。
+      'src/renderer/contexts/session-context.tsx',
+      'src/renderer/hooks/useHoverPopover.ts',
+      'src/renderer/components/agent/CollapsedDelegatedSessionsPopover.tsx',
+      'src/renderer/components/agent/CollapsedToolsPopover.tsx',
+      'src/renderer/components/agent/CollapsedSessionRail.tsx',
+      'src/renderer/components/agent/CollapsedWorkspacePopover.tsx',
+      'src/renderer/components/ai-elements/context-divider.tsx',
+      'src/renderer/components/ai-elements/reasoning.tsx',
+      'src/renderer/components/ui/collapsible.tsx',
+      'src/renderer/components/ui/slider.tsx',
     ]) {
       expect(existsSync(join(appRoot, removed))).toBe(false)
     }
+  })
+
+  test('Given 依赖声明 When 检查 Then 已退役组件专属的 Radix 运行时依赖不再声明', () => {
+    const pkg = JSON.parse(readFileSync(join(appRoot, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    const declared = { ...pkg.dependencies, ...pkg.devDependencies }
+
+    expect(declared['@radix-ui/react-collapsible']).toBeUndefined()
+    expect(declared['@radix-ui/react-slider']).toBeUndefined()
   })
 
   test('Given 主进程 When 检查 Then 无引用的工具文件已删除', () => {

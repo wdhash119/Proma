@@ -8,11 +8,12 @@
 
 import * as React from 'react'
 import { toast } from 'sonner'
-import { Check, Loader2, Sparkles, X } from 'lucide-react'
+import { Check, Database, Loader2, RefreshCw, Sparkles, Trash2, X } from 'lucide-react'
 import type {
   MemoryDreamAutoMode,
   MemoryDreamProposal,
   MemoryDreamProposalItem,
+  TranscriptIndexStatus,
   WorkspaceMemorySettings,
 } from '@proma/shared'
 import { Button } from '@/components/ui/button'
@@ -47,18 +48,22 @@ export function MemoryDreamPanel({
 }: MemoryDreamPanelProps): React.ReactElement {
   const [settings, setSettings] = React.useState<WorkspaceMemorySettings | null>(null)
   const [proposals, setProposals] = React.useState<MemoryDreamProposal[]>([])
+  const [indexStatus, setIndexStatus] = React.useState<TranscriptIndexStatus | null>(null)
   const [savingSettings, setSavingSettings] = React.useState(false)
   const [dreaming, setDreaming] = React.useState(false)
+  const [indexBusy, setIndexBusy] = React.useState(false)
   const [busyKey, setBusyKey] = React.useState<string | null>(null)
 
   const loadData = React.useCallback(async () => {
     try {
-      const [nextSettings, nextProposals] = await Promise.all([
+      const [nextSettings, nextProposals, nextIndexStatus] = await Promise.all([
         window.electronAPI.getWorkspaceMemorySettings(workspaceSlug),
         window.electronAPI.listMemoryDreamProposals(workspaceSlug),
+        window.electronAPI.getTranscriptIndexStatus(workspaceSlug),
       ])
       setSettings(nextSettings)
       setProposals(nextProposals)
+      setIndexStatus(nextIndexStatus)
     } catch (error) {
       console.error('[MemoryDreamPanel] 加载工作区记忆设置与提案失败:', error)
     }
@@ -178,6 +183,38 @@ export function MemoryDreamPanel({
     }
   }
 
+  const handleRebuildIndex = async (): Promise<void> => {
+    if (indexBusy) return
+    setIndexBusy(true)
+    try {
+      const result = await window.electronAPI.rebuildTranscriptIndex(workspaceSlug)
+      setIndexStatus(result.status)
+      if (!result.status.available) {
+        toast.warning('当前环境不支持 FTS5，已保持流式扫描降级模式')
+      } else {
+        toast.success(`已重建检索缓存（${result.indexedSessions} 个会话 / ${result.indexedChunks} 条片段）`)
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '重建检索缓存失败')
+    } finally {
+      setIndexBusy(false)
+    }
+  }
+
+  const handleClearIndex = async (): Promise<void> => {
+    if (indexBusy) return
+    setIndexBusy(true)
+    try {
+      const status = await window.electronAPI.clearTranscriptIndex(workspaceSlug)
+      setIndexStatus(status)
+      toast.info('已清空当前工作区历史检索缓存')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '清空检索缓存失败')
+    } finally {
+      setIndexBusy(false)
+    }
+  }
+
   const activeProposals = React.useMemo(
     () => proposals.filter((p) => p.status === 'pending' || p.status === 'partially_applied'),
     [proposals],
@@ -232,6 +269,50 @@ export function MemoryDreamPanel({
                   <SelectItem value="idle_auto_safe">{DREAM_AUTO_MODE_LABELS.idle_auto_safe}</SelectItem>
                 </SelectContent>
               </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-3">
+            <div className="min-w-0 flex-1 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-1.5 text-foreground/90">
+                <Database className="size-3.5 shrink-0 text-muted-foreground" />
+                {indexStatus && !indexStatus.available ? (
+                  <span>FTS5 检索加速缓存不可用（已自动降级为流式扫描）</span>
+                ) : indexStatus?.exists ? (
+                  <span>
+                    FTS5 检索缓存：当前工作区 {indexStatus.workspaceIndexedSessions ?? 0} 个会话 /{' '}
+                    {indexStatus.workspaceIndexedChunks ?? 0} 条片段（总缓存{' '}
+                    {Math.max(1, Math.round(indexStatus.dbSizeBytes / 1024))} KB）
+                  </span>
+                ) : (
+                  <span>FTS5 检索缓存：尚未生成（会话达 50 个自动启用，或可手动预建）</span>
+                )}
+              </div>
+              <div className="mt-0.5">
+                纯派生缓存，本地保存裁剪后的会话文本片段，不承载记忆事实，可随时清空或重建。
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                disabled={indexBusy || (indexStatus !== null && !indexStatus.available)}
+                onClick={() => void handleRebuildIndex()}
+              >
+                {indexBusy ? <Loader2 className="mr-1 size-3 animate-spin" /> : <RefreshCw className="mr-1 size-3" />}
+                重建索引
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                disabled={indexBusy || !indexStatus?.exists}
+                onClick={() => void handleClearIndex()}
+              >
+                <Trash2 className="mr-1 size-3" />
+                清空缓存
+              </Button>
             </div>
           </div>
         </div>

@@ -278,6 +278,11 @@ import {
   runMemoryDream,
 } from './lib/memory-dream-service'
 import {
+  clearTranscriptIndex,
+  getTranscriptIndexStatus,
+  rebuildWorkspaceTranscriptIndex,
+} from './lib/transcript-index-service'
+import {
   getWorkspaceMemorySettings,
   updateWorkspaceMemorySettings,
 } from './lib/agent-workspace-manager'
@@ -6303,6 +6308,22 @@ export function registerIpcHandlers(): void {
     const proposalId = typeof payload.proposalId === 'string' ? payload.proposalId.trim() : ''
     if (!slug || !proposalId) throw new Error('workspaceSlug 与 proposalId 必填')
     return dismissDreamProposal({ workspaceSlug: slug, proposalId })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_STATUS, async (_, workspaceSlug?: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    return getTranscriptIndexStatus(slug)
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_REBUILD, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    return rebuildWorkspaceTranscriptIndex(slug)
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_CLEAR, async (_, workspaceSlug?: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    return clearTranscriptIndex(slug)
   })
 
   onMemoryDreamUpdated((event) => {

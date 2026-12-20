@@ -112,6 +112,9 @@ describe('记忆工具契约', () => {
       'applyMemoryDreamItems',
       'dismissMemoryDreamProposal',
       'onMemoryDreamUpdated',
+      'getTranscriptIndexStatus',
+      'rebuildTranscriptIndex',
+      'clearTranscriptIndex',
     ]) {
       expect(preload).toContain(api)
     }

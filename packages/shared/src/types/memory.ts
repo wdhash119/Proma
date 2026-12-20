@@ -306,6 +306,29 @@ export interface MemoryDreamUpdatedEvent {
   reason: 'created' | 'applied' | 'dismissed' | 'gc'
 }
 
+/** 派生 Transcript FTS5 索引缓存状态（纯派生缓存，不承载记忆真相，可随时清空重建）。 */
+export interface TranscriptIndexStatus {
+  available: boolean
+  fts5Supported: boolean
+  exists: boolean
+  dbSizeBytes: number
+  indexedSessions: number
+  indexedChunks: number
+  workspaceIndexedSessions?: number
+  workspaceIndexedChunks?: number
+  lastUpdatedAt?: number
+  unavailableReason?: string
+}
+
+/** 重建工作区 Transcript FTS5 索引缓存结果。 */
+export interface TranscriptIndexRebuildResult {
+  indexedSessions: number
+  indexedChunks: number
+  removedSessions: number
+  durationMs: number
+  status: TranscriptIndexStatus
+}
+
 export const MEMORY_IPC_CHANNELS = {
   /** 列出全局画像与所有项目的记忆概况 */
   OVERVIEW: 'memory:overview',
@@ -343,4 +366,10 @@ export const MEMORY_IPC_CHANNELS = {
   DREAM_DISMISS: 'memory:dream-dismiss',
   /** 主进程推送 Dreaming 提案变更事件 */
   DREAM_UPDATED: 'memory:dream-updated',
+  /** 查询派生 Transcript FTS5 索引缓存状态 */
+  TRANSCRIPT_INDEX_STATUS: 'memory:transcript-index-status',
+  /** 重建工作区或全局派生 Transcript FTS5 索引缓存 */
+  TRANSCRIPT_INDEX_REBUILD: 'memory:transcript-index-rebuild',
+  /** 清空工作区或全局派生 Transcript FTS5 索引缓存 */
+  TRANSCRIPT_INDEX_CLEAR: 'memory:transcript-index-clear',
 } as const

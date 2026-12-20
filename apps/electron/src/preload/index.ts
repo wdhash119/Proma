@@ -241,6 +241,8 @@ import type {
   MemoryDreamApplyResult,
   MemoryDreamDismissInput,
   MemoryDreamUpdatedEvent,
+  TranscriptIndexRebuildResult,
+  TranscriptIndexStatus,
 } from '@proma/shared'
 
 /**
@@ -1395,6 +1397,9 @@ export interface ElectronAPI {
   applyMemoryDreamItems: (input: MemoryDreamApplyInput) => Promise<MemoryDreamApplyResult>
   dismissMemoryDreamProposal: (input: MemoryDreamDismissInput) => Promise<MemoryDreamProposal>
   onMemoryDreamUpdated: (callback: (event: MemoryDreamUpdatedEvent) => void) => () => void
+  getTranscriptIndexStatus: (workspaceSlug?: string) => Promise<TranscriptIndexStatus>
+  rebuildTranscriptIndex: (workspaceSlug: string) => Promise<TranscriptIndexRebuildResult>
+  clearTranscriptIndex: (workspaceSlug?: string) => Promise<TranscriptIndexStatus>
 }
 
 /**
@@ -3060,6 +3065,12 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_APPLY, input),
   dismissMemoryDreamProposal: (input: MemoryDreamDismissInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_DISMISS, input),
+  getTranscriptIndexStatus: (workspaceSlug?: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_STATUS, workspaceSlug),
+  rebuildTranscriptIndex: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_REBUILD, workspaceSlug),
+  clearTranscriptIndex: (workspaceSlug?: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_CLEAR, workspaceSlug),
   onMemoryDreamUpdated: (callback: (event: MemoryDreamUpdatedEvent) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: MemoryDreamUpdatedEvent): void => callback(payload)
     ipcRenderer.on(MEMORY_IPC_CHANNELS.DREAM_UPDATED, listener)

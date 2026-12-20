@@ -14,6 +14,10 @@ import type { AgentSessionMeta, AgentWorkspace } from '@proma/shared'
 import { getAgentSessionMeta, listAgentSessions } from './agent-session-manager'
 import { getAgentWorkspaceBySlug } from './agent-workspace-manager'
 import { getAgentSessionMessagesPath } from './config-paths'
+import { searchWorkspaceTranscriptIndex } from './transcript-index-service'
+
+/** 当工作区符合条件的历史会话数达到该阈值时，优先使用派生 FTS5 索引（不可用时自动降级为流式扫描）。 */
+export const TRANSCRIPT_INDEX_AUTO_SESSION_THRESHOLD = 50
 
 const DEFAULT_SEARCH_LIMIT = 10
 const MAX_SEARCH_LIMIT = 30
@@ -33,6 +37,10 @@ export interface WorkspaceTranscriptSearchInput {
   since?: string | number
   until?: string | number
   excludeSessionId?: string
+  /** 显式要求优先走派生 FTS5 索引（默认在会话数 >= 50 时自动启用）。 */
+  preferIndex?: boolean
+  /** 覆盖自动启用 FTS5 索引的会话数量阈值（主要用于测试）。 */
+  indexSessionThreshold?: number
 }
 
 export interface WorkspaceTranscriptSearchHit {
@@ -73,14 +81,16 @@ export interface TranscriptSearchDeps {
   getSessionMeta?: (sessionId: string) => AgentSessionMeta | undefined
   getWorkspaceBySlug?: (slug: string) => AgentWorkspace | undefined
   getMessagesPath?: (sessionId: string) => string
+  searchIndex?: (input: WorkspaceTranscriptSearchInput) => WorkspaceTranscriptSearchHit[] | null
 }
 
-function getDeps(overrides?: TranscriptSearchDeps): Required<TranscriptSearchDeps> {
+function getDeps(overrides?: TranscriptSearchDeps): Required<Omit<TranscriptSearchDeps, 'searchIndex'>> & Pick<TranscriptSearchDeps, 'searchIndex'> {
   return {
     listSessions: overrides?.listSessions ?? listAgentSessions,
     getSessionMeta: overrides?.getSessionMeta ?? getAgentSessionMeta,
     getWorkspaceBySlug: overrides?.getWorkspaceBySlug ?? getAgentWorkspaceBySlug,
     getMessagesPath: overrides?.getMessagesPath ?? getAgentSessionMessagesPath,
+    ...(overrides?.searchIndex ? { searchIndex: overrides.searchIndex } : {}),
   }
 }
 
@@ -118,7 +128,7 @@ export function isEligibleTranscriptSession(
   return true
 }
 
-function parseBoundaryMs(value?: string | number): number | undefined {
+export function parseTranscriptBoundaryMs(value?: string | number): number | undefined {
   if (value === undefined || value === null || value === '') return undefined
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
   const trimmed = value.trim()
@@ -210,14 +220,14 @@ function extractTranscriptMessage(
   return { messageId, role, createdAt, text }
 }
 
-function tokenizeQuery(query: string): string[] {
+export function tokenizeTranscriptQuery(query: string): string[] {
   const normalized = query.trim().toLowerCase()
   if (!normalized) return []
   const parts = normalized.split(/[\s,，。；;、]+/).filter((part) => part.length > 0)
   return [...new Set(parts.length > 0 ? parts : [normalized])]
 }
 
-function scoreAndSnippet(text: string, queryLower: string, tokens: string[]): { score: number; snippet: string } | null {
+export function scoreTranscriptSnippet(text: string, queryLower: string, tokens: string[]): { score: number; snippet: string } | null {
   const lower = text.toLowerCase()
   let matchIndex = lower.indexOf(queryLower)
   let score = 0
@@ -247,6 +257,40 @@ function scoreAndSnippet(text: string, queryLower: string, tokens: string[]): { 
   const snippet = sanitizeTranscriptText(`${prefix}${text.slice(start, end)}${suffix}`, MAX_SNIPPET_CHARS)
 
   return { score: Number(score.toFixed(2)), snippet }
+}
+
+/**
+ * 解析单个 JSONL 会话文件并按 messageId 去重（保留最新一条），供 P1-a 上下文读取与 P1-b FTS5 索引共用。
+ */
+export function parseTranscriptMessagesFromFile(
+  filePath: string,
+  fallbackCreatedAt: number,
+): WorkspaceTranscriptMessage[] {
+  if (!existsSync(filePath)) return []
+  const raw = readFileSync(filePath, 'utf-8')
+  const messages: WorkspaceTranscriptMessage[] = []
+  const seenIds = new Map<string, number>()
+
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    let parsed: RawJsonlRecord
+    try {
+      parsed = JSON.parse(line) as RawJsonlRecord
+    } catch {
+      continue
+    }
+    const msg = extractTranscriptMessage(parsed, fallbackCreatedAt)
+    if (!msg) continue
+    const existingIndex = seenIds.get(msg.messageId)
+    if (existingIndex !== undefined) {
+      messages[existingIndex] = msg
+    } else {
+      seenIds.set(msg.messageId, messages.length)
+      messages.push(msg)
+    }
+  }
+
+  return messages
 }
 
 /**
@@ -284,16 +328,37 @@ export async function searchWorkspaceTranscripts(
   if (matchIds.size === 0) return []
 
   const limit = Math.max(1, Math.min(Math.floor(input.limit ?? DEFAULT_SEARCH_LIMIT), MAX_SEARCH_LIMIT))
-  const sinceMs = parseBoundaryMs(input.since)
-  const untilMs = parseBoundaryMs(input.until)
+  const sinceMs = parseTranscriptBoundaryMs(input.since)
+  const untilMs = parseTranscriptBoundaryMs(input.until)
   const queryLower = query.toLowerCase()
-  const tokens = tokenizeQuery(query)
+  const tokens = tokenizeTranscriptQuery(query)
 
-  const candidates = deps.listSessions()
+  const eligibleCandidates = deps.listSessions()
     .filter((session) => isEligibleTranscriptSession(session, matchIds, { excludeSessionId: input.excludeSessionId }))
     .filter((session) => (sinceMs === undefined || session.updatedAt >= sinceMs))
     .filter((session) => (untilMs === undefined || session.createdAt <= untilMs))
-    .slice(0, MAX_SCANNED_SESSIONS)
+
+  // P1-b：当会话数达到阈值或显式开启时优先走派生 FTS5 索引；不可用或异常时自动降级回流式扫描
+  const indexThreshold = input.indexSessionThreshold ?? TRANSCRIPT_INDEX_AUTO_SESSION_THRESHOLD
+  if (input.preferIndex === true || eligibleCandidates.length >= indexThreshold) {
+    try {
+      const indexHits = deps.searchIndex
+        ? deps.searchIndex(input)
+        : searchWorkspaceTranscriptIndex(input, {
+            listSessions: deps.listSessions,
+            getSessionMeta: deps.getSessionMeta,
+            getWorkspaceBySlug: deps.getWorkspaceBySlug,
+            getMessagesPath: deps.getMessagesPath,
+          })
+      if (indexHits !== null) {
+        return indexHits
+      }
+    } catch {
+      // 自动降级回流式扫描
+    }
+  }
+
+  const candidates = eligibleCandidates.slice(0, MAX_SCANNED_SESSIONS)
 
   const hits: WorkspaceTranscriptSearchHit[] = []
 
@@ -319,7 +384,7 @@ export async function searchWorkspaceTranscripts(
         if (sinceMs !== undefined && msg.createdAt < sinceMs) continue
         if (untilMs !== undefined && msg.createdAt > untilMs) continue
 
-        const scored = scoreAndSnippet(msg.text, queryLower, tokens)
+        const scored = scoreTranscriptSnippet(msg.text, queryLower, tokens)
         if (!scored) continue
 
         const prev = sessionHits.get(msg.messageId)

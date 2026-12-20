@@ -21,6 +21,8 @@ import {
   pointerOnlyText,
   pointerSpanAllowed,
   resolveEngine,
+  safeSliceEnd,
+  safeSliceStart,
   selectCutIndexes,
   toolExcerpt,
   unresolvedAssistantDecision,
@@ -789,10 +791,227 @@ test("unresolvedAssistantDecision: bare 选择 no longer matches UI nouns (1.1.1
   assert.equal(unresolvedAssistantDecision("我们选择 Postgres"), true);
 });
 
+test("scientific selection nouns are not decisions; action contexts still are (1.1.20 #91)", () => {
+  // 正选择 / 多样选择 as evolutionary-biology terms, with a qualifier
+  // before and a boundary after, are nouns — the line is prose.
+  assert.equal(unresolvedAssistantDecision("实验组经历了正选择，ω > 1"), false);
+  assert.equal(unresolvedAssistantDecision("未发现多样选择信号"), false);
+  // 正 as "currently" with a real object stays a decision.
+  assert.equal(unresolvedAssistantDecision("我正选择候选人作为对照"), true);
+  // A widget noun used as the object of an action stays a decision.
+  assert.equal(unresolvedAssistantDecision("选择菜单中的第三项"), true);
+  assert.equal(unresolvedAssistantDecision("请在选择框中选择"), true);
+});
+
+test("descriptive selection prose and causal 决定 clauses are not decisions (1.1.21 #91)", () => {
+  for (const text of [
+    "本段只讨论正选择信号。",
+    "该指标与正选择相关。",
+    "下文对比了正选择与多样选择。",
+    "本节介绍选择偏差的定义。",
+    "这个因素决定了数值范围。",
+    "本节讨论多样选择与正选择。",
+    "这项结果与多样选择相关。",
+    "文中介绍了选择偏差的定义。",
+    "未检测到正选择信号。",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), false, text);
+  }
+});
+
+test("a noun never hides a genuine decision on the same line (1.1.21 #91)", () => {
+  for (const text of [
+    "本段只讨论正选择信号。我们选择 SQLite。",
+    "本节介绍选择偏差的定义。改用另一套配置。",
+    "下文对比了正选择与多样选择。我们决定使用旧版本。",
+    "我们决定了数值范围。",
+    "这个因素决定了数值范围。我们决定了采用新方案。",
+    "这个因素决定了数值范围。我们决定保留。",
+    "该指标与正选择相关。请先采用方案 B。",
+    "我们正选择相关文件。",
+    "请正选择相关配置。",
+    "正在选择偏差较小的模型。",
+    "请在评估后选择偏差最小的版本。",
+    "本节介绍选择偏差的定义。We decided to keep SQLite.",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), true, text);
+  }
+});
+
+test("descriptive selection phrases are not assistant decisions (1.1.22 #91)", () => {
+  for (const text of [
+    "这并非正选择信号。文中提到“显著正选择”，仍需核对。",
+    "记录了阵发性多样选择，含义见附表。",
+    "标题中提及「冬眠正选择位点」。",
+    "当前无正选择。",
+    "**当前无正选择**。",
+    "笔记中的正选择结论还需核实。",
+    "附录列出正选择表。",
+    "误差与构件选择无关。",
+    "原因不是构件选择错了。",
+    "这还是在讨论正选择信号？",
+    "这是记录还是注释？",
+    "这还是旧的术语吗？",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), false, text);
+  }
+});
+
+test("a descriptive noun never hides an action on the same line (1.1.22 #91)", () => {
+  const nouns = [
+    "这并非正选择信号。文中提到“显著正选择”，仍需核对。",
+    "记录了阵发性多样选择，含义见附表。",
+    "标题中提及「冬眠正选择位点」。",
+    "当前无正选择。",
+    "**当前无正选择**。",
+    "笔记中的正选择结论还需核实。",
+    "附录列出正选择表。",
+    "误差与构件选择无关。",
+    "原因不是构件选择错了。",
+  ];
+  for (const noun of nouns) {
+    for (const action of ["我们选择乙。", "请决定是否继续。", "改用原配置。", "We decided to stop.", "现在继续，还是等确认？"]) {
+      assert.equal(unresolvedAssistantDecision(noun + action), true, noun + action);
+      assert.equal(unresolvedAssistantDecision(action + noun), true, action + noun);
+    }
+  }
+  // An action question on its own line stays a decision (1.1.22).
+  for (const question of ["要继续，还是等我确认？", "保留还是撤回?", "现在继续还是暂停？"]) {
+    assert.equal(unresolvedAssistantDecision(question), true, question);
+    assert.equal(unresolvedAssistantDecision("本节讨论正选择信号。\n" + question), true, question);
+  }
+  // A technical phrase alone cannot authorise dropping an action (1.1.22).
+  for (const text of [
+    "请出正选择表作为默认视图。", "我正选择结论。", "请正选择位点作为输入。", "改用构件选择器。",
+    "我们正选择表格。", "我正选择信号。", "正在选择位点。", "你来决定是否复用。",
+    "我们选择构件。", "请先选择结论再继续。", "没有正选择，是否改用另一条路径？",
+    "本段只讨论正选择信号。现在继续，还是等确认？",
+    "现在继续，还是等确认？本节介绍选择偏差的定义。",
+    "这个数据不支持正选择。要保留还是撤回？",
+    "请在下列两项中选择。", "你是要出正选择结论，还是先等确认？",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), true, text);
+  }
+});
+
 test("pointerOnlyText shares the exported pointer card footer line (Proma #53)", () => {
   // 指针卡落到 toolResult 上时，select.ts 的 isCardEntry 靠这条页脚把它认成地板；
   // 页脚只能有一份真源，pointerOnlyText 必须直接用它。
   assert.equal(POINTER_CARD_FOOTER_LINE, "序号是本会话日志里的事件号，不是备份文件路径。");
   const text = pointerOnlyText([{ role: "toolResult", text: "output", name: "read", command: "big.ts", seq: 3, callSeq: 2 }]);
   assert.ok(text.includes(POINTER_CARD_FOOTER_LINE));
+});
+
+test("mid-turn file labels strip only the session cwd, fail closed otherwise (1.1.22)", () => {
+  const tool: CardSpan = { role: "tool", name: "edit", command: "edit", callSeq: 3, seq: 4, turn: 2, text: "OK", toolCallId: "edit-1" };
+  const card = (cwd: string | undefined, filePath: string, fields: Partial<CardSpan> = {}) =>
+    buildCard("", "", [{ ...tool, filePath, ...fields }], { midTurn: true, cwd }).text;
+  const cwd = "/tmp/team/project";
+  assert.ok(card(cwd, cwd + "/src/a.ts").includes("\"src/a.ts\""));
+  assert.ok(card(cwd, cwd + "/test/a.ts").includes("\"test/a.ts\""));
+  for (const path of [cwd + "-old/src/b.ts", cwd + "/../other/c.ts", cwd + "/config/credentials.json"]) {
+    assert.ok(!card(cwd, path).includes("b.ts") && !card(cwd, path).includes("c.ts") && !card(cwd, path).includes("credentials"), path);
+  }
+  const win = "C:\\Users\\test\\Project";
+  assert.equal(card(win, win + "\\src\\组件.tsx"), card(undefined, "src/组件.tsx"));
+  for (const [badCwd, path] of [
+    [undefined, "/work/a.ts"], ["/", "/work/a.ts"], ["C:\\", "C:\\work\\a.ts"],
+    ["//server/share", "//server/share/a.ts"], ["\\\\server\\share", "\\\\server\\share\\a.ts"],
+    ["/work/../ext", "/work/../ext/a.ts"], ["/work", "/work//src/a.ts"], ["/work", "/work/./a.ts"],
+    ["/work", "/work/private.key"], ["/work", "/work/.env"], ["/work", "/work/" + "a".repeat(81)],
+    ["/work", "/work/a\nb.ts"], ["/work", "/work/src\\a.ts"], [win, win + "\\..\\a.ts"],
+    [win, win + "\\src/a.ts"], [win, win + "\\src\\token.json"], [win, win + "\\file:meta"],
+  ] as [string | undefined, string][]) {
+    assert.equal(card(badCwd, path), card(undefined, ""), path);
+  }
+  assert.ok(!card("/work", "/work/a.ts", { callSeq: undefined }).includes("a.ts"));
+  assert.ok(!card("/work", "/work/a.ts", { name: "bash" }).includes("a.ts"));
+});
+
+test("mid-turn card folds paired tool evidence with seq pointers and file targets (1.1.20)", () => {
+  const spans: CardSpan[] = ["write", "edit", "read", "bash"].map((name, i) => ({
+    role: "tool",
+    seq: 12 + i,
+    callSeq: 11,
+    toolCallId: `file-${i}`,
+    turn: 3,
+    name,
+    command: name === "bash" ? "npm run build" : name,
+    isError: i === 1,
+    filePath: ["src/a.ts", "src/b.ts", "src/组件.tsx", "ignored.txt"][i],
+    text: i === 1 ? "Error: incomplete edit" : "done",
+  }));
+  const normal = buildCard("", "", spans);
+  const mid = buildCard("", "", spans, { midTurn: true });
+  assert.equal(mid.ok, true);
+  assert.ok(mid.text.includes("工具证据按原顺序记录。完成仅表示当时的调用结束，文件状态以之后的修改和验证为准。"));
+  assert.ok(mid.text.includes("Error: incomplete edit"));
+  // Every span is paired, so the pointer section is omitted entirely.
+  assert.ok(!mid.text.includes("原文指针:"));
+  const evidence = mid.text.split("工具证据:\n")[1].split("\n后台任务:")[0];
+  for (const [i, span] of spans.entries()) {
+    const line = evidence.split("\n").find((s) => s.endsWith(`[file-${i}]`));
+    assert.ok(line?.includes(`seq 11 -> result ${span.seq}`), line);
+    if (i !== 3) assert.ok(line?.includes(span.filePath as string), line);
+    assert.ok(line?.includes(i === 1 ? "失败" : "完成"));
+  }
+  assert.match(evidence, /bash `npm run build`/);
+  // The bash call's filePath is not a file operation target.
+  assert.ok(!mid.text.includes("ignored.txt"));
+  // The turn-end card never projects file targets.
+  assert.ok(!normal.text.includes("src/a.ts"));
+});
+
+test("mid-turn file labels are bounded, relative and never promote an unknown call (1.1.20)", () => {
+  const tool: CardSpan = { role: "tool", name: "edit", command: "edit", callSeq: 3, seq: 4, turn: 2, text: "OK", toolCallId: "edit-1" };
+  const card = (fields: Partial<CardSpan>) => buildCard("", "", [{ ...tool, ...fields }], { midTurn: true }).text;
+  for (const filePath of ["/private/a.txt", "../a.ts", "x/../a.js", "x//a.ts", ".env", "x/.env.local", "x/api.key",
+    "x/credentials.json", "x/test.pem", "a".repeat(100) + ".js"]) {
+    assert.equal(card({ filePath }), card({}), filePath);
+  }
+  // An unpaired result keeps a plain pointer and never shows the target.
+  const unpaired = card({ filePath: "src/a.ts", callSeq: undefined });
+  assert.ok(!unpaired.includes("src/a.ts"));
+  assert.ok(unpaired.includes("seq ? -> result 4"));
+  // An unknown call gets no folded evidence line, only the pointer.
+  const unknown = card({ filePath: "src/a.ts", known: false });
+  assert.ok(!unknown.includes("src/a.ts"));
+  assert.ok(unknown.includes("seq 3 -> result 4"));
+});
+
+test("safeSliceStart/safeSliceEnd never split a UTF-16 surrogate pair (PORTING #66)", () => {
+  // 切在 emoji 的高/低代理之间时各退一个码元，长度未超限/非正数按原样与空串。
+  assert.equal(safeSliceStart("a😀b", 2), "a");
+  assert.equal(safeSliceStart("a😀b", 3), "a😀");
+  assert.equal(safeSliceStart("abc", 10), "abc");
+  assert.equal(safeSliceStart("abc", 0), "");
+  assert.equal(safeSliceStart("😀", 1), "");
+  assert.equal(safeSliceEnd("a😀bc", 3), "bc");
+  assert.equal(safeSliceEnd("a😀bc", 4), "😀bc");
+  assert.equal(safeSliceEnd("abc", 10), "abc");
+  assert.equal(safeSliceEnd("abc", 0), "");
+  assert.equal(safeSliceEnd("😀", 1), "");
+  // 截断结果不包含孤立代理项。
+  const isLoneSurrogate = (text: string) =>
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+  assert.equal(isLoneSurrogate(safeSliceStart("x".repeat(156) + "😀tail", 157)), false);
+  assert.equal(isLoneSurrogate(safeSliceEnd("head" + "😀" + "y".repeat(156), 157)), false);
+});
+
+test("estimateTokens Latin-1 fast path matches the CJK scan formula (PORTING #66)", () => {
+  const pattern = /[\p{Script=Han}\p{Script=Hangul}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]/gu;
+  const legacy = (text: string) => {
+    const cjk = (text.match(pattern) || []).length;
+    return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4);
+  };
+  for (const text of [
+    "", "a", "abcd", "x".repeat(1023),
+    "éüÿabc\u0000\u007f", "被截断前\n" + "z".repeat(90000),
+  ]) {
+    assert.equal(estimateTokens(text), legacy(text), text.slice(0, 24));
+  }
+  // 含非 Latin-1 文本（emoji/假名/中文）仍走原公式，结果不变。
+  for (const text of ["😀😀😀", "こんにちは", "你好世界", "한국어", "混合é😀漢字"]) {
+    assert.equal(estimateTokens(text), legacy(text), text);
+  }
 });

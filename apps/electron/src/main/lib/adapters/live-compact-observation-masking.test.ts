@@ -293,3 +293,26 @@ describe('Observation Masking 引擎', () => {
     expect(result.reason).toBe('no_candidate')
   })
 })
+
+describe('Observation Masking 预览截断（PORTING #66）', () => {
+  test('Given 首行第 157 个码元是 emoji 高代理 When 生成摘要预览 Then 不劈开代理对', () => {
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', '检查旧输出'),
+      assistantCall('a1', 'c1', 'read', '读取旧文件'),
+      toolResult('t1', 'c1', 'read', 'a'.repeat(156) + '😀' + 'b'.repeat(160000)),
+      assistantCall('a2', 'c2', 'read', '读取新文件 1'),
+      toolResult('t2', 'c2', 'read', bigCode(40_000, 'keep1')),
+      assistantCall('a3', 'c3', 'read', '读取新文件 2'),
+      toolResult('t3', 'c3', 'read', bigCode(40_000, 'keep2')),
+    ]
+    const result = plan(projected, { keepRounds: 2, targetTokens: 70_000 })
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error('expected ok')
+    const draft = result.drafts.find((item) => item.targetId === 't1')
+    expect(draft).toBeDefined()
+    const summary = String(draft?.replacement?.content ?? '')
+    expect(summary).toContain('摘要: ' + 'a'.repeat(156) + '...')
+    expect(summary).not.toContain('\ud83d')
+    expect(summary).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
+  })
+})

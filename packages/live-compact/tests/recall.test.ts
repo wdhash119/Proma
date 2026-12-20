@@ -91,3 +91,16 @@ test("recallResult writes to tmpdir when unbound and degrades gracefully on writ
   assert.equal(err.found, true);
   assert.match(err.text, /写入临时文件失败/);
 });
+
+test("recallResult preview truncation keeps surrogate pairs intact (PORTING #66)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spine-recall-"));
+  const store = new RecallStore();
+  store.bind(join(dir, "session.jsonl"));
+  // 第 500 个 UTF-16 码元正好是 emoji 高代理：直接 slice(0,500) 会留下孤立高代理。
+  const big = "a".repeat(499) + "😀" + "b".repeat(30000);
+  store.put(item("eeee0011", big));
+  const result = recallResult(store, "eeee0011");
+  assert.equal(result.found, true);
+  assert.ok(result.text.includes("开头预览：\n" + "a".repeat(499)));
+  assert.ok(!result.text.includes("\ud83d"), "preview must not contain lone high surrogate");
+});

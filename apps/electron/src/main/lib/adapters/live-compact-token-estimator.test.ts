@@ -117,3 +117,21 @@ describe('胶层 token 估算：新增 CJK 脚本', () => {
     expect(estimateLiveCompactTokens('é'.repeat(12))).toBe(3)
   })
 })
+describe('胶层 token 估算：Latin-1 快路（PORTING #66）', () => {
+  test('Given 纯 Latin-1 文本 When 估算 Then 快路与旧公式逐值相等', () => {
+    for (const text of [
+      '', 'a', 'abcd', '\u0000\u007f\u0080\u00ff',
+      'éüÿabc\n' + 'z'.repeat(120000),
+    ]) {
+      expect(estimateLiveCompactTokens(text)).toBe(legacyEstimate(text))
+    }
+    expect(estimateLiveCompactTokens('éüÿabc')).toBe(Math.ceil(7 / 4))
+  })
+
+  test('Given 非 Latin-1 文本 When 估算 Then 仍走逐码点路径，结果不因快路改变', () => {
+    for (const text of ['😀', '😀abc', 'こんにちはabc', '汉字😀é']) {
+      if (text === '😀') expect(estimateLiveCompactTokens(text)).toBe(1)
+      if (text === '😀abc') expect(estimateLiveCompactTokens(text)).toBe(legacyEstimate(text))
+    }
+  })
+})

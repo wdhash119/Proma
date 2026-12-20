@@ -11,6 +11,7 @@ export interface CallInfo {
     name: string;
     command: string;
     filePath: string;
+    seq?: number;
 }
 export interface SpanEntry {
     id: string;
@@ -75,5 +76,33 @@ export interface SelectOptions {
      * 缺省 0，保持上游/旧行为。
      */
     leftUncompactedBase?: number;
+    /**
+     * 上游 1.1.20 轮中选段（PORTING.md #64）：步骤边界（同一次 run 内、下一次模型请求前）
+     * 的一次单刀评估。保留轮含长读轮、最新轮须恰结束于可见尾、禁用长读抢占与多窗口规划；
+     * 成本门 `midTurnSkipReason` 由胶层在最终卡片上核验。
+     */
+    midTurn?: boolean;
+    /** 轮中卡片相对路径标签用的会话工作目录；只在 midTurn 趟透传给 buildCard。 */
+    cwd?: string;
 }
+export declare const MID_TURN_WINDOW = 48;
+export declare const MID_TURN_STEP_GAP = 4;
+export declare const MID_TURN_MIN_GAIN = 8000;
+export declare const MID_TURN_MAX_CUTS = 6;
+export declare const MID_TURN_REWRITE_LIMIT = 96000;
+export declare const MID_TURN_PREFIX_FLOOR = 16000;
+export declare const MID_TURN_REPEAT_GAIN = 20000;
+/**
+ * 轮中单刀成本门（上游 1.1.20，PORTING.md #64）。
+ *
+ * 单刀按保留前缀之后的整个后缀计费（与 drain 统计同口径）；返回拒绝原因或 null。
+ * 高压力下仍保留硬性收益/重写栏，前缀与重复刀加价优先在高压下放宽。
+ * `urgentTokens` 由胶层显式传 `thresholds.urgentTokens`（2026-12-20 用户拍板；
+ * 缺省保持上游 URGENT_TOKENS=48000 兼容包内/上游测试）。其余绝对值常量保持上游值，
+ * 理由见 PORTING.md #64。
+ */
+export declare function midTurnSkipReason(chunk: {
+    tokens: number;
+    prefix: number;
+}, total: number, framed: number, spent: number, urgentTokens?: number): string | null;
 export declare function selectNewestChunk(entries: SpanEntry[], opts?: SelectOptions): Chunk | null;

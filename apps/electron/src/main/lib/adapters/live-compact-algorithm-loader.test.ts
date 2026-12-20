@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as bundledAlgorithm from '@proma/live-compact'
 import {
+  REQUIRED_ALGORITHM_CONSTANT_EXPORTS,
   REQUIRED_ALGORITHM_EXPORTS,
   loadLiveCompactAlgorithm,
   validateAlgorithmShape,
@@ -50,6 +51,7 @@ describe('Live Compact 算法加载器：形状闸', () => {
         'isCheckpointEntry',
         'latestOfficialCompaction',
         'lookupProviderURL',
+        'midTurnSkipReason',
         'recallHint',
         'recallResult',
         'resolveEngine',
@@ -62,7 +64,9 @@ describe('Live Compact 算法加载器：形状闸', () => {
     const validation = validateAlgorithmShape(null)
     expect('missing' in validation).toBe(true)
     if ('missing' in validation) {
-      expect(validation.missing).toHaveLength(REQUIRED_ALGORITHM_EXPORTS.length)
+      expect(validation.missing).toHaveLength(
+        REQUIRED_ALGORITHM_EXPORTS.length + REQUIRED_ALGORITHM_CONSTANT_EXPORTS.length,
+      )
     }
   })
 
@@ -72,5 +76,18 @@ describe('Live Compact 算法加载器：形状闸', () => {
     const validation = validateAlgorithmShape({ ...bundledAlgorithm })
     expect('algorithm' in validation).toBe(true)
     expect(REQUIRED_ALGORITHM_EXPORTS).not.toContain('MARK')
+  })
+
+  test('Given 轮中预算常量 When 校验 Then 必须是有限数字且缺件会报缺失', () => {
+    expect([...REQUIRED_ALGORITHM_CONSTANT_EXPORTS].sort()).toEqual([
+      'MID_TURN_MAX_CUTS',
+      'MID_TURN_MIN_GAIN',
+      'MID_TURN_REWRITE_LIMIT',
+      'MID_TURN_STEP_GAP',
+      'MID_TURN_WINDOW',
+    ])
+    const validation = validateAlgorithmShape({ ...bundledAlgorithm, MID_TURN_MIN_GAIN: Number.NaN })
+    expect('missing' in validation).toBe(true)
+    if ('missing' in validation) expect(validation.missing).toContain('MID_TURN_MIN_GAIN')
   })
 })

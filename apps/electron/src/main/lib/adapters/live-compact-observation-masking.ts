@@ -13,7 +13,7 @@
 
 import type { ContextEditEntryDraft, ProjectedSessionEntry } from '@earendil-works/pi-coding-agent'
 import type { ImageContent } from '@earendil-works/pi-ai'
-import { MARK } from '@proma/live-compact'
+import { MARK, safeSliceEnd, safeSliceStart } from '@proma/live-compact'
 import type { RecallItem } from '@proma/live-compact'
 
 export const OBSERVATION_MASK_HEADER = '[Live Compact · 已归档工具输出]'
@@ -246,7 +246,7 @@ function buildMaskPreviewLine(text: string): string {
   for (const raw of lines) {
     const trimmed = raw.trim()
     if (trimmed.length === 0) continue
-    return trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed
+    return trimmed.length > 160 ? `${safeSliceStart(trimmed, 157)}...` : trimmed
   }
   return '(empty)'
 }
@@ -276,8 +276,8 @@ function buildFailureSummary(text: string): string {
   }
   const joined = parts.join('\n')
   if (joined.length <= 600) return joined
-  const headPart = joined.slice(0, 150)
-  const tailPart = joined.slice(-(600 - 150 - 5))
+  const headPart = safeSliceStart(joined, 150)
+  const tailPart = safeSliceEnd(joined, 600 - 150 - 5)
   return `${headPart}\n...\n${tailPart}`
 }
 

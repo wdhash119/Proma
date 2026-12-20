@@ -49,6 +49,7 @@ const liveCompactInput: LiveCompactQueryInput = {
   enabled: true,
   thresholds: computeLiveCompactThresholds(200_000),
   protectCurrentTurn: true,
+  midTurn: true,
   configDir: 'D:\\proma-test',
 }
 
@@ -133,6 +134,7 @@ describe('Live Compact 接线契约（源码级）', () => {
     expect(source).toContain('isEnabled: () => enabledRef.enabled')
     // 保护开关随查询输入白名单显式透传（Live Compact 字段逐项传入，不整体展开）。
     expect(source).toContain('protectCurrentTurn: liveCompact.protectCurrentTurn')
+    expect(source).toContain('midTurn: liveCompact.midTurn')
     // 算法只经 bundled 加载器取得，且加载后还要过形状闸。
     expect(source).toContain('= loadLiveCompactAlgorithm')
     expect(source).toContain('validateAlgorithmShape(await loadModule())')
@@ -173,6 +175,7 @@ describe('Live Compact 接线契约（源码级）', () => {
     expect(source).toContain('liveCompact: normalizeLiveCompactSettings(data.liveCompact)')
     // 归一化是读取侧唯一入口：新字段没被返回就会在“读取 → 保存”里蒸发。
     expect(source).toContain('protectCurrentTurn: raw.protectCurrentTurn !== false')
+    expect(source).toContain('midTurn: raw.midTurn !== false')
     expect(source).toContain('showEvents: raw.showEvents !== false')
     expect(source).toContain('ratios: normalizeLiveCompactLineRatios(raw.ratios)')
     expect(source).toContain('absolute: normalizeLiveCompactLineAbsolute(raw.absolute)')
@@ -184,6 +187,7 @@ describe('Live Compact 接线契约（源码级）', () => {
     expect(source).toContain('resolveLiveCompactLineOverrides(')
     expect(source).toContain('computeLiveCompactThresholds(contextWindow, overrides, { lineMode })')
     expect(source).toContain('protectCurrentTurn: input.settings?.liveCompact?.protectCurrentTurn !== false')
+    expect(source).toContain('midTurn: input.settings?.liveCompact?.midTurn !== false')
   })
 
   test('Given 胶层 When 门控当前轮护栏 Then 开关关闭时整段跳过（含 skip_protected_span 日志）', () => {

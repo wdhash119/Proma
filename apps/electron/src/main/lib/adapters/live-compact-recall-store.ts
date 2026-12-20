@@ -45,7 +45,7 @@
 import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { RECALL_INLINE_LIMIT } from '@proma/live-compact'
+import { RECALL_INLINE_LIMIT, safeSliceStart } from '@proma/live-compact'
 import type { RecallItem } from '@proma/live-compact'
 import { writeTextFileAtomic } from '../safe-file'
 
@@ -748,14 +748,14 @@ export function recallStoreResult(
       const path = store.dump(item)
       return {
         found: true,
-        text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${item.text.slice(0, 500)}`,
+        text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${safeSliceStart(item.text, 500)}`,
       }
     } catch {
       // 导出失败不能让工具调用崩掉：原文仍在内存里，先给预览。
       return {
         found: true,
         reason: 'write_failed',
-        text: `${item.label} 的存档原文已找到（共 ${item.text.length} 字），但写入文件失败；开头预览：\n${item.text.slice(0, 500)}`,
+        text: `${item.label} 的存档原文已找到（共 ${item.text.length} 字），但写入文件失败；开头预览：\n${safeSliceStart(item.text, 500)}`,
       }
     }
   }

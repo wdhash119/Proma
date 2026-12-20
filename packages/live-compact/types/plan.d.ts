@@ -5,6 +5,8 @@ export declare const POINTER_CARD_FOOTER_LINE = "\u5E8F\u53F7\u662F\u672C\u4F1A\
 export declare const RAIL_TOKENS = 32000;
 export declare const TRUNK_SCOPE = "dynamic-v1";
 export declare function estimateTokens(text: string): number;
+export declare function safeSliceStart(text: string, maxChars: number): string;
+export declare function safeSliceEnd(text: string, maxChars: number): string;
 export type SourceRole = "user" | "assistant" | "tool" | "other";
 export declare function sourceRole(role: string | undefined | null): SourceRole;
 export interface CardSpan {
@@ -224,5 +226,8 @@ export interface Card {
     needsBackup: boolean;
     text: string;
 }
-export declare function buildCard(spanText: string, liveText?: string, spans?: CardSpan[] | null): Card;
+export declare function buildCard(spanText: string, liveText?: string, spans?: CardSpan[] | null, extras?: {
+    midTurn?: boolean;
+    cwd?: string;
+}): Card;
 export {};

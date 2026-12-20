@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { selectNewestChunk, type SpanEntry } from "../src/select.ts";
+import { midTurnSkipReason, selectNewestChunk, type SpanEntry } from "../src/select.ts";
 import { estimateTokens } from "../src/plan.ts";
 
 function entry(partial: Partial<SpanEntry> & { id: string }): SpanEntry {
@@ -767,4 +767,87 @@ test("omitting leftUncompactedBase keeps the old window-local behaviour (Proma #
     }),
     withDefault,
   );
+});
+
+function longReadRound(n: number, resultTokens: number): SpanEntry[] {
+  return [
+    entry({ id: `a${n}`, text: "calling", tokens: 100, toolCalls: [`c${n}`], call: null }),
+    entry({ id: `t${n}`, role: "toolResult", text: CODE_TEXT, tokens: resultTokens, toolResultFor: `c${n}`, call: { id: `c${n}`, name: "read", command: "ledger.txt", filePath: "" } }),
+  ];
+}
+
+test("mid-turn reservation keeps the long-read round; turn-end cuts it confined (1.1.20)", () => {
+  // R1/R2 ordinary, R3 a long read, R4 small. Turn-end policy drops R3
+  // from the reservation and cuts it confined to its own round; the
+  // mid-turn policy reserves the newest 3 rounds as they stand (R2-R4)
+  // and cuts R1 instead.
+  const fixture = () => sequenced([
+    ...base(),
+    ...rounds(2, 15000, 1),
+    ...longReadRound(3, 20000),
+    ...rounds(1, 200, 4),
+    entry({ id: "a5", text: "done", tokens: 50 }),
+  ]);
+  const turnEnd = selectNewestChunk(fixture(), { engine: "local" });
+  assert.ok(turnEnd);
+  assert.equal(fixture()[turnEnd.start].id, "a3");
+  const mid = selectNewestChunk(fixture(), { engine: "local", midTurn: true });
+  assert.ok(mid);
+  const entries = fixture();
+  assert.equal(entries[mid.start].id, "a1");
+  assert.equal(entries[mid.end].id, "t1");
+});
+
+test("mid-turn refuses when the newest round does not end at the visible tail (1.1.20)", () => {
+  const entries = sequenced([
+    ...base(),
+    ...rounds(4, 15000),
+    entry({ id: "u2", role: "user", text: "next task please", tokens: 600 }),
+  ]);
+  assert.equal(selectNewestChunk(entries, { engine: "local", midTurn: true }), null);
+});
+
+test("mid-turn drain plans a single window and returns it, not the oldest (1.1.20)", () => {
+  const entries = sequenced([
+    ...base(),
+    ...rounds(4, 15000, 1),
+    ...rounds(3, 5000, 5),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  const chunk = selectNewestChunk(entries, { engine: "cloud", totalTokens: 100000, drain: true, midTurn: true });
+  assert.ok(chunk);
+  assert.equal(entries[chunk.start].id, "a3");
+  assert.equal(entries[chunk.end].id, "t4");
+});
+
+test("midTurnSkipReason gates gain, rewrite, prefix and repeat cuts (1.1.20)", () => {
+  // saved 7000 < 8000 minimum gain.
+  assert.equal(midTurnSkipReason({ tokens: 10000, prefix: 20000 }, 60000, 3000, 0), "low-gain");
+  // rewrite 21000 exceeds saved 19000.
+  assert.equal(midTurnSkipReason({ tokens: 20000, prefix: 20000 }, 60000, 1000, 0), "rewrite-cost");
+  // prefix 10000 under the 16000 floor while total < 64000.
+  assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 10000 }, 50000, 1000, 0), "cache-prefix");
+  // spent 90000 + rewrite 21000 crosses the 96000 window budget.
+  assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 70000, 1000, 90000), "rewrite-budget");
+  // A repeat cut under 80000 total must save at least 20000.
+  assert.equal(midTurnSkipReason({ tokens: 18000, prefix: 30000 }, 60000, 1000, 5000), "repeat-gain");
+  // prefix + tokens beyond the total is not a usable estimate.
+  assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 40000, 1000, 0), "invalid-estimate");
+  // 1.1.22: a zero framed estimate is invalid too, not a free pass.
+  assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 70000, 0, 0), "invalid-estimate");
+  // A clean pass: saved 29000, rewrite 21000, no guards tripped.
+  assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 70000, 1000, 0), null);
+});
+
+test("midTurnSkipReason anchors cache guards on injected urgentTokens (Proma #64)", () => {
+  const chunk = { tokens: 30000, prefix: 10000 };
+  // 默认 48000 锚点：50000 < 48000 + 16000 → cache-prefix。
+  assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0), "cache-prefix");
+  // 胶层按 Proma 阈值传入紧急线：10000 + 16000 = 26000，50000 不再触发前缀门。
+  assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0, 10000), null);
+  // 更高的紧急线（如 128K 窗口 96000）：50000 < 96000 + 16000 正常落入前缀门。
+  assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0, 96000), "cache-prefix");
+  // 非法入参仍是 invalid-estimate，不能变成放行。
+  assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0, 0), "invalid-estimate");
+  assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0, Number.NaN), "invalid-estimate");
 });

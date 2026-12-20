@@ -30,6 +30,7 @@ export const REQUIRED_ALGORITHM_EXPORTS = [
   'isCheckpointEntry',
   'latestOfficialCompaction',
   'lookupProviderURL',
+  'midTurnSkipReason',
   'recallHint',
   'recallResult',
   'resolveEngine',
@@ -37,7 +38,18 @@ export const REQUIRED_ALGORITHM_EXPORTS = [
   'RecallStore',
 ] as const
 
-export type LiveCompactAlgorithmExportName = (typeof REQUIRED_ALGORITHM_EXPORTS)[number]
+/** 胶层消费的算法常量（轮中预算，上游 1.1.20；仍必须是有限数字）。 */
+export const REQUIRED_ALGORITHM_CONSTANT_EXPORTS = [
+  'MID_TURN_MAX_CUTS',
+  'MID_TURN_MIN_GAIN',
+  'MID_TURN_REWRITE_LIMIT',
+  'MID_TURN_STEP_GAP',
+  'MID_TURN_WINDOW',
+] as const
+
+export type LiveCompactAlgorithmExportName =
+  | (typeof REQUIRED_ALGORITHM_EXPORTS)[number]
+  | (typeof REQUIRED_ALGORITHM_CONSTANT_EXPORTS)[number]
 
 /**
  * 胶层持有的算法表面（结构类型，不复制签名）。
@@ -57,7 +69,7 @@ export function validateAlgorithmShape(
   candidate: unknown,
 ): { algorithm: LiveCompactAlgorithm } | { missing: string[] } {
   if (typeof candidate !== 'object' || candidate === null) {
-    return { missing: [...REQUIRED_ALGORITHM_EXPORTS] }
+    return { missing: [...REQUIRED_ALGORITHM_EXPORTS, ...REQUIRED_ALGORITHM_CONSTANT_EXPORTS] }
   }
   const record = candidate as Record<string, unknown>
   const missing: string[] = []
@@ -73,6 +85,10 @@ export function validateAlgorithmShape(
       const absent = requiredMethods.filter((method) => typeof prototype?.[method] !== 'function')
       if (absent.length > 0) missing.push(`${name}.${absent.join('/')}`)
     }
+  }
+  for (const name of REQUIRED_ALGORITHM_CONSTANT_EXPORTS) {
+    const value = record[name]
+    if (typeof value !== 'number' || !Number.isFinite(value)) missing.push(name)
   }
   if (missing.length > 0) return { missing }
   return { algorithm: record as unknown as LiveCompactAlgorithm }

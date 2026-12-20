@@ -19,6 +19,9 @@
 /** 按脚本属性判定 CJK 码点：汉字、谚文、平假名、片假名。 */
 const CJK_CODE_POINT = /\p{Script=Han}|\p{Script=Hangul}|\p{Script_Extensions=Hiragana}|\p{Script_Extensions=Katakana}/u
 
+/** Latin-1 快路（PORTING #66，借鉴 pi-live-compact 0.1.7）：不含 CJK 脚本。 */
+const NON_LATIN1 = /[^\u0000-\u00ff]/
+
 /** 十二分之一 token 的整数权重。 */
 const CJK_COST = 8
 const OTHER_COST_PER_CODE_UNIT = 3
@@ -32,8 +35,12 @@ const COST_PER_TOKEN = 12
  * 兼容汉字从「其他」移进了 CJK 档。
  */
 export function estimateLiveCompactTokens(text: string): number {
+  if (!text) return 0
+  const value = String(text)
+  // Latin-1 内不可能命中 CJK 脚本，逐码点遍历等价于 ceil(length / 4)。
+  if (!NON_LATIN1.test(value)) return Math.ceil(value.length / 4)
   let cost = 0
-  for (const character of text) {
+  for (const character of value) {
     cost += isCjkCodePoint(character) ? CJK_COST : character.length * OTHER_COST_PER_CODE_UNIT
   }
   return Math.ceil(cost / COST_PER_TOKEN)

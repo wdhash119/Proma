@@ -1,8 +1,8 @@
 {
   "name": "@proma/live-compact",
-  "version": "0.17.0",
+  "version": "0.20.1",
   "license": "MIT",
-  "description": "Proma 第一方 Live Compact 算法层：源自 pi-live-compact 0.17.0 / dsh-live-compact 1.1.18–1.1.19（MIT，原作者 MerkyorLynn）",
+  "description": "Proma 第一方 Live Compact 算法层：源自 pi-live-compact 0.20.0 / dsh-live-compact 1.1.20–1.1.22（MIT，原作者 MerkyorLynn）",
   "type": "module",
   "private": true,
   "main": "./src/index.ts",

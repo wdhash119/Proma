@@ -361,6 +361,14 @@ export interface LiveCompactSettings {
    */
   protectCurrentTurn?: boolean
   /**
+   * 轮中小切开关；缺省 true。
+   *
+   * Spine 段落卡片模式下，完整工具步骤结束（带 toolResults 的 turn_end）时走受限单刀：
+   * 保留最新三轮（含长读轮）、受步间隔/重写预算/缓存前缀门约束；轮末 turn_end 仍跑完整
+   * 维护并重置预算。大结果瘦身模式沿用既有步骤级瘦身行为，不受本开关影响。
+   */
+  midTurn?: boolean
+  /**
    * 显示压缩事件开关；缺省 true。
    *
    * 纯渲染层开关，不影响切割行为本身：切割事件始终以 system 消息（spine_cut）发射并持久化，

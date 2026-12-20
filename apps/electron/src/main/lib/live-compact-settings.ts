@@ -77,6 +77,8 @@ export interface LiveCompactQueryInput {
    * true = 刚结束的当前轮与投影尾部不可切；false = 恢复上游行为（当前轮也可被切）。
    */
   protectCurrentTurn: boolean
+  /** 轮中小切开关（设置项 midTurn 的生效值，缺省 true）。 */
+  midTurn: boolean
   /**
    * Live Compact 的事件日志与 recall sidecar 所在配置目录。
    * utility 进程自己去猜配置目录会踩 PROMA_DEV 与打包态的差异，
@@ -208,6 +210,7 @@ export function buildLiveCompactQueryInput(input: {
       thresholds,
       // 缺省保护：只有设置里显式 false 才关。
       protectCurrentTurn: input.settings?.liveCompact?.protectCurrentTurn !== false,
+      midTurn: input.settings?.liveCompact?.midTurn !== false,
       configDir: input.configDir,
       strategy,
       contextWindow,

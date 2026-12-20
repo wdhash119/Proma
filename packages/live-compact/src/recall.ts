@@ -13,6 +13,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { safeSliceStart } from "./plan.ts";
 
 export interface RecallItem {
   id: string;
@@ -121,13 +122,13 @@ export function recallResult(
     const path = store.dump(item);
     return {
       found: true,
-      text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${item.text.slice(0, 500)}`,
+      text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${safeSliceStart(item.text, 500)}`,
     };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return {
       found: true,
-      text: `${item.label} 的存档原文共 ${item.text.length} 字，写入临时文件失败（${reason}）。开头预览：\n${item.text.slice(0, 500)}`,
+      text: `${item.label} 的存档原文共 ${item.text.length} 字，写入临时文件失败（${reason}）。开头预览：\n${safeSliceStart(item.text, 500)}`,
     };
   }
 }

@@ -22,6 +22,7 @@ describe('Live Compact 设置归一化：旧配置回落', () => {
     const settings = normalizeLiveCompactSettings({ enabled: true })
     expect(settings.enabled).toBe(true)
     expect(settings.protectCurrentTurn).toBe(true)
+    expect(settings.midTurn).toBe(true)
     expect(settings.showEvents).toBe(true)
     expect(settings.strategy).toBe('observation_masking')
     expect(settings.lineMode).toBe('ratio')
@@ -34,6 +35,7 @@ describe('Live Compact 设置归一化：旧配置回落', () => {
       const settings = normalizeLiveCompactSettings(input)
       expect(settings.enabled).toBe(false)
       expect(settings.protectCurrentTurn).toBe(true)
+      expect(settings.midTurn).toBe(true)
       expect(settings.showEvents).toBe(true)
       expect(settings.strategy).toBe('observation_masking')
       expect(settings.lineMode).toBe('ratio')
@@ -58,6 +60,26 @@ describe('Live Compact 设置归一化：当前轮保护开关', () => {
     // 手写配置里的字符串 'false' 不能意外关掉保护。
     expect(normalizeLiveCompactSettings({ enabled: true, protectCurrentTurn: 'false' }).protectCurrentTurn).toBe(true)
     expect(normalizeLiveCompactSettings({ enabled: true, protectCurrentTurn: 0 }).protectCurrentTurn).toBe(true)
+  })
+})
+
+describe('Live Compact 设置归一化：轮中小切开关', () => {
+  test('Given 显式 midTurn=false When 归一化 Then 关闭轮中小切', () => {
+    expect(normalizeLiveCompactSettings({ enabled: true, midTurn: false }).midTurn).toBe(false)
+  })
+
+  test('Given 显式 true 或非法值 When 归一化 Then 轮中小切保持开启', () => {
+    expect(normalizeLiveCompactSettings({ enabled: true, midTurn: true }).midTurn).toBe(true)
+    expect(normalizeLiveCompactSettings({ enabled: true, midTurn: 'false' }).midTurn).toBe(true)
+    expect(normalizeLiveCompactSettings({ enabled: true, midTurn: 0 }).midTurn).toBe(true)
+  })
+
+  test('Given 磁盘主闸已开 When 补丁只改 midTurn Then 其它字段保留', () => {
+    const onDisk = normalizeLiveCompactSettings({ enabled: true, protectCurrentTurn: false })
+    const merged = mergeLiveCompactSettings(onDisk, { midTurn: false })
+    expect(merged.enabled).toBe(true)
+    expect(merged.protectCurrentTurn).toBe(false)
+    expect(merged.midTurn).toBe(false)
   })
 })
 

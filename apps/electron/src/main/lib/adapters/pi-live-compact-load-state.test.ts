@@ -63,6 +63,7 @@ const liveCompactInput: LiveCompactQueryInput = {
   enabled: true,
   thresholds: computeLiveCompactThresholds(WINDOW),
   protectCurrentTurn: true,
+  midTurn: true,
   configDir: 'D:\\proma-test',
 }
 const bigGateTokens = liveCompactInput.thresholds.bigGateTokens

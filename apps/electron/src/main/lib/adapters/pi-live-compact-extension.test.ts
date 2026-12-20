@@ -360,6 +360,8 @@ interface FakeContextOptions {
   hasPending?: boolean
   /** 是否模拟用户已中断（`ctx.signal?.aborted`）。 */
   aborted?: boolean
+  /** 会话工作目录（轮中卡片相对路径标签用）；缺省 process.cwd()。 */
+  cwd?: string
 }
 
 /** 构造最小的 Pi ExtensionContext；只填胶层真正读取的成员。 */
@@ -377,7 +379,7 @@ function createFakeContext(options: FakeContextOptions = {}): ExtensionContext {
     ui: {},
     mode: 'rpc',
     hasUI: false,
-    cwd: process.cwd(),
+    cwd: options.cwd ?? process.cwd(),
     sessionManager: {
       getSessionFile: () => options.sessionFile,
     } as unknown as ExtensionContext['sessionManager'],
@@ -550,6 +552,12 @@ function install(options: {
   context?: Omit<FakeContextOptions, 'sessionFile' | 'tokens' | 'provider' | 'baseUrl'>
   /** 注入原文存档适配器（PORTING #48）：验证写失败/容量满/只读降级等路径。 */
   recallStore?: LiveCompactRecallStore
+  /** 注入 token 估算器：验证卡片估算无效时的 fail-closed 门。 */
+  estimateTokens?: LiveCompactExtensionOptions['estimateTokens']
+  /** 轮中小切开关（缺省 true）。 */
+  midTurn?: boolean
+  /** 观测状态回调（验证轮中 turn_end 更新 lastLlmActivityAt/cacheReadTokens 等）。 */
+  onStateChange?: LiveCompactExtensionOptions['onStateChange']
 } = {}): Harness {
   const pi = createFakePi()
   const records: LiveCompactCutRecord[] = []
@@ -559,6 +567,9 @@ function install(options: {
     algorithm: options.algorithm ?? bundledAlgorithm,
     thresholds: options.thresholds ?? testThresholds(),
     ...(options.recallStore ? { recallStore: options.recallStore } : {}),
+    ...(options.estimateTokens ? { estimateTokens: options.estimateTokens } : {}),
+    ...(options.midTurn === undefined ? {} : { midTurn: options.midTurn }),
+    ...(options.onStateChange ? { onStateChange: options.onStateChange } : {}),
     ...(options.protectCurrentTurn === undefined ? {} : { protectCurrentTurn: options.protectCurrentTurn }),
     onCut: (record) => records.push(record),
     ...(options.now ? { now: options.now } : {}),
@@ -4424,5 +4435,256 @@ describe('Live Compact 胶层：单调地板的窗口基数（#60）', () => {
     expect(shifted?.leftUncompactedBase ?? 0).toBeGreaterThanOrEqual(8000)
     expect((run.harness.records[0]?.spans.length ?? 0)).toBeGreaterThan(0)
     expectBalancedToolPairs(run.projected, run.result?.entries ?? [])
+  })
+})
+
+describe('Live Compact 胶层：调用配对与卡片估算 fail-closed', () => {
+  test('Given 复用同一 toolCallId When 构建投影 Then 每个结果配到自己那次调用与路径', () => {
+    const captured: Array<Parameters<LiveCompactAlgorithm['selectNewestChunk']>[0]> = []
+    const callEntry = (id: string, callId: string, path: string): ProjectedSessionEntry =>
+      messageEntry(id, {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'calling' },
+          { type: 'toolCall', id: callId, name: 'read', arguments: { path } },
+        ],
+        api: 'anthropic-messages',
+        provider: 'anthropic',
+        model: 'test-model',
+        usage: emptyUsage(),
+        stopReason: 'toolUse',
+        timestamp: 0,
+      } satisfies AssistantMessage)
+    const harness = install({
+      algorithm: {
+        ...bundledAlgorithm,
+        selectNewestChunk: (entries: Parameters<LiveCompactAlgorithm['selectNewestChunk']>[0]) => {
+          captured.push(entries)
+          return null
+        },
+      },
+    })
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', 'please read both files'),
+      callEntry('a1', 'c1', '/old/a.ts'),
+      toolResultEntry('t1', 'c1', 'read', bigToolText(2000)),
+      callEntry('a2', 'c1', '/new/b.ts'),
+      toolResultEntry('t2', 'c1', 'read', bigToolText(2000)),
+      toolCallEntry('a3', 'c3', 'bash', 'done'),
+    ]
+    runTurnEnd(harness, projected)
+    expect(captured).toHaveLength(1)
+    const entries = captured[0] ?? []
+    const firstResult = entries.find((entry) => entry.id === 't1')
+    const secondResult = entries.find((entry) => entry.id === 't2')
+    // 结果配到各自那次调用：复用 id 时后到调用覆盖索引，不能都沿用第一次调用的位置/路径。
+    expect(firstResult?.call?.seq).toBe(1)
+    expect(firstResult?.call?.filePath).toBe('/old/a.ts')
+    expect(secondResult?.call?.seq).toBe(3)
+    expect(secondResult?.call?.filePath).toBe('/new/b.ts')
+  })
+
+  test('Given 试算卡片 token 非有限 When turn_end Then 不落刀并记 invalid_card_estimate/provisional', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({
+      eventsPath,
+      estimateTokens: (text) => text.includes('Spine extract.') ? Number.NaN : estimateLiveCompactTokens(text),
+      algorithm: {
+        ...bundledAlgorithm,
+        selectNewestChunk: () => ({
+          start: 1,
+          end: 2,
+          tokens: 60000,
+          after: 0,
+          keptTokens: 0,
+          prefix: 0,
+          pointerOnly: false,
+          card: stubCard('Spine extract.\n伪造的卡片正文'),
+        }),
+      },
+    })
+    const result = runTurnEnd(harness, cuttableProjection())
+    expect(result).toBeUndefined()
+    expect(harness.records).toHaveLength(0)
+    const skip = readEvents(eventsPath, 'skip').find((event) => event.reason === 'invalid_card_estimate')
+    expect(skip?.stage).toBe('provisional')
+  })
+
+  test('Given 图片合并后的最终卡片 token 非有限 When turn_end Then 不落刀并记 final 阶段', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({
+      eventsPath,
+      // 只在最终卡片拼接了图片说明后才返回 NaN：试算卡片与算法选段阶段仍是有限值。
+      estimateTokens: (text) => text.includes('[Spine 压缩]') ? Number.NaN : estimateLiveCompactTokens(text),
+    })
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', 'please build the widget'),
+      toolCallEntry('a1', 'c1', 'bash', 'calling'),
+      toolResultEntry('t1', 'c1', 'bash', bigToolText(15000)),
+      toolCallEntry('a2', 'c2', 'bash', 'calling'),
+      toolResultEntryWithImage('t2', 'c2', 'bash', bigToolText(15000)),
+      ...smallToolRounds(3, 3, 15000),
+      toolCallEntry('a6', 'c6', 'bash', 'done'),
+    ]
+    const result = runTurnEnd(harness, projected)
+    expect(result).toBeUndefined()
+    expect(harness.records).toHaveLength(0)
+    const skip = readEvents(eventsPath, 'skip').find((event) => event.reason === 'invalid_card_estimate')
+    expect(skip?.stage).toBe('final')
+  })
+
+  test('Given 用量行的额外估算非有限 When SPINE_CARD_USAGE=1 Then 放弃用量行、保留原卡', () => {
+    process.env.SPINE_CARD_USAGE = '1'
+    try {
+      const harness = install({
+        estimateTokens: (text) => text.includes('上下文快照') ? Number.NaN : estimateLiveCompactTokens(text),
+      })
+      const projected = cuttableProjection()
+      const drafts = runTurnEnd(harness, projected)?.entries ?? []
+      const span = harness.records[0]?.spans[0]
+      expect(span).toBeDefined()
+      const draft = drafts.find((item) => item.targetId === span?.cardEntryId)
+      const content = draft?.replacement?.content
+      const block = Array.isArray(content) ? content[0] as { type?: string; text?: string } | undefined : undefined
+      const text = block?.type === 'text' && typeof block.text === 'string' ? block.text : ''
+      expect(text.startsWith('Spine extract.')).toBe(true)
+      expect(text).not.toContain('上下文快照')
+      expect(span?.cardTokens).toBe(estimateLiveCompactTokens(text))
+      expectBalancedToolPairs(projected, drafts)
+    } finally {
+      delete process.env.SPINE_CARD_USAGE
+    }
+  })
+})
+
+describe('Live Compact 胶层：轮中小切（PORTING #64）', () => {
+  /** 可切前缀（A 13K → B 29K）+ 保留尾（3 个小轮，末轮结束在投影尾）。 */
+  function midTurnFixture(readPath?: string): ProjectedSessionEntry[] {
+    const callEntry = (id: string, callId: string, name: string, args: Record<string, string>): ProjectedSessionEntry =>
+      messageEntry(id, {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'calling' },
+          { type: 'toolCall', id: callId, name, arguments: args },
+        ],
+        api: 'anthropic-messages',
+        provider: 'anthropic',
+        model: 'test-model',
+        usage: emptyUsage(),
+        stopReason: 'toolUse',
+        timestamp: 0,
+      } satisfies AssistantMessage)
+    return [
+      userEntry('u1', 'please inspect the repository'),
+      callEntry('aA', 'cA', 'bash', { path: 'big.ts' }),
+      toolResultEntry('tA', 'cA', 'bash', bigToolText(13000)),
+      callEntry('aB', 'cB', readPath ? 'read' : 'bash', readPath ? { path: readPath } : { path: 'big.ts' }),
+      toolResultEntry('tB', 'cB', readPath ? 'read' : 'bash', bigToolText(29000)),
+      ...smallToolRounds(3, 3, 20),
+    ]
+  }
+
+  const toolResultStub = {} as ToolResultMessage
+
+  test('Given 轮中 turn_end 且收益/重写门通过 When turn_end Then 落一刀轮中卡片、带相对路径标签且下一 step 在间隔内不再试', () => {
+    const cwd = join(process.cwd(), 'workspace-root')
+    const readPath = join(cwd, 'src', 'b.ts')
+    const harness = install({ context: { cwd } })
+    const projected = midTurnFixture(readPath)
+    const result = runTurnEnd(harness, projected, {
+      turnIndex: 0,
+      toolResults: [toolResultStub],
+      messageEntryId: 'a5',
+      toolResultEntryIds: ['t5'],
+    })
+    expect(result).toBeDefined()
+    const drafts = result?.entries ?? []
+    const span = harness.records[0]?.spans[0]
+    expect(span?.cardEntryId).toBe('tB')
+    expect(harness.records[0]?.midTurn).toBe(true)
+    const cardDraft = drafts.find((draft) => draft.targetId === 'tB')
+    const content = cardDraft?.replacement?.content
+    const block = Array.isArray(content) ? content[0] as { type?: string; text?: string } | undefined : undefined
+    const text = block?.type === 'text' && typeof block.text === 'string' ? block.text : ''
+    expect(text.startsWith('Spine extract.')).toBe(true)
+    // 轮中卡片头第 4 句与轮末不同，工具证据按顺序折叠并带 seq。
+    expect(text).toContain('工具证据按原顺序记录。完成仅表示当时的调用结束，文件状态以之后的修改和验证为准。')
+    expect(text).toContain('(seq 3 -> result 4)')
+    // cwd 相对路径标签只出现在轮中卡片上；绝对路径被剥成 src/b.ts。
+    expect(text).toContain('完成 "src/b.ts" (seq 3 -> result 4)')
+    expectBalancedToolPairs(projected, drafts)
+
+    // 第 1 次尝试（step=1）消耗 4 步间隔：下一次 step=2 直接跳过，不产生新切割。
+    const again = runTurnEnd(harness, projected, {
+      turnIndex: 1,
+      toolResults: [toolResultStub],
+    })
+    expect(again).toBeUndefined()
+    expect(harness.records).toHaveLength(1)
+  })
+
+  test('Given 轮中落刀后 When 终轮 turn_end Then 仍执行完整维护且不受轮中步间隔阻挡', () => {
+    const harness = install()
+    const projected = midTurnFixture()
+    expect(runTurnEnd(harness, projected, {
+      turnIndex: 0,
+      toolResults: [toolResultStub],
+      messageEntryId: 'a5',
+      toolResultEntryIds: ['t5'],
+    })).toBeDefined()
+    expect(harness.records).toHaveLength(1)
+    // 终轮（无 toolResults）重置轮中预算并走完整维护，不被 4 步间隔挡住。
+    const final = runTurnEnd(harness, projected, { turnIndex: 1, toolResults: [] })
+    expect(final).toBeDefined()
+    expect(harness.records.length).toBeGreaterThan(1)
+  })
+
+  test('Given 轮中成本门不足 When turn_end Then 拒切并记 mid_turn_skip/rewrite-cost', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const harness = install({ eventsPath })
+    // 四个等大的 15K 轮：保留最新 3 轮后只剩第 1 轮，后缀（45K）远大于该段收益 → rewrite-cost。
+    const result = runTurnEnd(harness, cuttableProjection(), {
+      turnIndex: 0,
+      toolResults: [toolResultStub],
+    })
+    expect(result).toBeUndefined()
+    expect(harness.records).toHaveLength(0)
+    const skip = readEvents(eventsPath, 'skip').find((event) => event.reason === 'mid_turn_skip')
+    expect(skip?.midTurnReason).toBe('rewrite-cost')
+  })
+
+  test('Given 轮中小切设置关闭或 SPINE_MID_TURN=0 When 轮中 turn_end Then 不切', () => {
+    const fixture = midTurnFixture()
+    const offHarness = install({ midTurn: false })
+    expect(runTurnEnd(offHarness, fixture, { turnIndex: 0, toolResults: [toolResultStub] })).toBeUndefined()
+    expect(offHarness.records).toHaveLength(0)
+
+    process.env.SPINE_MID_TURN = '0'
+    try {
+      const envHarness = install()
+      expect(runTurnEnd(envHarness, fixture, { turnIndex: 0, toolResults: [toolResultStub] })).toBeUndefined()
+      expect(envHarness.records).toHaveLength(0)
+    } finally {
+      delete process.env.SPINE_MID_TURN
+    }
+  })
+
+  test('Given 轮中 turn_end When 观测回调存在 Then lastLlmActivityAt/lastCacheReadTokens 等观测状态会被更新', () => {
+    const states: Array<Record<string, unknown>> = []
+    const harness = install({
+      midTurn: false,
+      onStateChange: (state) => states.push(state as unknown as Record<string, unknown>),
+    })
+    const usage: Usage = { ...emptyUsage(), cacheRead: 777 }
+    runTurnEnd(harness, cuttableProjection(), {
+      turnIndex: 0,
+      toolResults: [toolResultStub],
+      assistantStopReason: 'stop',
+      assistantUsage: usage,
+    })
+    const last = states[states.length - 1]
+    expect(typeof last?.lastLlmActivityAt).toBe('number')
+    expect(last?.lastCacheReadTokens).toBe(777)
+    expect(last?.lastHostTokens).toBe(60400)
   })
 })

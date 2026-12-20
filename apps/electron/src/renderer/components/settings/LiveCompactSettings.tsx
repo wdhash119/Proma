@@ -204,6 +204,7 @@ export function LiveCompactSettings(): React.ReactElement {
   const [settings, setSettings] = React.useState<LiveCompactSettingsValue>(DEFAULT_SETTINGS)
   const [saving, setSaving] = React.useState(false)
   const [protectSaving, setProtectSaving] = React.useState(false)
+  const [midTurnSaving, setMidTurnSaving] = React.useState(false)
   const [showEventsSaving, setShowEventsSaving] = React.useState(false)
   const [strategySaving, setStrategySaving] = React.useState(false)
   /** 四条线与取值来源用显式保存按钮：数值型设置不做即时保存，避免半截输入被写盘。 */
@@ -287,6 +288,29 @@ export function LiveCompactSettings(): React.ReactElement {
       toast.error('保存 Live Compact 开关失败', { description: describeError(error) })
     } finally {
       setSaving(false)
+    }
+  }
+
+  /** 轮中小切开关：同样乐观更新 + 失败回滚；保存后下一条消息生效。 */
+  const updateMidTurn = async (midTurn: boolean): Promise<void> => {
+    const previous = settings
+    patchSettings({ midTurn })
+    setMidTurnSaving(true)
+    try {
+      const result = await window.electronAPI.updateSettings({
+        liveCompact: { midTurn },
+      })
+      patchSettings({ midTurn: result.liveCompact?.midTurn ?? midTurn })
+      toast.success(
+        midTurn ? '已开启轮中小切' : '已关闭轮中小切',
+        { description: '下一条消息生效，当前进行中的那一轮不受影响。' },
+      )
+    } catch (error) {
+      console.error('[Live Compact 设置] 保存轮中小切失败:', error)
+      setSettings(previous)
+      toast.error('保存轮中小切开关失败', { description: describeError(error) })
+    } finally {
+      setMidTurnSaving(false)
     }
   }
 
@@ -450,6 +474,7 @@ export function LiveCompactSettings(): React.ReactElement {
   /** 缺省保护：只有显式 false 才算关闭（与主进程归一化一致）。 */
   const protectCurrentTurn = settings.protectCurrentTurn !== false
   const showEvents = settings.showEvents !== false
+  const midTurn = settings.midTurn !== false
   const effectiveStrategy: LiveCompactStrategy = settings.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
   const isCustom = source === 'custom'
   const ratioActive = customMode === 'ratio'
@@ -721,6 +746,23 @@ export function LiveCompactSettings(): React.ReactElement {
                 >
                   Spine 段落卡片
                 </Button>
+              </div>
+            </SettingsRow>
+            <SettingsRow
+              label="轮中小切"
+              description="Spine 段落卡片模式下，在完整工具步骤结束后、下一次模型请求前允许受限的单刀小切；受步间隔、重写预算与缓存前缀门约束，轮末仍执行完整维护。大结果瘦身模式沿用既有步骤级瘦身逻辑。"
+            >
+              <div className="flex items-center gap-2">
+                <SettingsHelpTip
+                  content="缺省开启，只影响 Spine 段落卡片模式的轮中步骤边界；关闭或环境变量 SPINE_MID_TURN=0 时轮中不再切割。观测状态仍在每次轮中 turn_end 更新。"
+                  label="轮中小切说明"
+                />
+                <Switch
+                  checked={midTurn}
+                  disabled={loading || midTurnSaving}
+                  onCheckedChange={(checked) => void updateMidTurn(checked)}
+                  aria-label="轮中小切"
+                />
               </div>
             </SettingsRow>
           </SettingsCard>

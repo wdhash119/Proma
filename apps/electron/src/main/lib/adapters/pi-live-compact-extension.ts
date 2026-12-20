@@ -209,6 +209,8 @@ export interface LiveCompactCutRecord {
   invalidatedSuffixTokens?: number
   /** 是否来自冷缓存请求前预压缩（而非 turn_end）。 */
   preRequest?: boolean
+  /** 是否来自轮中步骤间小切（PORTING #64）。 */
+  midTurn?: boolean
 }
 
 /** 冷缓存请求前预压缩需要的最小 Session 接口（便于测试与适配器接入）。 */
@@ -279,12 +281,25 @@ export interface LiveCompactExtensionOptions {
   /** 时间源，测试注入；默认 Date.now。 */
   now?: () => number
   /**
+   * 文本 token 估算器；缺省为胶层 CJK 校准估算器（PORTING #46）。
+   * 仅供测试注入异常返回值以验证卡片估算 fail-closed 门，生产调用方不要传。
+   */
+  estimateTokens?: (text: string) => number
+  /**
    * 决策事件文件（本地 JSONL）的绝对路径；缺省时只打 console 日志。
    *
    * 借鉴 MerkyorLynn/pi-live-compact 0.1.4 的 telemetry：utility 进程日志难追溯，
    * 把 cut/skip 判定额外落成一行 JSONL（只记判定与数字，不记工具正文）。
    */
   eventsPath?: string
+  /**
+   * 轮中小切开关（PORTING #64；缺省 true，对应设置项 liveCompact.midTurn）。
+   *
+   * Spine 段落卡片模式下，带 `toolResults` 的 `turn_end` 视为步骤边界走受限单刀：
+   * 保留最新 3 轮（含长读轮）、受步间隔/重写预算/缓存前缀门约束；轮末 `turn_end`
+   * 仍跑完整维护并重置预算。关闭或 `SPINE_MID_TURN=0` 时轮中不切（仍更新观测状态）。
+   */
+  midTurn?: boolean
   /** 压缩策略；单测缺省 `'spine_cards'`，生产入口按配置透传（缺省 `'observation_masking'`）。 */
   strategy?: LiveCompactStrategy
   /** 模型上下文窗口大小（缺省按 `thresholds.bigGateTokens / 0.9` 推算）。 */
@@ -345,12 +360,14 @@ function toSpanEntries(
     // 多条消息的文本仍然全部计入 text）。
     for (const call of readToolCalls(first)) {
       toolCalls.push(call.id)
-      if (callIndex.has(call.id)) continue
+      // 上游 1.1.22：复用 toolCallId 时后到调用覆盖索引并记录自己的 seq；
+      // 先前已 push 的结果条目仍持有旧的 CallInfo 对象，各自配到自己的调用。
       callIndex.set(call.id, {
         id: call.id,
         name: call.name,
         command: algorithm.callCommand(call.name, call.arguments),
         filePath: algorithm.callFilePath(call.arguments),
+        seq: entries.length,
       })
     }
 
@@ -800,7 +817,7 @@ export function createLiveCompactExtension(
   const cardMark = MARK
   // 估算统一走胶层校准（PORTING #46）：上游 estimateTokens 只认 U+4E00..U+9FFF，
   // 假名/谚文算成 1/4 token，日文长读会漏掉 CHUNK_MIN 长读轮。
-  const estimate = (text: string): number => estimateLiveCompactTokens(text)
+  const estimate = options.estimateTokens ?? ((text: string): number => estimateLiveCompactTokens(text))
 
   // 判定事件的唯一出口：console 保留现有 `[live-compact] {json}` 前缀（日志 grep 依赖它），
   // eventsPath 存在时再落一行 JSONL。日志失败绝不外抛（见 live-compact-events）。
@@ -848,6 +865,8 @@ export function createLiveCompactExtension(
     const withUsage = algorithm.insertCardUsageLine(input.cardText, { usedTokens, contextWindow })
     if (withUsage === input.cardText) return unchanged
     const usageTokens = estimate(withUsage)
+    // 上游 1.1.22 #89：用量行的额外估算无效时保留已通过检查的原卡。
+    if (!Number.isFinite(usageTokens) || usageTokens <= 0) return unchanged
     const drainsUnderOnePercent = input.drain
       && input.chunk.prefix > 0
       && input.chunk.tokens - usageTokens < Math.ceil(input.chunk.tokens * 0.01)
@@ -875,6 +894,13 @@ export function createLiveCompactExtension(
     let lastCompactedFrontierToolCallId: string | undefined = resumeState?.lastCompactedFrontierToolCallId
     let hasActiveRecallHistory = resumeState?.hasActiveRecallHistory === true
     let observedLlmTurns = lastLlmActivityAt !== undefined ? 1 : 0
+    // 轮中小切预算（PORTING #64）：每次 agent run 内有效，终轮 turn_end / agent_start /
+    // session_start 重置。step 与 turnIndex + 1 同口径。
+    let midBudget: {
+      nextStep: number
+      charges: Array<{ step: number; rewrite: number }>
+      after: number | null
+    } | null = null
 
     const compactionTracker = algorithm.createOfficialCompactionTracker()
     // 跨进程恢复官方压缩基线：若此前已运行过会话，用已落盘的 lastOfficialCompactionId 预热 tracker，
@@ -928,12 +954,14 @@ export function createLiveCompactExtension(
     }
 
     pi.on('session_start', (_event, ctx) => {
+      midBudget = null
       bindStore(ctx)
     })
 
     pi.on('agent_start', () => {
       imitationRetries = 0
       outputRecoveries = 0
+      midBudget = null
       // 跨用户回合将历史最大单轮增长按半衰减，防止早期某次超大读取永久扭曲后续预测。
       if (maxTurnGrowth > 0) maxTurnGrowth = Math.round(maxTurnGrowth * 0.5)
     })
@@ -1186,16 +1214,22 @@ export function createLiveCompactExtension(
       // 按条目 id 反查原始投影：图片保留要拿到 toolResult 消息的真实 image 块。
       const projectedById = new Map(projected.map((item) => [item.sourceEntry.id, item]))
       const projection = toSpanEntries(projected, algorithm, estimate)
+      // 上游 1.1.20：带非空 toolResults 的 turn_end 是一次 run 内的步骤边界（中途）；
+      // 末轮（toolResults 为空）才是本轮结束。观测状态两边都更新，turnBase/maxTurnGrowth
+      // 只在终轮更新（PORTING #64）。
+      const midRun = Array.isArray(event.toolResults) && event.toolResults.length > 0
+      if (!midRun) midBudget = null
       // 借鉴 0.1.4：用量未知时 fail-closed。文本估算与实际 tokenizer 偏差不可控，
       // 宁可交给官方压缩，也不按猜测的水位切割。
       if (typeof usage?.tokens !== 'number') {
+        if (midRun) updateTurnObservation()
         emit('skip', { reason: 'usage_unknown' })
         return undefined
       }
       const hostTotal = usage.tokens
       if (hostTotal < thresholds.minPressureTokens) {
         updateTurnObservation(hostTotal, resumeState !== undefined || options.onStateChange !== undefined)
-        turnBase = hostTotal
+        if (!midRun) turnBase = hostTotal
         emit('skip', { reason: 'below_pressure', hostTokens: hostTotal, minPressureTokens: thresholds.minPressureTokens })
         return undefined
       }
@@ -1226,6 +1260,80 @@ export function createLiveCompactExtension(
       const resolution = resolveEngineForContext(ctx, algorithm)
       const engine = resolution.engine
       const cloud = engine !== 'local'
+
+      // 上游 1.1.20 轮中小切（PORTING #64）：只在 Spine 段落卡片模式下替换轮中全量维护；
+      // observation_masking 保持既有步骤级瘦身行为不变。
+      if (midRun && strategy === 'spine_cards') {
+        const finishMidRun = (nextHostTokens: number = hostTotal): TurnEndHandled | undefined => {
+          updateTurnObservation(nextHostTokens)
+          return undefined
+        }
+        if (options.midTurn === false || process.env.SPINE_MID_TURN === '0') {
+          emit('skip', { reason: 'mid_turn_disabled', hostTokens: hostTotal })
+          return finishMidRun()
+        }
+        const step = typeof event.turnIndex === 'number'
+          && Number.isSafeInteger(event.turnIndex) && event.turnIndex >= 0
+          ? event.turnIndex + 1
+          : -1
+        if (step === 1) midBudget = null
+        if (step < 1) return finishMidRun()
+        const budget = midBudget ?? (midBudget = { nextStep: 1, charges: [], after: null })
+        if (step < budget.nextStep) return finishMidRun()
+        const charges = budget.charges.filter((charge) => step - charge.step < algorithm.MID_TURN_WINDOW)
+        const spent = charges.reduce((sum, charge) => sum + charge.rewrite, 0)
+        if (charges.length >= algorithm.MID_TURN_MAX_CUTS || spent >= algorithm.MID_TURN_REWRITE_LIMIT) {
+          emit('skip', {
+            reason: 'mid_turn_budget',
+            hostTokens: hostTotal,
+            cuts: charges.length,
+            spent,
+          })
+          return finishMidRun()
+        }
+        if (budget.after !== null && hostTotal < budget.after + algorithm.MID_TURN_MIN_GAIN) {
+          emit('skip', { reason: 'mid_turn_gain_wait', hostTokens: hostTotal, lastAfter: budget.after })
+          return finishMidRun()
+        }
+        if (!(hostTotal >= thresholds.urgentTokens && hostTotal >= thresholds.minPressureTokens
+          && hostTotal > thresholds.keepRoundTokens && hostTotal < thresholds.bigGateTokens)) {
+          return finishMidRun()
+        }
+        // 尝试本身消耗步间隔；只有成功落刀才计入重写预算（与上游逐条同义）。
+        budget.charges = charges
+        budget.nextStep = step + algorithm.MID_TURN_STEP_GAP
+        const protectCurrentTurn = options.protectCurrentTurn !== false
+        const protectedEntryIds = protectCurrentTurn
+          ? new Set<string>([event.messageEntryId, ...event.toolResultEntryIds])
+          : undefined
+        const execution = executeCompactionRun({
+          projected,
+          projectedById,
+          projection,
+          hostTotal,
+          engine,
+          resolutionSource: resolution.source,
+          drain: true,
+          isCacheCold,
+          cacheReadTokens: currentCacheRead ?? lastCacheReadTokens,
+          protectedEntryIds,
+          counters,
+          preRequest: false,
+          midTurn: true,
+          midTurnSpent: spent,
+          midTurnCwd: typeof ctx.cwd === 'string' ? ctx.cwd : undefined,
+        })
+        if (execution.drafts.length === 0 || execution.midTurnPrefix === undefined) {
+          return finishMidRun()
+        }
+        budget.after = Math.max(0, execution.simulatedTotal)
+        budget.charges.push({ step, rewrite: Math.max(0, budget.after - execution.midTurnPrefix) })
+        return {
+          entries: execution.drafts,
+          result: 'completed',
+        }
+      }
+
       const growth = Math.max(0, hostTotal - (turnBase ?? hostTotal))
       maxTurnGrowth = Math.max(maxTurnGrowth, growth)
 
@@ -1295,7 +1403,10 @@ export function createLiveCompactExtension(
       protectedEntryIds: ReadonlySet<string> | undefined
       counters: MaintenanceCounters
       preRequest: boolean
-    }): { drafts: ContextEditEntryDraft[]; simulatedTotal: number } => {
+      midTurn?: boolean
+      midTurnSpent?: number
+      midTurnCwd?: string
+    }): { drafts: ContextEditEntryDraft[]; simulatedTotal: number; midTurnPrefix?: number } => {
       const {
         projected,
         projectedById,
@@ -1310,6 +1421,7 @@ export function createLiveCompactExtension(
         counters,
         preRequest,
       } = params
+      const midTurn = params.midTurn === true
       const untrustedBoundaryIds = projection.untrustedBoundaryIds
 
       // ---- P2-A：L1 Observation Masking 路径（保留完整对话骨架，只瘦身旧 toolResult） ----
@@ -1425,7 +1537,9 @@ export function createLiveCompactExtension(
       let firstCutSuffixTokens = 0
 
       const enableMonotonicFloor = isHysteresisMode && thresholds.minPressureTokens > 4000
-      for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+      const maxPasses = midTurn ? 1 : MAX_PASSES
+      let midTurnPrefix: number | undefined
+      for (let pass = 0; pass < maxPasses; pass += 1) {
         if (drain && simulatedTotal <= thresholds.keepRoundTokens) break
         const chunk = selectChunkAwayFromBoundaries({
           work,
@@ -1433,6 +1547,10 @@ export function createLiveCompactExtension(
           select: (entries, leftBases) => algorithm.selectNewestChunk(entries, {
             engine,
             drain,
+            ...(midTurn ? {
+              midTurn: true,
+              ...(params.midTurnCwd !== undefined ? { cwd: params.midTurnCwd } : {}),
+            } : {}),
             // PORTING #56：卡片尺寸门（cardSavesEnough/netSavedOf）与逐条目 tokens 必须用同一个
             // CJK 校准估算器；不注入就退回 plan.estimateTokens，从尺寸门侧绕过校准。
             estimate,
@@ -1493,6 +1611,11 @@ export function createLiveCompactExtension(
         let cardText = chunk.card.text
         if (recallItems.length > 0) cardText += `\n${algorithm.recallHint(recallItems)}`
         const provisionalCardTokens = estimate(cardText)
+        // 上游 1.1.22 #19：卡片成本估算无效（非有限或非正）时保留原文，不得当作通过尺寸门。
+        if (!Number.isFinite(provisionalCardTokens) || provisionalCardTokens <= 0) {
+          emit('skip', { reason: 'invalid_card_estimate', stage: 'provisional', spanTokens: chunk.tokens, cuts })
+          break
+        }
         if (provisionalCardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens: provisionalCardTokens })
           break
@@ -1528,6 +1651,11 @@ export function createLiveCompactExtension(
           cardText += `\n${IMAGE_RELEASE_NOTE_PREFIX}${droppedImagesCount} 张历史图片以节省上下文。`
         }
         let cardTokens = estimate(cardText)
+        // 同上：图片合并/卡头拼接后的最终卡片估算也必须是有限正数，否则保留原文。
+        if (!Number.isFinite(cardTokens) || cardTokens <= 0) {
+          emit('skip', { reason: 'invalid_card_estimate', stage: 'final', spanTokens: chunk.tokens, cuts })
+          break
+        }
         if (cardTokens >= chunk.tokens) {
           emit('skip', { reason: 'card_not_smaller', spanTokens: chunk.tokens, cardTokens })
           break
@@ -1546,6 +1674,29 @@ export function createLiveCompactExtension(
         })
         cardText = usage.cardText
         cardTokens = usage.cardTokens
+
+        // 上游 1.1.20 轮中成本门（PORTING #64）：在最终卡（recallHint/图片/用量行）确定后、
+        // 存档与记账前核验；urgentTokens 用 Proma 阈值锚点，其余绝对值常量见 PORTING。
+        if (midTurn) {
+          const midTurnReason = algorithm.midTurnSkipReason(
+            chunk,
+            hostTotal,
+            cardTokens,
+            params.midTurnSpent ?? 0,
+            thresholds.urgentTokens,
+          )
+          if (midTurnReason !== null) {
+            emit('skip', {
+              reason: 'mid_turn_skip',
+              midTurnReason,
+              spanTokens: chunk.tokens,
+              cardTokens,
+              spent: params.midTurnSpent ?? 0,
+              cuts,
+            })
+            break
+          }
+        }
 
         // 保留口径保持文本一致（图片不计入 spine 选段模拟，仅限制合并数量防历史截图无限膨胀）。
         const keptTokens = placement.keptTokens - provisionalCardTokens + cardTokens
@@ -1643,7 +1794,8 @@ export function createLiveCompactExtension(
         })
         cuts += 1
         counters.cuts = cuts
-        if (!drain) break
+        if (midTurn) midTurnPrefix = chunk.prefix
+        if (!drain || midTurn) break
       }
 
       const boundaryTarget = drafts.find((draft) => untrustedBoundaryIds.has(draft.targetId))
@@ -1674,6 +1826,7 @@ export function createLiveCompactExtension(
           cacheReadTokens,
           invalidatedSuffixTokens: firstCutSuffixTokens,
           ...(preRequest ? { preRequest: true } : {}),
+          ...(midTurn ? { midTurn: true } : {}),
         })
       }
       emit('cut', {
@@ -1689,8 +1842,13 @@ export function createLiveCompactExtension(
         cacheReadTokens,
         invalidatedSuffixTokens: firstCutSuffixTokens,
         ...(preRequest ? { phase: 'cold_cache_pre_request' } : {}),
+        ...(midTurn ? { midTurn: true } : {}),
       })
-      return { drafts, simulatedTotal }
+      return {
+        drafts,
+        simulatedTotal,
+        ...(midTurnPrefix !== undefined ? { midTurnPrefix } : {}),
+      }
     }
 
     // ---- P1-B：冷缓存请求前预压缩（TTL 过期后发新请求前免费压缩并重建轻前缀缓存） ----

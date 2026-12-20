@@ -101,6 +101,9 @@ export interface CallInfo {
   // Proma 差异（PORTING #55）：上游 0.17.0 删除了这个字段，但胶层仍在填充它并
   // 传给 CardSpan（读文件标签、观测掩码）。
   filePath: string;
+  // 上游 1.1.22：调用条目自身的 seq。结果条目借此配到自己那次调用，不会被同 id
+  // 首次调用的位置顶替（见 PORTING.md #62）。
+  seq?: number;
 }
 
 export interface SpanEntry {
@@ -164,19 +167,27 @@ function itemType(entry: SpanEntry): CutItemType {
   return "other";
 }
 
-function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>): CardSpan {
+function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>, midTurn = false): CardSpan {
   return {
     role: entry.role,
     text: entry.text,
     isError: entry.isError,
     command: entry.call?.command || "",
     name: entry.call?.name || "",
-    filePath: entry.call?.filePath || "",
     toolCallId: entry.toolResultFor || undefined,
     turn: entry.turn ?? null,
     backgroundStart: entry.backgroundStart,
     seq: entry.seq,
-    callSeq: entry.toolResultFor ? callSeqOf.get(entry.toolResultFor) : undefined,
+    // 1.1.22: the paired call's own seq wins over the id map (which keeps
+    // the first occurrence of a reused id).
+    callSeq: entry.toolResultFor
+      ? (entry.call?.seq ?? callSeqOf.get(entry.toolResultFor))
+      : undefined,
+    // 上游 1.1.20／1.1.22：结构化文件目标只在轮中卡片投影，且只在该结果有己方配对
+    // 调用时附上；普通卡不报路径。
+    filePath: midTurn && entry.toolResultFor && (entry.call?.seq !== undefined || callSeqOf.has(entry.toolResultFor))
+      ? entry.call?.filePath
+      : undefined,
   };
 }
 
@@ -218,6 +229,56 @@ export interface SelectOptions {
    * 缺省 0，保持上游/旧行为。
    */
   leftUncompactedBase?: number;
+  /**
+   * 上游 1.1.20 轮中选段（PORTING.md #64）：步骤边界（同一次 run 内、下一次模型请求前）
+   * 的一次单刀评估。保留轮含长读轮、最新轮须恰结束于可见尾、禁用长读抢占与多窗口规划；
+   * 成本门 `midTurnSkipReason` 由胶层在最终卡片上核验。
+   */
+  midTurn?: boolean;
+  /** 轮中卡片相对路径标签用的会话工作目录；只在 midTurn 趟透传给 buildCard。 */
+  cwd?: string;
+}
+
+// 上游 1.1.20 轮中预算常量（侧上游 index.js；每 run 预算状态由胶层持有）。
+export const MID_TURN_WINDOW = 48;
+export const MID_TURN_STEP_GAP = 4;
+export const MID_TURN_MIN_GAIN = 8000;
+export const MID_TURN_MAX_CUTS = 6;
+export const MID_TURN_REWRITE_LIMIT = 96000;
+export const MID_TURN_PREFIX_FLOOR = 16000;
+export const MID_TURN_REPEAT_GAIN = 20000;
+
+/**
+ * 轮中单刀成本门（上游 1.1.20，PORTING.md #64）。
+ *
+ * 单刀按保留前缀之后的整个后缀计费（与 drain 统计同口径）；返回拒绝原因或 null。
+ * 高压力下仍保留硬性收益/重写栏，前缀与重复刀加价优先在高压下放宽。
+ * `urgentTokens` 由胶层显式传 `thresholds.urgentTokens`（2026-12-20 用户拍板；
+ * 缺省保持上游 URGENT_TOKENS=48000 兼容包内/上游测试）。其余绝对值常量保持上游值，
+ * 理由见 PORTING.md #64。
+ */
+export function midTurnSkipReason(
+  chunk: { tokens: number; prefix: number },
+  total: number,
+  framed: number,
+  spent: number,
+  urgentTokens: number = URGENT_TOKENS,
+): string | null {
+  const saved = chunk.tokens - framed;
+  const rewrite = Math.max(0, total - saved - chunk.prefix);
+  if (![total, chunk.tokens, chunk.prefix, framed, spent, saved, rewrite, urgentTokens].every(Number.isFinite) ||
+      urgentTokens <= 0 || framed <= 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
+  if (saved < MID_TURN_MIN_GAIN) return "low-gain";
+  if (rewrite > saved) return "rewrite-cost";
+  if (spent + rewrite > MID_TURN_REWRITE_LIMIT) return "rewrite-budget";
+  // Avoid replacing most of a warm prompt to make a marginal cut. As
+  // pressure rises, relax the prefix guard first, then the extra gain
+  // for repeat cuts.
+  if (total < urgentTokens + MID_TURN_PREFIX_FLOOR &&
+      (chunk.prefix < MID_TURN_PREFIX_FLOOR || chunk.prefix * 2 < rewrite * 3)) return "cache-prefix";
+  if (spent > 0 && total < urgentTokens + 2 * MID_TURN_PREFIX_FLOOR &&
+      saved < MID_TURN_REPEAT_GAIN) return "repeat-gain";
+  return null;
 }
 
 export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}): Chunk | null {
@@ -293,8 +354,21 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     });
   }
   const floorVisible = visible.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
-  const rounds = keptToolRounds(visible, KEEP_ROUNDS, floorVisible);
-  const newestLong = [...finishedToolRounds(visible)].reverse().find((round) => roundHasLongRead(visible, round));
+  const toolRounds = finishedToolRounds(visible);
+  // 1.1.20 mid-turn: a request in the same run has not seen the newest
+  // tool results yet, so long reads stay in the protected tail (unlike
+  // the turn-end policy), and the newest round must end exactly at the
+  // visible tail — a trailing user entry or an unfinished pair waits
+  // for the turn-end pass instead.
+  const rounds = opts.midTurn === true
+    ? toolRounds.filter((round) => round.start > floorVisible).slice(-KEEP_ROUNDS)
+    : keptToolRounds(visible, KEEP_ROUNDS, floorVisible);
+  if (opts.midTurn === true && (rounds.length === 0 || rounds[rounds.length - 1].end !== visible.length - 1)) {
+    return null;
+  }
+  const newestLong = opts.midTurn === true
+    ? null
+    : [...toolRounds].reverse().find((round) => roundHasLongRead(visible, round));
   const span = rounds.length ? { start: rounds[0].start, end: rounds[rounds.length - 1].end } : null;
   const cutEnd = span ? reservedCutEnd(visible[span.start].index, first) : null;
   if (span && cutEnd === null) return null;
@@ -352,7 +426,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   const spanText = (a: number, b: number) => entries.slice(a, b + 1).map((e) => e.text).join("\n");
   const liveText = (a: number, b: number) =>
     entries.filter((_, i) => i < a || i > b).map((e) => e.text).join("\n");
-  const spanObjs = (a: number, b: number) => entries.slice(a, b + 1).map((e) => toCardSpan(e, callSeqOf));
+  const spanObjs = (a: number, b: number) => entries.slice(a, b + 1).map((e) => toCardSpan(e, callSeqOf, opts.midTurn === true));
   const sumTokens = (a: number, b: number) => {
     let total = 0;
     for (let i = a; i <= b; i += 1) total += entries[i].tokens;
@@ -564,7 +638,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     const boundaryFloor = items.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
     const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first);
     const buildCardFor = (spanStart: number): Card =>
-      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd));
+      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
     let start = picked.start;
     let card = buildCardFor(start);
     if (card.ok === true) {
@@ -704,7 +778,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (entries[idx].role === "user") continue;
       if (!balancedBeforeAt[idx]) continue;
       if (!pointerSpanAllowed(items, idx, wEnd, engine)) continue;
-      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd));
+      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
       if (trimmedCard.ok !== true) continue;
       if (monotonicFloorBlocked(idx)) continue;
       const prefix = prefixOf(idx);
@@ -734,7 +808,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (runningTokens > CHUNK_MAX) break;
       if (items[idx].balancedAfter === false) continue;
       if (!pointerSpanAllowed(items, wStart, idx, engine)) break;
-      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx));
+      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
       if (packedCard.ok !== true) break;
       if (!cardSavesEnough(packedCard.text, runningTokens, entry.chunk.prefix, true)) continue;
       const packedSaved = netSavedOf(runningTokens, packedCard.text);
@@ -795,7 +869,10 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
           }
           minSearchStart = Math.max(minSearchStart, phaseUserFloor + 1);
         }
-        const needsMoreDrain = draining &&
+        // 1.1.20: a mid-turn commit takes one span only. Planning a
+        // multi-cut drain here would pick an older span and invalidate
+        // the newer cached suffix.
+        const needsMoreDrain = opts.midTurn !== true && draining &&
           typeof cutOptions.totalTokens === "number" &&
           cutOptions.totalTokens - accumulatedSaved > KEEP_ROUND_TOKENS;
         if (!needsMoreDrain) {

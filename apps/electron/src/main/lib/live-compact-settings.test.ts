@@ -354,6 +354,35 @@ describe('Live Compact 当前轮保护透传', () => {
   })
 })
 
+describe('Live Compact 轮中小切透传', () => {
+  test('Given 设置缺省 When 组装 Then midTurn 缺省为 true', () => {
+    const input = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(input?.midTurn).toBe(true)
+  })
+
+  test('Given 显式 false When 组装 Then midTurn 为 false（非法值仍开）', () => {
+    const off = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, midTurn: false } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    const on = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, midTurn: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(off?.midTurn).toBe(false)
+    expect(on?.midTurn).toBe(true)
+  })
+})
+
 describe('Live Compact 压缩策略与 recall 工具稳定性（P1/P2）', () => {
   test('Given 默认与自定义模式 When 组装 Then 默认策略为 observation_masking；origin 模式强制 spine_cards', () => {
     const defaultInput = buildLiveCompactQueryInput({

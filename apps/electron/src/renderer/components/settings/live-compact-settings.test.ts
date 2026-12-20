@@ -472,4 +472,17 @@ describe('Live Compact 设置页：压缩模式切换', () => {
     expect(settings).toContain('Spine 段落卡片')
     expect(settings).toContain('liveCompact: { strategy },')
   })
+
+  test('Given 轮中小切设置 When 检查 Then 位于压缩模式分节、缺省开且只发 midTurn 补丁', () => {
+    const sectionStart = settings.indexOf('title="压缩模式"')
+    const sectionEnd = settings.indexOf('title="算法来源"')
+    const section = settings.slice(sectionStart, sectionEnd)
+    expect(section).toContain('label="轮中小切"')
+    expect(section).toContain('aria-label="轮中小切"')
+    expect(section).toContain('label="轮中小切说明"')
+    expect(settings).toContain('liveCompact: { midTurn },')
+    expect(settings).toContain('const midTurn = settings.midTurn !== false')
+    expect(settings).toContain('SPINE_MID_TURN=0')
+    expect(settings).toContain('大结果瘦身模式沿用既有步骤级瘦身逻辑')
+  })
 })

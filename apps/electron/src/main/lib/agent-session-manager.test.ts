@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
@@ -267,6 +267,192 @@ describe('Agent 会话 SDKMessage 读取缓存与版本', () => {
     expect(second.revision).not.toBe(first.revision)
     expect(second.messages?.map((message) => message.type)).toEqual(['user', 'assistant'])
     expect((await manager.getAgentSessionSDKMessagesAsync(id)).map((message) => message.type)).toEqual(['user', 'assistant'])
+  })
+})
+
+describe('Agent 会话 SDKMessage JSONL 增量解析', () => {
+  function sessionFilePath(id: string): string {
+    return join(tempHome, '.proma', 'agent-sessions', `${id}.jsonl`)
+  }
+
+  function writeIndexedMessagesSession(id: string): void {
+    writeAgentSessionsIndex([{ id, title: `增量解析 ${id}`, workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1 }])
+  }
+
+  function textRow(type: 'user' | 'assistant', text: string, extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({ type, message: { content: [{ type: 'text', text }] }, ...extra })
+  }
+
+  test('Given 已缓存会话 When appendSDKMessages 追加 Then 复用前缀对象并追加新消息', () => {
+    const id = 'sdk-messages-incremental-append'
+    writeIndexedMessagesSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', '第一轮')])
+
+    const before = manager.getAgentSessionSDKMessages(id)
+    expect(before).toHaveLength(1)
+
+    manager.appendSDKMessages(id, [{
+      type: 'assistant',
+      uuid: 'assistant-incremental',
+      message: { content: [{ type: 'text', text: '第二轮' }] },
+    } as never])
+
+    const after = manager.getAgentSessionSDKMessages(id)
+    expect(after).not.toBe(before)
+    expect(after).toHaveLength(2)
+    // 前缀对象引用复用，证明没有重解析已有前缀。
+    expect(after[0]).toBe(before[0])
+    expect(after[1]?.type).toBe('assistant')
+    expect(manager.extractSdkMessageText(after[1]!)).toBe('第二轮')
+    expect(before).toHaveLength(1)
+  })
+
+  test('Given 缓存命中且连续追加多批 When 一次读取 Then 合并全部新增消息', () => {
+    const id = 'sdk-messages-incremental-multi-append'
+    writeIndexedMessagesSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', '起点')])
+    const before = manager.getAgentSessionSDKMessages(id)
+
+    manager.appendSDKMessages(id, [{
+      type: 'assistant',
+      uuid: 'multi-1',
+      message: { content: [{ type: 'text', text: '一' }] },
+    } as never])
+    manager.appendSDKMessages(id, [{
+      type: 'user',
+      uuid: 'multi-2',
+      message: { content: [{ type: 'text', text: '二' }] },
+    } as never])
+
+    const after = manager.getAgentSessionSDKMessages(id)
+    expect(after.map((message) => message.type)).toEqual(['user', 'assistant', 'user'])
+    expect(after[0]).toBe(before[0])
+    expect(after.slice(1).map((message) => manager.extractSdkMessageText(message))).toEqual(['一', '二'])
+  })
+
+  test('Given 已发送旧 revision When 追加后携带旧 revision 异步读取 Then 返回完整新数组与新 revision', async () => {
+    const id = 'sdk-messages-incremental-versioned'
+    writeIndexedMessagesSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', '版本化起点')])
+
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id)
+    expect(first.notModified).toBe(false)
+    expect(first.messages).toHaveLength(1)
+
+    manager.appendSDKMessages(id, [{
+      type: 'assistant',
+      uuid: 'versioned-append',
+      message: { content: [{ type: 'text', text: '版本化追加' }] },
+    } as never])
+
+    const second = await manager.getAgentSessionSDKMessagesVersioned(id, first.revision)
+    expect(second.notModified).toBe(false)
+    expect(second.revision).not.toBe(first.revision)
+    expect(second.messages).toHaveLength(2)
+    expect(second.messages?.[0]).toBe(first.messages?.[0])
+    expect(second.messages?.map((message) => message.type)).toEqual(['user', 'assistant'])
+  })
+
+  test('Given 前缀含中文与 emoji When 追加多字节文本 Then 解析结果无乱码', () => {
+    const id = 'sdk-messages-incremental-utf8'
+    writeIndexedMessagesSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', '你好🙂前缀')])
+    const before = manager.getAgentSessionSDKMessages(id)
+
+    manager.appendSDKMessages(id, [{
+      type: 'assistant',
+      uuid: 'utf8-append',
+      message: { content: [{ type: 'text', text: '追加中文🚀内容' }] },
+    } as never])
+
+    const after = manager.getAgentSessionSDKMessages(id)
+    expect(after[0]).toBe(before[0])
+    expect(manager.extractSdkMessageText(after[0]!)).toBe('你好🙂前缀')
+    expect(manager.extractSdkMessageText(after[1]!)).toBe('追加中文🚀内容')
+  })
+
+  test('Given 文件被外部改写为更长内容且前缀不同 When 读取 Then 回退全量解析', () => {
+    const id = 'sdk-messages-incremental-prefix-rewrite'
+    writeAgentSessionJsonl(id, [textRow('user', '原始前缀')])
+    const before = manager.getAgentSessionSDKMessages(id)
+
+    writeAgentSessionJsonl(id, [
+      textRow('assistant', '外部改写后的更长前缀内容'.repeat(4)),
+      textRow('user', '新增行'),
+    ])
+    const after = manager.getAgentSessionSDKMessages(id)
+
+    expect(after[0]).not.toBe(before[0])
+    expect(after.map((message) => message.type)).toEqual(['assistant', 'user'])
+    expect(manager.extractSdkMessageText(after[0]!)).toBe('外部改写后的更长前缀内容'.repeat(4))
+  })
+
+  test('Given 文件被截断变短 When 读取 Then 回退全量解析并得到截断后消息', () => {
+    const id = 'sdk-messages-incremental-truncated'
+    writeAgentSessionJsonl(id, [textRow('user', '一'), textRow('assistant', '二')])
+    const before = manager.getAgentSessionSDKMessages(id)
+    expect(before).toHaveLength(2)
+
+    writeAgentSessionJsonl(id, [textRow('user', '一')])
+    const after = manager.getAgentSessionSDKMessages(id)
+
+    expect(after).toHaveLength(1)
+    expect(after[0]).not.toBe(before[0])
+    expect(after.map((message) => message.type)).toEqual(['user'])
+  })
+
+  test('Given 文件末行不完整 When 读取 Then 回退全量解析且补齐换行后不重复旧消息', () => {
+    const id = 'sdk-messages-incremental-partial-tail'
+    const filePath = sessionFilePath(id)
+    mkdirSync(join(tempHome, '.proma', 'agent-sessions'), { recursive: true })
+    writeFileSync(filePath, textRow('user', '完整行') + '\n{"type":"assistant"', 'utf-8')
+
+    const first = manager.getAgentSessionSDKMessages(id)
+    expect(first).toHaveLength(1)
+
+    writeFileSync(filePath, textRow('user', '完整行') + '\n' + textRow('assistant', '补齐行') + '\n', 'utf-8')
+    const second = manager.getAgentSessionSDKMessages(id)
+
+    expect(second).toHaveLength(2)
+    expect(second[0]).not.toBe(first[0])
+    expect(second.map((message) => message.type)).toEqual(['user', 'assistant'])
+    expect(manager.extractSdkMessageText(second[1]!)).toBe('补齐行')
+  })
+
+  test('Given 追加尾部是旧 AgentMessage 格式 When 增量解析 Then 归一为 SDKMessage 且复用前缀', () => {
+    const id = 'sdk-messages-incremental-legacy-tail'
+    writeAgentSessionJsonl(id, [textRow('user', '新格式前缀')])
+    const before = manager.getAgentSessionSDKMessages(id)
+
+    appendFileSync(
+      sessionFilePath(id),
+      JSON.stringify({ role: 'user', content: '旧格式追加', createdAt: 123 }) + '\n',
+      'utf-8',
+    )
+    const after = manager.getAgentSessionSDKMessages(id)
+
+    expect(after).toHaveLength(2)
+    expect(after[0]).toBe(before[0])
+    expect(after[1]?.type).toBe('user')
+    expect((after[1] as { _legacy?: boolean })._legacy).toBe(true)
+    expect(manager.extractSdkMessageText(after[1]!)).toBe('旧格式追加')
+  })
+
+  test('Given 缓存已命中 When removeSDKErrorMessage 改写文件 Then 硬失效后重新全量解析', () => {
+    const id = 'sdk-messages-incremental-hard-invalidate'
+    writeAgentSessionJsonl(id, [
+      textRow('user', '保留消息'),
+      JSON.stringify({ type: 'assistant', uuid: 'error-to-remove', error: { message: '失败' }, message: { content: [{ type: 'text', text: '错误' }] } }),
+    ])
+    const before = manager.getAgentSessionSDKMessages(id)
+    expect(before).toHaveLength(2)
+
+    expect(manager.removeSDKErrorMessage(id, 'error-to-remove')).toBe(true)
+    const after = manager.getAgentSessionSDKMessages(id)
+
+    expect(after).toHaveLength(1)
+    expect(after[0]).not.toBe(before[0])
+    expect(manager.extractSdkMessageText(after[0]!)).toBe('保留消息')
   })
 })
 

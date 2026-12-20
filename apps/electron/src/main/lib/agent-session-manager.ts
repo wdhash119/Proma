@@ -9,7 +9,7 @@
  */
 
 import { readFileSync, appendFileSync, existsSync, unlinkSync, readdirSync, createReadStream, createWriteStream, statSync, openSync, readSync, closeSync, type Stats, type WriteStream } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { writeJsonFileAtomic, writeTextFileAtomic, readJsonFileSafe } from './safe-file'
 import { randomUUID } from 'node:crypto'
@@ -57,6 +57,7 @@ import { assertEnabledModelForChannel } from './agent-model-selection'
 import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
 import { clearCollaborationBoard } from './agent-collaboration-board'
 import { removeTokensForDeletedSession } from './external-api-token-store'
+import { SdkMessagesJsonlCache } from './sdk-messages-jsonl-cache'
 
 /**
  * 会话索引文件格式
@@ -760,9 +761,12 @@ export function appendSDKMessages(id: string, messages: SDKMessage[]): void {
       payload += serializeSDKMessageForStorage(message) + '\n'
     }
     appendFileSync(filePath, payload, 'utf-8')
-    // 显式失效解析缓存：即使同一毫秒内发生追加，也保证下一次读取重新解析。
-    invalidateSdkMessagesCache(filePath)
+    // 追加只扩展文件尾部：保留缓存里已解析的前缀，下一次读取在 size 增大且前缀指纹
+    // 一致时只解析新增尾部完整行并合并；截断/回写/外部改写/末行不完整会自动回退全量解析。
+    // 不能在这里硬失效：每轮对话结束都会追加，硬失效会让长会话每轮都重解析整份 JSONL。
   } catch (error) {
+    // 追写可能已部分落盘，失败后保守失效缓存，下一次读取全量重建。
+    invalidateSdkMessagesCache(filePath)
     console.error(`[Agent 会话] 追加 SDKMessage 失败 (${id}):`, error)
     throw new Error('追加 SDKMessage 失败')
   }
@@ -816,13 +820,6 @@ function sanitizeOversizedMessage(msg: SDKMessage, originalLength: number): SDKM
   return clone as SDKMessage
 }
 
-/** 会话 SDKMessage 解析缓存条目：必须同时匹配 mtimeMs 与 size 才算命中。 */
-interface SdkMessagesCacheEntry {
-  mtimeMs: number
-  size: number
-  messages: SDKMessage[]
-}
-
 /**
  * SDKMessage 解析缓存上限。
  * 每个条目可能持有长会话的完整消息数组，必须有界避免主进程内存无限增长。
@@ -830,15 +827,6 @@ interface SdkMessagesCacheEntry {
 const SDK_MESSAGES_CACHE_MAX = 16
 /** 缓存总字节预算（以消息文件大小为代理指标），防止长会话数组累计占用数百 MB。 */
 const SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
-const sdkMessagesCache = new Map<string, SdkMessagesCacheEntry>()
-let sdkMessagesCacheTotalBytes = 0
-
-function deleteCachedSdkMessages(filePath: string): void {
-  const existing = sdkMessagesCache.get(filePath)
-  if (!existing) return
-  sdkMessagesCache.delete(filePath)
-  sdkMessagesCacheTotalBytes = Math.max(0, sdkMessagesCacheTotalBytes - existing.size)
-}
 
 /** 文件不存在时的稳定 revision；文件出现后 revision 会变化并触发重新读取。 */
 const MISSING_SDK_MESSAGES_REVISION = 'missing'
@@ -847,47 +835,19 @@ function buildSdkMessagesRevision(mtimeMs: number, size: number): string {
   return `${mtimeMs}:${size}`
 }
 
+function parseStoredSdkMessageLines(lines: string[], id: string): SDKMessage[] {
+  return parseJsonlLenient<unknown>(lines, `读取 SDKMessage (${id})`).map(normalizePersistedSDKMessage)
+}
+
+const sdkMessagesCache = new SdkMessagesJsonlCache({
+  maxEntries: SDK_MESSAGES_CACHE_MAX,
+  maxTotalBytes: SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES,
+  parseLines: parseStoredSdkMessageLines,
+})
+
 /** 会话消息文件被本进程改写或删除后调用，确保下一次读取不会命中旧缓存。 */
 function invalidateSdkMessagesCache(filePath: string): void {
-  deleteCachedSdkMessages(filePath)
-}
-
-function getCachedSdkMessages(filePath: string, stats: Pick<Stats, 'mtimeMs' | 'size'>): SDKMessage[] | undefined {
-  const cached = sdkMessagesCache.get(filePath)
-  if (!cached) return undefined
-  if (cached.mtimeMs !== stats.mtimeMs || cached.size !== stats.size) {
-    deleteCachedSdkMessages(filePath)
-    return undefined
-  }
-  // 刷新 LRU 顺序：重新插入使其成为最近使用项。
-  sdkMessagesCache.delete(filePath)
-  sdkMessagesCache.set(filePath, cached)
-  return cached.messages
-}
-
-function setCachedSdkMessages(
-  filePath: string,
-  stats: Pick<Stats, 'mtimeMs' | 'size'>,
-  messages: SDKMessage[],
-): void {
-  deleteCachedSdkMessages(filePath)
-  // 单个超大会话不进入缓存，避免与预算较劲；调用方仍能拿到本次读取结果。
-  if (stats.size > SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES) return
-  sdkMessagesCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, messages })
-  sdkMessagesCacheTotalBytes += stats.size
-  while (
-    sdkMessagesCache.size > SDK_MESSAGES_CACHE_MAX
-    || sdkMessagesCacheTotalBytes > SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES
-  ) {
-    const oldest = sdkMessagesCache.keys().next().value
-    if (oldest === undefined) break
-    deleteCachedSdkMessages(oldest)
-  }
-}
-
-function parseStoredSdkMessages(raw: string, id: string): SDKMessage[] {
-  const lines = raw.split('\n').filter((line) => line.trim())
-  return parseJsonlLenient<unknown>(lines, `读取 SDKMessage (${id})`).map(normalizePersistedSDKMessage)
+  sdkMessagesCache.invalidate(filePath)
 }
 
 /**
@@ -897,7 +857,8 @@ function parseStoredSdkMessages(raw: string, id: string): SDKMessage[] {
  * 新格式（有 `type` 字段）直接返回。
  *
  * 保留同步签名供主进程内部调用；解析结果按文件路径 + mtimeMs + size 缓存，
- * append 或外部改写后 stat 变化会自动失效，缓存命中时不重复读盘与解析。
+ * 追加后若前缀指纹一致则只解析新增尾部行并合并，外部改写等情况回退全量解析，
+ * 缓存完全命中时不重复读盘与解析。
  */
 export function getAgentSessionSDKMessages(id: string): SDKMessage[] {
   const filePath = getAgentSessionMessagesPath(id)
@@ -910,15 +871,13 @@ export function getAgentSessionSDKMessages(id: string): SDKMessage[] {
     return []
   }
 
-  const cached = getCachedSdkMessages(filePath, stats)
+  const cached = sdkMessagesCache.lookup(filePath, stats)
   if (cached) return cached
 
   try {
-    const raw = readFileSync(filePath, 'utf-8')
-    const messages = parseStoredSdkMessages(raw, id)
-    setCachedSdkMessages(filePath, stats, messages)
-    return messages
+    return sdkMessagesCache.readSync(filePath, stats, id).messages
   } catch (error) {
+    invalidateSdkMessagesCache(filePath)
     console.error(`[Agent 会话] 读取 SDKMessage 失败 (${id}):`, error)
     return []
   }
@@ -963,15 +922,13 @@ export async function getAgentSessionSDKMessagesVersioned(
     return { revision, notModified: true }
   }
 
-  const cached = getCachedSdkMessages(filePath, stats)
+  const cached = sdkMessagesCache.lookup(filePath, stats)
   if (cached) {
     return { revision, notModified: false, messages: cached }
   }
 
   try {
-    const raw = await readFile(filePath, 'utf-8')
-    const messages = parseStoredSdkMessages(raw, id)
-    setCachedSdkMessages(filePath, stats, messages)
+    const { messages } = await sdkMessagesCache.readAsync(filePath, stats, id)
     return { revision, notModified: false, messages }
   } catch (error) {
     console.error(`[Agent 会话] 异步读取 SDKMessage 失败 (${id}):`, error)

@@ -17,7 +17,8 @@ describe('协同自动唤醒内部隐藏回合接线契约', () => {
   test('Given 内部回合 When orchestrator 处理 Then 跳过用户消息持久化与自动标题生成', () => {
     const orchestrator = read('src/main/lib/agent-orchestrator.ts')
     expect(orchestrator).toContain('!internalTurn && shouldPersistInitialUserMessage')
-    expect(orchestrator).toContain('if (titleGenerationStarted || internalTurn) return')
+    // 现状：内部回合与记忆梦境模式都跳过自动标题生成。
+    expect(orchestrator).toContain('if (titleGenerationStarted || internalTurn || isMemoryDreamMode) return')
     expect(orchestrator).toContain('retryOfErrorUuid, internalTurn } = input')
   })
 

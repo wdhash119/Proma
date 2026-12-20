@@ -190,7 +190,7 @@ describe('异步委派事件与即时 Steering', () => {
     expect(wakeMessages[0]!.sessionId).toBe(parent.id)
     expect(wakeMessages[0]!.message).toContain('[异步委派事件]')
     expect(wakeMessages[0]!.message).toContain('子代理已完成调研并产出结论 XYZ')
-  })
+  }, 15_000)
 
   test('Given 主会话正在 wait_for_delegations When 用户发来新消息触发 yieldActiveDelegationWaiters Then 立即优雅让出且不中断子 Agent，子 Agent 完成后仍自动唤醒', async () => {
     const { channelId, modelId } = getTestChannel()

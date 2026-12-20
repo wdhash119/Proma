@@ -138,7 +138,8 @@ describe('阶段三适配器接线契约（源码级）', () => {
 
   test('Given toolSearch 判定 Then 单点取自 orchestrator 传入的用户 MCP 白名单（任意模型）', () => {
     expect(adapterSource).toContain('const deferrableMcpNames = new Set(input.mcpToolNames ?? [])')
-    expect(adapterSource).toContain('const useToolSearch = deferrableMcpNames.size > 0')
+    // 现状：梦境模式下不启用 tool_search，其余与用户 MCP 白名单判定一致。
+    expect(adapterSource).toContain('const useToolSearch = !isDreamMode && deferrableMcpNames.size > 0')
     expect(adapterSource).toContain('? deferMcpToolsForToolSearch(input.customTools, deferrableMcpNames)')
     expect(adapterSource).toContain(': stripMcpToolSearchFields(input.customTools)')
     expect(adapterSource).toContain('? [sdk.createToolSearchExtension(), createPiToolSearchActivationExtension()]')

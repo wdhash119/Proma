@@ -442,7 +442,6 @@ import {
 } from './lib/user-global-skills'
 import { movePathSafely } from './lib/file-move-service'
 import { subscribeWorkspaceMemoryChanges } from './lib/workspace-memory-change-watcher'
-import { confirmWorkspaceMemoryWindowClose, markWorkspaceMemoryWindowReady } from './lib/workspace-memory-window'
 import { deleteMcpCredential, startMcpOAuth, saveMcpApiKey, saveMcpOAuthClientSecret } from './lib/mcp-oauth-service'
 
 /** Renderer-scoped refcounted subscriptions; disposed on explicit tab cleanup or renderer destruction. */
@@ -3568,24 +3567,6 @@ export function registerIpcHandlers(): void {
     async (_, workspaceSlug: string, relativePath: string, content: string, expectedContent?: string): Promise<void> => {
       writeWorkspaceAutoMemoryFile(workspaceSlug, relativePath, content, expectedContent)
     }
-  )
-
-  ipcMain.handle(
-    AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_WINDOW_READY,
-    async (event, workspaceSlug: string): Promise<void> => {
-      if (!markWorkspaceMemoryWindowReady(workspaceSlug, event.sender.id)) {
-        throw new Error('记忆窗口不存在或不属于当前渲染进程')
-      }
-    },
-  )
-
-  ipcMain.handle(
-    AGENT_IPC_CHANNELS.CONFIRM_WORKSPACE_MEMORY_WINDOW_CLOSE,
-    async (event, workspaceSlug: string): Promise<void> => {
-      if (!confirmWorkspaceMemoryWindowClose(workspaceSlug, event.sender.id)) {
-        throw new Error('记忆窗口不存在或不属于当前渲染进程')
-      }
-    },
   )
 
   ipcMain.handle(

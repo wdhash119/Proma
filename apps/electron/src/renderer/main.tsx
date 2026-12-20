@@ -92,14 +92,13 @@ import 'katex/dist/katex.min.css'
 const isQuickTaskWindow = new URLSearchParams(window.location.search).get('window') === 'quick-task'
 const isVoiceDictationIndicatorWindow = new URLSearchParams(window.location.search).get('window') === 'voice-dictation-indicator'
 const isDetachedPreviewWindow = new URLSearchParams(window.location.search).get('window') === 'detached-preview'
-const isWorkspaceMemoryWindow = new URLSearchParams(window.location.search).get('window') === 'workspace-memory'
-const isMainWindow = !isQuickTaskWindow && !isVoiceDictationIndicatorWindow && !isDetachedPreviewWindow && !isWorkspaceMemoryWindow
+const isMainWindow = !isQuickTaskWindow && !isVoiceDictationIndicatorWindow && !isDetachedPreviewWindow
 
 installRendererDiagnostics()
 initializePerformanceMonitor()
 
-// 主窗口与记忆窗口均由内部面板管理滚动，避免页面本身出现第二层滚动。
-if (isMainWindow || isWorkspaceMemoryWindow) {
+// 主窗口（以及独立预览窗口）由内部面板管理滚动，避免页面本身出现第二层滚动。
+if (isMainWindow) {
   document.documentElement.classList.add('proma-main-window')
 }
 
@@ -1004,16 +1003,6 @@ if (isQuickTaskWindow) {
         <ThemeInitializer />
         <MarkdownFontSizeInitializer />
         <DetachedPreviewApp />
-        <Toaster position="top-right" offset={{ top: 58, right: 12 }} />
-      </>
-    )
-  })
-} else if (isWorkspaceMemoryWindow) {
-  import('./components/agent-skills/WorkspaceMemoryWindowApp').then(({ WorkspaceMemoryWindowApp }) => {
-    renderWindowRoot(
-      <>
-        <ThemeInitializer />
-        <WorkspaceMemoryWindowApp />
         <Toaster position="top-right" offset={{ top: 58, right: 12 }} />
       </>
     )

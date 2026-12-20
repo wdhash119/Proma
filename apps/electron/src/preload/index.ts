@@ -840,15 +840,6 @@ export interface ElectronAPI {
   /** 写入工作区长期记忆文件 */
   writeWorkspaceAutoMemoryFile: (workspaceSlug: string, relativePath: string, content: string, expectedContent?: string) => Promise<void>
 
-  /** 独立 Memory 编辑窗口接收主进程转发的文件定位请求。 */
-  onWorkspaceMemoryWindowOpenFile: (callback: (relativePath: string) => void) => () => void
-  /** 主进程请求独立窗口确认未保存内容后的关闭。 */
-  onWorkspaceMemoryWindowCloseRequested: (callback: () => void) => () => void
-  /** 保存或明确丢弃后确认关闭当前独立记忆窗口。 */
-  confirmWorkspaceMemoryWindowClose: (workspaceSlug: string) => Promise<void>
-  /** 声明独立记忆窗口已可处理关闭请求。 */
-  markWorkspaceMemoryWindowReady: (workspaceSlug: string) => Promise<void>
-
   /** 仅在当前 Memory 页面存活时订阅当前 workspace 的 memory/ 文件变化。 */
   subscribeWorkspaceMemoryChanges: (
     workspaceSlug: string,
@@ -2193,26 +2184,6 @@ const electronAPI: ElectronAPI = {
 
   writeWorkspaceAutoMemoryFile: (workspaceSlug: string, relativePath: string, content: string, expectedContent?: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.WRITE_WORKSPACE_AUTO_MEMORY_FILE, workspaceSlug, relativePath, content, expectedContent)
-  },
-
-  onWorkspaceMemoryWindowOpenFile: (callback: (relativePath: string) => void) => {
-    const listener = (_: unknown, relativePath: string): void => callback(relativePath)
-    ipcRenderer.on(AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_WINDOW_OPEN_FILE, listener)
-    return () => { ipcRenderer.removeListener(AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_WINDOW_OPEN_FILE, listener) }
-  },
-
-  onWorkspaceMemoryWindowCloseRequested: (callback: () => void) => {
-    const listener = (): void => callback()
-    ipcRenderer.on(AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_WINDOW_CLOSE_REQUESTED, listener)
-    return () => { ipcRenderer.removeListener(AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_WINDOW_CLOSE_REQUESTED, listener) }
-  },
-
-  confirmWorkspaceMemoryWindowClose: (workspaceSlug: string) => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.CONFIRM_WORKSPACE_MEMORY_WINDOW_CLOSE, workspaceSlug)
-  },
-
-  markWorkspaceMemoryWindowReady: (workspaceSlug: string) => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.WORKSPACE_MEMORY_WINDOW_READY, workspaceSlug)
   },
 
   subscribeWorkspaceMemoryChanges: (workspaceSlug: string, callback: (change: import('@proma/shared').WorkspaceMemoryFileChange) => void) => {

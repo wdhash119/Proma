@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   AGENT_IPC_CHANNELS,
@@ -77,6 +77,22 @@ describe('无生产调用的 IPC 链路退役（T-1 B4）', () => {
     expect(ipc).toContain('broadcastProjectsChanged')
     expect(ipc).toContain('broadcastRelaysChanged')
     expect(ipc).toContain('broadcastRelaySettled')
+  })
+
+  test('Given 工作区记忆独立窗口整链 When 检查 Then 不可达的四层链路已退役（X-01）', () => {
+    for (const key of ['WORKSPACE_MEMORY_WINDOW_OPEN_FILE', 'WORKSPACE_MEMORY_WINDOW_CLOSE_REQUESTED', 'CONFIRM_WORKSPACE_MEMORY_WINDOW_CLOSE', 'WORKSPACE_MEMORY_WINDOW_READY']) {
+      expect(key in AGENT_IPC_CHANNELS).toBe(false)
+    }
+    const preload = readFileSync(preloadPath, 'utf8')
+    expect(preload).not.toContain('onWorkspaceMemoryWindowOpenFile')
+    expect(preload).not.toContain('onWorkspaceMemoryWindowCloseRequested')
+    expect(preload).not.toContain('confirmWorkspaceMemoryWindowClose')
+    expect(preload).not.toContain('markWorkspaceMemoryWindowReady')
+    const ipc = readFileSync(ipcPath, 'utf8')
+    expect(ipc).not.toContain('WORKSPACE_MEMORY_WINDOW')
+    expect(ipc).not.toContain('workspace-memory-window')
+    expect(existsSync(join(mainLib, 'workspace-memory-window.ts'))).toBe(false)
+    expect(existsSync(join(mainLib, '../../renderer/components/agent-skills/WorkspaceMemoryWindowApp.tsx'))).toBe(false)
   })
 
   test('Given 被退役入口对应的实现函数 When 检查 Then 有测试覆盖的能力仍保留', () => {

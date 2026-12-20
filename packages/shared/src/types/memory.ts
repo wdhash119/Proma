@@ -207,6 +207,105 @@ export interface MemoryImportApplyResult {
   errors: Array<{ target: string; message: string }>
 }
 
+/** Dreaming 整理触发方式。 */
+export type MemoryDreamTrigger = 'manual' | 'idle' | 'scheduled'
+
+/** 工作区后台 Dreaming 自动模式；默认 'off'（仅手动触发）。 */
+export type MemoryDreamAutoMode = 'off' | 'idle_propose' | 'idle_auto_safe'
+
+/** Dreaming 提案证据锚点：使用会话内稳定 messageId，避免数组下标漂移。 */
+export interface MemoryDreamEvidence {
+  sessionId: string
+  messageId: string
+  quote: string
+}
+
+/** 单条 Dreaming 整理提案项。 */
+export interface MemoryDreamProposalItem {
+  itemId: string
+  kind: 'correct' | 'add' | 'merge' | 'archive' | 'index_sync'
+  target: string
+  /** 生成提案时目标文件的 64 位 revision；应用前必须复核。 */
+  baseRevision: string
+  rationale: string
+  evidence: MemoryDreamEvidence[]
+  operations?: MemoryFactOperationPayload[]
+  content?: string
+  indexRevision?: string
+  indexContent?: string
+  confidence: 'high' | 'medium'
+  status: 'pending' | 'applied' | 'rejected' | 'stale'
+  appliedSnapshotId?: string
+}
+
+/** 单次 Dreaming 产出的待审/已审提案包。 */
+export interface MemoryDreamProposal {
+  id: string
+  workspaceSlug: string
+  createdAt: number
+  trigger: MemoryDreamTrigger
+  status: 'pending' | 'partially_applied' | 'applied' | 'dismissed'
+  sourceSessionIds: string[]
+  summary: string
+  items: MemoryDreamProposalItem[]
+}
+
+/** 工作区级记忆高级设置（TranscriptSearch 显式授权开关 + Dreaming 自动模式）。 */
+export interface WorkspaceMemorySettings {
+  workspaceSlug: string
+  /** 是否授权本工作区 Agent 使用 TranscriptSearch / TranscriptRead 检索历史会话（默认 false）。 */
+  transcriptSearchEnabled: boolean
+  /** 后台 Dreaming 自动模式（默认 'off'）。 */
+  dreamAutoMode: MemoryDreamAutoMode
+  /** 最近一次 Dreaming 完成时间戳。 */
+  lastDreamedAt?: number
+}
+
+export interface UpdateWorkspaceMemorySettingsInput {
+  workspaceSlug: string
+  transcriptSearchEnabled?: boolean
+  dreamAutoMode?: MemoryDreamAutoMode
+}
+
+export interface MemoryDreamTriggerInput {
+  workspaceSlug: string
+  trigger?: MemoryDreamTrigger
+  channelId?: string
+  modelId?: string
+}
+
+export interface MemoryDreamTriggerResult {
+  status: 'completed' | 'empty' | 'error'
+  sessionId?: string
+  proposal?: MemoryDreamProposal
+  message?: string
+}
+
+export interface MemoryDreamApplyInput {
+  workspaceSlug: string
+  proposalId: string
+  /** 指定要应用的 itemId 列表；省略则应用该提案下全部 pending 项。 */
+  itemIds?: string[]
+}
+
+export interface MemoryDreamApplyResult {
+  proposal: MemoryDreamProposal
+  appliedItemIds: string[]
+  staleItemIds: string[]
+  errors: Array<{ itemId: string; message: string }>
+}
+
+export interface MemoryDreamDismissInput {
+  workspaceSlug: string
+  proposalId: string
+}
+
+export interface MemoryDreamUpdatedEvent {
+  workspaceSlug: string
+  proposalId?: string
+  reason: 'created' | 'applied' | 'dismissed' | 'gc'
+}
+
 export const MEMORY_IPC_CHANNELS = {
   /** 列出全局画像与所有项目的记忆概况 */
   OVERVIEW: 'memory:overview',
@@ -230,4 +329,18 @@ export const MEMORY_IPC_CHANNELS = {
   IMPORT_PICK: 'memory:import-pick',
   /** 把备份导入全局画像或指定项目 */
   IMPORT_APPLY: 'memory:import-apply',
+  /** 获取工作区级记忆设置（TranscriptSearch 开关与 Dreaming 模式） */
+  GET_WORKSPACE_SETTINGS: 'memory:get-workspace-settings',
+  /** 更新工作区级记忆设置 */
+  UPDATE_WORKSPACE_SETTINGS: 'memory:update-workspace-settings',
+  /** 手动或空闲触发一次工作区 Dreaming 整理 */
+  DREAM_TRIGGER: 'memory:dream-trigger',
+  /** 列出工作区的 Dreaming 提案 */
+  DREAM_LIST: 'memory:dream-list',
+  /** 审批并应用 Dreaming 提案项 */
+  DREAM_APPLY: 'memory:dream-apply',
+  /** 忽略/归档一条 Dreaming 提案 */
+  DREAM_DISMISS: 'memory:dream-dismiss',
+  /** 主进程推送 Dreaming 提案变更事件 */
+  DREAM_UPDATED: 'memory:dream-updated',
 } as const

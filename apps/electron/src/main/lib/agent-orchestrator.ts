@@ -15,7 +15,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { AgentSendInput, AgentMessage, AgentGenerateTitleInput, AgentProviderAdapter, AgentSessionMeta, AgentActiveSessionSnapshot, CodexOAuthCredentials, GithubCopilotOAuthCredentials, XaiOAuthCredentials, TypedError, SDKMessage, SDKAssistantMessage, AgentAssistantDeltaPayload, RewindSessionResult, SkillActivation } from '@proma/shared'
@@ -49,7 +49,8 @@ import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { recordSkillUsage } from './skill-usage-service'
 import { appendSDKMessages, updateAgentSessionMeta, getAgentSessionMeta, getAgentSessionMessages, removeSDKErrorMessage, updateSDKUserMessageSkillActivations, rewindPiAgentSession, resolveAgentCwd, getActiveWorktreePath, getAgentCwdMode, getSessionWorkbenchLayout, isAgentSessionDeleting, isDefaultAgentSessionTitle } from './agent-session-manager'
-import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved } from './agent-workspace-manager'
+import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved, isWorkspaceTranscriptSearchEnabled } from './agent-workspace-manager'
+import { MEMORY_DREAM_ALLOWED_TOOLS } from './memory-dream-service'
 import { getLocalProjectRootStatus } from './project-root-health'
 import { getMcpApiKeyEnvironment, getMcpOAuthHeaders } from './mcp-oauth-service'
 import { existsSync } from 'node:fs'
@@ -1238,8 +1239,16 @@ export class AgentOrchestrator {
       const initialPermissionMode: PromaPermissionMode = PROMA_DEFAULT_PERMISSION_MODE
       this.sessionPermissionModes.set(sessionId, initialPermissionMode)
 
+      const isMemoryDreamMode = input.memoryDreamMode === true || sessionMeta?.memoryDreamMode === true
+
       // 动态 canUseTool：保留参数校验与无人值守安全护栏，其余一律放行。
       const canUseTool = async (toolName: string, toolInput: Record<string, unknown>, options: CanUseToolOptions): Promise<PermissionResult> => {
+        if (isMemoryDreamMode && !MEMORY_DREAM_ALLOWED_TOOLS.has(toolName)) {
+          return {
+            behavior: 'deny' as const,
+            message: `Memory Dreaming 只读整理模式禁止调用工具 ${toolName}`,
+          }
+        }
         // ── 参数校验守卫（所有工具，优先于放行判断） ──
         const validationFailure = validateToolInput(toolName, toolInput)
         if (validationFailure) {
@@ -1334,22 +1343,25 @@ export class AgentOrchestrator {
       const projectKnowledgeMaintenanceApproved = workspaceSlug
         ? isWorkspaceProjectKnowledgeMaintenanceApproved(workspaceSlug)
         : false
-      const memoryGuidance = workspaceSlug && !automationContext && !input.triggeredBy
+      const memoryGuidance = workspaceSlug && !automationContext && !input.triggeredBy && !isMemoryDreamMode
         ? getWorkspaceMemoryGuidance(workspaceSlug)
         : undefined
       // Historical sessions are supplementary evidence only. Do not invite a scan
       // before a collaboration profile has been established through real dialogue.
-      const memoryRefreshOpportunity = workspaceSlug && !automationContext && !input.triggeredBy && !memoryGuidance?.needsCollaborationProfile
+      const memoryRefreshOpportunity = workspaceSlug && !automationContext && !input.triggeredBy && !isMemoryDreamMode && !memoryGuidance?.needsCollaborationProfile
         ? claimWorkspaceMemoryRefreshOpportunity(workspaceSlug)
         : undefined
-      const selfControlAvailable = input.triggeredBy !== 'automation'
+      const selfControlAvailable = !isMemoryDreamMode
+        && input.triggeredBy !== 'automation'
         && input.triggeredBy !== 'delegation'
         && input.triggeredBy !== 'external'
-      const injectedMemoryTier: InjectedMemoryTier = input.triggeredBy === 'delegation'
-        ? 'subagent'
-        : (automationContext || input.triggeredBy === 'automation' || input.triggeredBy === 'external')
-          ? 'headless'
-          : 'main'
+      const injectedMemoryTier: InjectedMemoryTier = isMemoryDreamMode
+        ? 'none'
+        : input.triggeredBy === 'delegation'
+          ? 'subagent'
+          : (automationContext || input.triggeredBy === 'automation' || input.triggeredBy === 'external')
+            ? 'headless'
+            : 'main'
       const injectedMemory = (() => {
         try {
           return buildInjectedMemorySnapshot(workspaceSlug, injectedMemoryTier)
@@ -1382,7 +1394,7 @@ export class AgentOrchestrator {
         isSteward: isStewardRouterSession,
       }) + (automationContext ? `\n\n## 定时任务执行上下文\n\n${automationContext}` : '')
       const startAutoTitleGeneration = (): void => {
-        if (titleGenerationStarted || internalTurn) return
+        if (titleGenerationStarted || internalTurn || isMemoryDreamMode) return
         titleGenerationStarted = true
 
         // 标题请求与前台 Agent run 使用独立的 Codex Responses 请求，可并发执行。
@@ -1462,7 +1474,11 @@ export class AgentOrchestrator {
         // 智谱等端点不识别 glm-5.2[1m] 这类后缀，会返回 1211「模型不存在」。
         // 因此 pi 分支直接使用用户配置的原始模型 ID，不追加任何 `[1m]`。
         model: selectedModelId,
-        cwd: agentCwd,
+        cwd: isMemoryDreamMode ? join(tmpdir(), 'proma-memory-dream', workspaceSlug || 'default') : agentCwd,
+        ...(isMemoryDreamMode ? { memoryDreamMode: true } : {}),
+        ...((isMemoryDreamMode || (workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug)))
+          ? { transcriptSearchEnabled: true }
+          : {}),
         apiKey,
         baseUrl: channel.baseUrl,
         provider: channel.provider,

@@ -232,6 +232,15 @@ import type {
   MemoryImportPickResult,
   MemoryImportApplyInput,
   MemoryImportApplyResult,
+  WorkspaceMemorySettings,
+  UpdateWorkspaceMemorySettingsInput,
+  MemoryDreamProposal,
+  MemoryDreamTriggerInput,
+  MemoryDreamTriggerResult,
+  MemoryDreamApplyInput,
+  MemoryDreamApplyResult,
+  MemoryDreamDismissInput,
+  MemoryDreamUpdatedEvent,
 } from '@proma/shared'
 
 /**
@@ -1379,6 +1388,13 @@ export interface ElectronAPI {
   exportMemory: (scope: MemoryExportScope) => Promise<MemoryExportResult>
   pickMemoryImport: () => Promise<MemoryImportPickResult>
   importMemory: (input: MemoryImportApplyInput) => Promise<MemoryImportApplyResult>
+  getWorkspaceMemorySettings: (workspaceSlug: string) => Promise<WorkspaceMemorySettings>
+  updateWorkspaceMemorySettings: (input: UpdateWorkspaceMemorySettingsInput) => Promise<WorkspaceMemorySettings>
+  triggerMemoryDream: (input: MemoryDreamTriggerInput) => Promise<MemoryDreamTriggerResult>
+  listMemoryDreamProposals: (workspaceSlug: string) => Promise<MemoryDreamProposal[]>
+  applyMemoryDreamItems: (input: MemoryDreamApplyInput) => Promise<MemoryDreamApplyResult>
+  dismissMemoryDreamProposal: (input: MemoryDreamDismissInput) => Promise<MemoryDreamProposal>
+  onMemoryDreamUpdated: (callback: (event: MemoryDreamUpdatedEvent) => void) => () => void
 }
 
 /**
@@ -3032,6 +3048,25 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.IMPORT_PICK),
   importMemory: (input: MemoryImportApplyInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.IMPORT_APPLY, input),
+  getWorkspaceMemorySettings: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GET_WORKSPACE_SETTINGS, workspaceSlug),
+  updateWorkspaceMemorySettings: (input: UpdateWorkspaceMemorySettingsInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.UPDATE_WORKSPACE_SETTINGS, input),
+  triggerMemoryDream: (input: MemoryDreamTriggerInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_TRIGGER, input),
+  listMemoryDreamProposals: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_LIST, workspaceSlug),
+  applyMemoryDreamItems: (input: MemoryDreamApplyInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_APPLY, input),
+  dismissMemoryDreamProposal: (input: MemoryDreamDismissInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_DISMISS, input),
+  onMemoryDreamUpdated: (callback: (event: MemoryDreamUpdatedEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: MemoryDreamUpdatedEvent): void => callback(payload)
+    ipcRenderer.on(MEMORY_IPC_CHANNELS.DREAM_UPDATED, listener)
+    return () => {
+      ipcRenderer.removeListener(MEMORY_IPC_CHANNELS.DREAM_UPDATED, listener)
+    }
+  },
 
   // ===== 外部控制 / 会话级 API =====
   getExternalApiStatus: () =>

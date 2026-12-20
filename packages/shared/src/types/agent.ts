@@ -1067,6 +1067,11 @@ export interface AgentSessionMeta {
   pinned?: boolean
   /** 是否已星标（仅用于侧栏快速识别，不影响排序或置顶） */
   starred?: boolean
+  /**
+   * 后台记忆整理（Dreaming）专用无界面会话标记。
+   * 为 true 时隐藏于普通会话列表，并从 TranscriptSearch 与下一轮 Dreaming 证据中排除，防止自我污染。
+   */
+  memoryDreamMode?: boolean
   /** 是否已归档 */
   archived?: boolean
   /**
@@ -1622,6 +1627,11 @@ export interface AgentSendInput {
    * renderer 可调用的 IPC 入口必须显式剥离该字段，禁止伪造隐藏回合。
    */
   internalTurn?: AgentInternalTurnMeta
+  /**
+   * 仅主进程 Dreaming 引擎使用的受控无界面模式。
+   * 启用后禁用自动标题与预注入快照，强制收紧工具白名单为只读记忆/Transcript 与提案提交。
+   */
+  memoryDreamMode?: boolean
 }
 
 // ===== Agent 队列消息 =====

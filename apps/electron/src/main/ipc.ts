@@ -238,6 +238,7 @@ import { serializeCodexCredentials, serializeGithubCopilotCredentials, serialize
 import type { ChangeRequestsActionInput } from '@proma/shared'
 import type { CodexOAuthLoginMethod, QianwenOAuthDeviceCode } from '@proma/shared'
 import type {
+  MemoryDreamAutoMode,
   MemoryExportScope,
   MemoryImportApplyInput,
   MemoryOverviewPayload,
@@ -269,6 +270,17 @@ import {
   searchMemory,
   updateMemory,
 } from './lib/memory-service'
+import {
+  applyDreamProposalItems,
+  dismissDreamProposal,
+  listDreamProposals,
+  onMemoryDreamUpdated,
+  runMemoryDream,
+} from './lib/memory-dream-service'
+import {
+  getWorkspaceMemorySettings,
+  updateWorkspaceMemorySettings,
+} from './lib/agent-workspace-manager'
 import { writeTextFileAtomic } from './lib/safe-file'
 import { getSkillUsage } from './lib/skill-usage-service'
 import { listSessionArtifacts, removeSessionArtifact } from './lib/session-artifact-service'
@@ -6224,6 +6236,81 @@ export function registerIpcHandlers(): void {
       destination,
       ...(sourceProjectSlug ? { sourceProjectSlug } : {}),
     })
+  })
+
+  // ===== 记忆 v2 P1-a：工作区高级设置与离线 Dreaming 提案 =====
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.GET_WORKSPACE_SETTINGS, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    return getWorkspaceMemorySettings(slug)
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.UPDATE_WORKSPACE_SETTINGS, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    const transcriptSearchEnabled = typeof payload.transcriptSearchEnabled === 'boolean'
+      ? payload.transcriptSearchEnabled
+      : undefined
+    const dreamAutoMode: MemoryDreamAutoMode | undefined =
+      payload.dreamAutoMode === 'off' || payload.dreamAutoMode === 'idle_propose' || payload.dreamAutoMode === 'idle_auto_safe'
+        ? payload.dreamAutoMode
+        : undefined
+    return updateWorkspaceMemorySettings({
+      workspaceSlug: slug,
+      ...(transcriptSearchEnabled !== undefined ? { transcriptSearchEnabled } : {}),
+      ...(dreamAutoMode !== undefined ? { dreamAutoMode } : {}),
+    })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.DREAM_LIST, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    return slug ? listDreamProposals(slug) : []
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.DREAM_TRIGGER, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    const trigger = payload.trigger === 'idle' || payload.trigger === 'scheduled' ? payload.trigger : 'manual'
+    return runMemoryDream({
+      workspaceSlug: slug,
+      trigger,
+      ...(typeof payload.channelId === 'string' && payload.channelId.trim() ? { channelId: payload.channelId.trim() } : {}),
+      ...(typeof payload.modelId === 'string' && payload.modelId.trim() ? { modelId: payload.modelId.trim() } : {}),
+    })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.DREAM_APPLY, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    const proposalId = typeof payload.proposalId === 'string' ? payload.proposalId.trim() : ''
+    if (!slug || !proposalId) throw new Error('workspaceSlug 与 proposalId 必填')
+    const itemIds = Array.isArray(payload.itemIds)
+      ? payload.itemIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : undefined
+    return applyDreamProposalItems({
+      workspaceSlug: slug,
+      proposalId,
+      ...(itemIds?.length ? { itemIds } : {}),
+    })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.DREAM_DISMISS, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    const proposalId = typeof payload.proposalId === 'string' ? payload.proposalId.trim() : ''
+    if (!slug || !proposalId) throw new Error('workspaceSlug 与 proposalId 必填')
+    return dismissDreamProposal({ workspaceSlug: slug, proposalId })
+  })
+
+  onMemoryDreamUpdated((event) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(MEMORY_IPC_CHANNELS.DREAM_UPDATED, event)
+      }
+    }
   })
 
   // ===== 用户授权的 Markdown Vault =====

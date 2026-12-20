@@ -75,6 +75,15 @@ import {
   type MemoryEntryOperation,
 } from '../memory-service'
 import { auditMemory } from '../memory-audit'
+import {
+  readWorkspaceTranscriptWindow,
+  searchWorkspaceTranscripts,
+} from '../transcript-search-service'
+import {
+  MEMORY_DREAM_ALLOWED_TOOLS,
+  submitDreamProposal,
+  type SubmitDreamProposalItemInput,
+} from '../memory-dream-service'
 import { presentArtifacts } from '../session-artifact-service'
 import { ProjectInstructionScopeController } from './pi-project-instruction-scope'
 import type { ProjectInstructionSource } from '../project-instruction-resolver'
@@ -211,6 +220,10 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
   skillMentions?: string[]
   /** Persisted user-message UUID for turn-scoped Skill attribution. */
   initialUserMessageUuid?: string
+  /** 是否允许向本会话注入只读 TranscriptSearch / TranscriptRead 工具（受工作区显式开关控制）。 */
+  transcriptSearchEnabled?: boolean
+  /** 离线记忆整理（Dreaming）受控只读模式：仅暴露白名单工具并注入 SubmitDreamProposal。 */
+  memoryDreamMode?: boolean
   /** Workspace that owns `additionalSkillPaths`, used for relocatable Skill previews. */
   skillWorkspaceSlug?: string
   /** SSH 远端项目目标；设置时将全部 7 个 Pi 内置开发工具透明路由到远端 SSH 主机。 */
@@ -1141,6 +1154,132 @@ function buildPromaProductToolDefinitions(
     wrapToolWithPermission(tool as unknown as ToolDefinition<TSchema, unknown, unknown>, { canUseTool }) as ToolDefinition)
 }
 
+/**
+ * Memory v2 P1-a 扩展工具：
+ * - TranscriptSearch / TranscriptRead：仅在工作区显式开启 transcriptSearchEnabled 或 Dreaming 模式下注入；
+ * - SubmitDreamProposal：仅在 memoryDreamMode 下注入，用于产出结构化待审整理提案。
+ */
+function buildMemoryV2ToolDefinitions(
+  sdk: PiSdk,
+  workspaceSlug: string | undefined,
+  sessionId: string,
+  options: {
+    transcriptSearchEnabled: boolean
+    memoryDreamMode: boolean
+  },
+): ToolDefinition[] {
+  if (!workspaceSlug) return []
+  const definitions: unknown[] = []
+
+  if (options.transcriptSearchEnabled || options.memoryDreamMode) {
+    definitions.push(
+      sdk.defineTool({
+        name: 'TranscriptSearch',
+        label: '检索历史会话',
+        description: '在当前工作区的历史主会话中按关键词只读检索正文片段，返回带稳定 messageId 的命中列表（自动排除 Dreaming 内部会话与委派子会话，并剥离 base64 图片与超长输出）。',
+        promptSnippet: '只读检索当前工作区历史会话片段，返回稳定 messageId。',
+        parameters: Type.Object({
+          query: Type.String({ description: '检索关键词或短语。' }),
+          limit: Type.Optional(Type.Number({ description: '最多返回条数，默认 10，上限 30。' })),
+          since: Type.Optional(Type.String({ description: '可选起始时间（ISO 8601 或时间戳）。' })),
+          until: Type.Optional(Type.String({ description: '可选结束时间（ISO 8601 或时间戳）。' })),
+        }),
+        async execute(_toolCallId, params) {
+          const input = params as Record<string, unknown>
+          const hits = await searchWorkspaceTranscripts({
+            workspaceSlug,
+            query: String(input.query ?? ''),
+            limit: typeof input.limit === 'number' ? input.limit : undefined,
+            since: typeof input.since === 'string' ? input.since : undefined,
+            until: typeof input.until === 'string' ? input.until : undefined,
+            excludeSessionId: sessionId,
+          })
+          return createJsonToolResult({ hits })
+        },
+      }),
+      sdk.defineTool({
+        name: 'TranscriptRead',
+        label: '读取会话上下文',
+        description: '按稳定 messageId 只读获取当前工作区指定历史会话的局部上下文窗口（仅限当前工作区主会话，拒绝跨工作区或 Dreaming 内部会话）。',
+        promptSnippet: '按稳定 messageId 读取历史会话前后上下文窗口。',
+        parameters: Type.Object({
+          sessionId: Type.String({ description: 'TranscriptSearch 返回的目标会话 ID。' }),
+          aroundMessageId: Type.String({ description: 'TranscriptSearch 返回的稳定 messageId。' }),
+          radius: Type.Optional(Type.Number({ description: '前后各取几条消息，默认 3，上限 8。' })),
+        }),
+        async execute(_toolCallId, params) {
+          const input = params as Record<string, unknown>
+          const result = readWorkspaceTranscriptWindow({
+            workspaceSlug,
+            sessionId: String(input.sessionId ?? ''),
+            aroundMessageId: String(input.aroundMessageId ?? ''),
+            radius: typeof input.radius === 'number' ? input.radius : undefined,
+          })
+          return createJsonToolResult(result)
+        },
+      }),
+    )
+  }
+
+  if (options.memoryDreamMode) {
+    definitions.push(
+      sdk.defineTool({
+        name: 'SubmitDreamProposal',
+        label: '提交记忆整理提案',
+        description: '将离线记忆整理（Dreaming）的结构化待审提案写入 .dreams/ 供用户审阅批准。每条提案项必须附带从 MemoryInspect 读取的 64 位 baseRevision、rationale 与稳定 messageId 证据。',
+        promptSnippet: '提交结构化待审记忆整理提案。',
+        parameters: Type.Object({
+          summary: Type.String({ description: '本次记忆整理的整体摘要。' }),
+          sourceSessionIds: Type.Optional(Type.Array(Type.String({ description: '参考的历史会话 ID 列表。' }))),
+          items: Type.Array(Type.Object({
+            kind: Type.Union([
+              Type.Literal('correct'),
+              Type.Literal('add'),
+              Type.Literal('merge'),
+              Type.Literal('archive'),
+              Type.Literal('index_sync'),
+            ]),
+            target: Type.String({ description: '目标记忆名（如 MEMORY.md 或主题文件名）。' }),
+            baseRevision: Type.String({ description: 'MemoryInspect 返回的 64 位 revision。' }),
+            rationale: Type.String({ description: '修改理由。' }),
+            confidence: Type.Optional(Type.Union([Type.Literal('high'), Type.Literal('medium')])),
+            evidence: Type.Optional(Type.Array(Type.Object({
+              sessionId: Type.String(),
+              messageId: Type.String(),
+              quote: Type.String(),
+            }))),
+            operations: Type.Optional(Type.Array(Type.Object({
+              op: Type.Union([Type.Literal('add'), Type.Literal('update'), Type.Literal('remove')]),
+              entry: Type.Optional(Type.String()),
+              match: Type.Optional(Type.String()),
+              after: Type.Optional(Type.String()),
+              source: Type.Optional(Type.String()),
+              occurredAt: Type.Optional(Type.String()),
+            }))),
+            content: Type.Optional(Type.String()),
+            indexRevision: Type.Optional(Type.String()),
+            indexContent: Type.Optional(Type.String()),
+          })),
+        }),
+        async execute(_toolCallId, params) {
+          const input = params as Record<string, unknown>
+          const proposal = submitDreamProposal(workspaceSlug, {
+            summary: String(input.summary ?? ''),
+            sourceSessionIds: Array.isArray(input.sourceSessionIds)
+              ? input.sourceSessionIds.filter((id): id is string => typeof id === 'string')
+              : [],
+            items: (Array.isArray(input.items) ? input.items : []) as SubmitDreamProposalItemInput[],
+            sessionId,
+          })
+          return createJsonToolResult({ proposalId: proposal.id, itemCount: proposal.items.length })
+        },
+      }),
+    )
+  }
+
+  return definitions as ToolDefinition[]
+}
+
 const WSL_EXPORT_ENV_KEYS = [
   'PROMA_CLI',
   'HTTP_PROXY',
@@ -1602,6 +1741,7 @@ export function buildLiveCompactExtensionFactories(
         algorithm,
         thresholds: liveCompact.thresholds,
         protectCurrentTurn: liveCompact.protectCurrentTurn,
+        midTurn: liveCompact.midTurn,
         strategy: liveCompact.strategy ?? 'observation_masking',
         ...(liveCompact.contextWindow !== undefined ? { contextWindow: liveCompact.contextWindow } : {}),
         ...(liveCompact.resumeState ? { resumeState: liveCompact.resumeState } : {}),
@@ -1732,7 +1872,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       let pendingTerminalResult: SDKMessage | undefined
       /** 当前压缩是否紧随一个成功完成的主 Agent turn。 */
       let completedAgentTurnPendingCompaction = false
-      const customTools = [
+      const rawCustomTools = [
         buildCurrentSessionCompactionTool(
           sdk,
           () => { compactContextRequested = true },
@@ -1747,6 +1887,10 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           input.sshTarget,
         ),
         ...buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId),
+        ...buildMemoryV2ToolDefinitions(sdk, input.skillWorkspaceSlug, input.sessionId, {
+          transcriptSearchEnabled: input.transcriptSearchEnabled === true,
+          memoryDreamMode: input.memoryDreamMode === true,
+        }),
         ...wrapCustomToolDefinitions(
           input.customTools === undefined
             ? undefined
@@ -1756,6 +1900,9 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           input.canUseTool,
         ),
       ]
+      const customTools = input.memoryDreamMode === true
+        ? rawCustomTools.filter((tool) => MEMORY_DREAM_ALLOWED_TOOLS.has(tool.name))
+        : rawCustomTools
 
       if (useToolSearch) {
         const deferredMcpCount = (input.customTools ?? []).filter((tool) => deferrableMcpNames.has(tool.name)).length

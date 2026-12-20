@@ -67,6 +67,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { SettingsCard, SettingsSection } from './primitives'
 import { MemoryImportDialog } from './MemoryImportDialog'
+import { MemoryDreamPanel } from '@/components/agent-skills/MemoryDreamPanel'
 import { cn } from '@/lib/utils'
 
 const GLOBAL_PROFILE_TARGET = 'global-profile'
@@ -491,6 +492,10 @@ export function MemorySettings(): React.ReactElement {
           <SettingsCard divided={false} className="border-destructive/30 p-3 text-sm text-destructive">
             {overviewError}
           </SettingsCard>
+        )}
+
+        {workspaceSlug && (
+          <MemoryDreamPanel workspaceSlug={workspaceSlug} onApplied={refresh} />
         )}
 
         <div className="flex flex-wrap items-center gap-2">

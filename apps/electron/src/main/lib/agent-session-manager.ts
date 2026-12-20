@@ -475,19 +475,19 @@ export function listAgentSessions(): AgentSessionMeta[] {
 /** 获取未归档会话，供侧栏 active 视图按需读取。 */
 export function listActiveAgentSessions(): AgentSessionMeta[] {
   const index = readIndex()
-  return sortSessionsByUpdatedAtDesc(index.sessions.filter((session) => !session.archived))
+  return sortSessionsByUpdatedAtDesc(index.sessions.filter((session) => !session.archived && !session.memoryDreamMode))
 }
 
 /** 获取归档会话，只有用户进入归档视图时才调用。 */
 export function listArchivedAgentSessions(): AgentSessionMeta[] {
   const index = readIndex()
-  return sortSessionsByUpdatedAtDesc(index.sessions.filter((session) => session.archived && !session.isDraft))
+  return sortSessionsByUpdatedAtDesc(index.sessions.filter((session) => session.archived && !session.isDraft && !session.memoryDreamMode))
 }
 
 /** 获取归档数量，不把归档会话元数据传到 renderer。 */
 export function countArchivedAgentSessions(): number {
   const index = readIndex()
-  return index.sessions.reduce((count, session) => count + (session.archived && !session.isDraft ? 1 : 0), 0)
+  return index.sessions.reduce((count, session) => count + (session.archived && !session.isDraft && !session.memoryDreamMode ? 1 : 0), 0)
 }
 
 /**
@@ -1180,7 +1180,7 @@ export function readTailSdkMessages(
  */
 export function updateAgentSessionMeta(
   id: string,
-  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'liveCompactState' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationAgentName' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal'>>,
+  updates: Partial<Pick<AgentSessionMeta, 'title' | 'channelId' | 'modelId' | 'sdkSessionId' | 'piSessionFile' | 'piEntryBindings' | 'projectInstructionState' | 'codexFastMode' | 'liveCompact' | 'liveCompactState' | 'reasoningLevel' | 'personaId' | 'delegationPolicy' | 'openAIThinkingLevel' | 'workspaceId' | 'activeWorktree' | 'checkoutHistory' | 'changeRequests' | 'pullRequest' | 'pinned' | 'starred' | 'archived' | 'isDraft' | 'attachedDirectories' | 'attachedFiles' | 'forkSourceDir' | 'explorationParentSessionId' | 'explorationSourceMessageId' | 'explorationSourceLabel' | 'explorationTitleInitializedAt' | 'stoppedByUser' | 'permissionMode' | 'completedButUnconfirmed' | 'sourceAutomationId' | 'sourceStewardAssignmentId' | 'automationGraduated' | 'parentSessionId' | 'rootSessionId' | 'sourceDelegationId' | 'delegationRole' | 'delegationAgentName' | 'delegationStatus' | 'delegationDepth' | 'delegationGoal' | 'memoryDreamMode'>>,
 ): AgentSessionMeta {
   const index = readIndex()
   const idx = index.sessions.findIndex((s) => s.id === id)
@@ -2237,6 +2237,7 @@ export async function searchAgentSessionReferences(input: AgentSessionReferenceS
   const candidates = listAgentSessions()
     .filter((session) => !workspaceId || session.workspaceId === workspaceId)
     .filter((session) => !session.archived)
+    .filter((session) => !session.memoryDreamMode)
     .filter((session) => session.id !== input?.excludeSessionId)
 
   const results: AgentSessionReferenceSearchResult[] = []

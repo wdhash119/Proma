@@ -2012,6 +2012,14 @@ interface WorkspaceConfig {
   memoryReview?: {
     lastPromptAt?: number
   }
+  /** Explicit workspace opt-in granting Agent read-only TranscriptSearch/TranscriptRead access. */
+  transcriptSearchEnabled?: boolean
+  /** Workspace-level offline Dreaming scheduling state and auto-mode preference. */
+  memoryDreamState?: {
+    autoMode?: import('@proma/shared').MemoryDreamAutoMode
+    lastDreamedAt?: number
+    lastDreamedSessionCursor?: string
+  }
 }
 
 function getWorkspaceConfigPath(workspaceSlug: string): string {
@@ -2051,6 +2059,27 @@ function readWorkspaceConfig(workspaceSlug: string): WorkspaceConfig {
             ? (data as { memoryRefresh: { lastPromptAt?: unknown } }).memoryRefresh
             : undefined
         return typeof review?.lastPromptAt === 'number' ? { lastPromptAt: review.lastPromptAt } : undefined
+      })(),
+      transcriptSearchEnabled: data.transcriptSearchEnabled === true ? true : undefined,
+      memoryDreamState: (() => {
+        const raw = data.memoryDreamState
+        if (!raw || typeof raw !== 'object') return undefined
+        const state = raw as { autoMode?: unknown; lastDreamedAt?: unknown; lastDreamedSessionCursor?: unknown }
+        const autoMode = state.autoMode === 'idle_propose' || state.autoMode === 'idle_auto_safe' || state.autoMode === 'off'
+          ? state.autoMode
+          : undefined
+        const lastDreamedAt = typeof state.lastDreamedAt === 'number' && Number.isFinite(state.lastDreamedAt)
+          ? state.lastDreamedAt
+          : undefined
+        const lastDreamedSessionCursor = typeof state.lastDreamedSessionCursor === 'string' && state.lastDreamedSessionCursor.trim()
+          ? state.lastDreamedSessionCursor.trim()
+          : undefined
+        if (!autoMode && lastDreamedAt === undefined && !lastDreamedSessionCursor) return undefined
+        return {
+          ...(autoMode ? { autoMode } : {}),
+          ...(lastDreamedAt !== undefined ? { lastDreamedAt } : {}),
+          ...(lastDreamedSessionCursor ? { lastDreamedSessionCursor } : {}),
+        }
       })(),
     }
   } catch {
@@ -2106,6 +2135,77 @@ export function getWorkspaceMemoryReviewLastPromptAt(workspaceSlug: string): num
 export function recordWorkspaceMemoryReviewInvitation(workspaceSlug: string, at: number): void {
   const config = readWorkspaceConfig(workspaceSlug)
   writeWorkspaceConfig(workspaceSlug, { ...config, memoryReview: { lastPromptAt: at } })
+}
+
+/** Whether the user explicitly enabled Agent read-only TranscriptSearch/TranscriptRead for this workspace. */
+export function isWorkspaceTranscriptSearchEnabled(workspaceSlug: string): boolean {
+  return readWorkspaceConfig(workspaceSlug).transcriptSearchEnabled === true
+}
+
+/** Workspace-level Dreaming scheduling state (defaults to autoMode='off'). */
+export function getWorkspaceMemoryDreamState(workspaceSlug: string): {
+  autoMode: import('@proma/shared').MemoryDreamAutoMode
+  lastDreamedAt?: number
+  lastDreamedSessionCursor?: string
+} {
+  const state = readWorkspaceConfig(workspaceSlug).memoryDreamState
+  return {
+    autoMode: state?.autoMode ?? 'off',
+    ...(state?.lastDreamedAt !== undefined ? { lastDreamedAt: state.lastDreamedAt } : {}),
+    ...(state?.lastDreamedSessionCursor ? { lastDreamedSessionCursor: state.lastDreamedSessionCursor } : {}),
+  }
+}
+
+/** Read combined workspace-level memory settings for UI & IPC. */
+export function getWorkspaceMemorySettings(workspaceSlug: string): import('@proma/shared').WorkspaceMemorySettings {
+  const config = readWorkspaceConfig(workspaceSlug)
+  return {
+    workspaceSlug,
+    transcriptSearchEnabled: config.transcriptSearchEnabled === true,
+    dreamAutoMode: config.memoryDreamState?.autoMode ?? 'off',
+    ...(config.memoryDreamState?.lastDreamedAt !== undefined
+      ? { lastDreamedAt: config.memoryDreamState.lastDreamedAt }
+      : {}),
+  }
+}
+
+/** Update workspace-level memory settings (TranscriptSearch opt-in and Dreaming autoMode). */
+export function updateWorkspaceMemorySettings(
+  input: import('@proma/shared').UpdateWorkspaceMemorySettingsInput,
+): import('@proma/shared').WorkspaceMemorySettings {
+  const config = readWorkspaceConfig(input.workspaceSlug)
+  const nextTranscriptSearchEnabled = input.transcriptSearchEnabled !== undefined
+    ? input.transcriptSearchEnabled === true
+    : config.transcriptSearchEnabled === true
+  const nextAutoMode = input.dreamAutoMode ?? config.memoryDreamState?.autoMode ?? 'off'
+  const nextConfig: WorkspaceConfig = {
+    ...config,
+    transcriptSearchEnabled: nextTranscriptSearchEnabled ? true : undefined,
+    memoryDreamState: {
+      ...(config.memoryDreamState ?? {}),
+      autoMode: nextAutoMode,
+    },
+  }
+  writeWorkspaceConfig(input.workspaceSlug, nextConfig)
+  return getWorkspaceMemorySettings(input.workspaceSlug)
+}
+
+/** Record completion timestamp and optional cursor of a workspace Dreaming run. */
+export function recordWorkspaceMemoryDreamRun(
+  workspaceSlug: string,
+  at: number,
+  cursor?: string,
+): void {
+  const config = readWorkspaceConfig(workspaceSlug)
+  writeWorkspaceConfig(workspaceSlug, {
+    ...config,
+    memoryDreamState: {
+      ...(config.memoryDreamState ?? {}),
+      autoMode: config.memoryDreamState?.autoMode ?? 'off',
+      lastDreamedAt: at,
+      ...(cursor ? { lastDreamedSessionCursor: cursor } : {}),
+    },
+  })
 }
 
 /**

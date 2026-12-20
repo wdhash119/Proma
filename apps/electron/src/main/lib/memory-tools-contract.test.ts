@@ -105,6 +105,13 @@ describe('记忆工具契约', () => {
       'exportMemory',
       'pickMemoryImport',
       'importMemory',
+      'getWorkspaceMemorySettings',
+      'updateWorkspaceMemorySettings',
+      'triggerMemoryDream',
+      'listMemoryDreamProposals',
+      'applyMemoryDreamItems',
+      'dismissMemoryDreamProposal',
+      'onMemoryDreamUpdated',
     ]) {
       expect(preload).toContain(api)
     }

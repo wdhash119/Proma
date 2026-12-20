@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { SettingsCard } from '@/components/settings/primitives'
 import { AgentActionHint } from '@/components/agent/AgentActionHint'
 import { WorkspaceMemoryChangeShelf } from './WorkspaceMemoryChangeShelf'
+import { MemoryDreamPanel } from './MemoryDreamPanel'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { agentPendingPromptAtom } from '@/atoms/agent-atoms'
 import { memoryFileNavigationAtom, workspaceMemoryChangesAtom } from '@/atoms/memory-change-atoms'
@@ -553,6 +554,8 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
           </div>
         </div>
       </SettingsCard>}
+
+      <MemoryDreamPanel workspaceSlug={workspaceSlug} compact={embedded} />
 
       <div className={cn('grid min-h-[520px] gap-4 lg:grid-cols-[280px_minmax(0,1fr)]', embedded && 'min-h-0 flex-1 grid-cols-[180px_minmax(0,1fr)] gap-3')}>
         <SettingsCard divided={false} className="min-h-0 overflow-hidden">

@@ -1627,16 +1627,6 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // 获取独立预览窗口数据
-  ipcMain.handle(
-    IPC_CHANNELS.GET_DETACHED_PREVIEW_DATA,
-    async (_, previewId: string) => {
-      if (!previewId || typeof previewId !== 'string') return null
-      const { getDetachedPreviewWindowData } = await import('./lib/detached-preview-window')
-      return getDetachedPreviewWindowData(previewId)
-    }
-  )
-
   // 在系统默认浏览器中打开外部链接
   ipcMain.handle(
     IPC_CHANNELS.OPEN_EXTERNAL,

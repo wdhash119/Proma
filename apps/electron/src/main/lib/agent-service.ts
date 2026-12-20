@@ -191,7 +191,6 @@ function isMainRendererWindow(win: BrowserWindow): boolean {
   if (url.startsWith('data:')) return false
   return !url.includes('window=quick-task')
     && !url.includes('window=voice-dictation')
-    && !url.includes('window=detached-preview')
 }
 
 function getMainRendererWebContents(): WebContents | null {

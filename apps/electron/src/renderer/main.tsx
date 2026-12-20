@@ -70,7 +70,6 @@ import { dingtalkBotStatesAtom } from './atoms/dingtalk-atoms'
 import { slackBotStatesAtom } from './atoms/slack-atoms'
 import { channelsAtom, channelsLoadedAtom } from './atoms/channel-atoms'
 import type { FeishuBotBridgeState, FeishuBridgeState, DingTalkBotBridgeState, DingTalkBridgeState } from '@proma/shared'
-import { Toaster } from './components/ui/sonner'
 import { toast } from 'sonner'
 import { ArrowUpRight } from 'lucide-react'
 import { diffCapabilities } from '@proma/shared'
@@ -91,13 +90,12 @@ import 'katex/dist/katex.min.css'
 // ===== 窗口类型检测 =====
 const isQuickTaskWindow = new URLSearchParams(window.location.search).get('window') === 'quick-task'
 const isVoiceDictationIndicatorWindow = new URLSearchParams(window.location.search).get('window') === 'voice-dictation-indicator'
-const isDetachedPreviewWindow = new URLSearchParams(window.location.search).get('window') === 'detached-preview'
-const isMainWindow = !isQuickTaskWindow && !isVoiceDictationIndicatorWindow && !isDetachedPreviewWindow
+const isMainWindow = !isQuickTaskWindow && !isVoiceDictationIndicatorWindow
 
 installRendererDiagnostics()
 initializePerformanceMonitor()
 
-// 主窗口（以及独立预览窗口）由内部面板管理滚动，避免页面本身出现第二层滚动。
+// 主窗口由内部面板管理滚动，避免页面本身出现第二层滚动。
 if (isMainWindow) {
   document.documentElement.classList.add('proma-main-window')
 }
@@ -993,17 +991,6 @@ if (isQuickTaskWindow) {
       <>
         <ThemeInitializer />
         <VoiceDictationIndicatorApp />
-      </>
-    )
-  })
-} else if (isDetachedPreviewWindow) {
-  import('./components/diff/DetachedPreviewApp').then(({ DetachedPreviewApp }) => {
-    renderWindowRoot(
-      <>
-        <ThemeInitializer />
-        <MarkdownFontSizeInitializer />
-        <DetachedPreviewApp />
-        <Toaster position="top-right" offset={{ top: 58, right: 12 }} />
       </>
     )
   })

@@ -103,7 +103,6 @@ import type {
   AgentMessageSearchResult,
   AgentSessionReferenceSearchInput,
   AgentSessionReferenceSearchResult,
-  DetachedPreviewWindowData,
   FeishuConfig,
   FeishuBridgeState,
   FeishuTestResult,
@@ -294,8 +293,6 @@ export interface ElectronAPI {
   listWorktrees: (repoPath: string, sessionId: string) => Promise<import('@proma/shared').WorktreeInfo[]>
   /** 获取 Worktree 相对于基准分支的全量变更 */
   getWorktreeChanges: (worktreePath: string, baseBranch: string, sessionId: string) => Promise<import('@proma/shared').UnstagedChangesResult>
-  /** 获取独立预览窗口数据 */
-  getDetachedPreviewData: (previewId: string) => Promise<DetachedPreviewWindowData | null>
 
   // ===== Pi 受管浏览器（主进程 WebContentsView） =====
   openAgentBrowser: (sessionId: string) => Promise<import('@proma/shared').BrowserViewState>
@@ -1447,10 +1444,6 @@ const electronAPI: ElectronAPI = {
 
   getWorktreeChanges: (worktreePath: string, baseBranch: string, sessionId: string) => {
     return ipcRenderer.invoke(IPC_CHANNELS.GET_WORKTREE_CHANGES, worktreePath, baseBranch, sessionId)
-  },
-
-  getDetachedPreviewData: (previewId: string) => {
-    return ipcRenderer.invoke(IPC_CHANNELS.GET_DETACHED_PREVIEW_DATA, previewId) as Promise<DetachedPreviewWindowData | null>
   },
 
   openAgentBrowser: (sessionId: string) => {

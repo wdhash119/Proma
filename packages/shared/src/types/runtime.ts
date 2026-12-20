@@ -163,37 +163,6 @@ export interface GetFileDiffInput {
   baseRef?: string
 }
 
-/** 独立预览窗口输入 */
-export interface DetachedPreviewWindowInput {
-  /** 当前 Agent 会话 ID，用于主进程校验可访问路径 */
-  sessionId: string
-  /** 要预览的文件路径 */
-  filePath: string
-  /** Diff 模式下的工作目录；纯预览模式下作为路径解析候选 */
-  dirPath: string
-  /** 文件所属 Git 仓库根，多仓库场景下必须传入 */
-  gitRoot?: string
-  /** true = 纯文件预览，false/undefined = diff 模式 */
-  previewOnly?: boolean
-  /** true = 预览只读，不允许从预览面板写回临时/源文件 */
-  readOnly?: boolean
-  /** 候选基础目录（previewOnly 模式下用于路径解析） */
-  basePaths?: string[]
-  /** 仅由可信 UI 主动选择的外部文件允许超出会话授权根。 */
-  unrestricted?: boolean
-  /** Managed Skill workspace slug for a relocatable relative path. */
-  workspaceSkillSlug?: string
-  /** Original absolute Skill entry path used as a legacy fallback. */
-  legacySkillFilePath?: string
-  /** 窗口标题 */
-  title?: string
-}
-
-/** 独立预览窗口数据 */
-export interface DetachedPreviewWindowData extends DetachedPreviewWindowInput {
-  id: string
-}
-
 /** Revert 文件变更的输入 */
 export interface RevertFileInput {
   dirPath: string
@@ -424,8 +393,6 @@ export const IPC_CHANNELS = {
   SHOW_ITEM_IN_FOLDER: 'shell:show-item-in-folder',
   /** 查询某个文件在本机系统中的默认打开应用信息（带图标） */
   GET_DEFAULT_APP_FOR_FILE: 'shell:get-default-app-for-file',
-  /** 获取独立预览窗口数据 */
-  GET_DETACHED_PREVIEW_DATA: 'preview:get-detached-data',
   /** 最小化窗口 */
   WINDOW_MINIMIZE: 'window:minimize',
   /** 最大化/还原窗口 */

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   AGENT_IPC_CHANNELS,
   CHANNEL_IPC_CHANNELS,
+  IPC_CHANNELS,
   SSH_IPC_CHANNELS,
   STEWARD_IPC_CHANNELS,
   STEWARD_PROJECT_IPC_CHANNELS,
@@ -93,6 +94,17 @@ describe('无生产调用的 IPC 链路退役（T-1 B4）', () => {
     expect(ipc).not.toContain('workspace-memory-window')
     expect(existsSync(join(mainLib, 'workspace-memory-window.ts'))).toBe(false)
     expect(existsSync(join(mainLib, '../../renderer/components/agent-skills/WorkspaceMemoryWindowApp.tsx'))).toBe(false)
+  })
+
+  test('Given 独立文件预览窗口整链 When 检查 Then 不可达的四层链路已退役（X-02）', () => {
+    expect('GET_DETACHED_PREVIEW_DATA' in IPC_CHANNELS).toBe(false)
+    const preload = readFileSync(preloadPath, 'utf8')
+    expect(preload).not.toContain('getDetachedPreviewData')
+    const ipc = readFileSync(ipcPath, 'utf8')
+    expect(ipc).not.toContain('GET_DETACHED_PREVIEW_DATA')
+    expect(ipc).not.toContain('detached-preview-window')
+    expect(existsSync(join(mainLib, 'detached-preview-window.ts'))).toBe(false)
+    expect(existsSync(join(mainLib, '../../renderer/components/diff/DetachedPreviewApp.tsx'))).toBe(false)
   })
 
   test('Given 被退役入口对应的实现函数 When 检查 Then 有测试覆盖的能力仍保留', () => {

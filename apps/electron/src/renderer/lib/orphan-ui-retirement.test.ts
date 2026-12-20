@@ -28,6 +28,9 @@ describe('渲染层孤儿组件与死 barrel 退役', () => {
       'src/renderer/components/ai-elements/reasoning.tsx',
       'src/renderer/components/ui/collapsible.tsx',
       'src/renderer/components/ui/slider.tsx',
+      // 仅被自身测试引用的渲染层工具模块。
+      'src/renderer/lib/image-clipboard.ts',
+      'src/renderer/lib/retry-in-branch-note.ts',
     ]) {
       expect(existsSync(join(appRoot, removed))).toBe(false)
     }
@@ -48,6 +51,8 @@ describe('渲染层孤儿组件与死 barrel 退役', () => {
     for (const removed of [
       'src/main/lib/computer-use-window-source.ts',
       'src/main/lib/agent-plan-file-policy.ts',
+      // 未被生产路径采用的 SSH 项目 Provider 抽象。
+      'src/main/lib/workspace-provider.ts',
     ]) {
       expect(existsSync(join(appRoot, removed))).toBe(false)
     }
@@ -59,6 +64,13 @@ describe('渲染层孤儿组件与死 barrel 退役', () => {
     expect(barrel).toContain("export { AgentView } from './AgentView'")
     expect(barrel).not.toContain('WorkspaceSelector')
     expect(barrel).not.toContain('export *')
+  })
+
+  test('Given SSH 服务 When 检查 Then 未接线的交互式命令构造已移除而命令执行保留', () => {
+    const source = readFileSync(join(appRoot, 'src/main/lib/ssh-service.ts'), 'utf8')
+
+    expect(source).not.toContain('buildSshInteractiveCommand')
+    expect(source).toContain('export async function execRemoteCommand')
   })
 })
 

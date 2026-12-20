@@ -360,20 +360,3 @@ export async function execRemoteCommand(
   return runSshCommand(target, wrapped, { timeoutMs: options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS })
 }
 
-/** 构造用于 Proma 内嵌可见终端的交互式 SSH 启动命令与参数。 */
-export function buildSshInteractiveCommand(
-  target: SshProjectTarget,
-  remoteCwd?: string,
-): { command: string; args: string[] } {
-  const cwdExpr = quoteRemotePathForShell(remoteCwd ?? target.remotePath)
-  const remoteInit = `cd ${cwdExpr} 2>/dev/null; exec "\${SHELL:-/bin/sh}" -l`
-  const args = [
-    ...buildSshBaseArgs(target, {
-      batchMode: false,
-      allocateTty: true,
-      useControlMaster: false,
-    }),
-    remoteInit,
-  ]
-  return { command: 'ssh', args }
-}

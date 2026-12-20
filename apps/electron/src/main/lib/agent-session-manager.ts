@@ -425,7 +425,8 @@ function flushPendingIndexSyncInternal(): void {
   }
 
   try {
-    writeJsonFileAtomic(pending.indexPath, pending.data)
+    // 索引文件体积大、活跃期每 240ms 重写一次且无需人读，紧凑 JSON 可减半写盘量。
+    writeJsonFileAtomic(pending.indexPath, pending.data, false, true)
   } catch (error) {
     // 写失败时恢复挂起状态，等待后续写入或显式 flush 重试。
     pendingIndexFlush = pending

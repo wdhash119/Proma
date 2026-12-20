@@ -141,8 +141,9 @@ function copyFileAtomically(sourcePath: string, destPath: string): void {
  *
  * 写入前自动保留 .bak 备份；备份本身也走 tmp+rename，避免备份过程中崩溃
  * 把唯一的回退源截断成半截 JSON。
+ * `compact` 为 true 时写紧凑 JSON（无缩进），用于体积大、写入频率高且无需人读的索引文件。
  */
-export function writeJsonFileAtomic(filePath: string, data: object, skipBackup = false): void {
+export function writeJsonFileAtomic(filePath: string, data: object, skipBackup = false, compact = false): void {
   const bakPath = filePath + '.bak'
 
   // 备份当前文件（如果存在且可读）；失败不阻塞主写入
@@ -154,7 +155,7 @@ export function writeJsonFileAtomic(filePath: string, data: object, skipBackup =
     }
   }
 
-  writeTextFileAtomic(filePath, JSON.stringify(data, null, 2))
+  writeTextFileAtomic(filePath, compact ? JSON.stringify(data) : JSON.stringify(data, null, 2))
 }
 
 /**

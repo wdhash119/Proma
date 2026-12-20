@@ -42,6 +42,15 @@ describe('safe-file > 原子写入', () => {
     })
   })
 
+  test('Given compact=true When writeJsonFileAtomic Then 写入无缩进紧凑 JSON', () => {
+    withTempDir((dir) => {
+      const target = join(dir, 'index.json')
+      writeJsonFileAtomic(target, { a: 1, nested: { b: [1, 2] } }, false, true)
+
+      expect(readFileSync(target, 'utf-8')).toBe('{"a":1,"nested":{"b":[1,2]}}')
+    })
+  })
+
   test('Given 已有主文件 When 再次写入 Then .bak 完整保存上一版且可解析', () => {
     withTempDir((dir) => {
       const target = join(dir, 'index.json')

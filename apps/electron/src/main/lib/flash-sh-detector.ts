@@ -10,7 +10,8 @@
 import { existsSync } from 'node:fs'
 import type { FlashShStatus } from '@proma/shared'
 import { execFileAsync } from './async-command'
-import { getFlashShBinaryCandidatePaths } from './config-paths'
+import { getFlashShBinaryCandidatePaths, getFlashShShimDir } from './config-paths'
+import { ensureFlashShShims, type EnsureFlashShShimsResult } from './flash-sh-shim'
 
 interface DetectFlashShOptions {
   /** 目标平台；默认取 process.platform */
@@ -21,6 +22,10 @@ interface DetectFlashShOptions {
   pathExists?: (path: string) => boolean
   /** 版本探测；测试可注入 */
   readVersion?: (path: string) => Promise<string | null>
+  /** 运行时 shim 输出目录；默认使用 config-paths 的 getFlashShShimDir() */
+  shimDir?: string
+  /** 确保 bash.exe / sh.exe shim 就绪；测试可注入 */
+  ensureShims?: (binaryPath: string, shimDir: string) => Promise<EnsureFlashShShimsResult | void>
 }
 
 /** 从 --version 输出中提取版本号；格式未知时退回首个非空行。 */
@@ -45,6 +50,44 @@ async function readFlashShVersion(path: string): Promise<string | null> {
     return parseFlashShVersion(output)
   } catch {
     return null
+  }
+}
+
+/**
+ * 在用户可写目录准备 bash.exe / sh.exe shim。
+ *
+ * 失败只记录警告，不改变 flash-sh 可用性判定：shim 不可写不影响直接执行 flash-sh.exe。
+ */
+async function prepareRuntimeShims(
+  binaryPath: string,
+  options: Pick<DetectFlashShOptions, 'shimDir' | 'ensureShims'>,
+): Promise<void> {
+  try {
+    const shimDir = options.shimDir ?? getFlashShShimDir()
+    const ensure = options.ensureShims
+    const result = await (ensure
+      ? ensure(binaryPath, shimDir)
+      : ensureFlashShShims({ binaryPath, shimDir }))
+    if (result && !result.ok) {
+      console.warn(
+        `[flash-sh 检测] 运行时 shim 准备失败（${result.dir || shimDir}）：${result.error ?? '未知错误'}`,
+      )
+      return
+    }
+    if (result) {
+      const changed = result.entries.filter(
+        (entry) => entry.action === 'linked' || entry.action === 'copied',
+      )
+      if (changed.length > 0) {
+        console.log(
+          `[flash-sh 检测] 已准备运行时 shim：${changed
+            .map((entry) => `${entry.name}（${entry.action === 'linked' ? '硬链接' : '复制'}）`)
+            .join('、')} → ${result.dir}`,
+        )
+      }
+    }
+  } catch (error) {
+    console.warn('[flash-sh 检测] 运行时 shim 准备异常（不影响 flash-sh 可用性）：', error)
   }
 }
 
@@ -80,6 +123,7 @@ export async function detectFlashSh(options: DetectFlashShOptions = {}): Promise
     }
     if (version) {
       console.log(`[flash-sh 检测] 找到内置 flash-sh: ${candidatePath} (${version})`)
+      await prepareRuntimeShims(candidatePath, options)
       return {
         available: true,
         path: candidatePath,

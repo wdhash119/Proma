@@ -507,6 +507,28 @@ export function getDefaultSkillsDir(): string {
 }
 
 /**
+ * 获取 flash-sh 运行时 shim（bash.exe / sh.exe）目录。
+ *
+ * 打包只分发一份 flash-sh.exe；安装目录（如 Program Files）通常只读，因此 shim
+ * 放到用户可写的 userData 下，由检测阶段确保存在，flash-sh 模式再把该目录前置到 PATH。
+ * 非 Electron 环境（单元测试）回落到配置目录下的同一相对路径。
+ */
+export function getFlashShShimDir(): string {
+  try {
+    const { app } = require('electron')
+    if (app && typeof app.getPath === 'function') {
+      const userData = app.getPath('userData')
+      if (typeof userData === 'string' && userData) {
+        return join(userData, 'bin', 'flash-sh-shims')
+      }
+    }
+  } catch {
+    // 非 Electron 环境（如单元测试）没有 app.getPath，使用可写配置目录兜底。
+  }
+  return join(resolveConfigDir(), 'bin', 'flash-sh-shims')
+}
+
+/**
  * 获取打包进 App 的 proma CLI 二进制路径。
  *
  * 打包模式下从 process.resourcesPath/bin 取（electron-builder extraResources 注入）。

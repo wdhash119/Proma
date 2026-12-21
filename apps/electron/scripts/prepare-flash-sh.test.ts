@@ -9,6 +9,7 @@ import {
   findLocalAssetPath,
   isAllowedDownloadUrl,
   planLocalSourceDirs,
+  removeLegacyShims,
   resolveLocalAssetPath,
   sha256File,
   type Asset,
@@ -179,6 +180,44 @@ describe('findLocalAssetPath 候选命中', () => {
   test('Given 全部候选落空 When 查找 Then 返回 null', () => {
     const probes = [{ dir: join(tmpdir(), 'no-such-fl-bash'), origin: 'relative' as const }]
     expect(findLocalAssetPath(asset, probes)).toBeNull()
+  })
+})
+
+describe('removeLegacyShims 旧版 shim 清理', () => {
+  test('Given 资源目录存在旧 bash.exe/sh.exe When 清理 Then 删除两者并保留其他文件', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prepare-flash-sh-legacy-'))
+    try {
+      await writeFile(join(dir, 'flash-sh.exe'), 'flash-sh')
+      await writeFile(join(dir, 'bash.exe'), 'flash-sh')
+      await writeFile(join(dir, 'sh.exe'), 'flash-sh')
+      await writeFile(join(dir, 'LICENSE'), 'license')
+
+      expect(await removeLegacyShims(dir)).toEqual(['bash.exe', 'sh.exe'])
+      expect(existsSync(join(dir, 'bash.exe'))).toBe(false)
+      expect(existsSync(join(dir, 'sh.exe'))).toBe(false)
+      expect(existsSync(join(dir, 'flash-sh.exe'))).toBe(true)
+      expect(existsSync(join(dir, 'LICENSE'))).toBe(true)
+
+      // 清理后重复调用幂等。
+      expect(await removeLegacyShims(dir)).toEqual([])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Given 旧 shim 路径被目录占用 When 清理 Then 跳过失败项且继续清理其他文件', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prepare-flash-sh-legacy-dir-'))
+    try {
+      const { mkdir } = await import('node:fs/promises')
+      await mkdir(join(dir, 'bash.exe'))
+      await writeFile(join(dir, 'sh.exe'), 'flash-sh')
+
+      expect(await removeLegacyShims(dir)).toEqual(['sh.exe'])
+      expect(existsSync(join(dir, 'bash.exe'))).toBe(true)
+      expect(existsSync(join(dir, 'sh.exe'))).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
 

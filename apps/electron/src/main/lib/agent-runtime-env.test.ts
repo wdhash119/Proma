@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { join } from 'node:path'
 import type {
   FlashShStatus,
   GitBashStatus,
@@ -7,6 +8,9 @@ import type {
   WslStatus,
 } from '@proma/shared'
 import { buildAgentRuntimeEnv, mergeRuntimeEnv } from './agent-runtime-env'
+import { getFlashShShimDir } from './config-paths'
+
+const SHIM_DIR = 'C:\\Users\\test\\AppData\\Roaming\\Proma\\bin\\flash-sh-shims'
 
 function runtimeStatus(shell: ShellEnvironmentStatus): RuntimeStatus {
   return { shell } as RuntimeStatus
@@ -52,6 +56,7 @@ describe('Agent Windows Shell 运行环境', () => {
       bundledCliPath: '',
       platform: 'win32',
       pathDelimiter: ';',
+      flashShShimDir: SHIM_DIR,
       processEnv: baseProcessEnv,
       runtimeStatus: allShells,
     })
@@ -61,7 +66,7 @@ describe('Agent Windows Shell 运行环境', () => {
       shellPath: flashSh.path,
       env: {
         PROMA_WINDOWS_SHELL: 'flash-sh',
-        PATH: 'C:\\Proma\\resources\\flash-sh;C:\\Windows\\System32',
+        PATH: `${SHIM_DIR};C:\\Windows\\System32`,
       },
     })
     // flash-sh 只靠 shellPath 与 PROMA_WINDOWS_SHELL 传递，不写 SHELL。
@@ -73,12 +78,27 @@ describe('Agent Windows Shell 运行环境', () => {
       bundledCliPath: 'C:\\Proma\\bin\\proma.exe',
       platform: 'win32',
       pathDelimiter: ';',
+      flashShShimDir: SHIM_DIR,
       processEnv: baseProcessEnv,
       runtimeStatus: allShells,
     })
 
     expect(result.env.PROMA_CLI).toBe('C:\\Proma\\bin\\proma.exe')
-    expect(result.env.PATH).toBe('C:\\Proma\\resources\\flash-sh;C:\\Proma\\bin;C:\\Windows\\System32')
+    expect(result.env.PATH).toBe(`${SHIM_DIR};C:\\Proma\\bin;C:\\Windows\\System32`)
+  })
+
+  test('Given 未显式传入 shim 目录 When flash-sh 模式 Then 使用 config-paths 统一入口作为 PATH 前置', () => {
+    const result = buildAgentRuntimeEnv({
+      bundledCliPath: '',
+      platform: 'win32',
+      pathDelimiter: ';',
+      processEnv: baseProcessEnv,
+      runtimeStatus: allShells,
+    })
+
+    const shimDir = getFlashShShimDir()
+    expect(shimDir.endsWith(join('bin', 'flash-sh-shims'))).toBe(true)
+    expect(result.env.PATH).toBe(`${shimDir};C:\\Windows\\System32`)
   })
 
   test('Given 用户显式选择 Git Bash When 三种 Shell 均可用 Then 使用 Git Bash 且不注入 flash-sh shim', () => {

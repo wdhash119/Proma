@@ -19,8 +19,9 @@
  *    成立，worktree 下会解析到 `.worktrees` 而必然落空，仅作为最后的兜底。
  * 全部候选都未命中时才回落到 HTTPS 下载；下载失败会打印上游未发布提示与
  * `PROMA_FLASH_SH_LOCAL_DIR` 的用法，本地候选校验失败会先打印路径与期望/实际哈希。
- * 落盘后再把同一份二进制复制为 bash.exe / sh.exe，供 flash-sh 模式下的 PATH shim 使用
- * （仅在 flash-sh 模式前置到 PATH，避免遮蔽 Git Bash）。
+ * 安装包只保留一份 flash-sh.exe：bash.exe / sh.exe 不再在资源目录复制，改由运行时在
+ * 用户可写目录生成硬链接/副本 shim（见 main/lib/flash-sh-shim.ts），flash-sh 模式下
+ * 仅把该 shim 目录前置到 PATH，避免遮蔽 Git Bash。
  *
  * 该目录被 gitignore 覆盖，避免把第三方二进制提交进源码仓库。
  * 只在 Windows x64 主机执行：其他平台打印跳过，Windows 非 x64 直接失败。
@@ -56,7 +57,7 @@ export interface Asset {
   sizeBytes: number
 }
 
-/** 唯一需要准备的可执行文件；bash.exe / sh.exe 由它复制而来。 */
+/** 唯一需要准备的可执行文件；bash.exe / sh.exe shim 由运行时在用户可写目录创建。 */
 const BINARY: Asset = {
   remoteUrl: `${RELEASE_BASE_URL}/flash-sh-windows-x64.exe`,
   localPath: join('target', 'release', 'flash-sh.exe'),
@@ -65,8 +66,8 @@ const BINARY: Asset = {
   sizeBytes: 2_819_584,
 }
 
-/** PATH shim 文件名：同一份二进制以这两个名字出现在 flash-sh 模式的前置目录。 */
-const SHIM_NAMES = ['bash.exe', 'sh.exe']
+/** 旧版 prepare 生成的 shim 文件名；现在只在运行时创建，资源目录残留需要清理。 */
+const LEGACY_SHIM_NAMES = ['bash.exe', 'sh.exe']
 
 /**
  * 随二进制一并分发的许可与声明文件。
@@ -393,23 +394,25 @@ async function ensureAsset(
   }
 }
 
-/** 从已校验的主二进制复制 shim，复制后按同一哈希再校验一次。 */
-async function ensureShim(shimName: string, sourcePath: string): Promise<'verified' | 'copied'> {
-  const outputPath = join(OUTPUT_DIR, shimName)
-  if (await verifyExisting(outputPath, BINARY)) return 'verified'
-
-  const temporaryPath = temporaryPathFor(shimName)
-  try {
-    await copyFile(sourcePath, temporaryPath)
-    if (!(await verifyExisting(temporaryPath, BINARY))) {
-      fail(`shim 复制后校验失败：${shimName}`)
+/** 清理旧版留在资源目录的 bash.exe / sh.exe shim，返回实际删除的文件名。 */
+export async function removeLegacyShims(outputDir: string = OUTPUT_DIR): Promise<string[]> {
+  const removed: string[] = []
+  for (const shimName of LEGACY_SHIM_NAMES) {
+    const target = join(outputDir, shimName)
+    if (!existsSync(target)) continue
+    try {
+      await rm(target, { force: true })
+      removed.push(shimName)
+    } catch (error) {
+      // 旧文件可能被占用或只读；清理失败不应阻断本次准备流程。
+      console.warn(
+        `[prepare:flash-sh] 清理旧版 shim 失败（${target}）：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
     }
-    await rename(temporaryPath, outputPath)
-    return 'copied'
-  } catch (error) {
-    await rm(temporaryPath, { force: true }).catch(() => {})
-    throw error
   }
+  return removed
 }
 
 function formatAssetState(state: 'verified' | 'copied' | 'downloaded'): string {
@@ -429,6 +432,10 @@ async function main(): Promise<void> {
 
   await mkdir(OUTPUT_DIR, { recursive: true })
   await cleanupStaleTemps()
+  const removedLegacyShimsOnStart = await removeLegacyShims()
+  if (removedLegacyShimsOnStart.length > 0) {
+    console.log(`[prepare:flash-sh] 已清理旧版 shim：${removedLegacyShimsOnStart.join('、')}`)
+  }
 
   const probes = planLocalSourceDirs({
     envDir: process.env.PROMA_FLASH_SH_LOCAL_DIR,
@@ -446,12 +453,6 @@ async function main(): Promise<void> {
     `[prepare:flash-sh] ${formatAssetState(binaryState)} `
     + `flash-sh ${FLASH_SH_VERSION}（${FLASH_SH_TAG}，Windows x64）`,
   )
-
-  const binaryPath = join(OUTPUT_DIR, BINARY.fileName)
-  for (const shimName of SHIM_NAMES) {
-    const state = await ensureShim(shimName, binaryPath)
-    console.log(`[prepare:flash-sh] ${state === 'copied' ? '生成' : '已校验'} shim ${shimName}`)
-  }
 
   for (const license of LICENSES) {
     const state = await ensureAsset(license, probes)

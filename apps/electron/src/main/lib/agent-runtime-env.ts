@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { delimiter, dirname, join, win32 } from 'node:path'
 import type { RuntimeStatus, WindowsShellKind, WindowsShellPreference } from '@proma/shared'
-import { getBundledCliPath } from './config-paths'
+import { getBundledCliPath, getFlashShShimDir } from './config-paths'
 import { selectWindowsShell } from './windows-shell-selection'
 
 type AgentRuntimeShellKind = WindowsShellKind
@@ -19,6 +19,8 @@ interface BuildAgentRuntimeEnvOptions {
   runtimeStatus?: RuntimeStatus | null
   windowsShellPreference?: WindowsShellPreference
   bundledCliPath?: string
+  /** flash-sh 运行时 shim 目录；默认使用 config-paths 统一入口 */
+  flashShShimDir?: string
   processEnv?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   pathDelimiter?: string
@@ -120,6 +122,7 @@ function collectWindowsShellEnv(
   preference: WindowsShellPreference | undefined,
   processEnv: NodeJS.ProcessEnv,
   pathExists: (path: string) => boolean,
+  flashShShimDir?: string,
 ): Omit<AgentRuntimeEnv, 'env'> & { env: Record<string, string>; pathEntry?: string } {
   const shellStatus = runtimeStatus?.shell
   const env: Record<string, string> = {}
@@ -128,14 +131,15 @@ function collectWindowsShellEnv(
   if (shellKind === 'flash-sh' && shellStatus?.flashSh?.path) {
     const shellPath = shellStatus.flashSh.path
     env.PROMA_WINDOWS_SHELL = 'flash-sh'
-    // 同目录由打包资源提供 bash.exe / sh.exe shim；仅 flash-sh 模式前置，
-    // 避免脚本里的 bash/sh 子命令落回 Git Bash 而产生两套路径语义。
-    // 这里只返回目录，由调用方在已合并的 PATH（含内置 CLI 目录）之上前置。
+    // 打包资源只存 flash-sh.exe；bash.exe / sh.exe shim 由检测阶段在用户可写
+    // 目录生成（安装目录可能只读）。仅 flash-sh 模式前置，避免脚本里的 bash/sh
+    // 落回 Git Bash 而产生两套路径语义。这里只返回目录，由调用方在已合并的
+    // PATH（含内置 CLI 目录）之上前置。
     return {
       env,
       shellKind: 'flash-sh',
       shellPath,
-      pathEntry: win32.dirname(shellPath),
+      pathEntry: flashShShimDir ?? getFlashShShimDir(),
     }
   }
 
@@ -224,6 +228,7 @@ export function buildAgentRuntimeEnv(options: BuildAgentRuntimeEnvOptions = {}):
       options.windowsShellPreference,
       processEnv,
       pathExists,
+      options.flashShShimDir,
     )
     Object.assign(env, shellRuntimeEnv.env)
     // flash-sh 的 shim 目录需要排在已合并 PATH（含内置 CLI 目录）最前面。

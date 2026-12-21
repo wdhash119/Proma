@@ -19,9 +19,12 @@ import {
   getPreviewSidePanelTab,
 } from '@/atoms/agent-atoms'
 import type { AgentSidePanelTab } from '@/atoms/agent-atoms'
-import { SidePanel } from '@/components/agent/SidePanel'
+import { lazyNamed } from '@/components/lazy/LazyPanel'
 import { browserFocusRequestMapAtom, browserPanelOpenMapAtom, browserStateMapAtom } from '@/atoms/browser-atoms'
 import { getPreviewFileId, previewFileMapAtom } from '@/atoms/preview-atoms'
+
+// 右侧工作区（文件树/终端/Diff/预览等）体积较大，首次打开时才加载。
+const SidePanel = lazyNamed(() => import('@/components/agent/SidePanel'), 'SidePanel')
 
 export function RightSidePanel({ width }: { width?: number }): React.ReactElement | null {
   const currentSessionId = useAtomValue(currentAgentSessionIdAtom)
@@ -145,12 +148,14 @@ export function RightSidePanel({ width }: { width?: number }): React.ReactElemen
       : storedTab
 
   return (
-    <SidePanel
-      sessionId={currentSessionId}
-      sessionPath={sessionPath}
-      activeTab={activeTab}
-      onTabChange={setActiveTab}
-      width={width}
-    />
+    <React.Suspense fallback={<div className="h-full w-full bg-content-area" aria-busy="true" />}>
+      <SidePanel
+        sessionId={currentSessionId}
+        sessionPath={sessionPath}
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        width={width}
+      />
+    </React.Suspense>
   )
 }

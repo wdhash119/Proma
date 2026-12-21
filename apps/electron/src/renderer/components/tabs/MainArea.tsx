@@ -18,10 +18,18 @@ import { WelcomeView } from '@/components/welcome/WelcomeView'
 import { useTrackSessionView } from '@/hooks/useTrackSessionView'
 import { TabBar } from './TabBar'
 import { TabContent } from './TabContent'
-import { AutomationFormView } from '@/components/automation/AutomationFormView'
-import { PlanningView } from '@/components/planning/PlanningView'
-import { AgentSkillsView } from '@/components/agent-skills/AgentSkillsView'
-import { VaultView } from '@/components/vault/VaultView'
+import { lazyNamed, PanelLoadBoundary } from '@/components/lazy/LazyPanel'
+
+// 主内容区各视图按需加载，避免规划/技能/Vault/自动化编辑器进入入口 chunk。
+const AutomationFormView = lazyNamed(() => import('@/components/automation/AutomationFormView'), 'AutomationFormView')
+const PlanningView = lazyNamed(() => import('@/components/planning/PlanningView'), 'PlanningView')
+const AgentSkillsView = lazyNamed(() => import('@/components/agent-skills/AgentSkillsView'), 'AgentSkillsView')
+const VaultView = lazyNamed(() => import('@/components/vault/VaultView'), 'VaultView')
+
+/** 视图加载占位：只占位，不聚焦。 */
+function MainViewLoadingFallback(): React.ReactElement {
+  return <div className="flex-1 min-h-0 bg-content-area" aria-busy="true" />
+}
 import { automationFormAtom } from '@/atoms/automation-atoms'
 import { activeViewAtom } from '@/atoms/active-view'
 import { registerShortcut } from '@/lib/shortcut-registry'
@@ -151,21 +159,37 @@ export function MainArea(): React.ReactElement {
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <div className="flex flex-1 flex-col min-w-0 h-full">
           {activeView === 'planning' ? (
-            automationFormOpen ? <AutomationFormView /> : <PlanningView />
+            <PanelLoadBoundary title="规划">
+              <React.Suspense fallback={<MainViewLoadingFallback />}>
+                {automationFormOpen ? <AutomationFormView /> : <PlanningView />}
+              </React.Suspense>
+            </PanelLoadBoundary>
           ) : activeView === 'agent-skills' ? (
-            <AgentSkillsView />
+            <PanelLoadBoundary title="能力中心">
+              <React.Suspense fallback={<MainViewLoadingFallback />}>
+                <AgentSkillsView />
+              </React.Suspense>
+            </PanelLoadBoundary>
           ) : activeView === 'vault' ? (
-            <VaultView />
+            <PanelLoadBoundary title="Vault">
+              <React.Suspense fallback={<MainViewLoadingFallback />}>
+                <VaultView />
+              </React.Suspense>
+            </PanelLoadBoundary>
           ) : (
             <>
               {showCenterTabBar && <TabBar />}
-              {automationFormOpen && activeView !== 'conversations' ? (
-                <AutomationFormView />
-              ) : tabs.length === 0 ? (
-                <WelcomeView />
-              ) : contentTabId ? (
-                <div className="flex-1 min-h-0 titlebar-no-drag"><TabContent tabId={contentTabId} /></div>
-              ) : null}
+              <PanelLoadBoundary title="主内容区">
+                <React.Suspense fallback={<MainViewLoadingFallback />}>
+                  {automationFormOpen && activeView !== 'conversations' ? (
+                    <AutomationFormView />
+                  ) : tabs.length === 0 ? (
+                    <WelcomeView />
+                  ) : contentTabId ? (
+                    <div className="flex-1 min-h-0 titlebar-no-drag"><TabContent tabId={contentTabId} /></div>
+                  ) : null}
+                </React.Suspense>
+              </PanelLoadBoundary>
             </>
           )}
         </div>

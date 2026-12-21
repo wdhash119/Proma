@@ -15,7 +15,10 @@ import type { TabType, TabMinimapItem } from '@/atoms/tab-atoms'
 import type { SessionIndicatorStatus } from '@/atoms/agent-atoms'
 import { tabMinimapCacheAtom } from '@/atoms/tab-atoms'
 import { Spinner } from '@/components/ui/spinner'
-import { TabPreviewPanel } from './TabPreviewPanel'
+import { lazyNamed, SilentLoadBoundary } from '@/components/lazy/LazyPanel'
+
+// 悬浮预览依赖 react-markdown 渲染链，仅在 hover 预览出现时加载。
+const TabPreviewPanel = lazyNamed(() => import('./TabPreviewPanel'), 'TabPreviewPanel')
 
 interface TabBarItemProps {
   id: string
@@ -224,7 +227,11 @@ function TabPreviewDropdown({
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
-      <TabPreviewPanel title={title} items={items} isLeaving={isLeaving} />
+      <SilentLoadBoundary name="TabPreviewPanel">
+        <React.Suspense fallback={null}>
+          <TabPreviewPanel title={title} items={items} isLeaving={isLeaving} />
+        </React.Suspense>
+      </SilentLoadBoundary>
     </div>,
     document.body
   )

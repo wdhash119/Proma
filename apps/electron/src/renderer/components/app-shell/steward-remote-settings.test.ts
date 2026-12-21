@@ -38,7 +38,8 @@ describe('侧栏智能会话分组菜单', () => {
     expect(sidebarSource).toContain('setStewardRemoteSettingsOpen(true)')
     expect(sidebarSource).toContain('open={stewardRemoteSettingsOpen}')
     expect(sidebarSource).toContain('onOpenChange={setStewardRemoteSettingsOpen}')
-    expect(sidebarSource).toContain("from './StewardRemoteSettingsDialog'")
+    // 弹窗已改为按需动态 import；允许静态或动态导入两种写法。
+    expect(sidebarSource).toMatch(/(?:from|import\()\s*'\.\/StewardRemoteSettingsDialog'/)
   })
 })
 

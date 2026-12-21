@@ -7,7 +7,7 @@
 
 import * as React from 'react'
 import { cn } from '@/lib/utils'
-import { FileTypeIcon } from '@/components/file-browser'
+import { FileTypeIcon } from '@/components/file-browser/FileTypeIcon'
 import { CollapsibleResult } from './collapsible-result'
 
 interface GrepResultRendererProps {

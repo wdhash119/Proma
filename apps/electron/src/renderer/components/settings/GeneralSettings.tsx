@@ -8,8 +8,7 @@
 import * as React from 'react'
 import { useAtom } from 'jotai'
 import { Camera, Check, ExternalLink, ImagePlus, Play, Volume2 } from 'lucide-react'
-import Picker from '@emoji-mart/react'
-import data from '@emoji-mart/data'
+import { lazyNamed } from '@/components/lazy/LazyPanel'
 import {
   SettingsSection,
   SettingsCard,
@@ -57,15 +56,8 @@ import type { NotificationSoundId, NotificationSoundType, NotificationSoundSetti
 /** 昵称最大字符数（按 Unicode 码点计） */
 const NICKNAME_MAX_LENGTH = 30
 
-/** emoji-mart 选择回调的 emoji 对象类型 */
-interface EmojiMartEmoji {
-  id: string
-  name: string
-  native: string
-  unified: string
-  keywords: string[]
-  shortcodes: string
-}
+// 表情选择器依赖 emoji-mart 数据，仅在头像 Popover 打开时加载。
+const EmojiPicker = lazyNamed(() => import('./EmojiPicker'), 'EmojiPicker')
 
 export function GeneralSettings(): React.ReactElement {
   const [userProfile, setUserProfile] = useAtom(userProfileAtom)
@@ -234,15 +226,9 @@ export function GeneralSettings(): React.ReactElement {
                 sideOffset={12}
                 className="w-auto p-0 border-none shadow-xl"
               >
-                <Picker
-                  data={data}
-                  onEmojiSelect={(emoji: EmojiMartEmoji) => handleAvatarChange(emoji.native)}
-                  locale="zh"
-                  theme="auto"
-                  previewPosition="none"
-                  skinTonePosition="search"
-                  perLine={8}
-                />
+                <React.Suspense fallback={<div className="h-[435px] w-[352px]" aria-busy="true" />}>
+                  <EmojiPicker onEmojiSelect={(native: string) => void handleAvatarChange(native)} />
+                </React.Suspense>
                 {/* 上传自定义图片 */}
                 <div className="px-3 p-2">
                   <button

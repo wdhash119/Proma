@@ -14,9 +14,6 @@ import { toast } from 'sonner'
 import { Pin, PinOff, Star, Settings, Plus, CirclePlus, Trash2, Pencil, PanelLeft, PanelRight, ArrowRightLeft, Search, Archive, ArchiveRestore, ArrowLeft, MessageSquare, MoreHorizontal, FolderOpen, FolderInput, Server, FolderPlus, Clock, CalendarDays, ChevronRight, ChevronDown, ChevronUp, ChevronsDownUp, Blocks, Plug, Brain, ListTodo, GitBranch, Download, Loader2, RotateCw, Info, ShieldCheck, ListChecks } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
-import { SearchDialog } from './SearchDialog'
-import { StewardRemoteSettingsDialog } from './StewardRemoteSettingsDialog'
-import { StewardRelaysDialog } from './StewardRelaysDialog'
 import { UserAvatar } from '@/components/ui/user-avatar'
 import { activeViewAtom, agentSkillsTabAtom } from '@/atoms/active-view'
 import { automationFormAtom, automationsAtom } from '@/atoms/automation-atoms'
@@ -72,7 +69,7 @@ import {
   previewResolvedPathAtom,
   quotedSelectionMapAtom,
 } from '@/atoms/preview-atoms'
-import { clearPreviewCacheForSession } from '@/components/diff/DiffTabContent'
+import { clearPreviewCacheForSession } from '@/lib/preview-session-cleanup'
 import {
   tabsAtom,
   activeTabIdAtom,
@@ -97,13 +94,11 @@ import { ObsidianIcon } from '@/components/obsidian/obsidian-brand'
 import { VirtualSidebarList, type VirtualSidebarRow } from '@/components/ui/virtual-sidebar-list'
 import { SidebarScrollBoundary } from '@/components/ui/sidebar-scroll-boundary'
 import { LocalProjectBadge } from '@/components/agent/LocalProjectBadge'
-import { CreateSshProjectDialog } from '@/components/agent/CreateSshProjectDialog'
-import { MoveSessionDialog } from '@/components/agent/MoveSessionDialog'
 import {
-  SessionMiniMapPopover,
   useSessionMiniMapHover,
   type SessionMiniMapType,
-} from '@/components/session-preview/SessionMiniMapPopover'
+} from '@/components/session-preview/SessionMiniMapHover'
+import { lazyNamed, SilentLoadBoundary } from '@/components/lazy/LazyPanel'
 import { detectIsMac } from '@/lib/platform'
 import { ShortcutKeycaps } from '@/components/shortcuts/ShortcutKeycaps'
 import { rememberStopGenerationTarget } from '@/lib/stop-generation-target'
@@ -161,6 +156,14 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import type { AgentSessionMeta, AgentWorkspace, WorkspaceCapabilities } from '@proma/shared'
+
+// 弹窗与会话悬浮预览仅在交互出现时加载；放模块顶层保持 lazy 组件引用稳定。
+const SearchDialog = lazyNamed(() => import('./SearchDialog'), 'SearchDialog')
+const StewardRemoteSettingsDialog = lazyNamed(() => import('./StewardRemoteSettingsDialog'), 'StewardRemoteSettingsDialog')
+const StewardRelaysDialog = lazyNamed(() => import('./StewardRelaysDialog'), 'StewardRelaysDialog')
+const CreateSshProjectDialog = lazyNamed(() => import('@/components/agent/CreateSshProjectDialog'), 'CreateSshProjectDialog')
+const MoveSessionDialog = lazyNamed(() => import('@/components/agent/MoveSessionDialog'), 'MoveSessionDialog')
+const SessionMiniMapPopover = lazyNamed(() => import('@/components/session-preview/SessionMiniMapPopover'), 'SessionMiniMapPopover')
 
 function formatAutomationCount(count: number): string {
   return count > 99 ? '99+' : String(count)
@@ -2325,21 +2328,31 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
-      <CreateSshProjectDialog open={sshProjectDialogOpen} onOpenChange={setSshProjectDialogOpen} onSubmit={handleCreateProjectFromSsh} />
+      {sshProjectDialogOpen && (
+        <SilentLoadBoundary name="CreateSshProjectDialog">
+          <React.Suspense fallback={null}>
+            <CreateSshProjectDialog open={sshProjectDialogOpen} onOpenChange={setSshProjectDialogOpen} onSubmit={handleCreateProjectFromSsh} />
+          </React.Suspense>
+        </SilentLoadBoundary>
+      )}
     </>
   )
 
   // 迁移会话对话框（collapsed/expanded 共享）
-  const moveDialog = (
-    <MoveSessionDialog
-      open={moveTargetId !== null}
-      onOpenChange={(open) => { if (!open) setMoveTargetId(null) }}
-      sessionId={moveTargetId ?? ''}
-      sourceWorkspaceId={moveSourceWorkspaceId ?? undefined}
-      workspaces={workspaces}
-      onMoved={handleSessionMoved}
-    />
-  )
+  const moveDialog = moveTargetId !== null ? (
+    <SilentLoadBoundary name="MoveSessionDialog">
+      <React.Suspense fallback={null}>
+        <MoveSessionDialog
+          open={moveTargetId !== null}
+          onOpenChange={(open: boolean) => { if (!open) setMoveTargetId(null) }}
+          sessionId={moveTargetId ?? ''}
+          sourceWorkspaceId={moveSourceWorkspaceId ?? undefined}
+          workspaces={workspaces}
+          onMoved={handleSessionMoved}
+        />
+      </React.Suspense>
+    </SilentLoadBoundary>
+  ) : null
 
   const agentArchivedVirtualRows = React.useMemo<VirtualSidebarRow[]>(() => {
     const rows: VirtualSidebarRow[] = []
@@ -3068,6 +3081,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
             <button
               type="button"
               onClick={() => setSearchDialogOpen(true)}
+              onPointerEnter={() => { void import('./SearchDialog').catch(() => undefined) }}
+              onFocus={() => { void import('./SearchDialog').catch(() => undefined) }}
               aria-label="搜索"
               className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-[hsl(var(--sidebar-primary-foreground))] transition-[background-color,color,transform] hover:bg-foreground/[0.055] hover:text-[hsl(var(--sidebar-primary-foreground))] active:scale-[0.96] titlebar-no-drag"
             >
@@ -3176,19 +3191,37 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
       {deleteDialog}
       {projectDeleteDialog}
-      <StewardRemoteSettingsDialog
-        open={stewardRemoteSettingsOpen}
-        onOpenChange={setStewardRemoteSettingsOpen}
-      />
-      <StewardRelaysDialog
-        open={stewardRelaysOpen}
-        onOpenChange={setStewardRelaysOpen}
-        originSessionId={stewardOriginSessionId}
-        onOpenSession={handleSelectAgentSession}
-      />
+      {stewardRemoteSettingsOpen && (
+        <SilentLoadBoundary name="StewardRemoteSettingsDialog">
+          <React.Suspense fallback={null}>
+            <StewardRemoteSettingsDialog
+              open={stewardRemoteSettingsOpen}
+              onOpenChange={setStewardRemoteSettingsOpen}
+            />
+          </React.Suspense>
+        </SilentLoadBoundary>
+      )}
+      {stewardRelaysOpen && (
+        <SilentLoadBoundary name="StewardRelaysDialog">
+          <React.Suspense fallback={null}>
+            <StewardRelaysDialog
+              open={stewardRelaysOpen}
+              onOpenChange={setStewardRelaysOpen}
+              originSessionId={stewardOriginSessionId}
+              onOpenSession={handleSelectAgentSession}
+            />
+          </React.Suspense>
+        </SilentLoadBoundary>
+      )}
       {restoreProjectRootDialog}
       {moveDialog}
-      <SearchDialog />
+      {searchDialogOpen && (
+        <SilentLoadBoundary name="SearchDialog">
+          <React.Suspense fallback={null}>
+            <SearchDialog />
+          </React.Suspense>
+        </SilentLoadBoundary>
+      )}
     </div>
   )
 }
@@ -3809,20 +3842,24 @@ const AgentSessionItem = React.memo(function AgentSessionItem({
       <ContextMenuContent className="w-40 z-[9999] min-w-0 p-0.5">
         {menuItems(ContextMenuItem, ContextMenuSeparator)}
       </ContextMenuContent>
-      {!disableMiniMap && (
-        <SessionMiniMapPopover
-          target={{
-            type: 'agent',
-            sessionId: session.id,
-            title: session.title,
-            workspaceName,
-          }}
-          anchorRef={preview.anchorRef}
-          open={preview.isOpen}
-          isLeaving={preview.isLeaving}
-          onMouseEnter={preview.handlePanelMouseEnter}
-          onMouseLeave={preview.handlePanelMouseLeave}
-        />
+      {!disableMiniMap && preview.isOpen && (
+        <SilentLoadBoundary name="SessionMiniMapPopover">
+          <React.Suspense fallback={null}>
+            <SessionMiniMapPopover
+              target={{
+                type: 'agent',
+                sessionId: session.id,
+                title: session.title,
+                workspaceName,
+              }}
+              anchorRef={preview.anchorRef}
+              open={preview.isOpen}
+              isLeaving={preview.isLeaving}
+              onMouseEnter={preview.handlePanelMouseEnter}
+              onMouseLeave={preview.handlePanelMouseLeave}
+            />
+          </React.Suspense>
+        </SilentLoadBoundary>
       )}
     </ContextMenu>
   )

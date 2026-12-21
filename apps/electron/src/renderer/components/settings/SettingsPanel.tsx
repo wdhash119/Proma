@@ -51,23 +51,49 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { ChannelSettings } from "./ChannelSettings";
-import { ComputerUseSettings } from "./ComputerUseSettings";
-import { LiveCompactSettings } from "./LiveCompactSettings";
-import { VisionRelaySettings } from "./VisionRelaySettings";
-import { GeneralSettings } from "./GeneralSettings";
-import { ProxySettings } from "./ProxySettings";
-import { AppearanceSettings } from "./AppearanceSettings";
-import { AboutSettings } from "./AboutSettings";
-import { PersonaSettings } from "./PersonaSettings";
-import { BotHubSettings } from "./BotHubSettings";
-import { ShortcutSettings } from "./ShortcutSettings";
-import { VoiceInputSettings } from "./VoiceInputSettings";
-import { DataManagementSettings } from "./DataManagementSettings";
-import { OnboardingSettings } from "./OnboardingSettings";
-import { MemorySettings } from "./MemorySettings";
+import { lazyNamed } from "@/components/lazy/LazyPanel";
 import { useOpenSession } from '@/hooks/useOpenSession'
 import { useComputerUseUpdateStatus } from '@/hooks/useComputerUseUpdateStatus'
+
+// 各设置页分别在对应 tab 激活时按需加载；保留组件常量名便于源码契约测试。
+const ChannelSettings = lazyNamed(() => import('./ChannelSettings'), 'ChannelSettings')
+const ComputerUseSettings = lazyNamed(() => import('./ComputerUseSettings'), 'ComputerUseSettings')
+const LiveCompactSettings = lazyNamed(() => import('./LiveCompactSettings'), 'LiveCompactSettings')
+const VisionRelaySettings = lazyNamed(() => import('./VisionRelaySettings'), 'VisionRelaySettings')
+const GeneralSettings = lazyNamed(() => import('./GeneralSettings'), 'GeneralSettings')
+const ProxySettings = lazyNamed(() => import('./ProxySettings'), 'ProxySettings')
+const AppearanceSettings = lazyNamed(() => import('./AppearanceSettings'), 'AppearanceSettings')
+const AboutSettings = lazyNamed(() => import('./AboutSettings'), 'AboutSettings')
+const PersonaSettings = lazyNamed(() => import('./PersonaSettings'), 'PersonaSettings')
+const BotHubSettings = lazyNamed(() => import('./BotHubSettings'), 'BotHubSettings')
+const ShortcutSettings = lazyNamed(() => import('./ShortcutSettings'), 'ShortcutSettings')
+const VoiceInputSettings = lazyNamed(() => import('./VoiceInputSettings'), 'VoiceInputSettings')
+const DataManagementSettings = lazyNamed(() => import('./DataManagementSettings'), 'DataManagementSettings')
+const OnboardingSettings = lazyNamed(() => import('./OnboardingSettings'), 'OnboardingSettings')
+const MemorySettings = lazyNamed(() => import('./MemorySettings'), 'MemorySettings')
+
+/** 导航悬停/聚焦时预取对应设置页 chunk（失败时忽略，等真实渲染再进 Suspense 错误边界）。 */
+const TAB_PRELOADERS: Partial<Record<SettingsTab, () => Promise<unknown>>> = {
+  general: () => import('./GeneralSettings'),
+  channels: () => import('./ChannelSettings'),
+  'computer-use': () => import('./ComputerUseSettings'),
+  'live-compact': () => import('./LiveCompactSettings'),
+  'vision-relay': () => import('./VisionRelaySettings'),
+  personas: () => import('./PersonaSettings'),
+  memory: () => import('./MemorySettings'),
+  proxy: () => import('./ProxySettings'),
+  appearance: () => import('./AppearanceSettings'),
+  about: () => import('./AboutSettings'),
+  bots: () => import('./BotHubSettings'),
+  shortcuts: () => import('./ShortcutSettings'),
+  'voice-input': () => import('./VoiceInputSettings'),
+  storage: () => import('./DataManagementSettings'),
+  onboarding: () => import('./OnboardingSettings'),
+}
+
+function preloadSettingsTab(tab: SettingsTab): void {
+  void TAB_PRELOADERS[tab]?.().catch(() => undefined)
+}
 
 /** 设置 Tab 定义 */
 interface TabItem {
@@ -308,6 +334,8 @@ export function SettingsPanel({
               <button
                 key={tab.id}
                 onClick={() => handleTabChange(tab.id)}
+                onPointerEnter={() => preloadSettingsTab(tab.id)}
+                onFocus={() => preloadSettingsTab(tab.id)}
                 className={cn(
                   "flex items-center gap-2 rounded-md px-3 py-2.5 text-sm transition-colors",
                   activeTab === tab.id
@@ -347,7 +375,9 @@ export function SettingsPanel({
         {/* 右侧内容区域 */}
         <ScrollArea className="min-w-0 flex-1 bg-content-area">
           <div className="mx-auto w-full max-w-[1080px] px-5 py-8 pb-12 sm:px-8">
-            {renderTabContent(activeTab)}
+            <React.Suspense fallback={<div className="min-h-[240px]" aria-busy="true" />}>
+              {renderTabContent(activeTab)}
+            </React.Suspense>
           </div>
         </ScrollArea>
       </div>

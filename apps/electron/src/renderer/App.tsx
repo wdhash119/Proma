@@ -1,22 +1,25 @@
 import * as React from 'react'
 import { useAtom, useStore } from 'jotai'
 import { AppShell } from './components/app-shell/AppShell'
-import { OnboardingView } from './components/onboarding/OnboardingView'
-import { EnvironmentCheckDialog } from './components/environment/EnvironmentCheckDialog'
 import { TooltipProvider } from './components/ui/tooltip'
-import { ShortcutGuideDialog } from './components/shortcuts/ShortcutGuideDialog'
-import { FaqDialog } from './components/shortcuts/FaqDialog'
 import { WindowControls } from './components/WindowControls'
 import { detectIsWindows } from './lib/platform'
 import { getWindowTitlebarContentInsetClass } from './lib/window-titlebar-layout'
 import { cn } from './lib/utils'
-import { PlanningReminderRail } from './components/planning/PlanningReminderRail'
+import { lazyNamed, SilentLoadBoundary } from './components/lazy/LazyPanel'
 import { environmentCheckDialogOpenAtom } from './atoms/environment'
 import { onboardingReplayRequestedAtom } from './atoms/onboarding'
 import { settingsOpenAtom, settingsTabAtom } from './atoms/settings-tab'
 import { hasCompletedCurrentOnboarding } from '../types'
 import hopperSeasideWhiteHouse from './assets/onboarding/hopper-seaside-white-house.webp'
 import promaMarkWhite from './assets/onboarding/proma-mark-white.svg'
+
+// 仅在对应流程/弹窗出现时才加载的视图；放模块顶层保持 lazy 组件引用稳定。
+const OnboardingView = lazyNamed(() => import('./components/onboarding/OnboardingView'), 'OnboardingView')
+const EnvironmentCheckDialog = lazyNamed(() => import('./components/environment/EnvironmentCheckDialog'), 'EnvironmentCheckDialog')
+const ShortcutGuideDialog = lazyNamed(() => import('./components/shortcuts/ShortcutGuideDialog'), 'ShortcutGuideDialog')
+const FaqDialog = lazyNamed(() => import('./components/shortcuts/FaqDialog'), 'FaqDialog')
+const PlanningReminderRail = lazyNamed(() => import('./components/planning/PlanningReminderRail'), 'PlanningReminderRail')
 
 export default function App(): React.ReactElement {
   // 应用级初始化状态。
@@ -81,10 +84,12 @@ export default function App(): React.ReactElement {
       <TooltipProvider delayDuration={200} disableHoverableContent>
         <div className={cn('relative h-screen w-screen overflow-hidden', getWindowTitlebarContentInsetClass(isWindows))}>
           <WindowControls />
-          <OnboardingView
-            initialStep={isReplayingOnboarding ? 'guide' : 'welcome'}
-            onComplete={handleOnboardingComplete}
-          />
+          <React.Suspense fallback={<StartupLoadingScreen />}>
+            <OnboardingView
+              initialStep={isReplayingOnboarding ? 'guide' : 'welcome'}
+              onComplete={handleOnboardingComplete}
+            />
+          </React.Suspense>
         </div>
       </TooltipProvider>
     )
@@ -94,9 +99,21 @@ export default function App(): React.ReactElement {
   return (
     <TooltipProvider delayDuration={200} disableHoverableContent>
       <AppShell />
-      <PlanningReminderRail />
-      <ShortcutGuideDialog />
-      <FaqDialog />
+      <SilentLoadBoundary name="PlanningReminderRail">
+        <React.Suspense fallback={null}>
+          <PlanningReminderRail />
+        </React.Suspense>
+      </SilentLoadBoundary>
+      <SilentLoadBoundary name="ShortcutGuideDialog">
+        <React.Suspense fallback={null}>
+          <ShortcutGuideDialog />
+        </React.Suspense>
+      </SilentLoadBoundary>
+      <SilentLoadBoundary name="FaqDialog">
+        <React.Suspense fallback={null}>
+          <FaqDialog />
+        </React.Suspense>
+      </SilentLoadBoundary>
       <GlobalEnvironmentCheckDialog />
     </TooltipProvider>
   )
@@ -149,7 +166,14 @@ function StartupLoadingScreen(): React.ReactElement {
 /**
  * 全局环境检测 Dialog，由错误卡片的 recovery action 按钮打开。
  */
-function GlobalEnvironmentCheckDialog(): React.ReactElement {
+function GlobalEnvironmentCheckDialog(): React.ReactElement | null {
   const [open, setOpen] = useAtom(environmentCheckDialogOpenAtom)
-  return <EnvironmentCheckDialog open={open} onOpenChange={setOpen} />
+  if (!open) return null
+  return (
+    <SilentLoadBoundary name="EnvironmentCheckDialog">
+      <React.Suspense fallback={null}>
+        <EnvironmentCheckDialog open={open} onOpenChange={setOpen} />
+      </React.Suspense>
+    </SilentLoadBoundary>
+  )
 }

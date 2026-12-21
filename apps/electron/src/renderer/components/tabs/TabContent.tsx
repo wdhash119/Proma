@@ -7,9 +7,17 @@
 import * as React from 'react'
 import { useAtomValue } from 'jotai'
 import { tabsAtom } from '@/atoms/tab-atoms'
-import { AgentView } from '@/components/agent'
-import { PreviewTabContent } from '@/components/diff/PreviewTabContent'
+import { lazyNamed } from '@/components/lazy/LazyPanel'
 import { TabErrorBoundary } from './TabErrorBoundary'
+
+// 首屏只保留标签壳；AgentView / 预览内容在对应标签激活时按需加载。
+const AgentView = lazyNamed(() => import('@/components/agent/AgentView'), 'AgentView')
+const PreviewTabContent = lazyNamed(() => import('@/components/diff/PreviewTabContent'), 'PreviewTabContent')
+
+/** 标签内容加载骨架：只占位，不聚焦。 */
+function TabLoadingSkeleton(): React.ReactElement {
+  return <div className="h-full w-full flex-1" aria-busy="true" />
+}
 
 interface TabContentProps {
   tabId: string
@@ -37,14 +45,18 @@ export function TabContent({ tabId }: TabContentProps): React.ReactElement {
   if (tab.type === 'preview') {
     return (
       <TabErrorBoundary key={tab.id} sessionId={tab.sessionId}>
-        <PreviewTabContent sessionId={tab.sessionId} />
+        <React.Suspense fallback={<TabLoadingSkeleton />}>
+          <PreviewTabContent sessionId={tab.sessionId} />
+        </React.Suspense>
       </TabErrorBoundary>
     )
   }
 
   return (
     <TabErrorBoundary key={tab.sessionId} sessionId={tab.sessionId}>
-      <AgentView sessionId={tab.sessionId} />
+      <React.Suspense fallback={<TabLoadingSkeleton />}>
+        <AgentView sessionId={tab.sessionId} />
+      </React.Suspense>
     </TabErrorBoundary>
   )
 }

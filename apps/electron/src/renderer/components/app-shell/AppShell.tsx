@@ -22,7 +22,7 @@ import { useProjectActions } from '@/hooks/useProjectActions'
 import { WorkspaceMemoryChangeObserver } from '@/components/agent-skills/WorkspaceMemoryChangeObserver'
 import { settingsOpenAtom } from '@/atoms/settings-tab'
 import { WindowControls } from '@/components/WindowControls'
-import { SettingsPanel } from '@/components/settings/SettingsPanel'
+import { lazyNamed, PanelLoadBoundary } from '@/components/lazy/LazyPanel'
 import { detectIsWindows } from '@/lib/platform'
 import { getWindowTitlebarContentInsetClass } from '@/lib/window-titlebar-layout'
 import { cn } from '@/lib/utils'
@@ -68,6 +68,27 @@ function getRightPanelMinWidth(isTodoTab: boolean, isExpandedWorkspace: boolean)
 // 260px 是「新建任务」文字单行完整显示的下限（含搜索、折叠按钮的内联操作行）。
 const MIN_LEFT_SIDEBAR_WIDTH = 260
 const MAX_LEFT_SIDEBAR_WIDTH = 420
+
+// 设置面板及其 15 个设置页体积较大，只在用户打开设置时加载。
+const SettingsPanel = lazyNamed(() => import('@/components/settings/SettingsPanel'), 'SettingsPanel')
+
+/** 设置面板懒加载期间的占位：后台内容已 inert + hidden，必须提供返回主界面的入口。 */
+function SettingsLoadingShell({ onClose }: { onClose: () => void }): React.ReactElement {
+  return (
+    <div className="flex h-full w-full items-center justify-center bg-content-area" aria-busy="true">
+      <div className="flex flex-col items-center gap-3 text-sm text-muted-foreground">
+        <span>正在加载设置…</span>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent"
+        >
+          返回主界面
+        </button>
+      </div>
+    </div>
+  )
+}
 
 function clampLeftSidebarWidth(width: number): number {
   return Math.max(MIN_LEFT_SIDEBAR_WIDTH, Math.min(MAX_LEFT_SIDEBAR_WIDTH, width))
@@ -413,7 +434,11 @@ export function AppShell(): React.ReactElement {
         {currentWorkspace && <WorkspaceMemoryChangeObserver workspaceSlug={currentWorkspace.slug} />}
         {settingsOpen && (
           <div className="absolute inset-0 z-[60]">
-            <SettingsPanel onClose={() => setSettingsOpen(false)} />
+            <PanelLoadBoundary title="设置" onClose={() => setSettingsOpen(false)}>
+              <React.Suspense fallback={<SettingsLoadingShell onClose={() => setSettingsOpen(false)} />}>
+                <SettingsPanel onClose={() => setSettingsOpen(false)} />
+              </React.Suspense>
+            </PanelLoadBoundary>
           </div>
         )}
 

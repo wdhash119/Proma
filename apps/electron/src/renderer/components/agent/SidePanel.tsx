@@ -26,12 +26,22 @@ import { markdownToHtml } from '@/lib/markdown-rich-text'
 import { FileBrowser, FileDropZone, FileTypeIcon, FileSearchBar, computeRevealAncestors, isPathUnderRoot, computeTreeRowLayout, AncestorGuides, STICKY_ROW_BASE_CLASS, canBeSticky } from '@/components/file-browser'
 import { DiffPanelTabBar } from '@/components/diff/DiffPanelTabBar'
 import type { RightWorkspaceTabDragState, WorkspacePanelTab } from '@/components/diff/DiffPanelTabBar'
-import { DiffChangesList } from '@/components/diff/DiffChangesList'
-import { AgentView } from '@/components/agent/AgentView'
-import { SshRemoteFileBrowser } from '@/components/agent/SshRemoteFileBrowser'
 import type { SshProjectTarget } from '@proma/shared'
-import { VaultView } from '@/components/vault/VaultView'
 import { OBSIDIAN_NAME, ObsidianIcon } from '@/components/obsidian/obsidian-brand'
+import { lazyNamed, PanelLoadBoundary, PanelLoadingFallback } from '@/components/lazy/LazyPanel'
+
+// 各右侧工作区内容互斥渲染，统一按需加载；DiffPanelTabBar / 文件树与布局保持 eager。
+const DiffChangesList = lazyNamed(() => import('@/components/diff/DiffChangesList'), 'DiffChangesList')
+const AgentView = lazyNamed(() => import('@/components/agent/AgentView'), 'AgentView')
+const SshRemoteFileBrowser = lazyNamed(() => import('@/components/agent/SshRemoteFileBrowser'), 'SshRemoteFileBrowser')
+const VaultView = lazyNamed(() => import('@/components/vault/VaultView'), 'VaultView')
+const WorkspaceMemoryTab = lazyNamed(() => import('@/components/agent-skills/WorkspaceMemoryTab'), 'WorkspaceMemoryTab')
+const AgentSkillsView = lazyNamed(() => import('@/components/agent-skills/AgentSkillsView'), 'AgentSkillsView')
+const PlanningView = lazyNamed(() => import('@/components/planning/PlanningView'), 'PlanningView')
+const AutomationFormView = lazyNamed(() => import('@/components/automation/AutomationFormView'), 'AutomationFormView')
+const BrowserPanel = lazyNamed(() => import('@/components/browser/BrowserPanel'), 'BrowserPanel')
+const PreviewPanel = lazyNamed(() => import('@/components/diff/PreviewPanel'), 'PreviewPanel')
+const TerminalTabContent = lazyNamed(() => import('@/components/tabs/TerminalTabContent'), 'TerminalTabContent')
 import {
   currentSessionSidePanelOpenAtom,
   agentFileSourceFilterMapAtom,
@@ -90,10 +100,6 @@ import {
   getTerminalSidePanelTab,
 } from '@/atoms/agent-atoms'
 import type { AgentSidePanelTab, AgentFileSourceFilter, AgentExplorationBranchTab, WorkspaceComponentTab } from '@/atoms/agent-atoms'
-import { WorkspaceMemoryTab } from '@/components/agent-skills/WorkspaceMemoryTab'
-import { AgentSkillsView } from '@/components/agent-skills/AgentSkillsView'
-import { PlanningView } from '@/components/planning/PlanningView'
-import { AutomationFormView } from '@/components/automation/AutomationFormView'
 import { automationFormAtom } from '@/atoms/automation-atoms'
 import { memoryFileNavigationAtom, workspaceMemoryChangesAtom } from '@/atoms/memory-change-atoms'
 import {
@@ -102,7 +108,6 @@ import {
   browserPendingNavigationMapAtom,
   browserStateMapAtom,
 } from '@/atoms/browser-atoms'
-import { BrowserPanel } from '@/components/browser/BrowserPanel'
 import {
   getPreviewFileId,
   previewContentRefreshVersionAtom,
@@ -111,7 +116,6 @@ import {
   previewFilesMapAtom,
   previewPanelOpenMapAtom,
 } from '@/atoms/preview-atoms'
-import { PreviewPanel } from '@/components/diff/PreviewPanel'
 import { clearPreviewContentCacheForFile } from '@/lib/preview-content-cache'
 import { useOpenPreview } from '@/components/diff/preview-opener'
 import type { FileEntry, AgentPendingFile, SDKMessage, WorktreeInfo } from '@proma/shared'
@@ -138,7 +142,6 @@ import {
 import { getDelegatedChildSessionStatus, getDelegationStatusIconClass } from '@/lib/agent-session-list'
 import { markSessionCompletionViewed } from '@/lib/agent-completion-presence'
 import { rememberStopGenerationTarget } from '@/lib/stop-generation-target'
-import { TerminalTabContent } from '@/components/tabs/TerminalTabContent'
 import { shouldShowBothFileSources } from './file-panel-layout'
 import {
   clampRightWorkspaceSplitRatio,
@@ -1984,7 +1987,15 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
         aria-label={`${pane === 'left' ? '左侧' : '右侧'} Pane：${tab}`}
         onPointerDownCapture={() => handleFocusPane(pane)}
       >
-        <MeasuredWorkspacePane>{(paneWidth) => renderWorkspaceTabContent(tab, paneWidth)}</MeasuredWorkspacePane>
+        <MeasuredWorkspacePane>
+          {(paneWidth) => (
+            <PanelLoadBoundary key={tab} title="右侧工作区">
+              <React.Suspense fallback={<PanelLoadingFallback />}>
+                {renderWorkspaceTabContent(tab, paneWidth)}
+              </React.Suspense>
+            </PanelLoadBoundary>
+          )}
+        </MeasuredWorkspacePane>
       </section>
     )
   }
@@ -2058,7 +2069,15 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
                 <div className="flex min-h-0 min-w-0 flex-1">{renderWorkspacePane('right', split.rightTab)}</div>
               </>
             ) : (
-              <MeasuredWorkspacePane>{(paneWidth) => renderWorkspaceTabContent(effectiveActiveTab, paneWidth)}</MeasuredWorkspacePane>
+              <MeasuredWorkspacePane>
+                {(paneWidth) => (
+                  <PanelLoadBoundary key={effectiveActiveTab} title="右侧工作区">
+                    <React.Suspense fallback={<PanelLoadingFallback />}>
+                      {renderWorkspaceTabContent(effectiveActiveTab, paneWidth)}
+                    </React.Suspense>
+                  </PanelLoadBoundary>
+                )}
+              </MeasuredWorkspacePane>
             )}
 
             {tabDrag && (

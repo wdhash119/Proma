@@ -4,7 +4,7 @@
 
 import * as React from 'react'
 import { CollapsibleResult } from './collapsible-result'
-import { FileTypeIcon } from '@/components/file-browser'
+import { FileTypeIcon } from '@/components/file-browser/FileTypeIcon'
 
 interface GlobResultRendererProps {
   result: string

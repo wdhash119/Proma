@@ -33,9 +33,12 @@ import { useOpenSession } from '@/hooks/useOpenSession'
 import { useCreateSession } from '@/hooks/useCreateSession'
 import { sessionHoverPreviewEnabledAtom } from '@/atoms/ui-preferences'
 import {
-  SessionMiniMapPopover,
   useSessionMiniMapHover,
-} from '@/components/session-preview/SessionMiniMapPopover'
+} from '@/components/session-preview/SessionMiniMapHover'
+import { lazyNamed, SilentLoadBoundary } from '@/components/lazy/LazyPanel'
+
+// 悬浮迷你地图依赖 react-markdown，只在对应结果项悬浮时加载。
+const SessionMiniMapPopover = lazyNamed(() => import('@/components/session-preview/SessionMiniMapPopover'), 'SessionMiniMapPopover')
 import type {
   AgentMessageSearchResult,
 } from '@proma/shared'
@@ -180,19 +183,25 @@ function SearchResultRow({
           </div>
         )}
       </button>
-      <SessionMiniMapPopover
-        target={{
-          type: result.type,
-          sessionId: result.id,
-          title: result.title,
-          workspaceName: wsName,
-        }}
-        anchorRef={preview.anchorRef}
-        open={preview.isOpen}
-        isLeaving={preview.isLeaving}
-        onMouseEnter={preview.handlePanelMouseEnter}
-        onMouseLeave={preview.handlePanelMouseLeave}
-      />
+      {preview.isOpen && (
+        <SilentLoadBoundary name="SessionMiniMapPopover">
+          <React.Suspense fallback={null}>
+            <SessionMiniMapPopover
+              target={{
+                type: result.type,
+                sessionId: result.id,
+                title: result.title,
+                workspaceName: wsName,
+              }}
+              anchorRef={preview.anchorRef}
+              open={preview.isOpen}
+              isLeaving={preview.isLeaving}
+              onMouseEnter={preview.handlePanelMouseEnter}
+              onMouseLeave={preview.handlePanelMouseLeave}
+            />
+          </React.Suspense>
+        </SilentLoadBoundary>
+      )}
     </>
   )
 }

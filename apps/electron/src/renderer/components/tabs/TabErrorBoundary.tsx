@@ -30,7 +30,8 @@ export class TabErrorBoundary extends React.Component<
   }
 
   private handleReset = (): void => {
-    this.setState({ hasError: false, errorMessage: '' })
+    // 懒加载 chunk 失败会被 React.lazy 缓存，清空 state 重渲染不会重新发起 import；整页刷新最稳。
+    window.location.reload()
   }
 
   override render(): React.ReactNode {

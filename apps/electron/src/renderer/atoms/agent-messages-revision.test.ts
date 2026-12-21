@@ -1,29 +1,37 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  getAgentMessagesRevision,
-  setAgentMessagesRevision,
+  getAgentMessagesState,
+  setAgentMessagesState,
 } from './agent-messages-revision'
 
-describe('会话持久化消息 revision 缓存', () => {
-  test('Given 未记录过 revision When 读取 Then 返回 undefined 以触发全量读取', () => {
-    expect(getAgentMessagesRevision('revision-unknown-session')).toBeUndefined()
+describe('会话持久化消息快照状态缓存', () => {
+  test('Given 未记录过快照状态 When 读取 Then 返回 undefined 以触发全量读取', () => {
+    expect(getAgentMessagesState('state-unknown-session')).toBeUndefined()
   })
 
-  test('Given 已记录 revision When 读取 Then 返回最新值并支持更新', () => {
-    const sessionId = 'revision-set-session'
-    setAgentMessagesRevision(sessionId, '100:12')
-    expect(getAgentMessagesRevision(sessionId)).toBe('100:12')
+  test('Given 已记录快照状态 When 读取 Then 返回最新 revision 与条数并支持更新', () => {
+    const sessionId = 'state-set-session'
+    setAgentMessagesState(sessionId, { revision: '100:12', messageCount: 3 })
+    expect(getAgentMessagesState(sessionId)).toEqual({ revision: '100:12', messageCount: 3 })
 
-    setAgentMessagesRevision(sessionId, '200:24')
-    expect(getAgentMessagesRevision(sessionId)).toBe('200:24')
+    setAgentMessagesState(sessionId, { revision: '200:24', messageCount: 5 })
+    expect(getAgentMessagesState(sessionId)).toEqual({ revision: '200:24', messageCount: 5 })
   })
 
-  test('Given 记录的会话数超过上限 When 写入新 revision Then 淘汰最旧条目', () => {
+  test('Given 写入后外部修改入参对象 When 再次读取 Then 记录不受影响', () => {
+    const sessionId = 'state-copy-session'
+    const state = { revision: '300:30', messageCount: 7 }
+    setAgentMessagesState(sessionId, state)
+    state.messageCount = 99
+    expect(getAgentMessagesState(sessionId)).toEqual({ revision: '300:30', messageCount: 7 })
+  })
+
+  test('Given 记录的会话数超过上限 When 写入新状态 Then 淘汰最旧条目', () => {
     // 上限固定为 100；写入 101 条后最早的会话应被淘汰。
     for (let index = 0; index < 101; index += 1) {
-      setAgentMessagesRevision(`revision-lru-session-${index}`, `rev-${index}`)
+      setAgentMessagesState(`state-lru-session-${index}`, { revision: `rev-${index}`, messageCount: index })
     }
-    expect(getAgentMessagesRevision('revision-lru-session-0')).toBeUndefined()
-    expect(getAgentMessagesRevision('revision-lru-session-100')).toBe('rev-100')
+    expect(getAgentMessagesState('state-lru-session-0')).toBeUndefined()
+    expect(getAgentMessagesState('state-lru-session-100')).toEqual({ revision: 'rev-100', messageCount: 100 })
   })
 })

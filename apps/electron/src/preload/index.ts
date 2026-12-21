@@ -558,7 +558,11 @@ export interface ElectronAPI {
   /** 获取 Agent 会话 SDKMessage（Phase 4 新格式） */
   getAgentSessionSDKMessages: (id: string) => Promise<SDKMessage[]>
 
-  /** 版本化获取 Agent 会话 SDKMessage；主进程确认未变化时返回 notModified 并省略 messages */
+  /**
+   * 版本化获取 Agent 会话 SDKMessage；主进程确认未变化时返回 notModified 并省略 messages，
+   * 请求带 knownRevision + acceptDelta 且基线世代命中时只返回追加尾部与 delta。
+   * request 对象原样透传（接受 delta 等可选字段无需在此解构）。
+   */
   getAgentSessionSDKMessagesState: (request: AgentSdkMessagesRequest) => Promise<AgentSdkMessagesResponse>
 
   /** 更新 Agent 会话标题 */

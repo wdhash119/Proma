@@ -2125,22 +2125,46 @@ export interface PermissionRequest {
  *
  * renderer 在已有内存缓存时传入已知 revision；主进程确认文件未变化则只返回
  * notModified，跳过整份消息数组的序列化与跨进程传输。
+ * 调用方显式开启 acceptDelta 时，主进程可在已知 revision 仍处于缓存追加链上时
+ * 只返回基线之后的追加尾部（delta）。
  */
 export interface AgentSdkMessagesRequest {
   sessionId: string
   /** 调用方已知的会话消息文件 revision；未传表示强制返回完整消息。 */
   knownRevision?: string
+  /**
+   * 调用方对应 knownRevision 的服务器快照消息条数（不是含本地乐观后缀的数组长度）。
+   * 主进程用于交叉校验增量世代记录；不一致则回退完整快照。
+   */
+  knownMessageCount?: number
+  /** 调用方支持增量响应；未传或 false 时主进程只返回 notModified 或完整快照。 */
+  acceptDelta?: boolean
+}
+
+/** 增量响应元信息；存在时 messages 仅包含基线之后的追加尾部。 */
+export interface AgentSdkMessagesDelta {
+  /** 增量基线 revision，等于请求的 knownRevision。 */
+  baseRevision: string
+  /** 基线快照的消息条数（与请求 knownMessageCount 交叉校验）。 */
+  baseMessageCount: number
+  /** 应用增量后的快照总条数（等于 baseMessageCount + messages.length）。 */
+  totalMessageCount: number
 }
 
 /**
  * 版本化读取会话 SDKMessage 的响应。
  *
- * notModified 为 true 时 messages 省略，调用方保留本地已有数组。
+ * 三种形态（不变量）：
+ * - notModified 为 true：messages 与 delta 均省略，调用方保留本地已有数组；
+ * - delta 存在：messages 仅为基线之后的追加尾部数组（可为空数组）；
+ * - 其余：messages 为完整快照数组（缺失按空数组处理）。
  */
 export interface AgentSdkMessagesResponse {
   revision: string
   notModified: boolean
   messages?: SDKMessage[]
+  /** 仅当 messages 为增量尾部时出现；快照与 notModified 响应不携带该字段。 */
+  delta?: AgentSdkMessagesDelta
 }
 
 /**

@@ -3,7 +3,7 @@ import { appendFileSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSyn
 import * as os from 'node:os'
 import { join } from 'node:path'
 import type { SDKMessage } from '@proma/shared'
-import { SdkMessagesJsonlCache, type SdkMessagesJsonlCacheOptions } from './sdk-messages-jsonl-cache'
+import { SdkMessagesJsonlCache, type SdkMessagesFileStats, type SdkMessagesJsonlCacheOptions } from './sdk-messages-jsonl-cache'
 
 const tempDir = mkdtempSync(join(os.tmpdir(), 'proma-sdk-jsonl-cache-'))
 let fileSeq = 0
@@ -335,5 +335,310 @@ describe('SdkMessagesJsonlCache LRU 与预算', () => {
     expect(bigResult.messages).toHaveLength(1)
     expect(cache.lookup(big, statSync(big))).toBeUndefined()
     expect(cache.lookup(small, statSync(small))).toBeDefined()
+  })
+})
+
+describe('SdkMessagesJsonlCache 世代历史', () => {
+  function generationRevisions(cache: SdkMessagesJsonlCache, filePath: string, stats: SdkMessagesFileStats): string[] {
+    return (cache.lookupState(filePath, stats)?.generations ?? []).map((generation) => generation.revision)
+  }
+
+  test('Given 首次读取完成 When lookupState Then 暴露当前世代与消息数组', () => {
+    const filePath = nextFile('generation-current')
+    writeRows(filePath, [row({ type: 'user', text: '一' }), row({ type: 'assistant', text: '二' })])
+    const { cache } = createCache()
+    const stats = statSync(filePath)
+
+    const result = cache.readSync(filePath, stats, 'ctx')
+    const state = cache.lookupState(filePath, stats)
+
+    expect(state?.messages).toBe(result.messages)
+    expect(state?.generations).toHaveLength(1)
+    const generation = state!.generations[0]!
+    expect(generation.revision).toBe(`${stats.mtimeMs}:${stats.size}`)
+    expect(generation.parsedBytes).toBe(stats.size)
+    expect(generation.messageCount).toBe(2)
+    expect(generation.sha256).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  test('Given 单次追加 When 增量读取 Then 保留旧世代并追加新世代且前缀对象不变', () => {
+    const filePath = nextFile('generation-append')
+    writeRows(filePath, [row({ type: 'user', text: '一' }), row({ type: 'assistant', text: '二' })])
+    const { cache } = createCache()
+    const firstStats = statSync(filePath)
+    const first = cache.readSync(filePath, firstStats, 'ctx')
+
+    appendFileSync(filePath, row({ type: 'user', text: '三' }) + '\n', 'utf-8')
+    const secondStats = statSync(filePath)
+    const second = cache.readSync(filePath, secondStats, 'ctx')
+    const state = cache.lookupState(filePath, secondStats)
+
+    expect(second.incremental).toBe(true)
+    expect(second.messages[0]).toBe(first.messages[0]!)
+    expect(state?.generations.map((generation) => generation.messageCount)).toEqual([2, 3])
+    expect(generationRevisions(cache, filePath, secondStats)).toEqual([
+      `${firstStats.mtimeMs}:${firstStats.size}`,
+      `${secondStats.mtimeMs}:${secondStats.size}`,
+    ])
+    expect(state?.generations[0]!.parsedBytes).toBe(firstStats.size)
+    expect(state?.generations[1]!.parsedBytes).toBe(secondStats.size)
+  })
+
+  test('Given 连续多次追加 When 携带最早 revision 读取 Then 命中世代并返回旧基线', () => {
+    const filePath = nextFile('generation-chain')
+    writeRows(filePath, [row({ type: 'user', text: '起点' })])
+    const { cache } = createCache()
+    const firstStats = statSync(filePath)
+    cache.readSync(filePath, firstStats, 'ctx')
+    const firstRevision = `${firstStats.mtimeMs}:${firstStats.size}`
+
+    appendFileSync(filePath, row({ type: 'assistant', text: '二' }) + '\n', 'utf-8')
+    const secondStats = statSync(filePath)
+    const second = cache.readSync(filePath, secondStats, 'ctx', {
+      knownRevision: firstRevision,
+      knownMessageCount: 1,
+    })
+    expect(second.baseGeneration?.revision).toBe(firstRevision)
+    expect(second.baseGeneration?.messageCount).toBe(1)
+
+    appendFileSync(filePath, row({ type: 'user', text: '三' }) + '\n', 'utf-8')
+    const thirdStats = statSync(filePath)
+    const third = cache.readSync(filePath, thirdStats, 'ctx', { knownRevision: firstRevision })
+    expect(third.incremental).toBe(true)
+    expect(third.messages).toHaveLength(3)
+    expect(third.baseGeneration?.revision).toBe(firstRevision)
+    expect(third.baseGeneration?.parsedBytes).toBe(firstStats.size)
+    expect(cache.lookupState(filePath, thirdStats)?.generations.map((generation) => generation.messageCount))
+      .toEqual([1, 2, 3])
+    // 基线命中但条数不一致时不返回 baseGeneration。
+    const mismatched = cache.readSync(filePath, thirdStats, 'ctx', {
+      knownRevision: firstRevision,
+      knownMessageCount: 2,
+    })
+    expect(mismatched.baseGeneration).toBeUndefined()
+    // 未知 revision 不返回 baseGeneration。
+    expect(cache.readSync(filePath, thirdStats, 'ctx', { knownRevision: 'stale-revision' }).baseGeneration)
+      .toBeUndefined()
+  })
+
+  test('Given 世代数超过历史上限 When 追加新世代 Then 丢弃最旧世代且保留其余', () => {
+    const filePath = nextFile('generation-evict')
+    writeRows(filePath, [row({ type: 'user', text: '一' })])
+    const { cache } = createCache({ generationHistoryLimit: 2 })
+    const firstStats = statSync(filePath)
+    cache.readSync(filePath, firstStats, 'ctx')
+    const firstRevision = `${firstStats.mtimeMs}:${firstStats.size}`
+
+    appendFileSync(filePath, row({ type: 'assistant', text: '二' }) + '\n', 'utf-8')
+    const secondStats = statSync(filePath)
+    cache.readSync(filePath, secondStats, 'ctx', { knownRevision: firstRevision })
+
+    appendFileSync(filePath, row({ type: 'user', text: '三' }) + '\n', 'utf-8')
+    const thirdStats = statSync(filePath)
+    const third = cache.readSync(filePath, thirdStats, 'ctx', { knownRevision: firstRevision })
+
+    expect(third.baseGeneration).toBeUndefined()
+    const state = cache.lookupState(filePath, thirdStats)
+    expect(state?.generations.map((generation) => generation.messageCount)).toEqual([2, 3])
+    const secondRevision = `${secondStats.mtimeMs}:${secondStats.size}`
+    expect(generationRevisions(cache, filePath, thirdStats)).toContain(secondRevision)
+    expect(generationRevisions(cache, filePath, thirdStats)).not.toContain(firstRevision)
+  })
+
+  test('Given 全量重建 Various 边界 When 读取完成 Then 世代历史重置为仅当前世代', () => {
+    // 前缀改写：更长且开头不同。
+    const rewritten = nextFile('generation-rewrite')
+    writeRows(rewritten, [row({ type: 'user', text: '原始' })])
+    const { cache: rewriteCache } = createCache()
+    const rewrittenFirstStats = statSync(rewritten)
+    rewriteCache.readSync(rewritten, rewrittenFirstStats, 'ctx')
+    writeRows(rewritten, [row({ type: 'user', text: '被改写的更长前缀内容' }), row({ type: 'assistant', text: '新' })])
+    const rewrittenSecondStats = statSync(rewritten)
+    rewriteCache.readSync(rewritten, rewrittenSecondStats, 'ctx')
+    expect(rewriteCache.lookupState(rewritten, rewrittenSecondStats)?.generations.map((g) => g.messageCount))
+      .toEqual([2])
+    expect(generationRevisions(rewriteCache, rewritten, rewrittenSecondStats))
+      .toEqual([`${rewrittenSecondStats.mtimeMs}:${rewrittenSecondStats.size}`])
+
+    // 截断。
+    const truncated = nextFile('generation-truncate')
+    writeRows(truncated, [row({ type: 'user', text: '一' }), row({ type: 'assistant', text: '二' })])
+    const { cache: truncateCache } = createCache()
+    truncateCache.readSync(truncated, statSync(truncated), 'ctx')
+    writeRows(truncated, [row({ type: 'user', text: '一' })])
+    const truncatedStats = statSync(truncated)
+    truncateCache.readSync(truncated, truncatedStats, 'ctx')
+    expect(truncateCache.lookupState(truncated, truncatedStats)?.generations).toHaveLength(1)
+    expect(truncateCache.lookupState(truncated, truncatedStats)?.generations[0]?.messageCount).toBe(1)
+
+    // 等长改写（mtime 变化）。
+    const sameSize = nextFile('generation-same-size')
+    writeRows(sameSize, [row({ type: 'user', text: '旧值' })])
+    const { cache: sameSizeCache } = createCache()
+    sameSizeCache.readSync(sameSize, statSync(sameSize), 'ctx')
+    writeRows(sameSize, [row({ type: 'user', text: '新值' })])
+    const future = new Date(Date.now() + 5_000)
+    utimesSync(sameSize, future, future)
+    const sameSizeStats = statSync(sameSize)
+    sameSizeCache.readSync(sameSize, sameSizeStats, 'ctx')
+    expect(sameSizeCache.lookupState(sameSize, sameSizeStats)?.generations.map((g) => g.messageCount)).toEqual([1])
+
+    // 半行尾部：无完整换行前缀，不建立世代。
+    const partial = nextFile('generation-partial')
+    writeRows(partial, [row({ type: 'user', text: '完整行' })])
+    const { cache: partialCache } = createCache()
+    partialCache.readSync(partial, statSync(partial), 'ctx')
+    appendFileSync(partial, '{"type":"assistant"', 'utf-8')
+    const partialStats = statSync(partial)
+    partialCache.readSync(partial, partialStats, 'ctx')
+    expect(partialCache.lookupState(partial, partialStats)?.generations).toEqual([])
+
+    // 无尾换行：同样不建立世代。
+    const noNewline = nextFile('generation-no-newline')
+    writeFileSync(noNewline, row({ type: 'user', text: '无换行' }), 'utf-8')
+    const { cache: noNewlineCache } = createCache()
+    const noNewlineStats = statSync(noNewline)
+    noNewlineCache.readSync(noNewline, noNewlineStats, 'ctx')
+    expect(noNewlineCache.lookupState(noNewline, noNewlineStats)?.generations).toEqual([])
+
+    // 空文件：空前缀可增量，世代存在且条数为 0。
+    const empty = nextFile('generation-empty')
+    writeFileSync(empty, '', 'utf-8')
+    const { cache: emptyCache } = createCache()
+    const emptyStats = statSync(empty)
+    emptyCache.readSync(empty, emptyStats, 'ctx')
+    expect(emptyCache.lookupState(empty, emptyStats)?.generations.map((g) => g.messageCount)).toEqual([0])
+    expect(emptyCache.lookupState(empty, emptyStats)?.generations[0]?.parsedBytes).toBe(0)
+  })
+
+  test('Given 缓存已含世代 When invalidate Then 条目与世代一并清除', () => {
+    const filePath = nextFile('generation-invalidate')
+    writeRows(filePath, [row({ type: 'user', text: '一' })])
+    const { cache } = createCache()
+    const stats = statSync(filePath)
+    cache.readSync(filePath, stats, 'ctx')
+
+    cache.invalidate(filePath)
+
+    expect(cache.lookupState(filePath, stats)).toBeUndefined()
+  })
+})
+
+describe('SdkMessagesJsonlCache 并发与 no-clobber', () => {
+  function writeWithMtime(filePath: string, rows: string[], mtimeMs: number): void {
+    writeRows(filePath, rows)
+    const stamp = new Date(mtimeMs)
+    utimesSync(filePath, stamp, stamp)
+  }
+
+  test('Given 同一文件并发 readAsync When 文件已追加 Then 串行完成、仅一次增量解析且世代一致', async () => {
+    const filePath = nextFile('concurrent-same-stats')
+    writeRows(filePath, [row({ type: 'user', text: '一' })])
+    const { cache, parseBatches } = createCache()
+    cache.readSync(filePath, statSync(filePath), 'ctx')
+
+    appendFileSync(filePath, row({ type: 'assistant', text: '二' }) + '\n', 'utf-8')
+    const stats = statSync(filePath)
+    const [first, second] = await Promise.all([
+      cache.readAsync(filePath, stats, 'ctx'),
+      cache.readAsync(filePath, stats, 'ctx'),
+    ])
+
+    expect(first.messages).toHaveLength(2)
+    expect(second.messages).toBe(first.messages)
+    // 首次全量 + 一次增量尾部解析；第二个并发读取直接命中缓存，不重复解析。
+    expect(parseBatches).toHaveLength(2)
+    expect(cache.lookupState(filePath, stats)?.generations.map((generation) => generation.messageCount))
+      .toEqual([1, 2])
+  })
+
+  test('Given 缓存已有较新条目 When 用旧 stats 读取（字节数与 stats 不符） Then 不覆盖较新条目与世代', async () => {
+    const filePath = nextFile('no-clobber-stale-read')
+    const base = 1_700_000_000_000
+    writeWithMtime(filePath, [row({ type: 'user', text: '一' })], base)
+    const firstStats = statSync(filePath)
+    const { cache } = createCache()
+    cache.readSync(filePath, firstStats, 'ctx')
+
+    appendFileSync(filePath, row({ type: 'assistant', text: '二' }) + '\n', 'utf-8')
+    writeWithMtime(filePath, [row({ type: 'user', text: '一' }), row({ type: 'assistant', text: '二' })], base + 5_000)
+    const secondStats = statSync(filePath)
+    expect(secondStats.mtimeMs).toBeGreaterThan(firstStats.mtimeMs)
+    const second = cache.readSync(filePath, secondStats, 'ctx')
+    expect(second.incremental).toBe(true)
+
+    // 旧 stats（size/mtime 均是旧状态）读取当前已更新的文件：
+    // bytes.length !== stats.size，本次结果不写缓存，也不失效较新条目。
+    const stale = await cache.readAsync(filePath, firstStats, 'ctx')
+    expect(stale.incremental).toBe(false)
+    expect(stale.messages).toHaveLength(2)
+
+    const state = cache.lookupState(filePath, secondStats)
+    expect(state?.messages).toBe(second.messages)
+    expect(state?.generations.map((generation) => generation.messageCount)).toEqual([1, 2])
+  })
+
+  test('Given 缓存条目 mtime 较新 When 用更旧 mtime 的等长 stats 读取 Then store no-clobber 保留原条目', () => {
+    const filePath = nextFile('no-clobber-store')
+    const base = 1_700_100_000_000
+    writeWithMtime(filePath, [row({ type: 'user', text: '一' })], base)
+    const { cache } = createCache()
+    const stats = statSync(filePath)
+    const first = cache.readSync(filePath, stats, 'ctx')
+
+    const olderStats: SdkMessagesFileStats = { mtimeMs: stats.mtimeMs - 1_000, size: stats.size }
+    const reread = cache.readSync(filePath, olderStats, 'ctx')
+
+    // 结果仍返回给调用方，但缓存保留较新条目（同一数组对象与世代）。
+    expect(reread.messages).toHaveLength(1)
+    expect(cache.lookupState(filePath, stats)?.messages).toBe(first.messages)
+    expect(cache.lookupState(filePath, stats)?.generations.map((generation) => generation.messageCount))
+      .toEqual([1])
+  })
+
+  test('Given 缓存已有较新条目 When 旧 stats 读取期间文件再次变化（statsMatchesBytes=false） Then 不清掉较新条目', async () => {
+    const filePath = nextFile('no-clobber-invalidate')
+    const base = 1_700_200_000_000
+    writeWithMtime(filePath, [row({ type: 'user', text: '一' })], base)
+    const { cache } = createCache()
+    const firstStats = statSync(filePath)
+    cache.readSync(filePath, firstStats, 'ctx')
+
+    // 写入一个更新的状态建立新条目。
+    writeWithMtime(filePath, [row({ type: 'user', text: '一' }), row({ type: 'assistant', text: '二' })], base + 8_000)
+    const secondStats = statSync(filePath)
+    const second = cache.readSync(filePath, secondStats, 'ctx')
+
+    // 用更旧 mtime 且 size 与当前字节不一致的 stats 模拟慢读取：
+    // statsMatchesBytes=false，existing.mtimeMs > stats.mtimeMs，不失效新条目。
+    const olderMismatchStats: SdkMessagesFileStats = { mtimeMs: secondStats.mtimeMs - 1_000, size: secondStats.size - 1 }
+    await cache.readAsync(filePath, olderMismatchStats, 'ctx')
+
+    const state = cache.lookupState(filePath, secondStats)
+    expect(state?.messages).toBe(second.messages)
+    expect(state?.generations.map((generation) => generation.messageCount)).toEqual([1, 2])
+  })
+
+  test('Given 单文件超过预算 When 用旧 revision 读取 Then 返回结果但不建立可增量历史', async () => {
+    const small = nextFile('budget-delta-small')
+    const big = nextFile('budget-delta-big')
+    writeRows(small, [row({ type: 'user', text: '小' })])
+    writeRows(big, [row({ type: 'user', text: '大'.repeat(200) })])
+    const smallSize = statSync(small).size
+    const { cache } = createCache({ maxEntries: 8, maxTotalBytes: Math.floor(smallSize * 1.5) })
+
+    const bigStats = statSync(big)
+    const first = cache.readSync(big, bigStats, 'ctx')
+    expect(first.messages).toHaveLength(1)
+
+    appendFileSync(big, row({ type: 'assistant', text: '追加' }) + '\n', 'utf-8')
+    const secondStats = statSync(big)
+    const second = await cache.readAsync(big, secondStats, 'ctx', {
+      knownRevision: `${bigStats.mtimeMs}:${bigStats.size}`,
+      knownMessageCount: 1,
+    })
+    expect(second.messages).toHaveLength(2)
+    expect(second.baseGeneration).toBeUndefined()
+    expect(cache.lookupState(big, secondStats)).toBeUndefined()
   })
 })

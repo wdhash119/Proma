@@ -2482,7 +2482,8 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // 版本化获取 Agent 会话 SDKMessage：renderer 已有同一 revision 的缓存时跳过整份数组传输。
+  // 版本化获取 Agent 会话 SDKMessage：renderer 已有同一 revision 的缓存时跳过整份数组传输；
+  // 显式 acceptDelta 时，若已知 revision 仍在主进程世代历史上，只返回基线之后的追加尾部。
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_SDK_MESSAGES_STATE,
     async (_, request: AgentSdkMessagesRequest): Promise<AgentSdkMessagesResponse> => {
@@ -2492,7 +2493,17 @@ export function registerIpcHandlers(): void {
       const knownRevision = typeof request.knownRevision === 'string' && request.knownRevision.length > 0
         ? request.knownRevision
         : undefined
-      return getAgentSessionSDKMessagesVersioned(request.sessionId, knownRevision)
+      // 非负整数才作为基线条数传递；其余非法值忽略，由主进程回退完整快照。
+      const knownMessageCount = typeof request.knownMessageCount === 'number'
+        && Number.isInteger(request.knownMessageCount)
+        && request.knownMessageCount >= 0
+        ? request.knownMessageCount
+        : undefined
+      const acceptDelta = request.acceptDelta === true
+      return getAgentSessionSDKMessagesVersioned(request.sessionId, knownRevision, {
+        acceptDelta,
+        knownMessageCount,
+      })
     }
   )
 

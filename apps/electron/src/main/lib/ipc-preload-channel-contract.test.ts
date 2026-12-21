@@ -141,11 +141,15 @@ describe('IPC 通道契约：preload 调用必须在主进程有注册', () => {
     }).toEqual({ invoke: [], send: [] })
   })
 
-  test('Given 版本化会话消息通道 When 检查 Then preload 桥接与主进程 handler 同时存在', () => {
+  test('Given 版本化会话消息通道 When 检查 Then preload 桥接与主进程 handler 同时存在且透传增量字段', () => {
     const channel: string = sharedChannels.AGENT_IPC_CHANNELS.GET_SDK_MESSAGES_STATE
     expect(preloadCalls.some((call) => call.channel === channel)).toBe(true)
     expect(invokable.has(channel)).toBe(true)
     expect(preloadSource).toContain('getAgentSessionSDKMessagesState:')
+    // 增量协议回归守卫：handler 必须把 acceptDelta / knownMessageCount 传给 versioned 读取。
+    const ipcSource = readFileSync(join(mainLib, '../ipc.ts'), 'utf8')
+    expect(ipcSource).toContain('request.knownMessageCount')
+    expect(ipcSource).toContain('request.acceptDelta')
   })
 
   test('Given 嵌入可见会话通道 When 检查 Then preload 桥接与主进程 handler 同时存在', () => {

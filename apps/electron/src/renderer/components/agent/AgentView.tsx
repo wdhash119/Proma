@@ -117,7 +117,8 @@ import {
   agentSideTemporaryAgentMapAtom,
   getExplorationSidePanelTab,
 } from '@/atoms/agent-atoms'
-import { getAgentMessagesRevision, setAgentMessagesRevision } from '@/atoms/agent-messages-revision'
+import { getAgentMessagesState, setAgentMessagesState } from '@/atoms/agent-messages-revision'
+import { applyAgentSdkMessagesResponse } from '@/lib/agent-sdk-messages-delta'
 import { registerEmbeddedAgentStreamVisibility } from '@/lib/embedded-agent-stream-visibility'
 import { settingsOpenAtom } from '@/atoms/settings-tab'
 import { longTextPasteAsAttachmentEnabledAtom } from '@/atoms/ui-preferences'
@@ -127,7 +128,7 @@ import { useOpenSession } from '@/hooks/useOpenSession'
 import { draftSessionIdsAtom } from '@/atoms/draft-session-atoms'
 import { sendWithCmdEnterAtom } from '@/atoms/shortcut-atoms'
 import { useOpenPreview } from '@/components/diff/preview-opener'
-import type { AgentDeferredQueueMessageInput, AgentDelegationPolicy, AgentSendInput, AgentPendingFile, AgentThinkingLevel, FileDialogLargeFile, FileDialogResult, ModelOption, ReasoningCapability, SDKMessage, SDKUserMessage } from '@proma/shared'
+import type { AgentDeferredQueueMessageInput, AgentDelegationPolicy, AgentSdkMessagesResponse, AgentSendInput, AgentPendingFile, AgentThinkingLevel, FileDialogLargeFile, FileDialogResult, ModelOption, ReasoningCapability, SDKMessage, SDKUserMessage } from '@proma/shared'
 import { inferContextWindow, inferReasoningTransport, isCodexFastModeSupportedModel, MAX_ATTACHMENT_SIZE, normalizeDelegationPolicy, normalizeReasoningCapabilityLevel, normalizeReasoningLevel, resolveAgentExecutionMode, resolveReasoningCapability, resolveReasoningProfile } from '@proma/shared'
 import { fileToBase64, formatFileNames, getFileParentPath } from '@/lib/file-utils'
 import { getFilePanelDragData, getMediaTypeFromFilename, INSERT_FILE_MENTION_EVENT, type FilePanelDragItem } from '@/lib/file-panel-drag'
@@ -906,6 +907,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     // 切会话时优先命中内存缓存，因此乐观插入的用户消息也要同步写入缓存，
     // 否则“发送后立刻切走再切回”会短暂回退到旧消息数组。
     // 本地乐观消息优先于正在进行中的旧 IPC 快照。
+    // 注意：不要更新 agent-messages-revision 的服务器快照状态：保留旧 revision 与
+    // messageCount，渲染端 delta 合并才能识别并裁剪这条本地乐观后缀。
     messagesMutationVersionRef.current += 1
     const next = [...persistedSDKMessagesRef.current, message]
     persistedSDKMessagesRef.current = next
@@ -1020,9 +1023,10 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     setMessagesRefreshing(true)
     const requestId = ++messagesRequestIdRef.current
     const requestMutationVersion = messagesMutationVersionRef.current
-    // 仅在 renderer 已有该会话消息缓存时附带 revision；主进程据此判断是否可跳过整份数组传输。
+    // 仅在 renderer 已有该会话消息缓存且记录了服务器快照状态时附带基线；
+    // 主进程据此跳过整份数组传输（notModified）或只返回基线之后的追加尾部（delta）。
     const hasCachedMessages = store.get(agentSDKMessagesCacheAtom).has(sessionId)
-    const knownRevision = hasCachedMessages ? getAgentMessagesRevision(sessionId) : undefined
+    const knownState = hasCachedMessages ? getAgentMessagesState(sessionId) : undefined
     let cancelled = false
 
     /**
@@ -1081,39 +1085,92 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       })
     }
 
-    window.electronAPI.getAgentSessionSDKMessagesState({ sessionId, knownRevision })
+    /** 结束刷新态并保留当前内存消息（请求被丢弃/本地有更新的变更时使用）。 */
+    const stopRefreshing = (): void => {
+      setMessagesLoaded(true)
+      messagesRefreshingRef.current = false
+      setMessagesRefreshing(false)
+    }
+
+    /**
+     * 将响应写回本地：unchanged 只更新快照状态；replace 同时写缓存与本地数组；
+     * reload-full 降级请求一次完整快照（不带基线，不会再触发 delta）。
+     */
+    const applyResult = (result: AgentSdkMessagesResponse): void => {
+      const applied = applyAgentSdkMessagesResponse(
+        { messages: persistedSDKMessagesRef.current, state: getAgentMessagesState(sessionId) },
+        result,
+      )
+      if (applied.kind === 'reload-full') {
+        // 本地基线与主进程世代不一致（乐观追加/清理/历史被淘汰等）：兜底完整快照。
+        window.electronAPI.getAgentSessionSDKMessagesState({ sessionId })
+          .then((snapshot) => {
+            if (cancelled || requestId !== messagesRequestIdRef.current) return
+            if (requestMutationVersion !== messagesMutationVersionRef.current) {
+              // 请求期间已有本地消息变更，旧 IPC 快照不能覆盖当前内存消息。
+              stopRefreshing()
+              return
+            }
+            const fallback = applyAgentSdkMessagesResponse(
+              { messages: persistedSDKMessagesRef.current, state: getAgentMessagesState(sessionId) },
+              snapshot,
+            )
+            if (fallback.kind !== 'replace') {
+              // 完整快照请求理论上总是 replace；防御性收尾，不覆盖本地消息。
+              stopRefreshing()
+              return
+            }
+            setAgentMessagesState(sessionId, { revision: fallback.revision, messageCount: fallback.messageCount })
+            setMessagesCache((prev) => setSessionMessagesCache(prev, sessionId, fallback.messages))
+            unstable_batchedUpdates(() => {
+              persistedSDKMessagesRef.current = fallback.messages
+              setPersistedSDKMessages(fallback.messages)
+              finishLoadedState()
+            })
+          })
+          .catch((error) => {
+            if (cancelled) return
+            console.error(error)
+            stopRefreshing()
+          })
+        return
+      }
+      setAgentMessagesState(sessionId, { revision: applied.revision, messageCount: applied.messageCount })
+      if (applied.kind === 'unchanged') {
+        // 磁盘文件未变化：保留内存中的持久化消息（可能含本地乐观追加），只做加载态与流状态收尾。
+        unstable_batchedUpdates(() => {
+          finishLoadedState()
+        })
+        return
+      }
+      // delta 与完整快照都在这里写入合并后的完整数组：缓存读者（侧栏/切会话）始终看到完整消息。
+      setMessagesCache((prev) => setSessionMessagesCache(prev, sessionId, applied.messages))
+      unstable_batchedUpdates(() => {
+        persistedSDKMessagesRef.current = applied.messages
+        setPersistedSDKMessages(applied.messages)
+        finishLoadedState()
+      })
+    }
+
+    window.electronAPI.getAgentSessionSDKMessagesState({
+      sessionId,
+      knownRevision: knownState?.revision,
+      knownMessageCount: knownState?.messageCount,
+      acceptDelta: true,
+    })
       .then((result) => {
         if (cancelled || requestId !== messagesRequestIdRef.current) return
         if (requestMutationVersion !== messagesMutationVersionRef.current) {
           // 请求期间已有本地消息变更，旧 IPC 快照不能覆盖当前内存消息。
-          setMessagesLoaded(true)
-          messagesRefreshingRef.current = false
-          setMessagesRefreshing(false)
+          stopRefreshing()
           return
         }
-        setAgentMessagesRevision(sessionId, result.revision)
-        if (result.notModified) {
-          // 磁盘文件未变化：保留内存中的持久化消息（可能含本地乐观追加），只做加载态与流状态收尾。
-          unstable_batchedUpdates(() => {
-            finishLoadedState()
-          })
-          return
-        }
-        const sdkMsgs = result.messages ?? []
-        // 写入缓存（含 LRU 淘汰，防止会话数增长导致内存无限膨胀）
-        setMessagesCache((prev) => setSessionMessagesCache(prev, sessionId, sdkMsgs))
-        unstable_batchedUpdates(() => {
-          persistedSDKMessagesRef.current = sdkMsgs
-          setPersistedSDKMessages(sdkMsgs)
-          finishLoadedState()
-        })
+        applyResult(result)
       })
       .catch((error) => {
         if (cancelled) return
         console.error(error)
-        setMessagesLoaded(true)
-        messagesRefreshingRef.current = false
-        setMessagesRefreshing(false)
+        stopRefreshing()
       })
     return () => { cancelled = true }
   }, [sessionId, refreshVersion, setStreamingStates, setMessagesCache, store])
@@ -2411,6 +2468,8 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
     // 与主进程按 UUID 的原子删除同步更新当前 React 状态和 LRU cache，避免旧错误
     // 在下一轮回复开始前仍被页面渲染。旧会话没有 UUID 时保留历史，由主进程幂等处理。
+    // 注意：不更新 agent-messages-revision 的服务器快照状态；本地数组因此可能短于基线条数，
+    // 渲染端合并会判定无法应用 delta 并回退一次完整快照。
     const messagesAfterCleanup = removeRetriedErrorSDKMessage(currentPersistedMessages, retryOfErrorUuid)
     if (messagesAfterCleanup !== currentPersistedMessages) {
       messagesMutationVersionRef.current += 1

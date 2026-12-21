@@ -456,6 +456,409 @@ describe('Agent 会话 SDKMessage JSONL 增量解析', () => {
   })
 })
 
+describe('Agent 会话 SDKMessage 增量协议（delta）', () => {
+  function sessionFilePath(id: string): string {
+    return join(tempHome, '.proma', 'agent-sessions', `${id}.jsonl`)
+  }
+
+  function textRow(type: 'user' | 'assistant', text: string, extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({ type, message: { content: [{ type: 'text', text }] }, ...extra })
+  }
+
+  function writeIndexedSession(id: string): void {
+    // agentRuntime: 'pi' 让索引迁移按新 Pi-only 会话处理，避免被标为只读的旧 Claude transcript。
+    writeAgentSessionsIndex([{
+      id,
+      title: `增量协议 ${id}`,
+      workspaceId: 'workspace-a',
+      createdAt: 1,
+      updatedAt: 1,
+      agentRuntime: 'pi',
+    }])
+  }
+
+  function appendAssistant(id: string, uuid: string, text: string): void {
+    manager.appendSDKMessages(id, [{
+      type: 'assistant',
+      uuid,
+      message: { content: [{ type: 'text', text }] },
+    } as never])
+  }
+
+  function revisionOf(path: string): string {
+    const stats = statSync(path)
+    return `${stats.mtimeMs}:${stats.size}`
+  }
+
+  /** 建立一次基线读取（R0 + count 1，1 条 user 消息）。 */
+  async function establishBaseline(id: string): Promise<{ revision: string; count: number }> {
+    writeIndexedSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', `基线 ${id}`)])
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id)
+    expect(first.notModified).toBe(false)
+    expect(first.messages).toHaveLength(1)
+    return { revision: first.revision, count: first.messages!.length }
+  }
+
+  test('Given 首次读取启用 acceptDelta When 无基线 Then 返回完整快照且响应不携带 delta 键', async () => {
+    const id = 'sdk-delta-first-snapshot'
+    writeIndexedSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', '甲')])
+
+    const first = await manager.getAgentSessionSDKMessagesVersioned(id, undefined, { acceptDelta: true })
+
+    expect(first.notModified).toBe(false)
+    expect(first.messages).toHaveLength(1)
+    expect('delta' in first).toBe(false)
+
+    const second = await manager.getAgentSessionSDKMessagesVersioned(id, first.revision, {
+      acceptDelta: true,
+      knownMessageCount: 1,
+    })
+    expect(second).toEqual({ revision: first.revision, notModified: true })
+    expect('delta' in second).toBe(false)
+    expect(second.messages).toBeUndefined()
+  })
+
+  test('Given 已发送旧 revision 与条数 When 追加后启用 acceptDelta 读取 Then 只返回新增尾部与 delta', async () => {
+    const id = 'sdk-delta-append'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-assistant-1', '第一轮回复')
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.notModified).toBe(false)
+    expect(result.revision).not.toBe(base.revision)
+    expect(result.delta).toEqual({
+      baseRevision: base.revision,
+      baseMessageCount: 1,
+      totalMessageCount: 2,
+    })
+    expect(result.messages).toHaveLength(1)
+    expect(manager.extractSdkMessageText(result.messages![0]!)).toBe('第一轮回复')
+  })
+
+  test('Given 两次追加之间未刷新 When 一次 delta 请求 Then 返回全部新增消息', async () => {
+    const id = 'sdk-delta-multi-append'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-multi-1', '二')
+    manager.appendSDKMessages(id, [{
+      type: 'user',
+      uuid: 'delta-multi-2',
+      message: { content: [{ type: 'text', text: '三' }] },
+    } as never])
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toEqual({
+      baseRevision: base.revision,
+      baseMessageCount: 1,
+      totalMessageCount: 3,
+    })
+    expect(result.messages?.map((message) => manager.extractSdkMessageText(message))).toEqual(['二', '三'])
+  })
+
+  test('Given 中间有其他版本化读取推进到 R1 When 携带 R0 请求 Then 仍返回 R0 之后的合并尾部', async () => {
+    const id = 'sdk-delta-multi-generation'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-gen-2', '二')
+    // 中间一次普通（不带 acceptDelta）版本化读取把缓存推进到 R1。
+    const middle = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision)
+    expect(middle.delta).toBeUndefined()
+    expect(middle.messages).toHaveLength(2)
+    appendAssistant(id, 'delta-gen-3', '三')
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toEqual({
+      baseRevision: base.revision,
+      baseMessageCount: 1,
+      totalMessageCount: 3,
+    })
+    expect(result.messages?.map((message) => manager.extractSdkMessageText(message))).toEqual(['二', '三'])
+  })
+
+  test('Given knownMessageCount 不一致或未开启 acceptDelta When 追加后读取 Then 回退完整快照且无 delta', async () => {
+    const id = 'sdk-delta-count-mismatch'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-mismatch-1', '回复')
+
+    const mismatched = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: 99,
+    })
+    expect(mismatched.delta).toBeUndefined()
+    expect('delta' in mismatched).toBe(false)
+    expect(mismatched.messages).toHaveLength(2)
+
+    const notRequested = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      knownMessageCount: base.count,
+    })
+    expect(notRequested.delta).toBeUndefined()
+    expect('delta' in notRequested).toBe(false)
+    expect(notRequested.messages).toHaveLength(2)
+  })
+
+  test('Given 基线 revision 未知或为 missing When 文件已存在且启用 acceptDelta Then 回退完整快照', async () => {
+    const id = 'sdk-delta-unknown-baseline'
+    writeIndexedSession(id)
+    const missingFirst = await manager.getAgentSessionSDKMessagesVersioned(id, undefined, { acceptDelta: true })
+    expect(missingFirst).toEqual({ revision: 'missing', notModified: false, messages: [] })
+
+    writeAgentSessionJsonl(id, [textRow('user', '出现后的首条')])
+    // 文件之前不存在（knownRevision=missing）→ 不能增量，返回完整快照。
+    const appeared = await manager.getAgentSessionSDKMessagesVersioned(id, 'missing', {
+      acceptDelta: true,
+      knownMessageCount: 0,
+    })
+    expect(appeared.delta).toBeUndefined()
+    expect('delta' in appeared).toBe(false)
+    expect(appeared.messages).toHaveLength(1)
+
+    // 未知/过期 revision → 完整快照（此时缓存精确命中当前文件）。
+    const unknown = await manager.getAgentSessionSDKMessagesVersioned(id, 'stale-revision', {
+      acceptDelta: true,
+      knownMessageCount: 1,
+    })
+    expect(unknown.delta).toBeUndefined()
+    expect(unknown.messages).toHaveLength(1)
+  })
+
+  test('Given 文件被外部改写 When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-external-rewrite'
+    const base = await establishBaseline(id)
+    writeAgentSessionJsonl(id, [textRow('assistant', '外部改写后的长度更长内容'), textRow('user', '新')])
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect('delta' in result).toBe(false)
+    expect(result.messages?.map((message) => message.type)).toEqual(['assistant', 'user'])
+  })
+
+  test('Given 文件被等长改写（mtime 变化） When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-same-size-rewrite'
+    const base = await establishBaseline(id)
+    writeAgentSessionJsonl(id, [textRow('assistant', 'same-length-A')])
+    const original = statSync(sessionFilePath(id)).size
+    writeAgentSessionJsonl(id, [textRow('assistant', 'same-length-B')])
+    expect(statSync(sessionFilePath(id)).size).toBe(original)
+    const future = new Date(Date.now() + 5_000)
+    utimesSync(sessionFilePath(id), future, future)
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.messages).toHaveLength(1)
+    expect(manager.extractSdkMessageText(result.messages![0]!)).toBe('same-length-B')
+  })
+
+  test('Given 文件被截断 When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-truncated'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-truncate-1', '二')
+    await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+    writeAgentSessionJsonl(id, [textRow('user', '只留一条')])
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.messages?.map((message) => manager.extractSdkMessageText(message))).toEqual(['只留一条'])
+  })
+
+  test('Given 文件末行为不完整半行 When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-partial-tail'
+    const base = await establishBaseline(id)
+    writeFileSync(sessionFilePath(id), textRow('user', '完整行') + '\n{"type":"assistant"', 'utf-8')
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.messages).toHaveLength(1)
+  })
+
+  test('Given 文件末尾无换行 When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-no-newline'
+    const base = await establishBaseline(id)
+    writeFileSync(sessionFilePath(id), textRow('user', '无换行'), 'utf-8')
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.messages).toHaveLength(1)
+    expect(manager.extractSdkMessageText(result.messages![0]!)).toBe('无换行')
+  })
+
+  test('Given 缓存命中后 removeSDKErrorMessage 重写文件 When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-remove-error'
+    writeIndexedSession(id)
+    writeAgentSessionJsonl(id, [
+      textRow('user', '保留'),
+      JSON.stringify({ type: 'assistant', uuid: 'delta-error-1', error: { message: '失败' }, message: { content: [{ type: 'text', text: '错误' }] } }),
+    ])
+    const base = await manager.getAgentSessionSDKMessagesVersioned(id)
+    expect(base.messages).toHaveLength(2)
+
+    expect(manager.removeSDKErrorMessage(id, 'delta-error-1')).toBe(true)
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: 2,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.messages?.map((message) => manager.extractSdkMessageText(message))).toEqual(['保留'])
+  })
+
+  test('Given 缓存命中后 rewind 清空会话 When 携带旧基线启用 acceptDelta 读取 Then 回退完整快照', async () => {
+    const id = 'sdk-delta-rewind-clear'
+    const base = await establishBaseline(id)
+
+    const retained = await manager.rewindPiAgentSession(id)
+    expect(retained).toBe(0)
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.notModified).toBe(false)
+    expect(result.messages).toEqual([])
+  })
+
+  test('Given 缓存命中后删除会话 When 携带旧基线启用 acceptDelta 读取 Then 返回 missing 快照', async () => {
+    const id = 'sdk-delta-deleted-session'
+    const base = await establishBaseline(id)
+
+    manager.deleteAgentSession(id)
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, base.revision, {
+      acceptDelta: true,
+      knownMessageCount: base.count,
+    })
+
+    expect(result).toEqual({ revision: 'missing', notModified: false, messages: [] })
+    expect('delta' in result).toBe(false)
+  })
+
+  test('Given 缓存条目被 LRU 淘汰 When 携带旧基线启用 acceptDelta 读取 Then 无历史可用而回退完整快照', async () => {
+    const ids = Array.from({ length: 17 }, (_, index) => `sdk-delta-evict-${index}`)
+    writeAgentSessionsIndex(ids.map((id, index) => ({
+      id, title: `淘汰 ${id}`, workspaceId: 'workspace-a', createdAt: index + 1, updatedAt: index + 1,
+    })))
+    for (const id of ids) writeAgentSessionJsonl(id, [textRow('user', `起点 ${id}`)])
+
+    const baseline = await manager.getAgentSessionSDKMessagesVersioned(ids[0]!)
+    expect(baseline.messages).toHaveLength(1)
+    // 再读 16 个不同会话，把 ids[0] 的缓存条目挤出（缓存上限 16 条）。
+    for (let index = 1; index < ids.length; index += 1) {
+      await manager.getAgentSessionSDKMessagesVersioned(ids[index]!)
+    }
+    appendAssistant(ids[0]!, 'delta-evict-append', '追加')
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(ids[0]!, baseline.revision, {
+      acceptDelta: true,
+      knownMessageCount: 1,
+    })
+
+    expect(result.delta).toBeUndefined()
+    expect(result.messages).toHaveLength(2)
+  })
+
+  test('Given 同步读取已建立缓存世代 When 追加后异步 delta 请求 Then 复用同步读取的基线', async () => {
+    const id = 'sdk-delta-after-sync-read'
+    writeIndexedSession(id)
+    writeAgentSessionJsonl(id, [textRow('user', '同步基线')])
+
+    const syncMessages = manager.getAgentSessionSDKMessages(id)
+    expect(syncMessages).toHaveLength(1)
+    const baseRevision = revisionOf(sessionFilePath(id))
+    appendAssistant(id, 'delta-sync-append', '同步之后追加')
+
+    const result = await manager.getAgentSessionSDKMessagesVersioned(id, baseRevision, {
+      acceptDelta: true,
+      knownMessageCount: syncMessages.length,
+    })
+
+    expect(result.delta).toEqual({
+      baseRevision,
+      baseMessageCount: 1,
+      totalMessageCount: 2,
+    })
+    expect(result.messages).toHaveLength(1)
+    expect(manager.extractSdkMessageText(result.messages![0]!)).toBe('同步之后追加')
+  })
+
+  test('Given 追加后并发两次同基线 delta 请求 When 都启用 acceptDelta Then 两次结果一致且不重解析全量', async () => {
+    const id = 'sdk-delta-concurrent-same-baseline'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-concurrent-1', '并发追加')
+
+    const [first, second] = await Promise.all([
+      manager.getAgentSessionSDKMessagesVersioned(id, base.revision, { acceptDelta: true, knownMessageCount: base.count }),
+      manager.getAgentSessionSDKMessagesVersioned(id, base.revision, { acceptDelta: true, knownMessageCount: base.count }),
+    ])
+
+    for (const result of [first, second]) {
+      expect(result.revision).toBe(first.revision)
+      expect(result.delta).toEqual({
+        baseRevision: base.revision,
+        baseMessageCount: 1,
+        totalMessageCount: 2,
+      })
+      expect(result.messages?.map((message) => manager.extractSdkMessageText(message))).toEqual(['并发追加'])
+    }
+  })
+
+  test('Given 追加后并发 delta 请求与完整快照请求 When 同时到达 Then 两者内容一致且快照无 delta', async () => {
+    const id = 'sdk-delta-concurrent-mixed'
+    const base = await establishBaseline(id)
+    appendAssistant(id, 'delta-mixed-1', '混合追加')
+
+    const [deltaResult, snapshot] = await Promise.all([
+      manager.getAgentSessionSDKMessagesVersioned(id, base.revision, { acceptDelta: true, knownMessageCount: base.count }),
+      manager.getAgentSessionSDKMessagesVersioned(id),
+    ])
+
+    expect(snapshot.delta).toBeUndefined()
+    expect(snapshot.messages).toHaveLength(2)
+    expect(deltaResult.delta).toEqual({
+      baseRevision: base.revision,
+      baseMessageCount: 1,
+      totalMessageCount: 2,
+    })
+    expect(deltaResult.messages?.map((message) => manager.extractSdkMessageText(message))).toEqual(['混合追加'])
+    // 增量尾部 + 基线前缀与完整快照内容一致。
+    expect(deltaResult.messages?.[0]).toBe(snapshot.messages?.[1])
+  })
+})
+
 describe('Agent 会话 runtime 元数据', () => {
   test('Given 已保存 OpenAI medium 默认值 When 新建会话 Then 始终创建并持久化 Pi 会话', () => {
     const settingsPath = join(tempHome, '.proma', 'settings.json')

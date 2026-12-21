@@ -49,6 +49,7 @@ import type {
   SessionWorkbenchLayout,
   SessionCheckoutEntry,
   AgentSdkMessagesResponse,
+  AgentSdkMessagesDelta,
 } from '@proma/shared'
 import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
 // 旧格式 → SDKMessage 的转换逻辑下沉到 @proma/session-core 作为唯一真源，避免主进程与渲染层各存一份。
@@ -57,7 +58,7 @@ import { assertEnabledModelForChannel } from './agent-model-selection'
 import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
 import { clearCollaborationBoard } from './agent-collaboration-board'
 import { removeTokensForDeletedSession } from './external-api-token-store'
-import { SdkMessagesJsonlCache } from './sdk-messages-jsonl-cache'
+import { SdkMessagesJsonlCache, buildSdkMessagesFileRevision, type SdkMessagesJsonlGeneration } from './sdk-messages-jsonl-cache'
 
 /**
  * 会话索引文件格式
@@ -831,8 +832,45 @@ const SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 /** 文件不存在时的稳定 revision；文件出现后 revision 会变化并触发重新读取。 */
 const MISSING_SDK_MESSAGES_REVISION = 'missing'
 
-function buildSdkMessagesRevision(mtimeMs: number, size: number): string {
-  return `${mtimeMs}:${size}`
+/** 版本化读取的可选参数；缺省行为与旧接口完全一致（只返回 notModified 或完整快照）。 */
+export interface SdkMessagesVersionedOptions {
+  /** 调用方声明支持增量响应；为 true 且基线世代校验通过时才返回 delta。 */
+  acceptDelta?: boolean
+  /** 调用方对应 knownRevision 的服务器快照消息条数；与主进程世代不一致时回退完整快照。 */
+  knownMessageCount?: number
+}
+
+/** 从世代列表解析调用方基线；条数不一致或未命中返回 undefined。 */
+function findSeedGeneration(
+  generations: SdkMessagesJsonlGeneration[],
+  knownRevision: string,
+  knownMessageCount: number | undefined,
+): SdkMessagesJsonlGeneration | undefined {
+  const match = generations.find((generation) => generation.revision === knownRevision)
+  if (!match) return undefined
+  if (knownMessageCount !== undefined && knownMessageCount !== match.messageCount) return undefined
+  return match
+}
+
+/** 构造只携带基线之后追加尾部的增量响应。 */
+function buildDeltaSdkMessagesResponse(
+  revision: string,
+  baseRevision: string,
+  messages: SDKMessage[],
+  base: SdkMessagesJsonlGeneration,
+): AgentSdkMessagesResponse {
+  const delta: AgentSdkMessagesDelta = {
+    baseRevision,
+    baseMessageCount: base.messageCount,
+    totalMessageCount: messages.length,
+  }
+  return {
+    revision,
+    notModified: false,
+    // 只复制新增尾部引用，不重新解析，也不序列化历史消息。
+    messages: messages.slice(base.messageCount),
+    delta,
+  }
 }
 
 function parseStoredSdkMessageLines(lines: string[], id: string): SDKMessage[] {
@@ -897,11 +935,14 @@ export async function getAgentSessionSDKMessagesAsync(id: string): Promise<SDKMe
  * 版本化异步读取会话 SDKMessage。
  *
  * 当 knownRevision 与当前文件 revision 一致时返回 notModified 且不携带 messages；
- * 否则返回完整消息数组与最新 revision。文件不存在时 revision 为 missing。
+ * 否则默认返回完整消息数组与最新 revision（文件不存在时 revision 为 missing）。
+ * 仅在调用方显式传入 acceptDelta 且 knownRevision 仍处于缓存追加链的世代历史上时，
+ * 才只返回基线之后的追加尾部并在响应中附带 delta；任何不满足条件的情况一律回退完整快照。
  */
 export async function getAgentSessionSDKMessagesVersioned(
   id: string,
   knownRevision?: string,
+  options?: SdkMessagesVersionedOptions,
 ): Promise<AgentSdkMessagesResponse> {
   const filePath = getAgentSessionMessagesPath(id)
 
@@ -917,18 +958,42 @@ export async function getAgentSessionSDKMessagesVersioned(
     return { revision, notModified: false, messages: [] }
   }
 
-  const revision = buildSdkMessagesRevision(stats.mtimeMs, stats.size)
+  const revision = buildSdkMessagesFileRevision(stats)
   if (knownRevision && knownRevision === revision) {
     return { revision, notModified: true }
   }
 
-  const cached = sdkMessagesCache.lookup(filePath, stats)
-  if (cached) {
-    return { revision, notModified: false, messages: cached }
+  // 只有显式 acceptDelta 且基线是真实文件 revision 时才尝试增量；missing 基线无世代可言。
+  const wantsDelta = options?.acceptDelta === true
+    && typeof knownRevision === 'string'
+    && knownRevision.length > 0
+    && knownRevision !== MISSING_SDK_MESSAGES_REVISION
+  const knownMessageCount = typeof options?.knownMessageCount === 'number'
+    && Number.isInteger(options.knownMessageCount)
+    && options.knownMessageCount >= 0
+    ? options.knownMessageCount
+    : undefined
+
+  const cachedState = sdkMessagesCache.lookupState(filePath, stats)
+  if (cachedState) {
+    const base = wantsDelta
+      ? findSeedGeneration(cachedState.generations, knownRevision!, knownMessageCount)
+      : undefined
+    if (base && base.messageCount <= cachedState.messages.length) {
+      return buildDeltaSdkMessagesResponse(revision, knownRevision!, cachedState.messages, base)
+    }
+    return { revision, notModified: false, messages: cachedState.messages }
   }
 
   try {
-    const { messages } = await sdkMessagesCache.readAsync(filePath, stats, id)
+    const { messages, baseGeneration } = await sdkMessagesCache.readAsync(filePath, stats, id, {
+      revision,
+      knownRevision: wantsDelta ? knownRevision : undefined,
+      knownMessageCount: wantsDelta ? knownMessageCount : undefined,
+    })
+    if (baseGeneration && baseGeneration.messageCount <= messages.length) {
+      return buildDeltaSdkMessagesResponse(revision, knownRevision!, messages, baseGeneration)
+    }
     return { revision, notModified: false, messages }
   } catch (error) {
     console.error(`[Agent 会话] 异步读取 SDKMessage 失败 (${id}):`, error)

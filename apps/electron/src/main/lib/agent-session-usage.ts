@@ -16,14 +16,19 @@
  * 开启 prompt caching 后上下文绝大部分落在 cache_read 上，只取 input_tokens 会把
  * 真实占用率严重低估、令 daily 安全阀几乎无法触发。
  *
- * 性能：从文件尾部反向逐行惰性解析，命中第一条带 usage 的消息即返回，
- * 避免对整份会话 JSONL 全量 JSON.parse（高频 daily 任务一天可触发数百次）。
+ * 性能：从文件尾部按 64KiB 块倒读（openSync/readSync/closeSync），跨块的行先以字节
+ * 片段缓存、拼成完整行后才做 UTF-8 解码与 JSON.parse，命中第一条带 usage 的消息即
+ * 返回；不再对整份会话 JSONL 全量同步读取与切分（高频 daily 任务一天可触发数百次，
+ * 长会话可达十余 MB）。块边界不会切断 UTF-8 多字节字符，超长行会继续向前扩展。
  */
 
 import { calculateContextUsageRatio, inferContextWindow } from '@proma/shared'
 import type { SDKAssistantMessage, SDKResultMessage } from '@proma/shared'
-import { existsSync, readFileSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { getAgentSessionMessagesPath } from './config-paths'
+
+/** 尾部倒读的块大小：命中通常落在最后一块，只需一次 readSync。 */
+const TAIL_READ_CHUNK_BYTES = 64 * 1024
 
 interface UsageTokens {
   input_tokens: number
@@ -42,52 +47,161 @@ function sumUsedTokens(usage: UsageTokens): number {
   )
 }
 
-export function getSessionContextUsageRatio(sessionId: string): number | undefined {
-  const filePath = getAgentSessionMessagesPath(sessionId)
-  if (!existsSync(filePath)) return undefined
+/** 单行解析结果：matched=false 继续向前找；matched=true 时 ratio 可能就是 undefined。 */
+type LineUsageMatch =
+  | { matched: false }
+  | { matched: true; ratio: number | undefined }
 
-  let lines: string[]
+/** 按原有规则解析一行 JSONL，判断是否命中带 usage 的 result/assistant 消息。 */
+function matchUsageLine(line: string): LineUsageMatch {
+  if (!line || !line.trim()) return { matched: false }
+
+  let parsed: unknown
   try {
-    lines = readFileSync(filePath, 'utf-8').split('\n')
+    parsed = JSON.parse(line)
   } catch {
-    return undefined
+    return { matched: false }
+  }
+  // 合法 JSON 但不是消息对象（如 null / 数字 / 字符串）：按无效行跳过。
+  if (parsed === null || typeof parsed !== 'object') return { matched: false }
+
+  const msg = parsed as { type?: string }
+
+  if (msg.type === 'result') {
+    const result = parsed as SDKResultMessage
+    if (!result.usage) return { matched: false }
+    const usedTokens = sumUsedTokens(result.usage)
+    const contextWindow = pickResultContextWindow(result)
+    return { matched: true, ratio: calculateContextUsageRatio(usedTokens, contextWindow) }
   }
 
-  // 从尾部反向找最后一条带 usage 的 SDK 消息（result 优先，因为它带 modelUsage.contextWindow）。
-  // 命中即返回，绝大多数情况下只需解析最后一行（result）或最后几行。
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]
-    if (!line || !line.trim()) continue
+  if (msg.type === 'assistant') {
+    const asst = parsed as SDKAssistantMessage
+    const usage = asst.message?.usage
+    if (!usage) return { matched: false }
+    const usedTokens = sumUsedTokens(usage)
+    const modelId = asst._channelModelId ?? asst.message?.model
+    const contextWindow = inferContextWindow(modelId)
+    return { matched: true, ratio: calculateContextUsageRatio(usedTokens, contextWindow) }
+  }
 
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(line)
-    } catch {
-      continue
+  return { matched: false }
+}
+
+/**
+ * 把当前块内的 [start, end) 与右侧已读到的半行片段拼成完整一行并解码为 UTF-8。
+ *
+ * pending 按从右到左的顺序存放跨块片段（pending[0] 最靠右），只有完整行才会走到
+ * 这里，因此解码不会落在多字节字符中间。
+ */
+function decodeCompleteLine(
+  chunk: Buffer,
+  start: number,
+  end: number,
+  pending: readonly Buffer[],
+): string {
+  if (pending.length === 0) return chunk.toString('utf-8', start, end)
+
+  let total = end - start
+  for (const part of pending) total += part.length
+  const merged = Buffer.allocUnsafe(total)
+  chunk.copy(merged, 0, start, end)
+  let offset = end - start
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const part = pending[i]
+    if (!part) continue
+    part.copy(merged, offset)
+    offset += part.length
+  }
+  return merged.toString('utf-8')
+}
+
+/**
+ * 从文件尾部按块倒读，逆序找到第一条带 usage 的 result/assistant 消息。
+ *
+ * 行边界只认 '\n'（CRLF 的 '\r' 属于行内容，交给 JSON.parse 当尾随空白处理）。
+ * 正在跨块的行以字节片段暂存，直至遇到前一个换行或文件头才拼接解码。
+ */
+function readUsageRatioFromTail(fd: number, fileSize: number): number | undefined {
+  let position = fileSize
+  /** 从右往左收集的未完成行片段：pending[0] 最靠右。 */
+  const pending: Buffer[] = []
+
+  while (position > 0) {
+    const readStart = Math.max(0, position - TAIL_READ_CHUNK_BYTES)
+    const length = position - readStart
+    const chunk = Buffer.allocUnsafe(length)
+    let filled = 0
+    while (filled < length) {
+      const bytesRead = readSync(fd, chunk, filled, length - filled, readStart + filled)
+      if (bytesRead <= 0) break
+      filled += bytesRead
     }
+    if (filled === 0) break
+    const buffer = filled === length ? chunk : chunk.subarray(0, filled)
+    position = readStart
 
-    const msg = parsed as { type?: string }
+    let end = buffer.length
+    while (end > 0) {
+      const newlineIndex = buffer.lastIndexOf(0x0a, end - 1)
+      if (newlineIndex === -1) {
+        // 本块没有换行：整段属于跨块行的右侧一部分，交给更靠前的块拼接。
+        pending.push(buffer.subarray(0, end))
+        break
+      }
 
-    if (msg.type === 'result') {
-      const result = parsed as SDKResultMessage
-      if (!result.usage) continue
-      const usedTokens = sumUsedTokens(result.usage)
-      const contextWindow = pickResultContextWindow(result)
-      return calculateContextUsageRatio(usedTokens, contextWindow)
+      const line = decodeCompleteLine(buffer, newlineIndex + 1, end, pending)
+      pending.length = 0
+      const match = matchUsageLine(line)
+      if (match.matched) return match.ratio
+
+      if (newlineIndex === 0) {
+        end = 0
+        break
+      }
+      end = newlineIndex
     }
+  }
 
-    if (msg.type === 'assistant') {
-      const asst = parsed as SDKAssistantMessage
-      const usage = asst.message?.usage
-      if (!usage) continue
-      const usedTokens = sumUsedTokens(usage)
-      const modelId = asst._channelModelId ?? asst.message?.model
-      const contextWindow = inferContextWindow(modelId)
-      return calculateContextUsageRatio(usedTokens, contextWindow)
+  // 到达文件头仍没有前置换行：pending 合起来就是文件第一行（无末尾换行时的唯一行）。
+  if (pending.length > 0) {
+    let total = 0
+    for (const part of pending) total += part.length
+    const merged = Buffer.allocUnsafe(total)
+    let offset = 0
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const part = pending[i]
+      if (!part) continue
+      part.copy(merged, offset)
+      offset += part.length
     }
+    const match = matchUsageLine(merged.toString('utf-8'))
+    if (match.matched) return match.ratio
   }
 
   return undefined
+}
+
+export function getSessionContextUsageRatio(sessionId: string): number | undefined {
+  const filePath = getAgentSessionMessagesPath(sessionId)
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, 'r')
+    const { size } = fstatSync(fd)
+    if (size <= 0) return undefined
+    return readUsageRatioFromTail(fd, size)
+  } catch {
+    // 文件不存在、不可读或读取失败：占用率未知。
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 关闭失败忽略：读取结果已经确定。
+      }
+    }
+  }
 }
 
 /**

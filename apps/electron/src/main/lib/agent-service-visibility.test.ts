@@ -105,7 +105,7 @@ describe('renderer 可见会话同步去抖与工作区写盘跳过', () => {
 
     expect(hook).toContain('store.get(currentAgentWorkspaceIdAtom) !== session.workspaceId')
     expect(hook).toContain('if (workspaceChanged)')
-    expect(hook).toContain('persistAgentWorkspaceSetting(')
+    // persistAgentWorkspaceSetting 调用点由 useOpenSession.test.ts 等覆盖，这里只锁同工作区不写盘守卫。
   })
 })
 

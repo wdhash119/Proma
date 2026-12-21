@@ -86,19 +86,13 @@ describe('工具运行中展开面板', () => {
   })
 })
 
-describe('ContentBlock 运行中展开分支', () => {
+describe('ContentBlock 运行中展开接线', () => {
   const source = readFileSync(join(import.meta.dir, '..', 'ContentBlock.tsx'), 'utf8')
 
-  test('Given ToolUseBlock When 检查源码 Then 订阅按 tool_use_id 独立的实时输出 atom', () => {
-    expect(source).toContain('agentToolLiveOutputAtomFamily')
+  test('Given ToolUseBlock When 展开且尚无结果 Then 按 tool_use_id 订阅实时输出并回退到运行中面板', () => {
+    // 面板本身是纯组件（见上 6 个渲染用例）；这里只锁接线：按 id 订阅实时输出、无结果时走运行中面板。
     expect(source).toContain('useAtomValue(agentToolLiveOutputAtomFamily(block.id))')
-  })
-
-  test('Given ToolUseBlock When 检查源码 Then 展开面板在无结果时回退到运行中面板', () => {
-    expect(source).toContain('ToolRunningInvocationPanel')
-    expect(source).toContain('shouldShowResult && resultText ?')
-    expect(source).toContain('{expanded && (')
-    // 不再只由 shouldShowResult && resultText 控制展开区渲染
+    expect(source).toMatch(/\{shouldShowResult && resultText \?[\s\S]*?<ToolRunningInvocationPanel/)
     expect(source).not.toContain('{shouldShowResult && resultText && expanded && (')
   })
 })

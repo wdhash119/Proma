@@ -24,9 +24,10 @@ import {
   getWorkspaceSkillsDir,
   getWorkspaceFilesDir,
   getInactiveSkillsDir,
-  getDefaultSkillsDir,
+  getBundledDefaultSkillsDir,
+  getLegacyDefaultSkillsCacheDir,
+  getDefaultSkillsMigrationStatePath,
   parseSkillVersion,
-  RETIRED_DEFAULT_SKILL_SLUGS,
   isRetiredDefaultSkill,
 } from './config-paths'
 import { getMainRepoRoot, normalizeGitRoot } from './git-diff-service'
@@ -264,36 +265,6 @@ export function getProjectFilesPath(workspaceSlug: string): string {
   return getAgentWorkspaceBySlug(workspaceSlug)?.projectRootPath ?? getWorkspaceFilesDir(workspaceSlug)
 }
 
-/** 将 ~/.proma/default-skills/ 的内容逐个复制到工作区 skills/ 目录 */
-function copyDefaultSkills(workspaceSlug: string, options: { throwOnError?: boolean } = {}): void {
-  const defaultDir = getDefaultSkillsDir()
-  const targetDir = getWorkspaceSkillsDir(workspaceSlug)
-
-  try {
-    const entries = readdirSync(defaultDir, { withFileTypes: true })
-    if (entries.length === 0) {
-      console.warn(`[Agent 工作区] 默认 Skills 模板为空，工作区 Skills 未初始化: ${workspaceSlug}`)
-      return
-    }
-
-    for (const entry of entries) {
-      if (!entry.isDirectory() || isRetiredDefaultSkill(entry.name)) continue
-      const source = join(defaultDir, entry.name)
-      const target = join(targetDir, entry.name)
-      try {
-        cpSync(source, target, { recursive: true, filter: skillCopyFilter })
-      } catch (err) {
-        console.warn(`[Agent 工作区] 复制默认 Skill 失败 (${workspaceSlug}/${entry.name}):`, err)
-        if (options.throwOnError) throw err
-      }
-    }
-    console.log(`[Agent 工作区] 已复制默认 Skills 到: ${workspaceSlug}`)
-  } catch (err) {
-    console.error(`[Agent 工作区] 复制默认 Skills 失败 (${workspaceSlug}):`, err)
-    if (options.throwOnError) throw err
-  }
-}
-
 type InternalCreateWorkspaceInput = CreateAgentWorkspaceInput & { kind?: AgentWorkspaceKind }
 
 interface CreateWorkspaceInternalOptions {
@@ -365,7 +336,6 @@ async function createWorkspaceInternal(
 
   try {
     getAgentWorkspacePath(slug)
-    copyDefaultSkills(slug, { throwOnError: true })
   } catch (error) {
     const workspacesRoot = resolve(getAgentWorkspacesDir())
     const workspaceDir = resolve(join(workspacesRoot, slug))
@@ -601,7 +571,6 @@ export function ensureDefaultWorkspace(): AgentWorkspace {
     }
 
     getAgentWorkspacePath('default')
-    copyDefaultSkills('default')
 
     index.workspaces.push(defaultWs)
     writeIndex(index)
@@ -614,140 +583,77 @@ export function ensureDefaultWorkspace(): AgentWorkspace {
   return defaultWs
 }
 
-// ===== 默认 Skills 自动升级 =====
+// ===== 内置 Skills（应用 bundle 共享只读根） =====
 
-/** 从单个工作区的 active 与 inactive 目录清理已退役的内置 Skills。 */
-function removeRetiredDefaultSkillsFromWorkspace(workspace: AgentWorkspace): void {
-  const skillDirs = [
-    { state: 'active', path: getWorkspaceSkillsDir(workspace.slug) },
-    { state: 'inactive', path: getInactiveSkillsDir(workspace.slug) },
-  ]
+/** 内置 Skill 只读时的统一错误文案。 */
+export const BUNDLED_SKILL_READ_ONLY_MESSAGE = 'PROMA 内置 Skill 为共享只读，请先复制为项目副本后再编辑'
 
-  for (const skillDir of skillDirs) {
-    for (const slug of RETIRED_DEFAULT_SKILL_SLUGS) {
-      const targetPath = join(skillDir.path, slug)
-      if (!existsSync(targetPath)) continue
-
-      try {
-        rmSyncWithRetry(targetPath, { recursive: true, force: true })
-        console.log(`[Agent 工作区] 已移除退役默认 Skill: ${workspace.slug}/${slug} (${skillDir.state})`)
-      } catch (err) {
-        console.warn(`[Agent 工作区] 移除退役默认 Skill 失败 (${workspace.slug}/${slug}, ${skillDir.state}):`, err)
-      }
-    }
-  }
+function isSafeSkillSlug(value: string): boolean {
+  return value.length > 0
+    && value !== '.'
+    && value !== '..'
+    && !value.includes('/')
+    && !value.includes('\\')
+    && !value.includes('\u0000')
 }
 
-/**
- * 同步默认 Skills 到所有工作区。规则：
- * - 缺失：注入到 skills/（active），让升级后新增的内置 Skill 对老用户立即可用
- * - 已存在（active 或 inactive）：比较 SKILL.md 的 version，bundled 更新时才覆盖
- *   （保留用户停用决定 — 在 inactive 的依然在 inactive；同时避免每次启动
- *    全量 cpSync 4MB+ 文件阻塞主进程）
- */
-export function upgradeDefaultSkillsInWorkspaces(): void {
-  const defaultDir = getDefaultSkillsDir()
+/** 获取某个内置 Skill 在应用 bundle 内的目录；不存在时返回 null。 */
+export function getBundledDefaultSkillFolder(skillSlug: string): string | null {
+  if (!isSafeSkillSlug(skillSlug) || isRetiredDefaultSkill(skillSlug)) return null
+  const root = getBundledDefaultSkillsDir()
+  if (!root) return null
+  const skillDir = join(root, skillSlug)
+  return existsSync(join(skillDir, 'SKILL.md')) ? skillDir : null
+}
 
-  interface DefaultSkillInfo {
-    version: string
-    sourcePath: string
-  }
-  const defaultSkills = new Map<string, DefaultSkillInfo>()
+export function isBundledDefaultSkill(skillSlug: string): boolean {
+  return getBundledDefaultSkillFolder(skillSlug) !== null
+}
 
+/** 扫描应用内置 Skills，并按当前工作区的禁用名单设置 enabled。 */
+function getBundledDefaultSkills(workspaceSlug: string): SkillMeta[] {
+  const root = getBundledDefaultSkillsDir()
+  if (!root) return []
+  const disabled = getDisabledDefaultSkillSlugs(workspaceSlug)
+  return scanSkillsInDir(root, true)
+    .filter((skill) => !isRetiredDefaultSkill(skill.slug))
+    .map((skill) => ({
+      ...skill,
+      source: 'builtin' as const,
+      enabled: !disabled.has(skill.slug),
+    }))
+}
+
+export function readBundledSkillContent(skillSlug: string): string | undefined {
+  const folder = getBundledDefaultSkillFolder(skillSlug)
+  if (!folder) return undefined
+  const mdPath = join(folder, 'SKILL.md')
+  if (!existsSync(mdPath)) return undefined
+  return readFileSync(mdPath, 'utf-8')
+}
+
+// ===== 旧版内置 Skills 副本迁移（一次性） =====
+
+const DEFAULT_SKILLS_MIGRATION_VERSION = 2
+
+interface DefaultSkillsMigrationState {
+  version: number
+  migratedAt: string
+}
+
+function hasCompletedDefaultSkillsMigration(): boolean {
+  const statePath = getDefaultSkillsMigrationStatePath()
+  if (!existsSync(statePath)) return false
   try {
-    const entries = readdirSync(defaultDir, { withFileTypes: true })
-    for (const entry of entries) {
-      if (!entry.isDirectory() || isRetiredDefaultSkill(entry.name)) continue
-      const sourcePath = join(defaultDir, entry.name)
-      defaultSkills.set(entry.name, {
-        version: parseSkillVersion(sourcePath),
-        sourcePath,
-      })
-    }
+    const parsed = JSON.parse(readFileSync(statePath, 'utf-8')) as Partial<DefaultSkillsMigrationState>
+    return parsed.version === DEFAULT_SKILLS_MIGRATION_VERSION
   } catch {
-    return
-  }
-
-  const index = readIndex()
-
-  for (const workspace of index.workspaces) {
-    removeRetiredDefaultSkillsFromWorkspace(workspace)
-    if (defaultSkills.size === 0) continue
-
-    const activeDir = getWorkspaceSkillsDir(workspace.slug)
-    const inactiveDir = getInactiveSkillsDir(workspace.slug)
-
-    for (const [slug, info] of defaultSkills) {
-      const activePath = join(activeDir, slug)
-      const inactivePath = join(inactiveDir, slug)
-
-      if (existsSync(activePath)) {
-        const currentVer = parseSkillVersion(activePath)
-        if (compareSemver(info.version, currentVer) > 0) {
-          if (safeReplaceSkillDir(info.sourcePath, activePath)) {
-            console.log(
-              `[Agent 工作区] 已升级默认 Skill: ${workspace.slug}/${slug} (active, ${currentVer} → ${info.version})`,
-            )
-          } else {
-            console.warn(
-              `[Agent 工作区] 升级默认 Skill 失败 (${workspace.slug}/${slug}, active)，跳过`,
-            )
-          }
-        }
-        continue
-      }
-
-      if (existsSync(inactivePath)) {
-        const currentVer = parseSkillVersion(inactivePath)
-        if (compareSemver(info.version, currentVer) > 0) {
-          if (safeReplaceSkillDir(info.sourcePath, inactivePath)) {
-            console.log(
-              `[Agent 工作区] 已升级默认 Skill: ${workspace.slug}/${slug} (inactive, ${currentVer} → ${info.version})`,
-            )
-          } else {
-            console.warn(
-              `[Agent 工作区] 升级默认 Skill 失败 (${workspace.slug}/${slug}, inactive)，跳过`,
-            )
-          }
-        }
-        continue
-      }
-
-      try {
-        if (!existsSync(activeDir)) mkdirSync(activeDir, { recursive: true })
-        cpSync(info.sourcePath, activePath, { recursive: true, filter: skillCopyFilter })
-        console.log(`[Agent 工作区] 已注入新默认 Skill: ${workspace.slug}/${slug} → active`)
-      } catch (err) {
-        console.warn(`[Agent 工作区] 注入默认 Skill 失败 (${workspace.slug}/${slug}):`, err)
-      }
-    }
-  }
-}
-
-/**
- * 安全替换一个 skill 目录：先 rmSync 再 cpSync，每步独立 try/catch。
- *
- * 直接 cpSync({ force: true }) 在目标存在只读文件（如 .git/objects/ 下的 0444
- * 文件）时会因 EACCES 失败；rmSync({ force: true }) 不依赖目标文件的写权限，
- * 仅需父目录可写即可 unlink。这种"先删后拷"也修正了 cpSync 的合并语义——
- * bundle 已删除的文件能从用户目录中真正消失。
- *
- * @returns 成功返回 true；任何步骤失败返回 false（已记录日志，不抛出）
- */
-function safeReplaceSkillDir(sourcePath: string, targetPath: string): boolean {
-  try {
-    rmSyncWithRetry(targetPath, { recursive: true, force: true })
-    cpSync(sourcePath, targetPath, { recursive: true, filter: skillCopyFilter })
-    return true
-  } catch (err) {
-    console.warn(`[Agent 工作区] safeReplaceSkillDir 失败 (${targetPath}):`, err)
     return false
   }
 }
 
-/** 防御性目录基名集合：复制 skill 时永远跳过这些目录，避免 .git 0444 文件、
- *  node_modules 文件爆炸等场景把启动期同步链路炸掉。 */
-const SKILL_COPY_BLOCKLIST = new Set([
+/** 旧副本与基准比对时忽略的运行时生成目录/文件（不属于用户对 Skill 的修改）。 */
+const SKILL_COMPARISON_IGNORE_NAMES = new Set([
   '.git',
   '.DS_Store',
   'node_modules',
@@ -756,21 +662,205 @@ const SKILL_COPY_BLOCKLIST = new Set([
   '.cache',
   '.turbo',
   '__pycache__',
+  '__pypackages__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.hypothesis',
+  '.gradle',
 ])
 
-function skillCopyFilter(src: string): boolean {
-  return !SKILL_COPY_BLOCKLIST.has(basename(src))
+const SKILL_COMPARISON_MAX_FILE_BYTES = 16 * 1024 * 1024
+
+/** 对比文本文件时统一换行（旧版 Windows 副本可能是 CRLF），二进制按原始字节。 */
+function normalizeSkillFileContent(buffer: Buffer): Buffer {
+  if (buffer.includes(0)) return buffer
+  const text = buffer.toString('utf8')
+  // 非合法 UTF-8（二进制）按原始字节比较，避免替换字符把不同内容折叠成相同值。
+  if (!Buffer.from(text, 'utf8').equals(buffer)) return buffer
+  return Buffer.from(text.replace(/\r\n/g, '\n'), 'utf8')
 }
 
-/** 比较两个 semver 版本字符串，返回值 >0 表示 a 更新 */
-function compareSemver(a: string, b: string): number {
-  const pa = a.split('.').map(Number)
-  const pb = b.split('.').map(Number)
-  for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (diff !== 0) return diff
+/** 读取 Skill 目录下可比对的文件集；过大文件保守视为已修改，避免迁移时大内存读取。 */
+function collectComparableSkillFiles(rootDir: string): Map<string, Buffer> | null {
+  const files = new Map<string, Buffer>()
+  const walk = (dir: string): boolean => {
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return false
+    }
+    for (const entry of entries) {
+      if (SKILL_COMPARISON_IGNORE_NAMES.has(entry.name)) continue
+      if (entry.isFile() && entry.name.endsWith('.pyc')) continue
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (!walk(fullPath)) return false
+        continue
+      }
+      if (!entry.isFile()) return false
+      try {
+        if (statSync(fullPath).size > SKILL_COMPARISON_MAX_FILE_BYTES) return false
+        files.set(
+          relative(rootDir, fullPath).replace(/\\/g, '/'),
+          normalizeSkillFileContent(readFileSync(fullPath)),
+        )
+      } catch {
+        return false
+      }
+    }
+    return true
   }
-  return 0
+  return walk(rootDir) ? files : null
+}
+
+/** 判断旧工作区副本与基准目录是否内容一致（忽略换行差异与运行噪声）。 */
+function areSkillDirectoriesIdentical(aDir: string, bDir: string): boolean {
+  const aFiles = collectComparableSkillFiles(aDir)
+  const bFiles = collectComparableSkillFiles(bDir)
+  if (!aFiles || !bFiles || aFiles.size !== bFiles.size) return false
+  for (const [relativePath, aContent] of aFiles) {
+    const bContent = bFiles.get(relativePath)
+    if (!bContent || !aContent.equals(bContent)) return false
+  }
+  return true
+}
+
+function migrateWorkspaceLegacyDefaultSkills(
+  workspace: AgentWorkspace,
+  bundleRoot: string,
+  defaultSlugs: ReadonlySet<string>,
+  legacyCacheRoot: string | null,
+  legacyCacheSlugs: ReadonlySet<string>,
+): void {
+  const workspaceDir = getAgentWorkspacePath(workspace.slug)
+  const skillDirs = [
+    { state: 'active', dir: join(workspaceDir, 'skills') },
+    { state: 'inactive', dir: join(workspaceDir, 'skills-inactive') },
+  ]
+  const disabled = new Set(getDisabledDefaultSkillSlugs(workspace.slug))
+  let disabledChanged = false
+
+  for (const { state, dir } of skillDirs) {
+    if (!existsSync(dir)) continue
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch (err) {
+      console.warn(`[Agent 工作区] 读取旧 Skill 目录失败 (${workspace.slug}/${state}):`, err)
+      continue
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const slug = entry.name
+      const legacyPath = join(dir, slug)
+      try {
+        if (isRetiredDefaultSkill(slug)) {
+          rmSyncWithRetry(legacyPath, { recursive: true, force: true })
+          console.log(`[Agent 工作区] 已清理退役内置 Skill 副本: ${workspace.slug}/${slug} (${state})`)
+          continue
+        }
+        const isBundleDefault = defaultSlugs.has(slug)
+        const isLegacyCachedDefault = legacyCacheRoot !== null && legacyCacheSlugs.has(slug)
+        if (!isBundleDefault && !isLegacyCachedDefault) continue
+
+        // 以当前 bundle 与旧版缓存模板任一一致作为“未修改旧副本”的判据：
+        // 旧缓存可能落后于当前 bundle（甚至含已退役 slug），但其副本仍是自动复制的旧默认 Skill。
+        const referencePaths: string[] = []
+        if (isBundleDefault) referencePaths.push(join(bundleRoot, slug))
+        if (isLegacyCachedDefault && legacyCacheRoot) referencePaths.push(join(legacyCacheRoot, slug))
+        const identical = referencePaths.some((reference) => areSkillDirectoriesIdentical(legacyPath, reference))
+        if (state === 'inactive') {
+          if (!disabled.has(slug)) {
+            disabled.add(slug)
+            disabledChanged = true
+          }
+          if (identical) {
+            rmSyncWithRetry(legacyPath, { recursive: true, force: true })
+            console.log(`[Agent 工作区] 已移除旧内置 Skill 副本并保留停用状态: ${workspace.slug}/${slug}`)
+          } else {
+            console.log(`[Agent 工作区] 保留用户修改过的停用 Skill 副本: ${workspace.slug}/${slug}`)
+          }
+        } else if (identical) {
+          rmSyncWithRetry(legacyPath, { recursive: true, force: true })
+          console.log(`[Agent 工作区] 已移除旧内置 Skill 副本: ${workspace.slug}/${slug}`)
+        } else {
+          if (disabled.delete(slug)) disabledChanged = true
+          console.log(`[Agent 工作区] 保留用户修改过的 Skill 作为项目覆盖: ${workspace.slug}/${slug}`)
+        }
+      } catch (err) {
+        console.warn(`[Agent 工作区] 迁移旧内置 Skill 副本失败 (${workspace.slug}/${slug}):`, err)
+      }
+    }
+  }
+
+  if (disabledChanged) {
+    const config = readWorkspaceConfig(workspace.slug)
+    writeWorkspaceConfig(workspace.slug, {
+      ...config,
+      disabledDefaultSkillSlugs: [...disabled].sort(),
+    })
+  }
+}
+
+/**
+ * 一次性迁移旧版默认 Skills 副本到共享只读根模型。
+ *
+ * - 工作区中与当前 bundle 或旧版缓存模板一致的内置副本：删除；位于 skills-inactive/ 时写入该工作区禁用名单
+ *   （比对忽略 CRLF 换行差异与 __pycache__ / .pyc 等运行噪声）
+ * - 工作区中被用户修改过的内置副本：保留为项目级覆盖，不加入禁用名单（停用副本仍保留停用状态）
+ * - 退役内置副本（含闭源版遗留默认 Skill）与旧版 ~/.proma/default-skills 缓存：清理
+ * - 完成后写入版本标记，后续启动直接跳过
+ */
+export function migrateLegacyDefaultSkills(): void {
+  if (hasCompletedDefaultSkillsMigration()) return
+
+  const bundleRoot = getBundledDefaultSkillsDir()
+  if (!bundleRoot) {
+    console.warn('[Agent 工作区] 未找到内置 default-skills 目录，跳过旧内置 Skill 迁移')
+    return
+  }
+
+  const defaultSlugs = new Set(
+    scanSkillsInDir(bundleRoot, true)
+      .map((skill) => skill.slug)
+      .filter((slug) => !isRetiredDefaultSkill(slug)),
+  )
+
+  const legacyCacheDir = getLegacyDefaultSkillsCacheDir()
+  const legacyCacheRoot = existsSync(legacyCacheDir) ? legacyCacheDir : null
+  const legacyCacheSlugs = new Set(
+    legacyCacheRoot
+      ? scanSkillsInDir(legacyCacheRoot, true).map((skill) => skill.slug)
+      : [],
+  )
+
+  const index = readIndex()
+  for (const workspace of index.workspaces) {
+    migrateWorkspaceLegacyDefaultSkills(workspace, bundleRoot, defaultSlugs, legacyCacheRoot, legacyCacheSlugs)
+  }
+
+  if (legacyCacheRoot) {
+    try {
+      rmSyncWithRetry(legacyCacheDir, { recursive: true, force: true })
+      console.log(`[Agent 工作区] 已清理旧版默认 Skills 缓存: ${legacyCacheDir}`)
+    } catch (err) {
+      console.warn('[Agent 工作区] 清理旧版默认 Skills 缓存失败:', err)
+    }
+  }
+
+  try {
+    writeJsonFileAtomic(getDefaultSkillsMigrationStatePath(), {
+      version: DEFAULT_SKILLS_MIGRATION_VERSION,
+      migratedAt: new Date().toISOString(),
+    } satisfies DefaultSkillsMigrationState)
+  } catch (err) {
+    console.warn('[Agent 工作区] 写入内置 Skills 迁移标记失败，将在下次启动重试:', err)
+    throw err
+  }
+  console.log(`[Agent 工作区] 内置 Skills 共享根迁移完成（检查工作区 ${index.workspaces.length} 个）`)
 }
 
 // ===== MCP 配置管理 =====
@@ -900,7 +990,7 @@ export function getWorkspaceCapabilities(workspaceSlug: string): WorkspaceCapabi
   const mcpConfig = getWorkspaceMcpConfig(workspaceSlug)
   // 能力摘要供 UI 状态展示和变更提示使用；保留 inactive Skill 才能将
   // skills/ ↔ skills-inactive/ 的移动识别为启用/关闭，而非移除/新增。
-  // Agent 运行时仍只从 skills/ 读取实际启用的 Skill。
+  // 同时合并共享内置根并按工作区禁用名单计算 enabled（Agent 运行时同源过滤）。
   const skills = getAllWorkspaceSkills(workspaceSlug)
   const builtinMcpServers = listBuiltinMcpServers()
   const memory = getWorkspaceMemorySummary(workspaceSlug)
@@ -924,10 +1014,8 @@ export function getWorkspaceCapabilities(workspaceSlug: string): WorkspaceCapabi
 }
 
 export function deleteWorkspaceSkill(workspaceSlug: string, skillSlug: string): void {
-  const skillsDir = getWorkspaceSkillsDir(workspaceSlug)
-  const skillPath = join(skillsDir, skillSlug)
-
-  if (!existsSync(skillPath)) {
+  const skillPath = resolveSkillDir(workspaceSlug, skillSlug)
+  if (!skillPath) {
     throw new Error(`Skill 不存在: ${skillSlug}`)
   }
 
@@ -986,25 +1074,34 @@ export function scanSkillsInDir(dir: string, enabled: boolean): SkillMeta[] {
   return skills
 }
 
-/** 获取默认 Skills 的 slug 列表（来自 ~/.proma/default-skills/） */
-export function getDefaultSkillSlugs(): string[] {
-  const dir = getDefaultSkillsDir()
-  if (!existsSync(dir)) return []
-
-  try {
-    return readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-  } catch {
-    return []
-  }
-}
-
-/** 获取工作区所有 Skills（含活跃和不活跃），用于设置页 UI */
-export function getAllWorkspaceSkills(workspaceSlug: string): SkillMeta[] {
+/** 扫描工作区自身 skills/ 与 skills-inactive/（不含应用内置共享根）。 */
+export function getWorkspaceLocalSkills(workspaceSlug: string): SkillMeta[] {
   const activeSkills = scanSkillsInDir(getWorkspaceSkillsDir(workspaceSlug), true)
   const inactiveSkills = scanSkillsInDir(getInactiveSkillsDir(workspaceSlug), false)
   return [...activeSkills, ...inactiveSkills]
+}
+
+/** 工作区是否已有同名本地 Skill（active 或 inactive，含覆盖内置的副本）。 */
+export function hasWorkspaceLocalSkill(workspaceSlug: string, skillSlug: string): boolean {
+  return resolveSkillDir(workspaceSlug, skillSlug) !== null
+}
+
+/** 当前工作区已停用（skills-inactive/）的本地 Skill slug 列表，用于运行时遮蔽同名共享 Skill。 */
+export function getInactiveWorkspaceSkillSlugs(workspaceSlug: string): string[] {
+  return scanSkillsInDir(getInactiveSkillsDir(workspaceSlug), false).map((skill) => skill.slug)
+}
+
+/**
+ * 获取工作区可见的全部 Skills：
+ * - 工作区自身 skills/（active + inactive）优先；
+ * - 其后是应用内置共享只读根中的 Skill（被工作区同名项遮罩，并按工作区禁用名单设置 enabled）。
+ */
+export function getAllWorkspaceSkills(workspaceSlug: string): SkillMeta[] {
+  const localSkills = getWorkspaceLocalSkills(workspaceSlug)
+  const localSlugs = new Set(localSkills.map((skill) => skill.slug))
+  const bundledSkills = getBundledDefaultSkills(workspaceSlug)
+    .filter((skill) => !localSlugs.has(skill.slug))
+  return [...localSkills, ...bundledSkills]
 }
 
 /** 在 skills/ 和 skills-inactive/ 之间移动来切换启用/禁用 */
@@ -1040,7 +1137,7 @@ export function getOtherWorkspaceSkills(currentSlug: string): OtherWorkspaceSkil
   for (const workspace of workspaces) {
     if (workspace.slug === currentSlug) continue
 
-    const skills = getAllWorkspaceSkills(workspace.slug)
+    const skills = getWorkspaceLocalSkills(workspace.slug)
     if (skills.length === 0) continue
 
     result.push({
@@ -1083,6 +1180,50 @@ async function withSkillImportLock<T>(targetPath: string, operation: () => Promi
       pendingSkillImports.delete(targetPath)
     }
   }
+}
+
+/**
+ * 将应用内置 Skill 复制为当前工作区的可编辑副本（fork）。
+ *
+ * 副本始终落在 skills/（active）并成为项目级 Skill，遮蔽同名内置版本；
+ * 不写 .source.json，因此不会参与“从源工作区更新”的导入同步流程。
+ */
+export async function forkBundledDefaultSkill(workspaceSlug: string, skillSlug: string): Promise<SkillMeta> {
+  const sourcePath = getBundledDefaultSkillFolder(skillSlug)
+  if (!sourcePath) {
+    throw new Error(`PROMA 内置 Skill 不存在: ${skillSlug}`)
+  }
+
+  const targetSkillsDir = getWorkspaceSkillsDir(workspaceSlug)
+  const targetPath = join(targetSkillsDir, skillSlug)
+  const inactivePath = join(getInactiveSkillsDir(workspaceSlug), skillSlug)
+
+  return withSkillImportLock(targetPath, async () => {
+    if (existsSync(targetPath) || existsSync(inactivePath)) {
+      throw new SkillAlreadyExistsError(skillSlug)
+    }
+
+    const tempPath = join(targetSkillsDir, `.${skillSlug}.forking-${randomUUID()}`)
+    try {
+      await cpAsync(sourcePath, tempPath, { recursive: true })
+      if (existsSync(inactivePath) || !renameIfDestinationAbsentWithRetry(tempPath, targetPath)) {
+        throw new SkillAlreadyExistsError(skillSlug)
+      }
+      const content = await readFileAsync(join(targetPath, 'SKILL.md'), 'utf-8')
+      const meta = parseSkillFrontmatter(content, skillSlug, true)
+      console.log(`[Agent 工作区] 已复制内置 Skill 为项目副本: ${workspaceSlug}/${skillSlug}`)
+      return meta
+    } catch (error) {
+      if (existsSync(tempPath)) {
+        try {
+          rmSyncWithRetry(tempPath, { recursive: true, force: true })
+        } catch (cleanupError) {
+          console.warn(`[Agent 工作区] 清理内置 Skill 副本临时目录失败: ${tempPath}`, cleanupError)
+        }
+      }
+      throw error
+    }
+  })
 }
 
 /**
@@ -1300,6 +1441,7 @@ export function readWorkspaceSkillContent(workspaceSlug: string, skillSlug: stri
   if (!existsSync(mdPath)) throw new Error(`SKILL.md 不存在: ${mdPath}`)
   return readFileSync(mdPath, 'utf-8')
 }
+
 
 export function writeWorkspaceSkillContent(workspaceSlug: string, skillSlug: string, content: string): void {
   const dir = resolveSkillDir(workspaceSlug, skillSlug)
@@ -1864,14 +2006,19 @@ function buildSkillFileTree(rootDir: string, currentDir: string, depth: number):
   return nodes
 }
 
+/** 读取文件树/文件时允许工作区本地 Skill 或共享内置只读 Skill。 */
+function resolveReadableSkillDir(workspaceSlug: string, skillSlug: string): string | null {
+  return resolveSkillDir(workspaceSlug, skillSlug) ?? getBundledDefaultSkillFolder(skillSlug)
+}
+
 export function listSkillFiles(workspaceSlug: string, skillSlug: string): SkillFileNode[] {
-  const dir = resolveSkillDir(workspaceSlug, skillSlug)
+  const dir = resolveReadableSkillDir(workspaceSlug, skillSlug)
   if (!dir) throw new Error(`Skill 不存在: ${workspaceSlug}/${skillSlug}`)
   return buildSkillFileTree(dir, dir, 0)
 }
 
 export function readSkillFile(workspaceSlug: string, skillSlug: string, relativePath: string): SkillFileContent {
-  const dir = resolveSkillDir(workspaceSlug, skillSlug)
+  const dir = resolveReadableSkillDir(workspaceSlug, skillSlug)
   if (!dir) throw new Error(`Skill 不存在: ${workspaceSlug}/${skillSlug}`)
   const abs = resolveSkillChildPath(dir, relativePath)
   if (!existsSync(abs)) throw new Error(`文件不存在: ${relativePath}`)
@@ -1986,6 +2133,8 @@ interface WorkspaceConfig {
   worktreeRepos?: import('@proma/shared').WorkspaceWorktreeRepo[]
   /** CLI integrations disabled only for Proma in this workspace; third-party CLI credentials stay untouched. */
   disabledCliIntegrationIds?: string[]
+  /** 当前工作区禁用的 Proma 内置 Skill slug 名单（不移动共享只读目录）。 */
+  disabledDefaultSkillSlugs?: string[]
   /** User consent for Agent-initiated maintenance of the two AGENTS.md files. */
   projectKnowledgeMaintenanceApproved?: boolean
   /** Internal scheduling metadata only; Markdown remains the long-term memory source. */
@@ -2030,6 +2179,7 @@ function readWorkspaceConfig(workspaceSlug: string): WorkspaceConfig {
       disabledCliIntegrationIds: Array.isArray(data.disabledCliIntegrationIds)
         ? [...new Set(data.disabledCliIntegrationIds.filter((id): id is string => typeof id === 'string' && id.length > 0))]
         : undefined,
+      disabledDefaultSkillSlugs: normalizeDisabledDefaultSkillSlugs(data.disabledDefaultSkillSlugs),
       projectKnowledgeMaintenanceApproved: data.projectKnowledgeMaintenanceApproved === true ? true : undefined,
       // Read the prior public setting only to preserve its cooldown timestamp; its
       // interval is intentionally ignored after switching to the fixed internal cadence.
@@ -2072,6 +2222,18 @@ function readWorkspaceConfig(workspaceSlug: string): WorkspaceConfig {
   }
 }
 
+function normalizeDisabledDefaultSkillSlugs(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const result: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const slug = item.trim()
+    if (!isSafeSkillSlug(slug) || result.includes(slug)) continue
+    result.push(slug)
+  }
+  return result
+}
+
 function writeWorkspaceConfig(workspaceSlug: string, config: WorkspaceConfig): void {
   const configPath = getWorkspaceConfigPath(workspaceSlug)
   writeJsonFileAtomic(configPath, config)
@@ -2080,6 +2242,27 @@ function writeWorkspaceConfig(workspaceSlug: string, config: WorkspaceConfig): v
 /** IDs of CLI integrations that are intentionally disabled only for Proma in this workspace. */
 export function getDisabledCliIntegrationIds(workspaceSlug: string): Set<string> {
   return new Set(readWorkspaceConfig(workspaceSlug).disabledCliIntegrationIds ?? [])
+}
+
+/** 当前工作区禁用的内置 Skill slug 集合。 */
+export function getDisabledDefaultSkillSlugs(workspaceSlug: string): Set<string> {
+  return new Set(readWorkspaceConfig(workspaceSlug).disabledDefaultSkillSlugs ?? [])
+}
+
+/** 切换某个内置 Skill 在当前工作区的启用状态：只写工作区配置名单，不移动共享目录。 */
+export function setBundledDefaultSkillEnabled(workspaceSlug: string, skillSlug: string, enabled: boolean): void {
+  if (!isBundledDefaultSkill(skillSlug)) {
+    throw new Error(`PROMA 内置 Skill 不存在: ${skillSlug}`)
+  }
+  const config = readWorkspaceConfig(workspaceSlug)
+  const disabled = new Set(config.disabledDefaultSkillSlugs ?? [])
+  if (enabled) disabled.delete(skillSlug)
+  else disabled.add(skillSlug)
+  writeWorkspaceConfig(workspaceSlug, {
+    ...config,
+    disabledDefaultSkillSlugs: [...disabled].sort(),
+  })
+  console.log(`[Agent 工作区] 内置 Skill ${enabled ? '启用' : '禁用'}: ${workspaceSlug}/${skillSlug}`)
 }
 
 /**

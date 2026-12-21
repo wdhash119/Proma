@@ -44,3 +44,15 @@ describe('shouldNotifyForWatchFilename', () => {
     expect(shouldNotifyForWatchFilename(null)).toBe(false)
   })
 })
+
+describe('classifyWorkspaceWatchFilename', () => {
+  it('treats workspace config, MCP and skill directories as capability changes', async () => {
+    const { classifyWorkspaceWatchFilename } = await import('./workspace-watcher-utils')
+
+    expect(classifyWorkspaceWatchFilename('demo/config.json')).toBe('capabilities')
+    expect(classifyWorkspaceWatchFilename('demo/mcp.json')).toBe('capabilities')
+    expect(classifyWorkspaceWatchFilename('demo/skills/alpha/SKILL.md')).toBe('capabilities')
+    expect(classifyWorkspaceWatchFilename('demo/skills-inactive/alpha/SKILL.md')).toBe('capabilities')
+    expect(classifyWorkspaceWatchFilename('demo/session/file.txt')).toBe('files')
+  })
+})

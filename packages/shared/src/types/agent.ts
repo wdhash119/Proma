@@ -1418,9 +1418,10 @@ export interface SkillMeta {
   enabled: boolean
   /**
    * Skill 来源：workspace = 当前工作区 skills/（缺省，兼容旧数据），
+   * builtin = Proma 应用内置 default-skills 共享只读根（按工作区禁用名单启停），
    * user-global = 用户全局目录 ~/.AGENTS/skills，由 Proma 只读展示并可全局禁用。
    */
-  source?: 'workspace' | 'user-global'
+  source?: 'workspace' | 'builtin' | 'user-global'
   /** 如果此 Skill 是从其他工作区导入的，则携带来源信息 */
   importSource?: SkillImportSource
   /** 是否有可用更新（源 Skill 版本 > importSource.sourceVersion） */
@@ -2298,14 +2299,14 @@ export const AGENT_IPC_CHANNELS = {
   GET_SKILLS_DIR: 'agent:get-skills-dir',
   /** 使用系统文件管理器打开指定工作区 Skill 的实际目录 */
   OPEN_SKILL_FOLDER: 'agent:open-skill-folder',
-  /** 删除工作区 Skill（用户全局 Skill 会被拒绝） */
+  /** 删除工作区 Skill（用户全局与内置 Skill 会被拒绝） */
   DELETE_SKILL: 'agent:delete-skill',
-  /** 切换 Skill 启用/禁用；用户全局 Skill 走全局禁用名单，不移动磁盘目录 */
+  /** 切换 Skill 启用/禁用；内置与用户全局 Skill 只改各自禁用名单，不移动共享目录 */
   TOGGLE_SKILL: 'agent:toggle-skill',
   /** 获取其他工作区的 Skill 列表 */
   GET_OTHER_WORKSPACE_SKILLS: 'agent:get-other-workspace-skills',
-  /** 获取默认 Skills 的 slug 列表（来自 ~/.proma/default-skills/） */
-  GET_DEFAULT_SKILL_SLUGS: 'agent:get-default-skill-slugs',
+  /** 将 Proma 内置 Skill 复制为当前工作区的可编辑副本（fork） */
+  FORK_DEFAULT_SKILL: 'agent:fork-default-skill',
   /** 从其他工作区批量导入多个 Skill 到当前工作区 */
   BATCH_IMPORT_SKILLS_FROM_WORKSPACES: 'agent:batch-import-skills-from-workspaces',
   /** 从源工作区同步更新已导入的 Skill */

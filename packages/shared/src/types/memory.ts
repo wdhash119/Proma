@@ -140,6 +140,13 @@ export interface MemoryDeleteTargetResult {
   indexRevision?: string
 }
 
+/** 删除历史版本快照的请求；只移除快照文件，不改动当前正文。 */
+export interface MemoryDeleteRevisionInput {
+  target: string
+  id: string
+  workspaceSlug?: string
+}
+
 /** 恢复历史版本的请求；expectedCurrentRevision 用于拒绝并发覆盖。 */
 export interface MemoryRestoreRevisionInput {
   target: string
@@ -366,6 +373,8 @@ export const MEMORY_IPC_CHANNELS = {
   LIST_HISTORY: 'memory:list-history',
   /** 恢复到某个历史版本 */
   RESTORE_REVISION: 'memory:restore-revision',
+  /** 手动删除某个历史版本快照（不影响当前正文） */
+  DELETE_REVISION: 'memory:delete-revision',
   /** 从设置页写入单个目标（正文或单条事实） */
   UPDATE_TARGET: 'memory:update-target',
   /** 删除目标：主题归档，核心记忆清空 */

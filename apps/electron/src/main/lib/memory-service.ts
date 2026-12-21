@@ -841,6 +841,42 @@ export function restoreMemoryRevision(
   }
 }
 
+/**
+ * 手动删除一个历史版本快照。
+ *
+ * 只移除 `.revisions/<id>.json`，不改动当前正文也不生成新快照。
+ * 与读取/恢复复用同一套 ID、目标与符号链接校验，避免越目标或越目录删除。
+ */
+export function deleteMemoryRevision(target: string, id: string, workspaceSlug?: string): void {
+  assertNotLegacyProfileTarget(target, '删除历史版本')
+  const { filePath } = resolveTargetPath(target, workspaceSlug)
+  if (!isValidMemoryRevisionId(target, id)) throw new MemoryError(`非法的历史版本 ID：${id}`)
+  const dir = peekRevisionsDir(filePath)
+  if (!existsSync(dir)) throw new MemoryError(`历史版本不存在：${id}`)
+  const fullPath = resolve(dir, `${id}.json`)
+  if (dirname(fullPath) !== resolve(dir) || !readSnapshot(filePath, target, id)) {
+    throw new MemoryError(`历史版本不存在：${id}`)
+  }
+  let stats: ReturnType<typeof lstatSync>
+  try {
+    stats = lstatSync(fullPath)
+  } catch {
+    throw new MemoryError(`历史版本不存在：${id}`)
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new MemoryError(`历史版本不存在：${id}`)
+  }
+  try {
+    unlinkSync(fullPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new MemoryError(`历史版本不存在：${id}`)
+    }
+    throw new MemoryError(`删除历史版本失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+  console.log(`[记忆] 已删除历史版本: ${target}/${id}`)
+}
+
 // ===== 写入 =====
 
 /**

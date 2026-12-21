@@ -214,6 +214,7 @@ import type {
   ChangeRequestBinding,
   ChangeRequestsActionInput,
   MemoryDocumentPayload,
+  MemoryDeleteRevisionInput,
   MemoryRevisionItem,
   MemorySearchResultItem,
   MemoryRestoreRevisionInput,
@@ -786,9 +787,8 @@ export interface ElectronAPI {
   /** 获取其他工作区的 Skill 列表 */
   getOtherWorkspaceSkills: (currentSlug: string) => Promise<OtherWorkspaceSkillsGroup[]>
 
-  /** 获取默认 Skills 的 slug 列表（来自 ~/.proma/default-skills/） */
-  getDefaultSkillSlugs: () => Promise<string[]>
-
+  /** 将 Proma 内置 Skill 复制为当前工作区的可编辑副本（fork） */
+  forkDefaultSkill: (workspaceSlug: string, skillSlug: string) => Promise<SkillMeta>
 
   /** 从其他工作区批量导入多个 Skill */
   batchImportSkillsFromWorkspaces: (targetSlug: string, selections: import('@proma/shared').BulkImportWorkspaceSelection[]) => Promise<import('@proma/shared').BulkImportSkillsResult>
@@ -1358,6 +1358,7 @@ export interface ElectronAPI {
   searchAllMemory: (query: string, limit?: number) => Promise<MemorySearchResultItem[]>
   listMemoryHistory: (target: string, workspaceSlug?: string, limit?: number) => Promise<MemoryRevisionItem[]>
   restoreMemoryRevision: (input: MemoryRestoreRevisionInput) => Promise<MemoryRestoreRevisionResult>
+  deleteMemoryRevision: (input: MemoryDeleteRevisionInput) => Promise<void>
   updateMemoryTarget: (input: MemoryUpdateTargetInput) => Promise<MemoryUpdateTargetResult>
   deleteMemoryTarget: (input: MemoryDeleteTargetInput) => Promise<MemoryDeleteTargetResult>
   exportMemory: (scope: MemoryExportScope) => Promise<MemoryExportResult>
@@ -2091,8 +2092,8 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_OTHER_WORKSPACE_SKILLS, currentSlug)
   },
 
-  getDefaultSkillSlugs: () => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_DEFAULT_SKILL_SLUGS)
+  forkDefaultSkill: (workspaceSlug: string, skillSlug: string) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.FORK_DEFAULT_SKILL, workspaceSlug, skillSlug)
   },
 
   batchImportSkillsFromWorkspaces: (targetSlug: string, selections: import('@proma/shared').BulkImportWorkspaceSelection[]) => {
@@ -2969,6 +2970,8 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.LIST_HISTORY, target, workspaceSlug, limit),
   restoreMemoryRevision: (input: MemoryRestoreRevisionInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.RESTORE_REVISION, input),
+  deleteMemoryRevision: (input: MemoryDeleteRevisionInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DELETE_REVISION, input),
   updateMemoryTarget: (input: MemoryUpdateTargetInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.UPDATE_TARGET, input),
   deleteMemoryTarget: (input: MemoryDeleteTargetInput) =>

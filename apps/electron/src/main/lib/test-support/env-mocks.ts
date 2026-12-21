@@ -72,7 +72,7 @@
  *
  * 接入后多出的边界：preload 让**所有**测试文件都能拿到 electron mock，于是 bun 里
  * `process.resourcesPath` 为 undefined 时，直接读打包资源路径的调用
- * （`config-paths` 的 `getBundledCliPath` / `seedDefaultSkills`、
+ * （`config-paths` 的 `getBundledCliPath` / `getBundledDefaultSkillsDir`、
  * `officecli-manager` 的 `getBundledOfficeCliPath`）会抛 TypeError——与「无 mock 时
  * `require('electron')` 抛错」等价，不改变可观测行为；
  * `getFlashShBinaryCandidatePaths()` 的 try/catch 会吞掉并回退空数组。需要这些路径的

@@ -49,14 +49,14 @@ import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { recordSkillUsage } from './skill-usage-service'
 import { appendSDKMessages, updateAgentSessionMeta, getAgentSessionMeta, getAgentSessionMessages, removeSDKErrorMessage, updateSDKUserMessageSkillActivations, rewindPiAgentSession, resolveAgentCwd, getActiveWorktreePath, getAgentCwdMode, getSessionWorkbenchLayout, isAgentSessionDeleting, isDefaultAgentSessionTitle } from './agent-session-manager'
-import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved, isWorkspaceTranscriptSearchEnabled } from './agent-workspace-manager'
+import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved, isWorkspaceTranscriptSearchEnabled, getDisabledDefaultSkillSlugs, getInactiveWorkspaceSkillSlugs } from './agent-workspace-manager'
 import { MEMORY_DREAM_ALLOWED_TOOLS, maybeTriggerIdleDream } from './memory-dream-service'
 import { getLocalProjectRootStatus } from './project-root-health'
 import { getMcpApiKeyEnvironment, getMcpOAuthHeaders } from './mcp-oauth-service'
 import { existsSync } from 'node:fs'
-import { getAgentWorkspacePath, getAgentSessionWorkspacePath, getConfigDir, getSdkConfigDir, getWorkspaceSkillsDir, getUserAgentsSkillsDir } from './config-paths'
+import { getAgentWorkspacePath, getAgentSessionWorkspacePath, getConfigDir, getSdkConfigDir, getWorkspaceSkillsDir, getUserAgentsSkillsDir, getBundledDefaultSkillsDir } from './config-paths'
 import { getRuntimeReady } from './runtime-init'
-import { ensureDefaultSkillsReady } from './default-skills-startup'
+import { ensureDefaultSkillsReady } from './default-skills-migration'
 import { getSettings } from './settings-service'
 import { buildLiveCompactQueryInput } from './live-compact-settings'
 import { buildSystemPrompt, buildDynamicContext } from './agent-prompt-builder'
@@ -1521,17 +1521,24 @@ export class AgentOrchestrator {
         piAgentDir: getSdkConfigDir(),
         piSessionDir: join(getSdkConfigDir(), 'sessions'),
         ...(allAdditionalDirectories.length > 0 && { additionalDirectories: allAdditionalDirectories }),
-        ...(workspaceSlug ? {
-          // 工作区 Skills 与用户级全局 Skills（~/.AGENTS/skills/）共同作为 Skill 根目录；
-          // 用户级目录不存在时不注入，避免把不存在的路径传给资源加载器。
-          additionalSkillPaths: [
-            getWorkspaceSkillsDir(workspaceSlug),
-            ...(existsSync(getUserAgentsSkillsDir()) ? [getUserAgentsSkillsDir()] : []),
-          ],
-          // 用户全局 Skill 的开关只写入设置层禁用名单；运行时按名单过滤注入。
-          disabledUserSkillSlugs: appSettings.disabledUserSkillSlugs ?? [],
-          skillWorkspaceSlug: workspaceSlug,
-        } : {}),
+        ...(workspaceSlug ? (() => {
+          // 加载优先级（先加载者按 name / slug 胜出）：工作区本地 Skills（可覆盖内置）→
+          // 应用内置 default-skills 共享只读根 → 用户级全局 Skills（~/.AGENTS/skills/）。
+          // 不存在的用户级/内置目录不注入，避免把不存在的路径传给资源加载器。
+          const bundledDefaultSkillsDir = getBundledDefaultSkillsDir()
+          return {
+            additionalSkillPaths: [
+              getWorkspaceSkillsDir(workspaceSlug),
+              ...(bundledDefaultSkillsDir ? [bundledDefaultSkillsDir] : []),
+              ...(existsSync(getUserAgentsSkillsDir()) ? [getUserAgentsSkillsDir()] : []),
+            ],
+            // 内置与用户全局 Skill 的开关只写入各自禁用名单；运行时按名单过滤注入。
+            disabledUserSkillSlugs: appSettings.disabledUserSkillSlugs ?? [],
+            disabledDefaultSkillSlugs: [...getDisabledDefaultSkillSlugs(workspaceSlug)],
+            disabledWorkspaceSkillSlugs: getInactiveWorkspaceSkillSlugs(workspaceSlug),
+            skillWorkspaceSlug: workspaceSlug,
+          }
+        })() : {}),
         ...(workspace?.sshTarget ? { sshTarget: workspace.sshTarget } : {}),
         ...(mentionedSkills?.length ? { skillMentions: mentionedSkills } : {}),
         onSkillActivated: recordSkillActivation,

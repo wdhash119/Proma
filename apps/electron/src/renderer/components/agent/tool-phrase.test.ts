@@ -31,4 +31,12 @@ describe('工具短语字符上限', () => {
     expect(phrase.label).toContain('…')
     expect(phrase.label).not.toContain(command)
   })
+
+  test('Given 读取共享内置 Skill When 生成短语 Then 显示技能名而不是泛化的 SKILL.md', () => {
+    const phrase = getToolPhrase('Read', {
+      file_path: '/Applications/Proma.app/Contents/Resources/default-skills/pdf/SKILL.md',
+    })
+
+    expect(phrase.label).toContain('读取技能 pdf')
+  })
 })

@@ -108,7 +108,7 @@ extraResources:
     to: officecli
     filter:
       - "**/*"
-  # 默认 Skills 模板（首次启动时同步到 ~/.proma/default-skills/）
+  # 内置默认 Skills 共享只读根（运行时直接加载，不复制到各工作区）
   - from: default-skills
     to: default-skills
     filter:

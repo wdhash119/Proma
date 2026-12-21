@@ -39,14 +39,24 @@ describe('全局 Skill 卡片与详情视图契约', () => {
     expect(source).toContain('全局')
   })
 
-  test('Given 全局 Skill 详情 When 检查 Then 隐藏删除/更新/打开目录并对编辑只读', () => {
+  test('Given 全局与内置 Skill 详情 When 检查 Then 隐藏删除/更新/文件编辑并只读展示', () => {
     const source = readFileSync(join(skillsDirectory, 'SkillDetailView.tsx'), 'utf8')
 
     expect(source).toContain("const isUserGlobal = skill.source === 'user-global'")
-    expect(source).toContain('if (isUserGlobal) return')
-    expect(source).toContain('{!isUserGlobal && skill.hasUpdate && (')
-    expect(source).toContain('{!isBuiltin && !isUserGlobal && (')
-    expect(source).toContain('readOnly={isUserGlobal}')
+    expect(source).toContain("const isBuiltin = skill.source === 'builtin'")
+    expect(source).toContain('const isReadOnly = isUserGlobal || isBuiltin')
+    expect(source).toContain('if (isReadOnly) return')
+    expect(source).toContain('{!isReadOnly && skill.hasUpdate && (')
+    expect(source).toContain('{!isReadOnly && (')
+    expect(source).toContain('readOnly={isReadOnly}')
     expect(source).toContain('~/.AGENTS/skills')
+    expect(source).toContain('复制为可编辑副本')
+    expect(source).toContain('onFork')
+  })
+
+  test('Given 内置 Skill 卡片 When 检查 Then 使用 source=builtin 而不是全局来源标识', () => {
+    const source = readFileSync(join(skillsDirectory, 'SkillCard.tsx'), 'utf8')
+
+    expect(source).toContain("const isBuiltin = skill.source === 'builtin'")
   })
 })

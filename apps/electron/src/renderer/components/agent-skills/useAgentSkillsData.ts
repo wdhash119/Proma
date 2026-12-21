@@ -52,7 +52,6 @@ interface AgentSkillsData {
   skills: SkillMeta[]
   /** slug → 最后使用时间与次数；用于「30 天未使用」视图。 */
   skillUsage: Record<string, { lastUsedAt: number; useCount: number }>
-  defaultSkillSlugs: Set<string>
   skillsDir: string
   mcpConfig: WorkspaceMcpConfig
   capabilities: WorkspaceCapabilities | null
@@ -62,8 +61,10 @@ interface AgentSkillsData {
   cliIntegrationStatuses: CliIntegrationStatus[]
   cliIntegrationProbeState: CatalogCliProbeState
   updatingSkill: string | null
+  forkingSkill: string | null
   setCliIntegrationEnabled: (id: string, enabled: boolean) => Promise<void>
   toggleSkill: (slug: string, enabled: boolean) => Promise<void>
+  forkSkill: (slug: string) => Promise<boolean>
   deleteSkill: (slug: string, name: string) => Promise<boolean>
   updateSkill: (slug: string) => Promise<void>
   refreshMcpConfig: () => Promise<void>
@@ -90,7 +91,6 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
   const [skills, setSkills] = React.useState<SkillMeta[]>([])
   /** slug → 最后使用时间与次数；用于「30 天未使用」视图。 */
   const [skillUsage, setSkillUsage] = React.useState<Record<string, { lastUsedAt: number; useCount: number }>>({})
-  const [defaultSkillSlugs, setDefaultSkillSlugs] = React.useState<Set<string>>(new Set())
   const [skillsDir, setSkillsDir] = React.useState('')
   const [mcpConfig, setMcpConfig] = React.useState<WorkspaceMcpConfig>({ servers: {} })
   const [capabilities, setCapabilities] = React.useState<WorkspaceCapabilities | null>(null)
@@ -99,6 +99,7 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
   const [cliIntegrationStatuses, setCliIntegrationStatuses] = React.useState<CliIntegrationStatus[]>([])
   const [cliIntegrationProbeState, setCliIntegrationProbeState] = React.useState<CatalogCliProbeState>('loading')
   const [updatingSkill, setUpdatingSkill] = React.useState<string | null>(null)
+  const [forkingSkill, setForkingSkill] = React.useState<string | null>(null)
   const loadRequestRef = React.useRef(0)
   const cliProbeRequestRef = React.useRef(0)
   /** 用户最近一次开关意图覆盖验证期间写入磁盘的临时 disabled 状态。 */
@@ -125,11 +126,10 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
     try {
       // CLI authentication checks can spawn several local commands and are intentionally
       // excluded from this first render-critical batch.
-      const [config, skillList, dir, defaultSlugs, capabilities] = await Promise.all([
+      const [config, skillList, dir, capabilities] = await Promise.all([
         window.electronAPI.getWorkspaceMcpConfig(workspaceSlug),
         window.electronAPI.getWorkspaceSkills(workspaceSlug),
         window.electronAPI.getWorkspaceSkillsDir(workspaceSlug),
-        window.electronAPI.getDefaultSkillSlugs(),
         window.electronAPI.getWorkspaceCapabilities(workspaceSlug),
       ])
       // 使用记录只影响「30 天未使用」标记，失败时按空记录继续，不能阻塞能力页。
@@ -154,7 +154,6 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
       })
       setSkills(skillList)
       setSkillsDir(dir)
-      setDefaultSkillSlugs(new Set(defaultSlugs))
       setCapabilities(capabilities)
       setSkillsRevision((version) => version + 1)
       setBuiltinMcpServers(capabilities.builtinMcpServers)
@@ -220,11 +219,38 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
     try {
       await window.electronAPI.toggleWorkspaceSkill(workspaceSlug, slug, enabled)
       setSkills((prev) => prev.map((s) => (s.slug === slug ? { ...s, enabled } : s)))
+      // 内置 Skill 的启用状态存在工作区 config.json（watcher 不推送），显式刷新能力摘要。
+      bumpCapabilitiesVersion((v) => v + 1)
     } catch (error) {
       console.error('[Agent 技能] 切换 Skill 状态失败:', error)
       toast.error('切换 Skill 状态失败')
     }
-  }, [workspaceSlug])
+  }, [workspaceSlug, bumpCapabilitiesVersion])
+
+  const forkSkill = React.useCallback(async (slug: string): Promise<boolean> => {
+    if (!workspaceSlug || forkingSkill) return false
+    setForkingSkill(slug)
+    try {
+      const forked = await window.electronAPI.forkDefaultSkill(workspaceSlug, slug)
+      setSkills((prev) => {
+        const index = prev.findIndex((s) => s.slug === slug)
+        if (index === -1) return [...prev, forked]
+        const next = [...prev]
+        next[index] = forked
+        return next
+      })
+      setSkillsRevision((v) => v + 1)
+      bumpCapabilitiesVersion((v) => v + 1)
+      toast.success(`已复制为项目可编辑副本：${forked.name}`, { description: '后续修改仅影响当前项目，不再受内置版本升级覆盖。' })
+      return true
+    } catch (error) {
+      console.error('[Agent 技能] 复制内置 Skill 失败:', error)
+      toast.error('复制内置 Skill 失败', { description: error instanceof Error ? error.message : '未知错误' })
+      return false
+    } finally {
+      setForkingSkill(null)
+    }
+  }, [workspaceSlug, forkingSkill, bumpCapabilitiesVersion])
 
   const deleteSkill = React.useCallback(async (slug: string, name: string): Promise<boolean> => {
     try {
@@ -367,7 +393,6 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
     loadedWorkspaceSlug,
     skills,
     skillUsage,
-    defaultSkillSlugs,
     skillsDir,
     mcpConfig,
     capabilities,
@@ -376,8 +401,10 @@ export function useAgentSkillsData(workspaceId?: string): AgentSkillsData {
     cliIntegrationStatuses,
     cliIntegrationProbeState,
     updatingSkill,
+    forkingSkill,
     setCliIntegrationEnabled,
     toggleSkill,
+    forkSkill,
     deleteSkill,
     updateSkill,
     refreshMcpConfig,

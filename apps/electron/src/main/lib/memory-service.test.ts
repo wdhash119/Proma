@@ -202,6 +202,76 @@ describe('写入与版本历史', () => {
     // 两次写入内容完全相同，全程没有产生任何历史快照。
     expect(memoryService.listMemoryHistory(memoryService.GLOBAL_PROFILE_TARGET)).toEqual([])
   })
+
+  test('Given 存在多个历史版本 When 手动删除其中一条 Then 只移除该快照且当前正文不变', () => {
+    const initial = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    memoryService.updateMemory({
+      target: memoryService.GLOBAL_PROFILE_TARGET,
+      revision: initial.revision,
+      summary: '建立画像',
+      content: '- 事实一\n',
+    })
+    const second = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    memoryService.updateMemory({
+      target: memoryService.GLOBAL_PROFILE_TARGET,
+      revision: second.revision,
+      summary: '追加事实二',
+      content: '- 事实一\n- 事实二\n',
+    })
+    const third = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    memoryService.updateMemory({
+      target: memoryService.GLOBAL_PROFILE_TARGET,
+      revision: third.revision,
+      summary: '追加事实三',
+      content: '- 事实一\n- 事实二\n- 事实三\n',
+    })
+
+    const before = memoryService.listMemoryHistory(memoryService.GLOBAL_PROFILE_TARGET)
+    expect(before).toHaveLength(2)
+    const [deleted, kept] = before
+    const currentBefore = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    const deletedPath = join(globalMemoryDir, '.revisions', `${deleted!.id}.json`)
+    expect(existsSync(deletedPath)).toBe(true)
+
+    memoryService.deleteMemoryRevision(memoryService.GLOBAL_PROFILE_TARGET, deleted!.id)
+
+    expect(existsSync(deletedPath)).toBe(false)
+    expect(memoryService.readMemoryRevision(memoryService.GLOBAL_PROFILE_TARGET, deleted!.id)).toBeNull()
+    expect(memoryService.listMemoryHistory(memoryService.GLOBAL_PROFILE_TARGET).map((item) => item.id))
+      .toEqual([kept!.id])
+    expect(memoryService.readMemoryRevision(memoryService.GLOBAL_PROFILE_TARGET, kept!.id)?.summary)
+      .toBe('追加事实二')
+    const currentAfter = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    expect(currentAfter.content).toBe(currentBefore.content)
+    expect(currentAfter.revision).toBe(currentBefore.revision)
+  })
+
+  test('Given 历史版本不存在或 ID 非法 When 删除 Then 报错且不移除其他文件', () => {
+    const initial = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    memoryService.updateMemory({
+      target: memoryService.GLOBAL_PROFILE_TARGET,
+      revision: initial.revision,
+      summary: '第一版',
+      content: '- 事实一\n',
+    })
+    const second = memoryService.readMemoryDocument(memoryService.GLOBAL_PROFILE_TARGET)
+    memoryService.updateMemory({
+      target: memoryService.GLOBAL_PROFILE_TARGET,
+      revision: second.revision,
+      summary: '第二版',
+      content: '- 事实一\n- 事实二\n',
+    })
+    const history = memoryService.listMemoryHistory(memoryService.GLOBAL_PROFILE_TARGET)
+    expect(history).toHaveLength(1)
+
+    expect(() => memoryService.deleteMemoryRevision(memoryService.GLOBAL_PROFILE_TARGET, '../outside'))
+      .toThrow('非法的历史版本 ID')
+    expect(() => memoryService.deleteMemoryRevision(
+      memoryService.GLOBAL_PROFILE_TARGET,
+      'global-profile__1700000000009__deadbeef',
+    )).toThrow('历史版本不存在')
+    expect(memoryService.listMemoryHistory(memoryService.GLOBAL_PROFILE_TARGET)).toHaveLength(1)
+  })
 })
 
 /** 检索夹具：全部为构造数据，不读取真实用户记忆。 */

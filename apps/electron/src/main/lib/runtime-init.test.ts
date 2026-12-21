@@ -302,8 +302,8 @@ describe('运行时就绪控制器（runtimeReady）', () => {
     expect(preWindowChain).toContain('void startRuntimeInitialization({ skipNodeDetection: true })')
     expect(preWindowChain).not.toMatch(/await\s+startRuntimeInitialization/)
     expect(preWindowChain).not.toMatch(/await\s+safeAwait\(\s*['"]initializeRuntime['"]/)
-    expect(preWindowChain).not.toContain('seedDefaultSkills')
-    expect(preWindowChain).not.toContain('upgradeDefaultSkillsInWorkspaces')
+    expect(preWindowChain).not.toContain('startDefaultSkillsMigration')
+    expect(preWindowChain).not.toContain('migrateLegacyDefaultSkills')
     // 同步阻塞的旧 init 名称不再出现在调用链中（单例导出已移除）。
     expect(preWindowChain).not.toMatch(/\binitializeRuntime\s*\(/)
   })

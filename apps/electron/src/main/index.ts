@@ -78,7 +78,7 @@ import { createApplicationMenu } from './menu'
 import { registerIpcHandlers } from './ipc'
 import { createTray, destroyTray, getTray } from './tray'
 import { startRuntimeInitialization } from './lib/runtime-init'
-import { startDefaultSkillsSync } from './lib/default-skills-startup'
+import { startDefaultSkillsMigration } from './lib/default-skills-migration'
 import { hasActiveAgentSessions, stopAllAgents } from './lib/agent-service'
 import { flushCollaborationBoardPersistenceSync } from './lib/agent-collaboration-board'
 import { startRetiredPiSessionArtifactSweep } from './lib/pi-artifact-retirement'
@@ -821,10 +821,10 @@ async function bootstrap(): Promise<void> {
   // Create main window (will be shown when ready)
   createWindow()
 
-  // 默认 Skills 同步（seedDefaultSkills + upgradeDefaultSkillsInWorkspaces）原先在
-  // createWindow 之前同步扫描全部工作区与模板目录，现后置到主窗口首帧就绪之后；
-  // 首次发消息/读取 Skill 列表/创建项目前由 ensureDefaultSkillsReady() 等待完成。
-  scheduleDefaultSkillsSync()
+  // 内置 Skills 一次性迁移原先若在主窗口前同步扫描全部工作区会延迟首屏，
+  // 现后置到主窗口首帧就绪之后；首次发消息/读取 Skill 列表/创建项目前由
+  // ensureDefaultSkillsReady() 等待完成。
+  scheduleDefaultSkillsMigration()
 
   // Create system tray icon
   createTray({
@@ -930,24 +930,24 @@ async function bootstrap(): Promise<void> {
   })
 }
 
-/** 主窗口 ready-to-show 未触发时的兜底延迟（毫秒），保证默认 Skills 同步最终一定执行 */
-const DEFAULT_SKILLS_SYNC_FALLBACK_DELAY_MS = 3000
+/** 主窗口 ready-to-show 未触发时的兜底延迟（毫秒），保证内置 Skills 迁移最终一定执行 */
+const DEFAULT_SKILLS_MIGRATION_FALLBACK_DELAY_MS = 3000
 
 /**
- * 默认 Skills 同步后置触发：优先等主窗口 ready-to-show 后执行，另设兜底定时器，
+ * 内置 Skills 迁移后置触发：优先等主窗口 ready-to-show 后执行，另设兜底定时器，
  * 避免加载失败或窗口被提前销毁时永不触发（消费方 ensureDefaultSkillsReady 仍会按需启动）。
- * 触发本身幂等，多次调用只会执行一次目录同步。
+ * 触发本身幂等，多次调用只会执行一次迁移检查。
  */
-function scheduleDefaultSkillsSync(): void {
+function scheduleDefaultSkillsMigration(): void {
   const trigger = (): void => {
-    safeRun('startDefaultSkillsSync', () => {
-      void startDefaultSkillsSync()
+    safeRun('startDefaultSkillsMigration', () => {
+      void startDefaultSkillsMigration()
     })
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.once('ready-to-show', trigger)
   }
-  const fallback = setTimeout(trigger, DEFAULT_SKILLS_SYNC_FALLBACK_DELAY_MS)
+  const fallback = setTimeout(trigger, DEFAULT_SKILLS_MIGRATION_FALLBACK_DELAY_MS)
   fallback.unref()
 }
 

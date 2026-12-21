@@ -94,11 +94,12 @@ function filename(path: string): string {
  * 从 Proma Skill 入口文件路径中提取 Skill 名称。
  *
  * Pi Agent 以普通 Read 工具加载 Skill，因此需在展示层识别
- * `<workspace>/skills/<skill-name>/SKILL.md`，避免标题只显示泛化的 SKILL.md。
+ * `<workspace>/skills/<skill-name>/SKILL.md`、共享内置 `default-skills/<skill-name>/SKILL.md`
+ * 与用户全局 `~/.AGENTS/skills/<skill-name>/SKILL.md`，避免标题只显示泛化的 SKILL.md。
  */
 function skillNameFromEntryPath(path: string): string | null {
   const normalizedPath = path.replace(/\\/g, '/')
-  const match = normalizedPath.match(/(?:^|\/)skills\/([^/]+)\/SKILL\.md$/i)
+  const match = normalizedPath.match(/(?:^|\/)(?:skills|default-skills)\/([^/]+)\/SKILL\.md$/i)
   return match?.[1] ?? null
 }
 

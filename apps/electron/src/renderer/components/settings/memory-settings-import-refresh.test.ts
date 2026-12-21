@@ -41,6 +41,23 @@ describe('记忆管理页导入后的刷新范围', () => {
     expect(page).toContain('filterSourceMemoryHits(items, workspaceSlug)')
     expect(page).not.toContain("items.filter((hit) => (workspaceSlug ? hit.workspaceSlug === workspaceSlug : !hit.workspaceSlug)).slice(0, 30)")
   })
+
+  test('Given 手动删除历史版本 When 确认 Then 只刷新历史列表，不重读正文或清空草稿', () => {
+    const page = readAppFile(PAGE_PATH)
+    const start = page.indexOf('const handleDeleteRevision = React.useCallback')
+    expect(start).toBeGreaterThan(-1)
+    const end = page.indexOf('  }, [pendingDeleteRevision,', start)
+    const handler = page.slice(start, end)
+
+    expect(handler).toContain('deleteMemoryRevision')
+    expect(handler).toContain('void refreshHistory()')
+    expect(handler).not.toContain('refresh()')
+    expect(handler).toContain('setHistory((prev) => prev.filter')
+    expect(page).toContain('仅删除这份历史快照，不会改动当前记忆正文或其他历史版本')
+    expect(page).toContain('disabled={restoringId !== null || deletingRevisionId !== null}')
+    // 删除历史不应受未保存草稿限制：只有 dirty 才禁用恢复按钮。
+    expect(page).toContain('disabled={restoringId !== null || deletingRevisionId !== null || dirty}')
+  })
 })
 
 describe('导入弹窗回调契约', () => {

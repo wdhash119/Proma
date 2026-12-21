@@ -213,8 +213,8 @@ export function AgentSkillsView({
     })
   }, [data.skills, q, unusedOnly, unusedSlugs])
 
-  const customSkills = filteredSkills.filter((s) => !data.defaultSkillSlugs.has(s.slug))
-  const builtinSkills = filteredSkills.filter((s) => data.defaultSkillSlugs.has(s.slug))
+  const customSkills = filteredSkills.filter((s) => s.source !== 'builtin')
+  const builtinSkills = filteredSkills.filter((s) => s.source === 'builtin')
   const updateCount = data.skills.filter((s) => s.hasUpdate).length
 
   const catalogServerNames = React.useMemo(() => getCatalogServerNames(), [])
@@ -260,7 +260,6 @@ export function AgentSkillsView({
     && data.loadedWorkspaceSlug === data.workspaceSlug
     ? data.skills.find((s) => s.slug === selectedSkillSlug) ?? null
     : null
-  const selectedIsBuiltin = selectedSkill ? data.defaultSkillSlugs.has(selectedSkill.slug) : false
   const selectedMcp = selectedMcpName ? data.mcpConfig.servers[selectedMcpName] ?? null : null
 
   React.useEffect(() => {
@@ -471,7 +470,8 @@ export function AgentSkillsView({
         message: buildSkillClassificationPrompt({
           workspaceName: data.workspaceName,
           skillsDir: data.skillsDir,
-          skills: data.skills,
+          // 只整理工作区可编辑的本地 Skill；内置只读根与用户全局目录不在 skills/ 下。
+          skills: data.skills.filter((skill) => !skill.source || skill.source === 'workspace'),
         }),
       })
       toast.success('已创建 Skills 分类整理会话')
@@ -525,10 +525,11 @@ export function AgentSkillsView({
           skill={selectedSkill}
           workspaceSlug={data.workspaceSlug}
           contentVersion={data.skillsRevision}
-          isBuiltin={selectedIsBuiltin}
+          forking={data.forkingSkill === selectedSkill.slug}
           updating={data.updatingSkill === selectedSkill.slug}
           onBack={closeSkill}
           onToggle={(enabled) => data.toggleSkill(selectedSkill.slug, enabled)}
+          onFork={() => void data.forkSkill(selectedSkill.slug)}
           onUpdate={() => data.updateSkill(selectedSkill.slug)}
           onRequestDelete={() => setPendingDeleteSkill(selectedSkill)}
           onOpenFolder={() => openSkillFolder(selectedSkill.slug)}
@@ -786,7 +787,6 @@ export function AgentSkillsView({
               total={data.skills.length}
               updateCount={updateCount}
               updatingSkill={data.updatingSkill}
-              isBuiltin={(slug) => data.defaultSkillSlugs.has(slug)}
               onOpen={selectSkill}
               onToggle={data.toggleSkill}
               onUpdate={data.updateSkill}
@@ -890,7 +890,6 @@ interface SkillsTabProps {
   total: number
   updateCount: number
   updatingSkill: string | null
-  isBuiltin: (slug: string) => boolean
   onOpen: (slug: string) => void
   onToggle: (slug: string, enabled: boolean) => void
   onUpdate: (slug: string) => void
@@ -903,7 +902,6 @@ function SkillsTab({
   total,
   updateCount,
   updatingSkill,
-  isBuiltin,
   onOpen,
   onToggle,
   onUpdate,
@@ -923,10 +921,10 @@ function SkillsTab({
         </div>
       )}
       {customSkills.length > 0 && (
-        <SkillSection title="我的 Skills" skills={customSkills} embedded={embedded} isBuiltin={isBuiltin} updatingSkill={updatingSkill} onOpen={onOpen} onToggle={onToggle} onUpdate={onUpdate} />
+        <SkillSection title="我的 Skills" skills={customSkills} embedded={embedded} updatingSkill={updatingSkill} onOpen={onOpen} onToggle={onToggle} onUpdate={onUpdate} />
       )}
       {builtinSkills.length > 0 && (
-        <SkillSection title="PROMA 内置" skills={builtinSkills} embedded={embedded} isBuiltin={isBuiltin} updatingSkill={updatingSkill} onOpen={onOpen} onToggle={onToggle} onUpdate={onUpdate} />
+        <SkillSection title="PROMA 内置" skills={builtinSkills} embedded={embedded} updatingSkill={updatingSkill} onOpen={onOpen} onToggle={onToggle} onUpdate={onUpdate} />
       )}
     </div>
   )
@@ -936,14 +934,13 @@ interface SkillSectionProps {
   title: string
   skills: SkillMeta[]
   embedded: boolean
-  isBuiltin: (slug: string) => boolean
   updatingSkill: string | null
   onOpen: (slug: string) => void
   onToggle: (slug: string, enabled: boolean) => void
   onUpdate: (slug: string) => void
 }
 
-function SkillSection({ title, skills, embedded, isBuiltin, updatingSkill, onOpen, onToggle, onUpdate }: SkillSectionProps): React.ReactElement {
+function SkillSection({ title, skills, embedded, updatingSkill, onOpen, onToggle, onUpdate }: SkillSectionProps): React.ReactElement {
   const [collapsedGroups, setCollapsedGroups] = React.useState<Set<string>>(new Set())
   const groups = React.useMemo(() => groupSkills(skills), [skills])
 
@@ -982,7 +979,6 @@ function SkillSection({ title, skills, embedded, isBuiltin, updatingSkill, onOpe
                     <SkillCard
                       key={skill.slug}
                       skill={skill}
-                      isBuiltin={isBuiltin(skill.slug)}
                       updating={updatingSkill === skill.slug}
                       onOpen={() => onOpen(skill.slug)}
                       onToggle={(enabled) => onToggle(skill.slug, enabled)}

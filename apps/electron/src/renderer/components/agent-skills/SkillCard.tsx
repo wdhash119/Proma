@@ -13,14 +13,14 @@ import type { SkillMeta } from '@proma/shared'
 
 interface SkillCardProps {
   skill: SkillMeta
-  isBuiltin: boolean
   updating: boolean
   onOpen: () => void
   onToggle: (enabled: boolean) => void
   onUpdate: () => void
 }
 
-export function SkillCard({ skill, isBuiltin, updating, onOpen, onToggle, onUpdate }: SkillCardProps): React.ReactElement {
+export function SkillCard({ skill, updating, onOpen, onToggle, onUpdate }: SkillCardProps): React.ReactElement {
+  const isBuiltin = skill.source === 'builtin'
   return (
     <div
       role="button"

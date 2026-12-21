@@ -6,7 +6,7 @@
 
 import * as React from 'react'
 import { toast } from 'sonner'
-import { Sparkles, FolderOpen, RefreshCw, Trash2, ArrowLeft } from 'lucide-react'
+import { Sparkles, FolderOpen, RefreshCw, Trash2, ArrowLeft, Copy, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -23,10 +23,11 @@ interface SkillDetailViewProps {
   workspaceSlug: string
   /** 外部能力变更后由数据层递增，用于重新读取 SKILL.md 和静默刷新资源树。 */
   contentVersion: number
-  isBuiltin: boolean
+  forking: boolean
   updating: boolean
   onBack: () => void
   onToggle: (enabled: boolean) => void
+  onFork: () => void
   onUpdate: () => void
   onRequestDelete: () => void
   onOpenFolder: () => void
@@ -36,10 +37,11 @@ export function SkillDetailView({
   skill,
   workspaceSlug,
   contentVersion,
-  isBuiltin,
+  forking,
   updating,
   onBack,
   onToggle,
+  onFork,
   onUpdate,
   onRequestDelete,
   onOpenFolder,
@@ -49,6 +51,9 @@ export function SkillDetailView({
    * 因此隐藏删除/更新/打开工作区目录，并禁用正文与元数据编辑。
    */
   const isUserGlobal = skill.source === 'user-global'
+  /** 应用内置 default-skills 为所有工作区共享的只读根；需要修改时先 fork 到当前项目。 */
+  const isBuiltin = skill.source === 'builtin'
+  const isReadOnly = isUserGlobal || isBuiltin
   const [content, setContent] = React.useState<string | null>(null)
   const [loadingContent, setLoadingContent] = React.useState(true)
   const [editName, setEditName] = React.useState(skill.name)
@@ -146,8 +151,8 @@ export function SkillDetailView({
   }, [contentVersion, skill.slug, workspaceSlug, updateDraft])
 
   const saveDraft = React.useCallback((): void => {
-    // 用户全局 Skill 的磁盘内容不由 Proma 管理，禁止自动保存覆盖用户文件。
-    if (isUserGlobal) return
+    // 用户全局与内置共享根的内容不由当前工作区维护，禁止自动保存覆盖共享/用户文件。
+    if (isReadOnly) return
     const draft = draftRef.current
     const saved = savedRef.current
     const hasChanges = draft.name !== saved.name
@@ -204,7 +209,7 @@ export function SkillDetailView({
           saveDraftRef.current()
         }
       })
-  }, [workspaceSlug, skill.slug, isUserGlobal])
+  }, [workspaceSlug, skill.slug, isReadOnly])
 
   saveDraftRef.current = saveDraft
 
@@ -237,7 +242,7 @@ export function SkillDetailView({
   const sourceLabel = isUserGlobal
     ? '用户全局（~/.AGENTS/skills，只读）'
     : isBuiltin
-      ? 'PROMA 内置'
+      ? 'PROMA 内置（应用共享只读）'
       : skill.importSource
         ? `从 ${skill.importSource.sourceWorkspaceName} 导入`
         : '当前项目'
@@ -291,7 +296,13 @@ export function SkillDetailView({
             <Switch checked={skill.enabled} onCheckedChange={onToggle} />
             <span className="text-xs text-muted-foreground">{skill.enabled ? '已启用' : '已禁用'}</span>
           </div>
-          {!isUserGlobal && skill.hasUpdate && (
+          {isBuiltin && (
+            <Button size="sm" variant="outline" onClick={onFork} disabled={forking}>
+              {forking ? <Loader2 size={14} className="animate-spin" /> : <Copy size={14} />}
+              {forking ? '复制中' : '复制为可编辑副本'}
+            </Button>
+          )}
+          {!isReadOnly && skill.hasUpdate && (
             <Button size="sm" variant="outline" onClick={onUpdate} disabled={updating}>
               <RefreshCw size={14} className={cn(updating && 'animate-spin')} />
               {updating ? '更新中' : '更新'}
@@ -307,7 +318,7 @@ export function SkillDetailView({
               <TooltipContent side="top">打开目录</TooltipContent>
             </Tooltip>
           )}
-          {!isBuiltin && !isUserGlobal && (
+          {!isReadOnly && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -328,6 +339,11 @@ export function SkillDetailView({
             全局 Skill 位于 ~/.AGENTS/skills，Proma 只读展示；开关只决定是否注入 Agent，请在用户目录中修改文件内容。
           </p>
         )}
+        {isBuiltin && (
+          <p className="mt-3 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            PROMA 内置 Skill 位于应用共享目录，所有项目共用只读版本；开关只决定是否在当前项目注入 Agent。需要自定义时请点击“复制为可编辑副本”，副本保存在当前项目 skills/ 并覆盖内置版本。
+          </p>
+        )}
       </div>
 
       {loadingContent ? (
@@ -339,7 +355,7 @@ export function SkillDetailView({
             <div className="space-y-2">
             <div className="flex items-center justify-between">
               <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">元数据</h4>
-              {isUserGlobal ? (
+              {isReadOnly ? (
                 <span className="text-xs text-muted-foreground">只读</span>
               ) : saveFailed ? (
                 <Button size="sm" variant="outline" onClick={retrySave} disabled={saving}>
@@ -352,7 +368,7 @@ export function SkillDetailView({
               )}
             </div>
             <SettingsCard divided>
-              {isUserGlobal ? (
+              {isReadOnly ? (
                 <>
                   <MetaRow label="名称" value={editName} />
                   <MetaRow label="描述" value={editDescription || '暂无描述'} />
@@ -364,7 +380,11 @@ export function SkillDetailView({
                 </>
               )}
               <MetaRow label="数据源" value={sourceLabel} />
-              <MetaRow label="位置" value={isUserGlobal ? `~/.AGENTS/skills/${skill.slug}` : `skills/${skill.slug}`} />
+              <MetaRow label="位置" value={isUserGlobal
+                ? `~/.AGENTS/skills/${skill.slug}`
+                : isBuiltin
+                  ? `应用内置 default-skills/${skill.slug}`
+                  : `skills/${skill.slug}`} />
             </SettingsCard>
           </div>
 
@@ -372,7 +392,7 @@ export function SkillDetailView({
           <Tabs value={detailTab} onValueChange={(v) => setDetailTab(v as 'body' | 'files')} className="flex flex-col">
             <TabsList className="self-start shrink-0">
               <TabsTrigger value="body">说明</TabsTrigger>
-              {!isUserGlobal && (
+              {!isReadOnly && (
                 <TabsTrigger value="files">
                   资源文件
                   {fileCount !== null && (
@@ -395,7 +415,7 @@ export function SkillDetailView({
                       value={editBody}
                       onChange={(body) => updateDraft({ body })}
                       onSave={retrySave}
-                      readOnly={isUserGlobal}
+                      readOnly={isReadOnly}
                       className="live-markdown-external-scroll skill-detail-live-markdown"
                     />
                   </div>

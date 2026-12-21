@@ -93,6 +93,7 @@ describe('记忆工具契约', () => {
       'searchAllMemory',
       'listMemoryHistory',
       'restoreMemoryRevision',
+      'deleteMemoryRevision',
       'getMemoryOverview',
       'updateMemoryTarget',
       'deleteMemoryTarget',
@@ -136,6 +137,18 @@ describe('记忆工具契约', () => {
     expect(ipc).toContain('updateMemory(update, readOptionalSlug(payload.workspaceSlug))')
     expect(ipc).toContain('deleteMemoryTarget(target, revision, readOptionalSlug(payload.workspaceSlug))')
   })
+
+  test('Given 删除历史版本 IPC When 检查 Then 校验 ID 并委托服务层', () => {
+    const ipc = readAppFile('src/main/ipc.ts')
+    const service = readAppFile('src/main/lib/memory-service.ts')
+
+    expect(ipc).toContain('MEMORY_IPC_CHANNELS.DELETE_REVISION')
+    expect(ipc).toContain('deleteMemoryRevision(target, id, readOptionalSlug(payload.workspaceSlug))')
+    expect(ipc).toContain('isValidMemoryRevisionId(target, id)')
+    expect(service).toContain('export function deleteMemoryRevision(')
+    expect(service).toContain("assertNotLegacyProfileTarget(target, '删除历史版本')")
+    expect(service).toContain('unlinkSync(fullPath)')
+  })
 })
 
 describe('记忆管理设置页', () => {
@@ -163,8 +176,11 @@ describe('记忆管理设置页', () => {
       'importMemory',
       'listMemoryHistory',
       'restoreMemoryRevision',
+      'deleteMemoryRevision',
     ]) {
       expect(page).toContain(api)
     }
+    expect(page).toContain('删除这条历史版本？')
+    expect(page).toContain('pendingDeleteRevision')
   })
 })

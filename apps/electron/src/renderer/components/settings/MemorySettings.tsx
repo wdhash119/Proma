@@ -82,6 +82,12 @@ interface PendingImport {
   defaultDestination: MemoryImportDestination
 }
 
+interface PendingDeleteRevision {
+  revision: MemoryRevisionItem
+  /** 打开确认弹窗时锁定的来源，避免来源切换后删错项目的历史版本。 */
+  workspaceSlug?: string
+}
+
 function formatChars(chars: number): string {
   return `${chars.toLocaleString('zh-CN')} 字`
 }
@@ -126,6 +132,8 @@ export function MemorySettings(): React.ReactElement {
   const [saving, setSaving] = React.useState(false)
   const [deleting, setDeleting] = React.useState(false)
   const [restoringId, setRestoringId] = React.useState<string | null>(null)
+  const [deletingRevisionId, setDeletingRevisionId] = React.useState<string | null>(null)
+  const [pendingDeleteRevision, setPendingDeleteRevision] = React.useState<PendingDeleteRevision | null>(null)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
   // 概览（来源列表、字数）与正文各自一个刷新令牌：导入只需要刷新概览时
   // 不能顺带重读正文，否则会把未保存草稿清掉。
@@ -245,6 +253,21 @@ export function MemorySettings(): React.ReactElement {
     })
     return () => { cancelled = true }
   }, [effectiveTarget, workspaceSlug, reloadToken])
+
+  /** 手动删除历史版本后仅刷新历史列表；不重读当前正文，保留未保存草稿。 */
+  const refreshHistory = React.useCallback(async (): Promise<void> => {
+    if (!effectiveTarget) {
+      setHistory([])
+      return
+    }
+    const requestKey = `${workspaceSlug ?? 'global'}::${effectiveTarget}`
+    try {
+      const revisions = await window.electronAPI.listMemoryHistory(effectiveTarget, workspaceSlug, 20)
+      if (loadedKeyRef.current === requestKey) setHistory(revisions)
+    } catch (error) {
+      console.error('[记忆管理] 刷新历史版本失败:', error)
+    }
+  }, [effectiveTarget, workspaceSlug])
 
   React.useEffect(() => {
     const trimmed = query.trim()
@@ -366,6 +389,30 @@ export function MemorySettings(): React.ReactElement {
       setRestoringId(null)
     }
   }, [document, documentReady, refresh, workspaceSlug])
+
+  const handleDeleteRevision = React.useCallback(async () => {
+    if (!pendingDeleteRevision || deletingRevisionId !== null) return
+    const { revision, workspaceSlug: revisionWorkspaceSlug } = pendingDeleteRevision
+    setDeletingRevisionId(revision.id)
+    try {
+      await window.electronAPI.deleteMemoryRevision({
+        target: revision.target,
+        id: revision.id,
+        ...(revisionWorkspaceSlug ? { workspaceSlug: revisionWorkspaceSlug } : {}),
+      })
+      setHistory((prev) => prev.filter((item) => item.id !== revision.id))
+      setPendingDeleteRevision(null)
+      toast.success('已删除该历史版本')
+      // 仅当弹窗锁定的来源仍是当前来源时重拉历史；不触碰正文/草稿。
+      if ((revisionWorkspaceSlug ?? '') === (workspaceSlug ?? '') && revision.target === effectiveTarget) {
+        void refreshHistory()
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '删除历史版本失败')
+    } finally {
+      setDeletingRevisionId(null)
+    }
+  }, [pendingDeleteRevision, deletingRevisionId, workspaceSlug, effectiveTarget, refreshHistory])
 
   const handleExport = React.useCallback(async (scope: MemoryExportScope) => {
     setTransferBusy(true)
@@ -723,7 +770,7 @@ export function MemorySettings(): React.ReactElement {
 
       <SettingsSection
         title="历史版本"
-        description="每次保存或 Agent 写入前都会生成快照；恢复同样会先为当前正文留一份快照。"
+        description="每次保存或 Agent 写入前都会生成快照；恢复同样会先为当前正文留一份快照。历史版本可手动删除，不影响当前正文。"
       >
         <SettingsCard divided={false} className="p-2">
           {history.length === 0 ? (
@@ -739,17 +786,33 @@ export function MemorySettings(): React.ReactElement {
                       {formatTimestamp(revision.createdAt)} · {formatChars(revision.chars)}
                     </div>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="flex-shrink-0"
-                    disabled={restoringId !== null || dirty}
-                    title={dirty ? '先保存或放弃正文修改，再恢复历史版本' : undefined}
-                    onClick={() => handleRestore(revision)}
-                  >
-                    {restoringId === revision.id ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-                    恢复
-                  </Button>
+                  <div className="flex flex-shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={restoringId !== null || deletingRevisionId !== null || dirty}
+                      title={dirty ? '先保存或放弃正文修改，再恢复历史版本' : undefined}
+                      onClick={() => handleRestore(revision)}
+                    >
+                      {restoringId === revision.id ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+                      恢复
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-destructive"
+                      disabled={restoringId !== null || deletingRevisionId !== null}
+                      title="删除这条历史版本（不影响当前正文）"
+                      aria-label={`删除历史版本 ${revision.summary || formatTimestamp(revision.createdAt)}`}
+                      onClick={() => setPendingDeleteRevision({
+                        revision,
+                        ...(workspaceSlug ? { workspaceSlug } : {}),
+                      })}
+                    >
+                      {deletingRevisionId === revision.id ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                      删除
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -800,6 +863,41 @@ export function MemorySettings(): React.ReactElement {
               }}
             >
               {deleting && <Loader2 className="animate-spin" />}
+              确认删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={pendingDeleteRevision !== null}
+        onOpenChange={(open) => {
+          if (!open && deletingRevisionId === null) setPendingDeleteRevision(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除这条历史版本？</AlertDialogTitle>
+            <AlertDialogDescription>
+              仅删除这份历史快照，不会改动当前记忆正文或其他历史版本；删除后无法恢复。
+              {pendingDeleteRevision && (
+                <span className="mt-2 block truncate text-foreground/80">
+                  {pendingDeleteRevision.revision.summary || '未命名快照'} · {formatTimestamp(pendingDeleteRevision.revision.createdAt)}
+                </span>
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingRevisionId !== null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/92"
+              disabled={deletingRevisionId !== null}
+              onClick={(event) => {
+                event.preventDefault()
+                void handleDeleteRevision()
+              }}
+            >
+              {deletingRevisionId !== null && <Loader2 className="animate-spin" />}
               确认删除
             </AlertDialogAction>
           </AlertDialogFooter>

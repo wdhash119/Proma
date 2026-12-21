@@ -190,7 +190,7 @@ import type {
 } from '@proma/shared'
 import type { UserProfile, AppSettings, AppSettingsPatch } from '../types'
 import { getRuntimeReady, getRuntimeStatus, getGitRepoStatus, reinitializeRuntime } from './lib/runtime-init'
-import { ensureDefaultSkillsReady } from './lib/default-skills-startup'
+import { ensureDefaultSkillsReady } from './lib/default-skills-migration'
 import { browserController } from './lib/browser-controller'
 import { computerUsePreview } from './lib/computer-use-preview'
 import { getComputerUseInstallationStatus } from './lib/computer-use-installation'
@@ -257,6 +257,7 @@ import { readWorktreeHeadCommit, restoreWorktree } from './lib/session-checkout-
 import {
   applyMemoryImportBundle,
   buildMemoryExportBundle,
+  deleteMemoryRevision,
   deleteMemoryTarget,
   isValidMemoryRevisionId,
   listMemoryHistory,
@@ -374,7 +375,7 @@ import {
 } from './lib/adapters/pi-steward-tools'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
 import { askUserService } from './lib/agent-ask-user-service'
-import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getConfigDir, getWorkspaceSkillsDir } from './lib/config-paths'
+import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getBundledDefaultSkillsDir, getConfigDir, getWorkspaceSkillsDir } from './lib/config-paths'
 import { getCachedDefaultAppInfo, saveCachedDefaultAppInfo } from './lib/default-app-cache'
 import { calculateStorageStats, cleanupStorage, cleanupTempFiles, scanOrphanData, cleanupOrphanData } from './lib/storage-service'
 import {
@@ -400,7 +401,13 @@ import {
   setCliIntegrationEnabled,
   getAllWorkspaceSkills,
   getOtherWorkspaceSkills,
-  getDefaultSkillSlugs,
+  setBundledDefaultSkillEnabled,
+  forkBundledDefaultSkill,
+  getBundledDefaultSkillFolder,
+  isBundledDefaultSkill,
+  hasWorkspaceLocalSkill,
+  readBundledSkillContent,
+  BUNDLED_SKILL_READ_ONLY_MESSAGE,
   getWorkspaceCapabilities,
   getAgentWorkspace,
   getProjectFilesPath,
@@ -685,6 +692,24 @@ function getManagedSkillBasePath(options?: FileAccessOptions): string | undefine
   return workspace ? getWorkspaceSkillsDir(workspace.slug) : undefined
 }
 
+/** 内置 Skill 共享只读；用户全局 Skill 由用户自行管理，两者都不能通过 Proma 写接口修改。 */
+function assertSkillMutable(workspaceSlug: string, skillSlug: string): void {
+  if (hasWorkspaceLocalSkill(workspaceSlug, skillSlug)) return
+  if (isBundledDefaultSkill(skillSlug)) throw new Error(BUNDLED_SKILL_READ_ONLY_MESSAGE)
+  assertNotUserGlobalSkill(skillSlug)
+}
+
+/** 定位 UI 可打开的真实 Skill 目录：工作区本地优先，其次内置共享根（只读）；用户全局拒绝。 */
+function resolveSkillFolderForUi(workspaceSlug: string, skillSlug: string): string {
+  if (hasWorkspaceLocalSkill(workspaceSlug, skillSlug)) {
+    return getWorkspaceSkillFolder(workspaceSlug, skillSlug)
+  }
+  const bundledFolder = getBundledDefaultSkillFolder(skillSlug)
+  if (bundledFolder) return bundledFolder
+  assertNotUserGlobalSkill(skillSlug)
+  return getWorkspaceSkillFolder(workspaceSlug, skillSlug)
+}
+
 /**
  * 可作为相对路径根或 HTML 资源根的显式目录授权。
  * 不包含 getAgentWorkspacesDir() 这种聚合根，避免单个会话/文件的权限借聚合根横向扩张。
@@ -698,6 +723,7 @@ function getExplicitPreviewDirectoryRoots(options?: FileAccessOptions): string[]
   add(getAgentCwdForFileAccess(options))
   const managedSkillBasePath = getManagedSkillBasePath(options)
   add(managedSkillBasePath)
+  add(getBundledDefaultSkillsDir())
   add(getLegacySkillBasePath(options))
 
   if (options?.sessionId) {
@@ -2809,7 +2835,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.CREATE_PROJECT,
     async (_, input: import('@proma/shared').CreateAgentWorkspaceInput, channelId?: string, modelId?: string): Promise<import('@proma/shared').CreateAgentProjectResult> => {
-      // 新建项目会从 ~/.proma/default-skills 复制默认 Skills：先等后置的默认 Skills 同步完成。
+      // 先等待一次性内置 Skills 迁移完成，确保后续读取/运行基于统一的共享只读根模型。
       await ensureDefaultSkillsReady()
       const workspace = await createAgentWorkspace(input)
       if (workspace.projectRootPath) watchAttachedDirectory(workspace.projectRootPath)
@@ -3117,6 +3143,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_CAPABILITIES,
     async (_, workspaceSlug: string): Promise<WorkspaceCapabilities> => {
+      await ensureDefaultSkillsReady()
       return getWorkspaceCapabilities(workspaceSlug)
     }
   )
@@ -3339,16 +3366,16 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // 获取 Skill 列表（工作区活跃/不活跃 + 用户全局），设置页 UI 用
+  // 获取 Skill 列表（工作区本地 + 内置共享根 + 用户全局），设置页 UI 用
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_SKILLS,
     async (_, workspaceSlug: string): Promise<SkillMeta[]> => {
-      // 默认 Skills 同步与工作区升级已后置：首次读取列表前等它完成，避免展示升级前的旧版本。
+      // 旧版内置副本迁移后置：首次读取列表前等它完成，避免展示迁移前的工作区副本。
       await ensureDefaultSkillsReady()
       const workspaceSkills = getAllWorkspaceSkills(workspaceSlug)
-      // 同名时工作区 Skill 优先，避免列表出现重复 slug；全局项仍可在设置层单独禁用。
-      const workspaceSlugs = new Set(workspaceSkills.map((skill) => skill.slug))
-      const userGlobalSkills = getUserGlobalSkills().filter((skill) => !workspaceSlugs.has(skill.slug))
+      // 同名时按 工作区 > 内置 > 用户全局 的优先级去重（列表不出现重复 slug）。
+      const visibleSlugs = new Set(workspaceSkills.map((skill) => skill.slug))
+      const userGlobalSkills = getUserGlobalSkills().filter((skill) => !visibleSlugs.has(skill.slug))
       return [...workspaceSkills, ...userGlobalSkills]
     }
   )
@@ -3399,51 +3426,59 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.OPEN_SKILL_FOLDER,
     async (_, workspaceSlug: string, skillSlug: string): Promise<void> => {
-      // 用户全局 Skill 不在工作区目录内，交给用户自行在 ~/.AGENTS/skills 管理。
-      assertNotUserGlobalSkill(skillSlug)
-      const error = await shell.openPath(getWorkspaceSkillFolder(workspaceSlug, skillSlug))
+      await ensureDefaultSkillsReady()
+      const error = await shell.openPath(resolveSkillFolderForUi(workspaceSlug, skillSlug))
       if (error) throw new Error(`无法打开 Skill 目录: ${error}`)
     }
   )
 
-  // 删除工作区 Skill（用户全局 Skill 拒绝）
+  // 删除工作区本地 Skill（内置共享只读与用户全局 Skill 拒绝）
   ipcMain.handle(
     AGENT_IPC_CHANNELS.DELETE_SKILL,
     async (_, workspaceSlug: string, skillSlug: string): Promise<void> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(workspaceSlug, skillSlug)
       return deleteWorkspaceSkill(workspaceSlug, skillSlug)
     }
   )
 
   // 切换 Skill 启用/禁用
-  // 用户全局 Skill 只更新全局禁用名单（原子写 settings.json），不移动用户目录；
-  // 工作区 Skill 仍沿用 skills/ ↔ skills-inactive/ 的目录移动语义。
+  // 优先级与 Skill 列表一致：工作区本地 > 内置只读根 > 用户全局。
+  // 用户全局写 settings.json 全局名单；内置写工作区 config.json 名单；本地仍移动目录。
   ipcMain.handle(
     AGENT_IPC_CHANNELS.TOGGLE_SKILL,
     async (_, workspaceSlug: string, skillSlug: string, enabled: boolean): Promise<void> => {
+      await ensureDefaultSkillsReady()
+      if (hasWorkspaceLocalSkill(workspaceSlug, skillSlug)) {
+        return toggleWorkspaceSkill(workspaceSlug, skillSlug, enabled)
+      }
+      if (isBundledDefaultSkill(skillSlug)) {
+        setBundledDefaultSkillEnabled(workspaceSlug, skillSlug, enabled)
+        return
+      }
       if (isUserGlobalSkillSlug(skillSlug)) {
         setUserGlobalSkillEnabled(skillSlug, enabled)
         return
       }
-      return toggleWorkspaceSkill(workspaceSlug, skillSlug, enabled)
+      throw new Error(`Skill 不存在: ${skillSlug}`)
     }
   )
 
-  // 获取其他工作区的 Skill 列表
+  // 将内置 Skill 复制为当前工作区的可编辑副本（fork）
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.FORK_DEFAULT_SKILL,
+    async (_, workspaceSlug: string, skillSlug: string): Promise<SkillMeta> => {
+      await ensureDefaultSkillsReady()
+      return forkBundledDefaultSkill(workspaceSlug, skillSlug)
+    }
+  )
+
+  // 获取其他工作区的 Skill 列表（仅工作区本地 Skill，不含共享内置）
   ipcMain.handle(
     AGENT_IPC_CHANNELS.GET_OTHER_WORKSPACE_SKILLS,
     async (_, currentSlug: string) => {
       await ensureDefaultSkillsReady()
       return getOtherWorkspaceSkills(currentSlug)
-    }
-  )
-
-  // 获取默认 Skills 的 slug 列表（来自 ~/.proma/default-skills/）
-  ipcMain.handle(
-    AGENT_IPC_CHANNELS.GET_DEFAULT_SKILL_SLUGS,
-    async () => {
-      await ensureDefaultSkillsReady()
-      return getDefaultSkillSlugs()
     }
   )
 
@@ -3459,7 +3494,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.UPDATE_SKILL_FROM_SOURCE,
     async (_, targetSlug: string, skillSlug: string): Promise<SkillMeta> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(targetSlug, skillSlug)
       return updateSkillFromSource(targetSlug, skillSlug)
     }
   )
@@ -3467,15 +3503,23 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.READ_SKILL_CONTENT,
     async (_, workspaceSlug: string, skillSlug: string): Promise<string> => {
-      // 工作区 Skill 命中工作区目录；用户全局 Skill 只读回退到 ~/.AGENTS/skills。
-      return readUserGlobalSkillContent(workspaceSlug, skillSlug, readWorkspaceSkillContent)
+      await ensureDefaultSkillsReady()
+      // 读取优先级与列表一致：工作区本地 → 内置共享只读根 → 用户全局。
+      try {
+        return readWorkspaceSkillContent(workspaceSlug, skillSlug)
+      } catch (error) {
+        const bundledContent = readBundledSkillContent(skillSlug)
+        if (bundledContent !== undefined) return bundledContent
+        return readUserGlobalSkillContent(workspaceSlug, skillSlug, readWorkspaceSkillContent)
+      }
     }
   )
 
   ipcMain.handle(
     AGENT_IPC_CHANNELS.WRITE_SKILL_CONTENT,
     async (_, workspaceSlug: string, skillSlug: string, content: string): Promise<void> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(workspaceSlug, skillSlug)
       writeWorkspaceSkillContent(workspaceSlug, skillSlug, content)
     }
   )
@@ -3485,6 +3529,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.LIST_SKILL_FILES,
     async (_, workspaceSlug: string, skillSlug: string) => {
+      await ensureDefaultSkillsReady()
       return listSkillFiles(workspaceSlug, skillSlug)
     }
   )
@@ -3492,6 +3537,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.READ_SKILL_FILE,
     async (_, workspaceSlug: string, skillSlug: string, relativePath: string) => {
+      await ensureDefaultSkillsReady()
       return readSkillFile(workspaceSlug, skillSlug, relativePath)
     }
   )
@@ -3499,7 +3545,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.WRITE_SKILL_FILE,
     async (_, workspaceSlug: string, skillSlug: string, relativePath: string, content: string): Promise<void> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(workspaceSlug, skillSlug)
       writeSkillFile(workspaceSlug, skillSlug, relativePath, content)
     }
   )
@@ -3507,7 +3554,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.CREATE_SKILL_ENTRY,
     async (_, workspaceSlug: string, skillSlug: string, relativePath: string, type: 'file' | 'directory'): Promise<void> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(workspaceSlug, skillSlug)
       createSkillEntry(workspaceSlug, skillSlug, relativePath, type)
     }
   )
@@ -3515,7 +3563,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.DELETE_SKILL_ENTRY,
     async (_, workspaceSlug: string, skillSlug: string, relativePath: string): Promise<void> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(workspaceSlug, skillSlug)
       deleteSkillEntry(workspaceSlug, skillSlug, relativePath)
     }
   )
@@ -3523,7 +3572,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.RENAME_SKILL_ENTRY,
     async (_, workspaceSlug: string, skillSlug: string, fromRelative: string, toRelative: string): Promise<void> => {
-      assertNotUserGlobalSkill(skillSlug)
+      await ensureDefaultSkillsReady()
+      assertSkillMutable(workspaceSlug, skillSlug)
       renameSkillEntry(workspaceSlug, skillSlug, fromRelative, toRelative)
     }
   )
@@ -6038,6 +6088,17 @@ export function registerIpcHandlers(): void {
       expectedCurrentRevision,
       readOptionalSlug(payload.workspaceSlug),
     )
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.DELETE_REVISION, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const target = typeof payload.target === 'string' ? payload.target : ''
+    const id = typeof payload.id === 'string' ? payload.id : ''
+    if (!isNonEmptyString(target) || !isNonEmptyString(id)) {
+      throw new Error('target 与 id 必填')
+    }
+    if (!isValidMemoryRevisionId(target, id)) throw new Error('历史版本 ID 非法')
+    deleteMemoryRevision(target, id, readOptionalSlug(payload.workspaceSlug))
   })
 
   /** 解析导出范围；只接受明确的 all / global / workspace。 */

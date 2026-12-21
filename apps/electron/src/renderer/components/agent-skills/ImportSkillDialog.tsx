@@ -93,9 +93,9 @@ export function ImportSkillDialog({
     }
   }, [open, workspaceSlug])
 
-  // 用户全局 Skill 不属于当前工作区，导入同名 Skill 仍会生成独立的工作区副本，不参与去重。
+  // 用户全局与内置共享 Skill 不属于当前工作区副本，不参与“已安装本地副本”去重。
   const installedSlugs = React.useMemo(
-    () => new Set(installedSkills.filter((s) => s.source !== 'user-global').map((s) => s.slug)),
+    () => new Set(installedSkills.filter((s) => s.source !== 'user-global' && s.source !== 'builtin').map((s) => s.slug)),
     [installedSkills],
   )
 

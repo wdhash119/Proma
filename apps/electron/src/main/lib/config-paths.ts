@@ -5,10 +5,9 @@
  * 所有用户配置存储在 ~/.proma/ 目录下。
  */
 
-import { join, basename, isAbsolute } from 'node:path'
-import { mkdirSync, existsSync, cpSync, rmSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, isAbsolute } from 'node:path'
+import { mkdirSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { rmSyncWithRetry } from './fs-retry'
 
 /**
  * 获取配置目录名称
@@ -489,21 +488,52 @@ export function getUserAgentsSkillsDir(): string {
   return join(homedir(), '.AGENTS', 'skills')
 }
 
-/**
- * 获取默认 Skills 模板目录路径
- *
- * 新建工作区时自动复制此目录的内容到工作区 skills/ 下。
- *
- * @returns ~/.proma/default-skills/
- */
-export function getDefaultSkillsDir(): string {
-  const dir = join(getConfigDir(), 'default-skills')
+/** 测试注入：覆盖应用内置 default-skills 根目录（不传则恢复真实解析）。 */
+let _bundledDefaultSkillsDirOverrideForTesting: string | undefined
 
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true })
+export function setBundledDefaultSkillsDirForTesting(dir: string | undefined): void {
+  _bundledDefaultSkillsDirOverrideForTesting = dir
+}
+
+/**
+ * 解析随 App 分发的内置 Skills 目录（所有工作区共享的唯一只读根目录）。
+ *
+ * 打包模式下为 process.resourcesPath/default-skills（electron-builder extraResources），
+ * 开发模式下为构建产物旁的 ../default-skills（源码 apps/electron/default-skills）。
+ * 目录不存在或无法解析时返回 undefined，调用方按无内置 Skill 处理。
+ */
+export function getBundledDefaultSkillsDir(): string | undefined {
+  if (_bundledDefaultSkillsDirOverrideForTesting !== undefined) {
+    return existsSync(_bundledDefaultSkillsDirOverrideForTesting)
+      ? _bundledDefaultSkillsDirOverrideForTesting
+      : undefined
   }
 
-  return dir
+  try {
+    const { app } = require('electron')
+    const bundledDir = app?.isPackaged
+      ? (typeof process.resourcesPath === 'string' && process.resourcesPath
+        ? join(process.resourcesPath, 'default-skills')
+        : undefined)
+      : join(__dirname, '../default-skills')
+    return bundledDir && existsSync(bundledDir) ? bundledDir : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 旧版默认 Skills 缓存目录（~/.proma/default-skills/）。
+ *
+ * 仅用于一次性迁移时清理；新版本直接读取应用内置 default-skills，不再向此目录复制。
+ */
+export function getLegacyDefaultSkillsCacheDir(): string {
+  return join(getConfigDir(), 'default-skills')
+}
+
+/** 一次性内置 Skills 共享根迁移的进度标记文件（存在且 version 匹配即视为完成）。 */
+export function getDefaultSkillsMigrationStatePath(): string {
+  return join(getConfigDir(), 'default-skills-migration.json')
 }
 
 /**
@@ -593,22 +623,8 @@ export function parseSkillVersion(skillDir: string): string {
   return '0.0.0'
 }
 
-/** 比较两个 semver 版本字符串
- *
- * @returns 正数表示 a > b，0 表示相等，负数表示 a < b
- */
-function compareSemver(a: string, b: string): number {
-  const pa = a.split('.').map(Number)
-  const pb = b.split('.').map(Number)
-  for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (diff !== 0) return diff
-  }
-  return 0
-}
-
 /**
- * 已从 App bundle 移除、但仍需在既有用户目录中清理的默认 Skills。
+ * 已从 App bundle 移除、但仍需在既有工作区目录中清理的旧默认 Skills。
  *
  * 不根据 bundle 中缺失的目录自动删除，避免误删用户自行安装的 Skills；
  * 后续退役某个内置 Skill 时，显式把它的 slug 加到这里。
@@ -618,106 +634,17 @@ export const RETIRED_DEFAULT_SKILL_SLUGS: readonly string[] = [
   'vault',
   // Chat 主入口与侧栏「问答」均已下线，问答类工具改为 MCP 服务或直接 HTTP 请求。
   'tool-builder',
+  // 闭源版遗留默认 Skill：开源构建不再内置，历史工作区副本随迁移一并清理。
+  'proma-build-in-proma-app',
+  'proma-cloud-sdk',
+  'proma-gpt-image-25',
+  'proma-web-search',
 ]
 
 const RETIRED_DEFAULT_SKILL_SLUG_SET = new Set(RETIRED_DEFAULT_SKILL_SLUGS)
 
 export function isRetiredDefaultSkill(slug: string): boolean {
   return RETIRED_DEFAULT_SKILL_SLUG_SET.has(slug)
-}
-
-/** 清理 ~/.proma/default-skills/ 中已退役的内置 Skill 缓存。 */
-function removeRetiredDefaultSkills(dir = getDefaultSkillsDir()): void {
-  for (const slug of RETIRED_DEFAULT_SKILL_SLUGS) {
-    const target = join(dir, slug)
-    if (!existsSync(target)) continue
-
-    try {
-      rmSyncWithRetry(target, { recursive: true, force: true })
-      console.log(`[配置] 已移除退役默认 Skill: ${slug}`)
-    } catch (err) {
-      console.warn(`[配置] 移除退役默认 Skill 失败 (${slug}):`, err)
-    }
-  }
-}
-
-/** 防御性目录基名集合：复制 default skills 时永远跳过这些目录，避免
- *  .git 0444 文件、node_modules 文件爆炸等场景把启动期同步链路炸掉。 */
-const DEFAULT_SKILL_COPY_BLOCKLIST = new Set([
-  '.git',
-  '.DS_Store',
-  'node_modules',
-  'dist',
-  '.next',
-  '.cache',
-  '.turbo',
-  '__pycache__',
-])
-
-function defaultSkillCopyFilter(src: string): boolean {
-  return !DEFAULT_SKILL_COPY_BLOCKLIST.has(basename(src))
-}
-
-/**
- * 从 app bundle 同步默认 Skills 到 ~/.proma/default-skills/
- *
- * 打包模式下从 process.resourcesPath/default-skills 复制。
- * 开发模式下从源码 default-skills/ 目录复制。
- *
- * - 缺失的 Skill：直接复制
- * - 已存在的 Skill：比较 SKILL.md 中的 version，bundled 更新时才覆盖
- *   （避免每次启动同步 4MB+ 文件阻塞主进程）
- */
-export function seedDefaultSkills(): void {
-  const { app } = require('electron')
-  const bundledDir = app.isPackaged
-    ? join(process.resourcesPath, 'default-skills')
-    : join(__dirname, '../default-skills')
-  const userDir = getDefaultSkillsDir()
-
-  removeRetiredDefaultSkills(userDir)
-
-  if (!existsSync(bundledDir)) {
-    console.log('[配置] 未找到内置 default-skills 目录，跳过')
-    return
-  }
-
-  try {
-    const entries = readdirSync(bundledDir, { withFileTypes: true })
-
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue
-
-      const source = join(bundledDir, entry.name)
-      const target = join(userDir, entry.name)
-
-      try {
-        if (!existsSync(target)) {
-          cpSync(source, target, { recursive: true, filter: defaultSkillCopyFilter })
-          console.log(`[配置] 已同步默认 Skill: ${entry.name}`)
-          continue
-        }
-
-        const bundledVer = parseSkillVersion(source)
-        const existingVer = parseSkillVersion(target)
-
-        if (compareSemver(bundledVer, existingVer) > 0) {
-          // rm-then-cp：rmSync 不依赖目标文件写权限（只读 .git/objects/ 等
-          // 0444 文件用 cpSync({ force: true }) 无法覆盖会 EACCES，但
-          // rmSync({ force: true }) 只需父目录可写就能 unlink）。
-          rmSync(target, { recursive: true, force: true })
-          cpSync(source, target, { recursive: true, filter: defaultSkillCopyFilter })
-          console.log(`[配置] 已升级默认 Skill: ${entry.name} (${existingVer} → ${bundledVer})`)
-        }
-      } catch (err) {
-        // 单 skill 失败不影响其他 skill 同步。这里吞错是为了防止启动期 bootstrap
-        // 链路被任意一个 skill 的同步异常掀翻——窗口和托盘必须先出来。
-        console.warn(`[配置] 同步默认 Skill 失败 (${entry.name})，跳过:`, err)
-      }
-    }
-  } catch (err) {
-    console.warn('[配置] 同步默认 Skills 失败:', err)
-  }
 }
 
 /**

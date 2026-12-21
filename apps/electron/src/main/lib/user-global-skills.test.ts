@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalizeDisabledUserSkillSlugs } from '../../types'
-import { isDisabledUserGlobalSkill } from './user-global-skill-filter'
+import { isDisabledRootSkill, isDisabledUserGlobalSkill } from './user-global-skill-filter'
 import { mapUserGlobalSkills, USER_GLOBAL_SKILL_MANAGED_MESSAGE } from './user-global-skills'
 
 const libRoot = import.meta.dir
@@ -81,6 +81,13 @@ describe('运行时禁用过滤（纯函数）', () => {
   test('Given 空禁用名单 When 过滤 Then 一律保留，避免无谓路径比较', () => {
     expect(isDisabledUserGlobalSkill('/home/u/.AGENTS/skills/proma-coach', '/home/u/.AGENTS/skills', new Set())).toBe(false)
   })
+
+  test('Given 工作区禁用名单命中共享内置根的 slug When 过滤 Then 仅过滤内置项，不影响工作区覆盖', () => {
+    const bundledRoot = '/Applications/Proma.app/Contents/Resources/default-skills'
+    expect(isDisabledRootSkill('/Applications/Proma.app/Contents/Resources/default-skills/pdf', bundledRoot, new Set(['pdf']))).toBe(true)
+    expect(isDisabledRootSkill('/home/u/.proma/agent-workspaces/w/skills/pdf', bundledRoot, new Set(['pdf']))).toBe(false)
+    expect(isDisabledRootSkill('/home/u/.AGENTS/skills/pdf', bundledRoot, new Set(['pdf']))).toBe(false)
+  })
 })
 
 describe('全局禁用名单设置默认值与 IPC 契约', () => {
@@ -113,11 +120,14 @@ describe('全局禁用名单设置默认值与 IPC 契约', () => {
     expect(source).toContain('return toggleWorkspaceSkill(workspaceSlug, skillSlug, enabled)')
   })
 
-  test('Given 破坏性操作 When 目标是全局 Skill Then 统一拒绝并指向用户目录', () => {
+  test('Given 破坏性操作 When 目标是只读 Skill Then 统一拒绝并指向用户目录或 fork 提示', () => {
     const ipcSource = readFileSync(join(libRoot, '../ipc.ts'), 'utf8')
     const managerSource = readFileSync(join(libRoot, 'user-global-skills.ts'), 'utf8')
 
     expect(managerSource).toContain(USER_GLOBAL_SKILL_MANAGED_MESSAGE)
+    expect(ipcSource).toContain('function assertSkillMutable(workspaceSlug: string, skillSlug: string)')
+    expect(ipcSource).toContain('BUNDLED_SKILL_READ_ONLY_MESSAGE')
+    expect(ipcSource).toContain('assertNotUserGlobalSkill(skillSlug)')
     for (const channel of [
       'AGENT_IPC_CHANNELS.DELETE_SKILL',
       'AGENT_IPC_CHANNELS.UPDATE_SKILL_FROM_SOURCE',
@@ -130,16 +140,26 @@ describe('全局禁用名单设置默认值与 IPC 契约', () => {
     ]) {
       expect(ipcSource).toContain(channel)
     }
-    expect(ipcSource.match(/assertNotUserGlobalSkill\(skillSlug\)/g)?.length ?? 0).toBeGreaterThanOrEqual(8)
+    expect(ipcSource.match(/assertSkillMutable\(/g)?.length ?? 0).toBeGreaterThanOrEqual(8)
   })
 
-  test('Given 运行时装配 When 传入禁用名单 Then 资源加载器过滤用户全局 Skill', () => {
+  test('Given 运行时装配 When 传入禁用名单 Then 资源加载器过滤用户全局与内置 Skill', () => {
     const adapterSource = readFileSync(join(libRoot, 'adapters/pi-agent-adapter.ts'), 'utf8')
+    const overrideSource = readFileSync(join(libRoot, 'skill-runtime-override.ts'), 'utf8')
     const orchestratorSource = readFileSync(join(libRoot, 'agent-orchestrator.ts'), 'utf8')
 
     expect(adapterSource).toContain('disabledUserSkillSlugs?: string[]')
-    expect(adapterSource).toContain('isDisabledUserGlobalSkill')
-    expect(adapterSource).toContain('createPromaSkillsOverride(input.additionalSkillPaths, input.disabledUserSkillSlugs)')
+    expect(adapterSource).toContain('disabledDefaultSkillSlugs?: string[]')
+    expect(adapterSource).toContain('disabledWorkspaceSkillSlugs?: string[]')
+    expect(overrideSource).toContain('isDisabledUserGlobalSkill')
+    expect(overrideSource).toContain('isDisabledRootSkill')
+    expect(overrideSource).toContain('disabledWorkspaceSlugs')
+    expect(adapterSource).toContain('createPromaSkillsOverride({')
+    expect(adapterSource).toContain('disabledDefaultSkillSlugs: input.disabledDefaultSkillSlugs')
+    expect(adapterSource).toContain('disabledWorkspaceSkillSlugs: input.disabledWorkspaceSkillSlugs')
     expect(orchestratorSource).toContain('disabledUserSkillSlugs: appSettings.disabledUserSkillSlugs ?? []')
+    expect(orchestratorSource).toContain('disabledDefaultSkillSlugs: [...getDisabledDefaultSkillSlugs(workspaceSlug)]')
+    expect(orchestratorSource).toContain('disabledWorkspaceSkillSlugs: getInactiveWorkspaceSkillSlugs(workspaceSlug)')
+    expect(orchestratorSource).toContain('getBundledDefaultSkillsDir()')
   })
 })

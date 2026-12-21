@@ -8,8 +8,8 @@
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import type { Dispatcher } from 'undici'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import type {
   AgentThinkingLevel,
   AgentProviderAdapter,
@@ -40,8 +40,8 @@ import {
 } from '@proma/shared'
 import type { CanUseToolOptions, PermissionResult } from '../agent-permission-service'
 import { onAbort as attachAbort } from '../abort-utils'
-import { getUserAgentsSkillsDir } from '../config-paths'
-import { isDisabledUserGlobalSkill } from '../user-global-skill-filter'
+import { getWorkspaceSkillsDir } from '../config-paths'
+import { createPromaSkillsOverride, isPathWithinRoot, resolveGuardedRealPath } from '../skill-runtime-override'
 
 import type {
   AgentSession,
@@ -140,7 +140,6 @@ type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type BashOperations = import('@earendil-works/pi-coding-agent').BashOperations
 type BashToolOptions = import('@earendil-works/pi-coding-agent').BashToolOptions
 type PowerShellToolOptions = import('@earendil-works/pi-coding-agent').PowerShellToolOptions
-type SkillLoadResult = ReturnType<ResourceLoader['getSkills']>
 
 // Pi 0.86 将单次 agent retry 退避限制为 maxAgentDelayMs（默认 60 秒）。
 // Proma 保持约十分钟的重试预算：1 + 2 + 4 + 8 + 16 + 32 + (8 × 60) = 543 秒。
@@ -218,6 +217,16 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
    * 只影响 ~/.AGENTS/skills 下的 Skill 注入，工作区同名 Skill 不受影响。
    */
   disabledUserSkillSlugs?: string[]
+  /**
+   * 当前工作区禁用的 Proma 内置 Skill slug 名单。
+   * 只影响应用内置 default-skills 共享只读根下的 Skill 注入，工作区同名覆盖不受影响。
+   */
+  disabledDefaultSkillSlugs?: string[]
+  /**
+   * 当前工作区已停用（skills-inactive/）的本地 Skill slug 名单。
+   * 用于遮蔽同名共享内置/用户全局 Skill，保证停用后运行时与列表一致。
+   */
+  disabledWorkspaceSkillSlugs?: string[]
   /** 当前用户输入显式引用的 Skill name（兼容历史 slug 已在编排层归一化） */
   skillMentions?: string[]
   /** Persisted user-message UUID for turn-scoped Skill attribution. */
@@ -593,46 +602,6 @@ function findSessionFile(sessionDir: string, sdkSessionId: string): string | und
   return undefined
 }
 
-function isPathWithinRoot(path: string, root: string): boolean {
-  if (path === root) return true
-  const rel = relative(root, path)
-  return !!rel && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
-function buildAllowedSkillRoots(additionalSkillPaths: string[] | undefined): string[] {
-  return (additionalSkillPaths ?? [])
-    .map((path) => resolveGuardedRealPath(path))
-    .filter((path, index, arr) => arr.indexOf(path) === index)
-}
-
-function isPromaSkillPath(path: string | undefined, allowedRoots: string[]): boolean {
-  if (!path || allowedRoots.length === 0) return false
-  const guardedPath = resolveGuardedRealPath(path)
-  return allowedRoots.some((root) => isPathWithinRoot(guardedPath, root))
-}
-
-function createPromaSkillsOverride(
-  additionalSkillPaths: string[] | undefined,
-  disabledUserSkillSlugs: string[] | undefined,
-): (base: SkillLoadResult) => SkillLoadResult {
-  const allowedRoots = buildAllowedSkillRoots(additionalSkillPaths)
-  const disabledUserSlugs = new Set(disabledUserSkillSlugs ?? [])
-  // 用户全局根目录固定为 ~/.AGENTS/skills（与 config-paths 同一来源）；
-  // 名单非空时再按目录归属过滤，避免给所有 Skill 增加无谓比较。
-  const userGlobalRoot = disabledUserSlugs.size > 0 ? resolveGuardedRealPath(getUserAgentsSkillsDir()) : undefined
-  const isDisabledUserSkill = (skill: Skill): boolean => {
-    if (!userGlobalRoot) return false
-    const baseDir = skill.baseDir || dirname(skill.filePath)
-    return isDisabledUserGlobalSkill(resolveGuardedRealPath(baseDir), userGlobalRoot, disabledUserSlugs)
-  }
-  return (base) => ({
-    skills: base.skills.filter((skill) =>
-      (isPromaSkillPath(skill.filePath, allowedRoots) || isPromaSkillPath(skill.baseDir, allowedRoots))
-      && !isDisabledUserSkill(skill)),
-    diagnostics: base.diagnostics.filter((diagnostic) => isPromaSkillPath(diagnostic.path, allowedRoots)),
-  })
-}
-
 function stripSkillFrontmatter(content: string): string {
   const normalized = content.replace(/^\uFEFF/, '')
   const frontmatter = normalized.match(/^---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/)
@@ -701,6 +670,7 @@ async function preparePromptWithPromaSkills(
   if (requestedNames.length === 0) return { content: prompt, activations: [] }
 
   const skillLookup = buildSkillLookup(resourceLoader.getSkills().skills)
+  const workspaceSkillsRoot = workspaceSlug ? resolveGuardedRealPath(getWorkspaceSkillsDir(workspaceSlug)) : undefined
   const blocks: string[] = []
   const activations: SkillActivation[] = []
   const injectedSkillNames = new Set<string>()
@@ -711,11 +681,15 @@ async function preparePromptWithPromaSkills(
     const block = formatSkillForPrompt(skill)
     if (!block) continue
     injectedSkillNames.add(skill.name)
+    // 只有工作区本地 Skill 才记录 workspace locator；内置共享根与用户全局目录不在工作区 skills/ 内。
+    const isWorkspaceSkill = Boolean(
+      workspaceSkillsRoot && isPathWithinRoot(resolveGuardedRealPath(skill.filePath), workspaceSkillsRoot),
+    )
     const activation = createSkillActivationFromPath(
       skill.filePath,
       'explicit',
       skill.name,
-      workspaceSlug,
+      isWorkspaceSkill ? workspaceSlug : undefined,
     )
     if (activation) activations.push(activation)
     blocks.push(block)
@@ -752,43 +726,6 @@ function registerPromptSkillActivations(
 ): number | undefined {
   if (!userMessageUuid) return undefined
   return active.pendingSkillActivations.register(prompt, userMessageUuid, activations)
-}
-
-function realpathIfExists(path: string): string | undefined {
-  try {
-    return realpathSync.native(path)
-  } catch {
-    return undefined
-  }
-}
-
-function findNearestExistingPath(path: string): string | undefined {
-  let current = path
-  while (true) {
-    try {
-      lstatSync(current)
-      return current
-    } catch {
-      const parent = dirname(current)
-      if (parent === current) return undefined
-      current = parent
-    }
-  }
-}
-
-function resolveGuardedRealPath(path: string): string {
-  const resolved = resolve(path)
-  const exact = realpathIfExists(resolved)
-  if (exact) return exact
-
-  const nearestExisting = findNearestExistingPath(resolved)
-  if (!nearestExisting) return resolved
-
-  const nearestReal = realpathIfExists(nearestExisting)
-  if (!nearestReal) return resolved
-
-  const tail = relative(nearestExisting, resolved)
-  return tail ? resolve(nearestReal, tail) : nearestReal
 }
 
 interface ToolWrapOptions {
@@ -2110,7 +2047,12 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         ...createPromaManagedResourceLoaderOptions(),
         agentsFilesOverride: createPromaProjectInstructionFilesOverride(input.projectInstructionFiles ?? []),
         additionalSkillPaths: input.additionalSkillPaths ?? [],
-        skillsOverride: createPromaSkillsOverride(input.additionalSkillPaths, input.disabledUserSkillSlugs),
+        skillsOverride: createPromaSkillsOverride({
+          additionalSkillPaths: input.additionalSkillPaths,
+          disabledUserSkillSlugs: input.disabledUserSkillSlugs,
+          disabledDefaultSkillSlugs: input.disabledDefaultSkillSlugs,
+          disabledWorkspaceSkillSlugs: input.disabledWorkspaceSkillSlugs,
+        }),
         ...(extensionFactories.length > 0 && { extensionFactories }),
         systemPromptOverride: () => input.sshTarget
           ? appendSshWorkspaceInstruction(input.systemPrompt, input.sshTarget)

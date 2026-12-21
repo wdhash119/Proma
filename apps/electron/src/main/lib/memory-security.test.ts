@@ -181,6 +181,41 @@ describe('历史 ID 与目标绑定', () => {
       'global-profile__1700000000003__deadbeef',
     )).toBeNull()
   })
+
+  test('Given 路径穿越、跨目标或伪造目标的历史快照 When 手动删除 Then 均拒绝且文件保留', () => {
+    const deploy = memoryService.readMemoryDocument('deploy.md', workspaceSlug)
+    const updated = memoryService.updateMemory({
+      target: 'deploy.md',
+      revision: deploy.revision,
+      summary: '更新部署记忆',
+      content: '# 部署\n\n- 使用 Bun 构建\n- 产物在 dist\n- 已发布\n',
+    }, workspaceSlug)
+    const snapshotId = updated.snapshotId!
+    const snapshotPath = join(projectDir(), '.revisions', `${snapshotId}.json`)
+    expect(existsSync(snapshotPath)).toBe(true)
+
+    expect(() => memoryService.deleteMemoryRevision('deploy.md', '../outside', workspaceSlug))
+      .toThrow('非法的历史版本 ID')
+    expect(() => memoryService.deleteMemoryRevision('MEMORY.md', snapshotId, workspaceSlug))
+      .toThrow('非法的历史版本 ID')
+    expect(() => memoryService.deleteMemoryRevision('user-profile.md', 'user-profile.md__1700000000000__deadbeef'))
+      .toThrow('旧画像')
+
+    const forgedId = 'global-profile__1700000000004__deadbeef'
+    writeSnapshot(forgedId, {
+      id: forgedId,
+      target: 'deploy.md',
+      createdAt: 1700000000004,
+      summary: '伪造目标',
+      chars: 2,
+      content: '- x\n',
+    })
+    expect(() => memoryService.deleteMemoryRevision(memoryService.GLOBAL_PROFILE_TARGET, forgedId))
+      .toThrow('历史版本不存在')
+    expect(existsSync(join(revisionsDir(), `${forgedId}.json`))).toBe(true)
+    // 原目标下的合法快照不受影响。
+    expect(existsSync(snapshotPath)).toBe(true)
+  })
 })
 
 describe('恢复并发冲突', () => {

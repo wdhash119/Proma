@@ -8,6 +8,13 @@ copyright: Copyright © 2024-2026 Erlich Liu
 # Electron 版本（CI 环境 bun workspace 下无法自动检测，需显式指定）
 electronVersion: 43.8.13
 
+# ⚠️ Electron fuses 约束：禁止显式关闭 RunAsNode（fuse `runAsNode: false`）。
+# resources/bin/proma(.exe) 是原生 launcher，依赖安装内的 Electron 主程序以
+# ELECTRON_RUN_AS_NODE=1 运行同目录的 proma-cli.mjs；关闭 RunAsNode 会让 PROMA_CLI
+# 静默失效（表现为启动浏览器模式并挂住）。本配置刻意不设置 electronFuses
+# （electron-builder 仅在显式配置时才翻转 fuses），后续如要配置其他 fuse，
+# 必须保持 runAsNode 开启，并同步更新 scripts/build-cli.test.ts 的契约断言。
+
 # 目录配置
 directories:
   output: out
@@ -87,7 +94,10 @@ files:
 
 # 通用额外资源
 extraResources:
-  # proma CLI 自包含二进制（build:cli 用 bun build --compile 产出到 resources/bin/）。
+  # proma CLI 产物（build:cli 用 `bun build --target=node --format=esm` 产出
+  # resources/bin/proma-cli.mjs，并用 rustc 编译 scripts/cli-launcher/launcher.rs
+  # 产出原生入口 resources/bin/proma.exe(Win) / proma(POSIX)）。
+  # launcher 以 ELECTRON_RUN_AS_NODE=1 调用安装内的 Electron 主程序运行该脚本；
   # 运行时由主进程注入 PROMA_CLI 环境变量，暴露给 skill / Agent 调用。
   - from: resources/bin
     to: bin
@@ -130,6 +140,8 @@ mac:
   binaries:
     - resources/eventkit/macos-eventkit.node
     - resources/officecli/officecli
+    # POSIX launcher（Contents/Resources/bin/proma）需随包签名，否则 hardened runtime / 公证会拒绝启动。
+    - resources/bin/proma
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: resources/entitlements.mac.plist

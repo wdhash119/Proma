@@ -225,9 +225,9 @@ function main(): void {
   printStepResult(results[results.length - 1])
   if (!results[results.length - 1].success) return printSummary(results)
 
-  // ── 步骤 6: 编译 proma CLI 二进制 ──
+  // ── 步骤 6: 构建 proma CLI（JS bundle + 原生 launcher）──
   step++
-  printStepStart(step, totalSteps, '编译 proma CLI (bun --compile)')
+  printStepStart(step, totalSteps, '构建 proma CLI（JS bundle + 原生 launcher）')
   results.push(
     runStep('编译 proma CLI', 'bun', ['run', 'build:cli'], { verbose: opts.verbose })
   )

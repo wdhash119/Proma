@@ -40,6 +40,10 @@ jobs:
         with:
           node-version: 22
 
+      # proma CLI launcher（scripts/cli-launcher/launcher.rs）由 build:cli 用 rustc 编译。
+      - name: 安装 Rust 工具链（编译 proma CLI launcher）
+        uses: dtolnay/rust-toolchain@stable
+
       - name: 安装依赖
         run: bun install --frozen-lockfile
 
@@ -120,6 +124,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      # proma CLI launcher（scripts/cli-launcher/launcher.rs）由 build:cli 用 rustc 编译。
+      - name: 安装 Rust 工具链（编译 proma CLI launcher）
+        uses: dtolnay/rust-toolchain@stable
 
       - name: 安装依赖
         run: bun install --frozen-lockfile
@@ -338,6 +346,10 @@ jobs:
         with:
           node-version: 22
 
+      # proma CLI launcher（scripts/cli-launcher/launcher.rs）由 build:cli 用 rustc 编译。
+      - name: 安装 Rust 工具链（编译 proma CLI launcher）
+        uses: dtolnay/rust-toolchain@stable
+
       - name: 安装 Linux 构建依赖
         run: |
           sudo apt-get update
@@ -381,6 +393,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      # proma CLI launcher（scripts/cli-launcher/launcher.rs）由 build:cli 用 rustc 编译。
+      - name: 安装 Rust 工具链（编译 proma CLI launcher）
+        uses: dtolnay/rust-toolchain@stable
 
       - name: 安装依赖
         run: bun install --frozen-lockfile

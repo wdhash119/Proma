@@ -214,7 +214,9 @@ Windows 打包在开启开发者模式后完整通过：
 | `latest.yml` | 345 B |
 | `win-unpacked/` | 801 MB |
 
-内容核验：`Proma.exe` 225MB、`resources/bin/proma.exe` 115MB、`app.asar` 247MB、`node-pty` 相关文件 236 个（含 `win32-x64/pty.node`、`conpty.node`）。
+内容核验（0.19.84 打包时）：`Proma.exe` 225MB、`resources/bin/proma.exe` 115MB（当时为 `bun build --compile` 自包含二进制）、`app.asar` 247MB、`node-pty` 相关文件 236 个（含 `win32-x64/pty.node`、`conpty.node`）。
+
+> 后续变更：`resources/bin/` 改为 JS bundle + 原生 launcher。`build:cli` 用 `bun build --target=node --format=esm`（不 minify）产出 `proma-cli.mjs`（约 75 KB），用 rustc 编译 `apps/electron/scripts/cli-launcher/launcher.rs` 产出入口 `proma.exe`（Windows）/ `proma`（macOS、Linux，约 0.24 MB）。launcher 定位安装内的 Electron 主程序并以 `ELECTRON_RUN_AS_NODE=1` 运行同目录的 `proma-cli.mjs`，原样透传参数、stdio 与退出码，不再随包分发每平台约 115 MB 的自包含 CLI 二进制；该路径要求 Electron fuses 保持 RunAsNode 开启（见 `apps/electron/electron-builder.yml` 注释）。
 
 打包产物实测：窗口正常打开、界面完整；`node-pty` 经同版本 Electron 直接 `require` 并 `spawn('cmd.exe')`，输出 `pkg-terminal-ok`、退出码 0。
 

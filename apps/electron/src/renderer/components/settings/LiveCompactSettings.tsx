@@ -205,6 +205,7 @@ export function LiveCompactSettings(): React.ReactElement {
   const [saving, setSaving] = React.useState(false)
   const [protectSaving, setProtectSaving] = React.useState(false)
   const [midTurnSaving, setMidTurnSaving] = React.useState(false)
+  const [ingressSaving, setIngressSaving] = React.useState(false)
   const [showEventsSaving, setShowEventsSaving] = React.useState(false)
   const [strategySaving, setStrategySaving] = React.useState(false)
   /** 四条线与取值来源用显式保存按钮：数值型设置不做即时保存，避免半截输入被写盘。 */
@@ -311,6 +312,29 @@ export function LiveCompactSettings(): React.ReactElement {
       toast.error('保存轮中小切开关失败', { description: describeError(error) })
     } finally {
       setMidTurnSaving(false)
+    }
+  }
+
+  /** 入站大结果预归档开关（L0 层灰度，缺省关）：乐观更新 + 失败回滚。 */
+  const updateIngressOffload = async (ingressOffload: boolean): Promise<void> => {
+    const previous = settings
+    patchSettings({ ingressOffload })
+    setIngressSaving(true)
+    try {
+      const result = await window.electronAPI.updateSettings({
+        liveCompact: { ingressOffload },
+      })
+      patchSettings({ ingressOffload: result.liveCompact?.ingressOffload ?? ingressOffload })
+      toast.success(
+        ingressOffload ? '已开启入站大结果预归档' : '已关闭入站大结果预归档',
+        { description: '下一条消息生效；Origin 档位下仍会强制关闭。' },
+      )
+    } catch (error) {
+      console.error('[Live Compact 设置] 保存入站大结果预归档失败:', error)
+      setSettings(previous)
+      toast.error('保存入站大结果预归档开关失败', { description: describeError(error) })
+    } finally {
+      setIngressSaving(false)
     }
   }
 
@@ -475,6 +499,7 @@ export function LiveCompactSettings(): React.ReactElement {
   const protectCurrentTurn = settings.protectCurrentTurn !== false
   const showEvents = settings.showEvents !== false
   const midTurn = settings.midTurn !== false
+  const ingressOffload = settings.ingressOffload === true
   const effectiveStrategy: LiveCompactStrategy = settings.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
   const isCustom = source === 'custom'
   const ratioActive = customMode === 'ratio'
@@ -762,6 +787,23 @@ export function LiveCompactSettings(): React.ReactElement {
                   disabled={loading || midTurnSaving}
                   onCheckedChange={(checked) => void updateMidTurn(checked)}
                   aria-label="轮中小切"
+                />
+              </div>
+            </SettingsRow>
+            <SettingsRow
+              label="入站大结果预归档"
+              description="灰度功能（缺省关）。工具结果首次进入上下文前，按经济核判断收益；大结果先原子存档，再以结构化/诊断预览与分页回读提示入站。"
+            >
+              <div className="flex items-center gap-2">
+                <SettingsHelpTip
+                  content="Origin 档位下强制关闭；环境变量 SPINE_INGRESS_OFFLOAD=0 可急停。存档失败或预览未变小时自动 fail-open 原样放行。"
+                  label="入站大结果预归档说明"
+                />
+                <Switch
+                  checked={isCustom && ingressOffload}
+                  disabled={!isCustom || loading || ingressSaving}
+                  onCheckedChange={(checked) => void updateIngressOffload(checked)}
+                  aria-label="入站大结果预归档"
                 />
               </div>
             </SettingsRow>

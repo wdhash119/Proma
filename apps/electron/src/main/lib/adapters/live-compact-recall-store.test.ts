@@ -12,10 +12,13 @@ import { basename, dirname, join } from 'node:path'
 import {
   DEFAULT_RECALL_MAX_ITEM_BYTES,
   DEFAULT_RECALL_MAX_SIDECAR_BYTES,
+  DEFAULT_RECALL_PAGE_MAX_TOKENS,
+  formatRecallPage,
   LiveCompactRecallStore,
   recallFailureEventReason,
   recallStoreResult,
 } from './live-compact-recall-store'
+import { estimateLiveCompactTokens } from './live-compact-token-estimator'
 
 const temporaryRoots: string[] = []
 
@@ -704,5 +707,146 @@ describe('原文存档适配器：追加写与延迟校验（P2-B）', () => {
     expect(overflowResult).toEqual({ ok: false, reason: 'capacity' })
     expect(appends).toHaveLength(0)
     expect(Buffer.byteLength(readFileSync(sidecar, 'utf8'), 'utf8')).toBe(sizeAfterFirst)
+  })
+})
+
+describe('原文存档适配器：分页/过滤与 ingress 回退', () => {
+  test('Given 多行存档 When 带 offset/limit 读取 Then 返回指定页并附续读提示', () => {
+    const { sessionFile } = createSessionFile()
+    const store = new LiveCompactRecallStore()
+    store.bind(sessionFile)
+    const lines = Array.from({ length: 10 }, (_, idx) => `line-${idx + 1}`)
+    expect(store.putMany([item('p1', lines.join('\n'))]).ok).toBe(true)
+
+    const page1 = recallStoreResult(store, 'p1', { offset: 2, limit: 3 })
+    expect(page1.found).toBe(true)
+    expect(page1.text).toContain('L2–L4')
+    expect(page1.text).toContain('line-2\nline-3\nline-4')
+    expect(page1.text).not.toContain('line-5')
+    expect(page1.text).toContain('offset=5')
+  })
+
+  test('Given 多行存档 When 带 query 过滤 Then 返回命中行与前后 1 行上下文', () => {
+    const { sessionFile } = createSessionFile()
+    const store = new LiveCompactRecallStore()
+    store.bind(sessionFile)
+    const body = ['a', 'b', 'ERROR boom', 'c', 'd', 'e', 'error second', 'f'].join('\n')
+    expect(store.putMany([item('q1', body)]).ok).toBe(true)
+
+    const res = recallStoreResult(store, 'q1', { query: 'error' })
+    expect(res.found).toBe(true)
+    expect(res.text).toContain('命中 2 行')
+    expect(res.text).toContain('2: b')
+    expect(res.text).toContain('3: ERROR boom')
+    expect(res.text).toContain('4: c')
+    expect(res.text).toContain('...')
+    expect(res.text).toContain('7: error second')
+
+    const miss = recallStoreResult(store, 'q1', { query: 'not-present' })
+    expect(miss.found).toBe(true)
+    expect(miss.text).toContain('未找到包含 "not-present" 的行')
+  })
+
+  test('Given 超长单行 When 分页读取 Then 触发软预算截断并返回 nextColumn', () => {
+    const huge = 'x'.repeat(DEFAULT_RECALL_PAGE_MAX_TOKENS * 4 + 500)
+    const page = formatRecallPage(huge, { offset: 1, limit: 10 })
+    expect(page.truncated).toBe(true)
+    expect(page.nextColumn).toBeGreaterThan(1)
+    expect(page.body.length).toBeLessThan(huge.length)
+  })
+
+  test('Given ingress:<toolCallId> 存档 When 传裸 toolCallId 查询 Then 自动回退命中并返回 resolvedRef', () => {
+    const { sessionFile } = createSessionFile()
+    const store = new LiveCompactRecallStore()
+    store.bind(sessionFile)
+    expect(store.putMany([item('ingress:call_123', 'archived ingress body', 'bash "cat big.log"')]).ok).toBe(true)
+
+    const res = recallStoreResult(store, 'call_123')
+    expect(res.found).toBe(true)
+    expect(res.resolvedRef).toBe('ingress:call_123')
+    expect(res.text).toContain('archived ingress body')
+  })
+})
+
+describe('原文存档适配器：超长行续读闭环与 CJK 预算（P1-5 修复）', () => {
+  test('Given 超预算单行 When 按 nextOffset+nextColumn 逐页续读 Then 能拼回完整原文不循环', () => {
+    const huge = 'abcdefghij'.repeat(4000)
+    let offset = 1
+    let column = 1
+    let assembled = ''
+    let pages = 0
+    for (let i = 0; i < 20; i += 1) {
+      const page = formatRecallPage(huge, { offset, limit: 1, column })
+      pages += 1
+      assembled += page.body
+      if (!page.truncated) break
+      offset = page.nextOffset ?? offset
+      column = page.nextColumn ?? 1
+    }
+    expect(pages).toBeGreaterThan(1)
+    expect(assembled).toBe(huge)
+  })
+
+  test('Given query 命中超预算单行 When 续读 Then 停留在同一过滤位置并按列读完剩余', () => {
+    const huge = `ERROR ${'x'.repeat(40000)}`
+    let offset = 1
+    let column = 1
+    let assembled = ''
+    for (let i = 0; i < 20; i += 1) {
+      const page = formatRecallPage(huge, { query: 'ERROR', offset, column })
+      assembled += page.body.replace(/^\d+: /, '')
+      if (!page.truncated || page.nextColumn === undefined) break
+      offset = page.nextOffset ?? offset
+      column = page.nextColumn
+    }
+    expect(assembled).toBe(huge)
+  })
+
+  test('Given 纯中文长文本 When 分页 Then 单页估算 token 不超软预算（CJK 感知口径）', () => {
+    const singleLine = '中文日志内容测试'.repeat(2000)
+    const page = formatRecallPage(singleLine, { offset: 1, limit: 1000 })
+    expect(page.truncated).toBe(true)
+    expect(estimateLiveCompactTokens(page.body)).toBeLessThanOrEqual(DEFAULT_RECALL_PAGE_MAX_TOKENS)
+
+    const lines = Array.from({ length: 400 }, (_, i) => `第${i}行：中文日志内容测试重复段落`.repeat(3))
+    const multi = formatRecallPage(lines.join('\n'), { offset: 1, limit: 160 })
+    expect(estimateLiveCompactTokens(multi.body)).toBeLessThanOrEqual(DEFAULT_RECALL_PAGE_MAX_TOKENS)
+    expect(multi.truncated).toBe(true)
+  })
+
+  test('Given column 超过首行长度 When 分页 Then 顺移到下一行而不是返回空页', () => {
+    const page = formatRecallPage('short\nsecond line content', { offset: 1, column: 8 })
+    expect(page.body).toBe('line content')
+    expect(page.startLine).toBe(2)
+  })
+
+  test('Given offset 超出总行数 When 分页 Then 给出明确的超出末尾文案', () => {
+    const page = formatRecallPage('a\nb\nc', { offset: 99 })
+    expect(page.body).toContain('超出末尾')
+    expect(page.truncated).toBe(false)
+  })
+
+  test('Given 超长行存档 When recallStoreResult 续读提示 Then 提示含 column 参数且第二次调用能拿到后续内容', () => {
+    const { sessionFile } = createSessionFile()
+    const store = new LiveCompactRecallStore()
+    store.bind(sessionFile)
+    const huge = '0123456789'.repeat(4000)
+    expect(store.putMany([item('long1', huge)]).ok).toBe(true)
+
+    const first = recallStoreResult(store, 'long1', { offset: 1, limit: 1 })
+    expect(first.found).toBe(true)
+    const hint = first.text.match(/offset=(\d+), limit=1, column=(\d+)/)
+    expect(hint).not.toBeNull()
+    const second = recallStoreResult(store, 'long1', {
+      offset: Number(hint![1]),
+      limit: 1,
+      column: Number(hint![2]),
+    })
+    expect(second.found).toBe(true)
+    const firstBody = first.text.slice(first.text.indexOf('：\n') + 2).split('\n[续读提示')[0] ?? ''
+    const secondBody = second.text.slice(second.text.indexOf('：\n') + 2).split('\n[续读提示')[0] ?? ''
+    expect(huge.startsWith(firstBody)).toBe(true)
+    expect(huge.slice(firstBody.length).startsWith(secondBody)).toBe(true)
+    expect(secondBody.length).toBeGreaterThan(0)
   })
 })

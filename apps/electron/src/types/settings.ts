@@ -369,6 +369,22 @@ export interface LiveCompactSettings {
    */
   midTurn?: boolean
   /**
+   * 入站大工具结果预归档开关（L0 层，灰度默认 false）。
+   *
+   * 仅在非 Origin 档位下生效；命中经济核门控时在 tool_result 钩子先把原文原子落盘到
+   * recall sidecar，再把模型可见文本替换为结构化/诊断预览与分页回读提示。
+   * 环境变量 SPINE_INGRESS_OFFLOAD=0 可作为急停开关强制关闭。
+   */
+  ingressOffload?: boolean
+  /**
+   * 费率感知 Cache ROI 与定价悬崖门控开关（L1 层）；缺省 true。
+   *
+   * 开启时 observation_masking 的批量掩码按模型缓存价差精算（热缓存 Ski-Rental 租金、
+   * 物理刹车边际与定价悬崖动态紧急线）；关闭时回落固定后缀比例门控。
+   * origin 档位强制视作 false；环境变量 SPINE_ECONOMICS_GATE=0 可作为急停开关。
+   */
+  economicsGate?: boolean
+  /**
    * 显示压缩事件开关；缺省 true。
    *
    * 纯渲染层开关，不影响切割行为本身：切割事件始终以 system 消息（spine_cut）发射并持久化，

@@ -354,6 +354,8 @@ interface FakeContextOptions {
   maxTokens?: number
   /** `ctx.model.id`；缺省 test-model。 */
   modelId?: string
+  /** `ctx.model.cost`；费率感知门控的宿主模型费率注入。 */
+  modelCost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }
   /** `ctx.modelRegistry.getAll()` 的目录条目（含 maxTokens 才能被解析）。 */
   registryModels?: Array<{ provider: string; id: string; maxTokens?: number }>
   /** `ctx.hasPendingMessages()` 的返回值；缺省 false。 */
@@ -373,6 +375,7 @@ function createFakeContext(options: FakeContextOptions = {}): ExtensionContext {
       baseUrl: options.baseUrl ?? 'http://127.0.0.1:11434',
       id: options.modelId ?? 'test-model',
       ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+      ...(options.modelCost === undefined ? {} : { cost: options.modelCost }),
     }
   const registryModels = options.registryModels ?? []
   const ctx = {
@@ -3613,7 +3616,7 @@ describe('Live Compact 胶层：切段循环的 skip reason', () => {
 })
 
 describe('Live Compact P0 + P1 + P2 全面升级回归', () => {
-  test('Bug #1 锯齿迟滞：默认 ratio 阈值下云端热缓存位于 [trigger, urgent) 区间时不切并记 cache_warm_hold', () => {
+  test('Bug #1 锯齿迟滞：默认 ratio 阈值下云端热缓存位于 [trigger, urgent) 区间时不切；经济门控开时由 ROI 租金持有，关时回落 cache_warm_hold', () => {
     const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
     const pi = createFakePi()
     const records: LiveCompactCutRecord[] = []
@@ -3660,7 +3663,33 @@ describe('Live Compact P0 + P1 + P2 全面升级回归', () => {
     expect(pi.handlers.get('turn_end')?.(turn2Event, turn2Ctx)).toBeUndefined()
     expect(records).toHaveLength(0)
 
-    const holds = readEvents(eventsPath, 'skip').filter((e) => e.reason === 'cache_warm_hold')
+    // 经济门控缺省开：持有区间的每轮都走到 planner 的 ROI 分支，租金未满不放行，
+    // skip 原因是 insufficient_cache_roi（带租金/重写成本遥测）而不是静态 cache_warm_hold。
+    const roiHolds = readEvents(eventsPath, 'skip').filter((e) => e.reason === 'insufficient_cache_roi')
+    expect(roiHolds.length).toBeGreaterThanOrEqual(2)
+    expect(roiHolds[0]?.cacheRewriteCost).toBeGreaterThan(0)
+    expect(roiHolds[0]?.rentMask).toBeGreaterThan(0)
+    expect(readEvents(eventsPath, 'skip').filter((e) => e.reason === 'cache_warm_hold')).toHaveLength(0)
+
+    // 对照组：显式关闭经济门控（等价 env 急停）时，原静态迟滞行为不变。
+    const offEventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const offPi = createFakePi()
+    const offRecords: LiveCompactCutRecord[] = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-hysteresis-off',
+      algorithm: bundledAlgorithm,
+      thresholds: computeLiveCompactThresholds(200_000),
+      strategy: 'observation_masking',
+      contextWindow: 200_000,
+      economicsGate: false,
+      onCut: (r) => offRecords.push(r),
+      eventsPath: offEventsPath,
+    })(offPi.api)
+    expect(offPi.handlers.get('turn_end')?.(turn1Event, turn1Ctx)).toBeUndefined()
+    expect(offPi.handlers.get('turn_end')?.(turn2Event, turn2Ctx)).toBeUndefined()
+    expect(offRecords).toHaveLength(0)
+    const holds = readEvents(offEventsPath, 'skip').filter((e) => e.reason === 'cache_warm_hold')
     expect(holds.length).toBeGreaterThanOrEqual(2)
   })
 
@@ -4686,5 +4715,318 @@ describe('Live Compact 胶层：轮中小切（PORTING #64）', () => {
     expect(typeof last?.lastLlmActivityAt).toBe('number')
     expect(last?.lastCacheReadTokens).toBe(777)
     expect(last?.lastHostTokens).toBe(60400)
+  })
+})
+
+describe('Live Compact 胶层：经济核接线回归（P1 修复）', () => {
+  /** 旧大工具轮 + 最新 3 个小轮：前者可掩码，后者受 keepRounds 保护。 */
+  function maskableProjection(largeRounds: number, largeTokens: number): ProjectedSessionEntry[] {
+    return [
+      userEntry('u1', '分析旧日志'),
+      ...toolRounds(largeRounds, largeTokens),
+      ...smallToolRounds(3, 100),
+      toolCallEntry('a-end', 'c-end', 'bash', 'done'),
+    ]
+  }
+
+  test('Given 1M 窗口 + 200K 定价悬崖 When 热缓存超悬崖线但低于静态 urgent Then 穿透持有门提前掩码', () => {
+    const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+    const projected = maskableProjection(4, 50_000)
+    const buildPi = (economicsGate: boolean): FakePi => {
+      const pi = createFakePi()
+      createLiveCompactExtension({
+        isEnabled: () => true,
+        sessionId: 'session-cliff',
+        algorithm: bundledAlgorithm,
+        thresholds: computeLiveCompactThresholds(1_000_000), // 500K / 350K / 750K / 900K
+        strategy: 'observation_masking',
+        contextWindow: 1_000_000,
+        economicsGate,
+        eventsPath,
+      })(pi.api)
+      return pi
+    }
+    const ctx = createFakeContext({
+      tokens: 520_000,
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      modelId: 'gemini-2.5-pro',
+    })
+    const event = createTurnEndEvent(projected, {
+      assistantStopReason: 'stop',
+      assistantUsage: { ...emptyUsage(), cacheRead: 500_000 },
+    })
+
+    // 对照组：关闭经济门控时静态 urgent（750K）仍拦在前面 → 热缓存持有。
+    const offPi = buildPi(false)
+    expect(offPi.handlers.get('turn_end')?.(event, ctx)).toBeUndefined()
+    expect(readEvents(eventsPath, 'skip').some((e) => e.reason === 'cache_warm_hold')).toBe(true)
+
+    // 实验组：悬崖线（200K − 刹车边际）< 520K → 提前掩码，不再持有。
+    const onPi = buildPi(true)
+    const result = onPi.handlers.get('turn_end')?.(event, ctx) as { entries: ContextEditEntryDraft[] } | undefined
+    expect(result).toBeDefined()
+    expect((result?.entries.length ?? 0)).toBeGreaterThan(0)
+    const cut = readEvents(eventsPath, 'cut').find((e) => e.strategy === 'observation_masking' && e.cliffActive === true)
+    expect(cut).toBeDefined()
+    expect(cut?.effectiveUrgent).toBeLessThan(200_000)
+  })
+
+  test('Given 热缓存持有区间 When 经济门控开 Then 租金逐轮累积攒够放行；宿主 cost 真实参与费率计算', () => {
+    const projected = maskableProjection(4, 15_000)
+    const thresholds = computeLiveCompactThresholds(200_000)
+    const runTurns = (
+      modelCost: { input: number; cacheRead: number; cacheWrite: number; output: number } | undefined,
+      turns: number,
+    ): { cuts: number; firstSkip: Record<string, unknown> | undefined } => {
+      const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
+      const pi = createFakePi()
+      createLiveCompactExtension({
+        isEnabled: () => true,
+        sessionId: 'session-rent',
+        algorithm: bundledAlgorithm,
+        thresholds,
+        strategy: 'observation_masking',
+        contextWindow: 200_000,
+        eventsPath,
+      })(pi.api)
+      const ctx = createFakeContext({
+        tokens: 105_000,
+        provider: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        ...(modelCost === undefined ? {} : { modelCost }),
+      })
+      const event = createTurnEndEvent(projected, {
+        assistantStopReason: 'stop',
+        assistantUsage: { ...emptyUsage(), cacheRead: 95_000 },
+      })
+      let cuts = 0
+      for (let i = 0; i < turns; i += 1) {
+        const result = pi.handlers.get('turn_end')?.(event, ctx) as { entries: ContextEditEntryDraft[] } | undefined
+        if (result !== undefined && result.entries.length > 0) cuts += 1
+      }
+      const firstSkip = readEvents(eventsPath, 'skip').find((e) => e.reason === 'insufficient_cache_roi')
+      return { cuts, firstSkip }
+    }
+
+    // 宿主 2× 价差（kRewrite=1）：租金几轮内回本重写成本 → 放行。
+    const cheap = runTurns({ input: 2, cacheRead: 1, cacheWrite: 2, output: 8 }, 8)
+    expect(cheap.firstSkip).toBeDefined()
+    expect(cheap.firstSkip?.cacheRewriteCost).toBeGreaterThan(0)
+    expect(cheap.firstSkip?.rentMask).toBeGreaterThan(0)
+    expect(cheap.cuts).toBeGreaterThan(0)
+
+    // 无宿主 cost 时回落 [10,1,50]（kRewrite=9）：同负载 8 轮内永不回本。
+    // 两组差异同时证明 ctx.model.cost 被真实消费（P1-1：参数名 modelCost→cost）。
+    const expensive = runTurns(undefined, 8)
+    expect(expensive.cuts).toBe(0)
+  })
+
+  test('Given 入站预归档 When 窗口内回读 Then 正样本 + 按实测距离更新 τ；满窗结算后迟回读才 boost τ', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const pi = createFakePi()
+    const states: Array<import('@proma/shared').LiveCompactSessionState> = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-tau',
+      algorithm: bundledAlgorithm,
+      thresholds: computeLiveCompactThresholds(200_000),
+      strategy: 'observation_masking',
+      contextWindow: 200_000,
+      ingressOffload: true,
+      onStateChange: (state) => states.push(state),
+    })(pi.api)
+
+    const ingressCtx = createFakeContext({ sessionFile, tokens: 40_000, modelId: 'deepseek-v4.1-flash' })
+    const toolResultHandler = pi.handlers.get('tool_result') as unknown as
+      (event: { type: string; toolCallId: string; toolName: string; input: Record<string, unknown>; content: TextContent[]; isError: boolean }, ctx: ExtensionContext) => { content?: TextContent[] } | undefined
+    const fireIngress = (toolCallId: string): void => {
+      const res = toolResultHandler({
+        type: 'tool_result',
+        toolCallId,
+        toolName: 'bash',
+        input: { command: 'cat big.log' },
+        content: [{ type: 'text', text: bigToolText(20_000) }],
+        isError: false,
+      }, ingressCtx)
+      expect(res?.content?.[0]?.text).toContain('ingress:')
+    }
+    const recallTool = pi.tools.find((t) => t.name === 'spine_recall')
+    if (!recallTool) throw new Error('spine_recall 未注册')
+    const recall = async (ref: string): Promise<void> => {
+      await recallTool.execute('tc', { ref }, undefined, undefined, ingressCtx as unknown as ExtensionToolContext)
+    }
+    const lastEconomics = (): import('@proma/shared').LiveCompactEconomicsState => {
+      const econ = states[states.length - 1]?.economics
+      if (!econ) throw new Error('经济核状态未随 emitStateChange 下发')
+      return econ
+    }
+
+    // 阶段 A：入站归档后立即回读（窗口内，实测距离 1 步）→ τ 向短距离收敛（不是 boost）。
+    fireIngress('call_1')
+    const tauBefore = lastEconomics().tau
+    expect(tauBefore).toBe(10)
+    await recall('ingress:call_1')
+    const afterHit = lastEconomics()
+    expect(afterHit.tau).toBeLessThan(tauBefore)
+    expect(afterHit.offloadAlpha).toBeGreaterThan(1)
+
+    // 阶段 B：再归档一条，推满 τ 窗口使其负样本结算，然后迟回读 → τ boost。
+    fireIngress('call_2')
+    const lowCtx = createFakeContext({ sessionFile, tokens: 1_000 })
+    const turnEndHandler = pi.handlers.get('turn_end')
+    if (!turnEndHandler) throw new Error('turn_end 未注册')
+    for (let i = 0; i < 12; i += 1) {
+      turnEndHandler(createTurnEndEvent([userEntry('u1', 'hi')], { turnIndex: i }), lowCtx)
+    }
+    // 结算发生在下一次 tool_result 钩子；用一条小输出触发（不会归档）。
+    toolResultHandler({
+      type: 'tool_result',
+      toolCallId: 'call_small',
+      toolName: 'bash',
+      input: { command: 'echo ok' },
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    }, ingressCtx)
+    const tauBeforeLate = lastEconomics().tau
+    await recall('ingress:call_2')
+    expect(lastEconomics().tau).toBeGreaterThan(tauBeforeLate)
+  })
+
+  test('Given spine_cards 切到含入站预览的段 When 落卡 Then 卡片继承 ingress ref 且不二次归档预览', () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const store = new LiveCompactRecallStore()
+    store.bind(sessionFile)
+    // 模拟 L0 已把原文归档在 ingress ref 下。
+    expect(store.putMany([{ id: 'ingress:call_big', label: 'bash "cat big.json"', text: 'ORIGINAL '.repeat(2000) }]).ok).toBe(true)
+
+    const pi = createFakePi()
+    const records: LiveCompactCutRecord[] = []
+    createLiveCompactExtension({
+      isEnabled: () => true,
+      sessionId: 'session-inherit',
+      algorithm: bundledAlgorithm,
+      thresholds: testThresholds(),
+      strategy: 'spine_cards',
+      recallStore: store,
+      onCut: (r) => records.push(r),
+    })(pi.api)
+
+    const preview = [
+      '[Live Compact · 入站预览]',
+      `First: ${'x'.repeat(6000)}`,
+      '[原文存档: ingress:call_big | 共 400 行 / 约 30000 tokens（已省约 27000 tokens）]',
+      '如需查看省略部分，请调用 spine_recall(ref="ingress:call_big", offset=1, limit=160)。',
+    ].join('\n')
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', '分析大 JSON'),
+      toolCallEntry('a1', 'c1', 'bash', 'cat big.json'),
+      toolResultEntry('t1', 'c1', 'bash', preview),
+      ...smallToolRounds(4, 2),
+      toolCallEntry('a-end', 'c-end', 'bash', 'done'),
+    ]
+    const ctx = createFakeContext({
+      tokens: 20_000,
+      sessionFile,
+      provider: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434',
+    })
+    const result = pi.handlers.get('turn_end')?.(createTurnEndEvent(projected), ctx) as
+      | { entries: ContextEditEntryDraft[] }
+      | undefined
+    expect(result).toBeDefined()
+    const contentText = (content: unknown): string => {
+      if (typeof content === 'string') return content
+      if (Array.isArray(content)) {
+        return content
+          .filter((block): block is TextContent => block?.type === 'text')
+          .map((block) => block.text)
+          .join('\n')
+      }
+      return ''
+    }
+    const cardDraft = result?.entries.find((d) => contentText(d.replacement?.content).includes('ingress:call_big'))
+    expect(cardDraft).toBeDefined()
+    expect(contentText(cardDraft?.replacement?.content)).toContain('spine_recall("ingress:call_big")')
+    // 预览不得以 entryId 二次归档；原文仍在 ingress ref 下可取回。
+    expect(store.lookup('t1').item).toBeUndefined()
+    expect(store.lookup('ingress:call_big').item?.text.startsWith('ORIGINAL')).toBe(true)
+    expect(records[0]?.spans.some((s) => s.recallRefs.includes('ingress:call_big'))).toBe(true)
+  })
+
+  test('Given 入站归档待结算 When utility 重启（resumeState 恢复） Then 窗口内回读仍按实测距离、满窗后继续结算', async () => {
+    const root = createTemporaryRoot()
+    const sessionFile = join(root, 'session.jsonl')
+    const baseOptions = {
+      isEnabled: () => true,
+      sessionId: 'session-resume',
+      algorithm: bundledAlgorithm,
+      thresholds: computeLiveCompactThresholds(200_000),
+      strategy: 'observation_masking' as const,
+      contextWindow: 200_000,
+      ingressOffload: true,
+    }
+    const fireIngress = (pi: FakePi, toolCallId: string, ctx: ExtensionContext): void => {
+      const handler = pi.handlers.get('tool_result') as unknown as
+        (event: { type: string; toolCallId: string; toolName: string; input: Record<string, unknown>; content: TextContent[]; isError: boolean }, ctx: ExtensionContext) => { content?: TextContent[] } | undefined
+      const res = handler({
+        type: 'tool_result',
+        toolCallId,
+        toolName: 'bash',
+        input: { command: 'cat big.log' },
+        content: [{ type: 'text', text: bigToolText(20_000) }],
+        isError: false,
+      }, ctx)
+      expect(res?.content?.[0]?.text).toContain('ingress:')
+    }
+
+    // 实例 A：归档 call_1 并推进 2 步，快照应带 pendingIngress 与 recallStep。
+    const piA = createFakePi()
+    const statesA: Array<import('@proma/shared').LiveCompactSessionState> = []
+    createLiveCompactExtension({ ...baseOptions, onStateChange: (s) => statesA.push(s) })(piA.api)
+    const ctxA = createFakeContext({ sessionFile, tokens: 40_000 })
+    fireIngress(piA, 'call_1', ctxA)
+    const turnEndA = piA.handlers.get('turn_end')
+    if (!turnEndA) throw new Error('turn_end 未注册')
+    const lowCtx = createFakeContext({ sessionFile, tokens: 1_000 })
+    for (let i = 0; i < 2; i += 1) turnEndA(createTurnEndEvent([userEntry('u1', 'hi')], { turnIndex: i }), lowCtx)
+    const snapshot = statesA[statesA.length - 1]
+    expect(snapshot?.pendingIngress?.['ingress:call_1']).toBe(0)
+    expect(snapshot?.recallStep).toBe(2)
+
+    // 实例 B：从快照恢复；窗口内回读 call_1 应按实测距离 2 步收敛 τ（而不是被当迟回读 boost）。
+    const piB = createFakePi()
+    const statesB: Array<import('@proma/shared').LiveCompactSessionState> = []
+    createLiveCompactExtension({ ...baseOptions, resumeState: snapshot, onStateChange: (s) => statesB.push(s) })(piB.api)
+    const ctxB = createFakeContext({ sessionFile, tokens: 40_000 })
+    const recallTool = piB.tools.find((t) => t.name === 'spine_recall')
+    if (!recallTool) throw new Error('spine_recall 未注册')
+    await recallTool.execute('tc', { ref: 'ingress:call_1' }, undefined, undefined, ctxB as unknown as ExtensionToolContext)
+    const econB = statesB[statesB.length - 1]?.economics
+    expect(econB?.tau).toBeLessThan(10)
+    expect(econB?.offloadAlpha).toBeGreaterThan(1)
+
+    // 再归档 call_2，推满窗口后结算负样本；迟回读才 boost τ。
+    fireIngress(piB, 'call_2', ctxB)
+    const turnEndB = piB.handlers.get('turn_end')
+    if (!turnEndB) throw new Error('turn_end 未注册')
+    for (let i = 0; i < 12; i += 1) turnEndB(createTurnEndEvent([userEntry('u1', 'hi')], { turnIndex: i }), lowCtx)
+    const smallHandler = piB.handlers.get('tool_result') as unknown as
+      (event: { type: string; toolCallId: string; toolName: string; input: Record<string, unknown>; content: TextContent[]; isError: boolean }, ctx: ExtensionContext) => unknown
+    smallHandler({
+      type: 'tool_result',
+      toolCallId: 'call_small',
+      toolName: 'bash',
+      input: { command: 'echo ok' },
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    }, ctxB)
+    const afterSettle = statesB[statesB.length - 1]?.economics
+    expect(afterSettle?.offloadBeta).toBeGreaterThan(econB?.offloadBeta ?? 9)
+    const tauBeforeLate = afterSettle?.tau ?? 10
+    await recallTool.execute('tc', { ref: 'ingress:call_2' }, undefined, undefined, ctxB as unknown as ExtensionToolContext)
+    expect((statesB[statesB.length - 1]?.economics?.tau ?? 0)).toBeGreaterThan(tauBeforeLate)
   })
 })

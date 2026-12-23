@@ -83,6 +83,29 @@ describe('Live Compact 设置归一化：轮中小切开关', () => {
   })
 })
 
+describe('Live Compact 设置归一化：L0 入站预归档与 L1 费率门控开关', () => {
+  test('Given 缺省 When 归一化 Then ingressOffload 缺省关、economicsGate 缺省开', () => {
+    const normalized = normalizeLiveCompactSettings({ enabled: true })
+    expect(normalized.ingressOffload).toBe(false)
+    expect(normalized.economicsGate).toBe(true)
+  })
+
+  test('Given 显式值或非法值 When 归一化 Then ingressOffload 只有显式 true 才开，economicsGate 只有显式 false 才关', () => {
+    expect(normalizeLiveCompactSettings({ enabled: true, ingressOffload: true }).ingressOffload).toBe(true)
+    expect(normalizeLiveCompactSettings({ enabled: true, ingressOffload: 'true' }).ingressOffload).toBe(false)
+    expect(normalizeLiveCompactSettings({ enabled: true, economicsGate: false }).economicsGate).toBe(false)
+    expect(normalizeLiveCompactSettings({ enabled: true, economicsGate: 'false' }).economicsGate).toBe(true)
+    expect(normalizeLiveCompactSettings({ enabled: true, economicsGate: 0 }).economicsGate).toBe(true)
+  })
+
+  test('Given 磁盘已开两个开关 When 补丁只改其它字段 Then 读取→保存不丢失', () => {
+    const onDisk = normalizeLiveCompactSettings({ enabled: true, ingressOffload: true, economicsGate: false })
+    const merged = mergeLiveCompactSettings(onDisk, { midTurn: false })
+    expect(merged.ingressOffload).toBe(true)
+    expect(merged.economicsGate).toBe(false)
+  })
+})
+
 describe('Live Compact 设置归一化：显示压缩事件开关', () => {
   test('Given 缺省 When 归一化 Then 显示开启（切割通知与原文召回行都显示）', () => {
     expect(normalizeLiveCompactSettings({ enabled: true }).showEvents).toBe(true)

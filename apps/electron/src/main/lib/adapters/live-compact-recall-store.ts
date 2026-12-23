@@ -48,6 +48,7 @@ import { dirname, join } from 'node:path'
 import { RECALL_INLINE_LIMIT, safeSliceStart } from '@proma/live-compact'
 import type { RecallItem } from '@proma/live-compact'
 import { writeTextFileAtomic } from '../safe-file'
+import { estimateLiveCompactTokens } from './live-compact-token-estimator'
 
 /** 每会话 sidecar 的默认上限：64 MiB。 */
 export const DEFAULT_RECALL_MAX_SIDECAR_BYTES = 64 * 1024 * 1024
@@ -64,10 +65,31 @@ type RecallLookupReason = 'missing' | 'corrupt' | 'conflict' | 'unreadable'
 /** 写入失败的原因：调用方按此决定是否放弃当前刀并记短 reason。 */
 type RecallStoreFailure = 'conflict' | 'corrupt' | 'capacity' | 'write_failed' | 'read_only'
 
+/** 每页默认最大返回行数（参考上游 penro-vault 分页口径）。 */
+export const DEFAULT_RECALL_PAGE_LINES = 160
+
+/** 单页内联估算 token 软预算上限（避免一次回读把大输出重新灌回上下文）。 */
+export const DEFAULT_RECALL_PAGE_MAX_TOKENS = 3900
+
+/** `recallStoreResult` 的可选分页/过滤参数。 */
+export interface RecallReadOptions {
+  toFile?: boolean
+  /** 1-based 起始行号（默认 1）；query 模式下为过滤后序列的 1-based 位置（续读提示会给出正确值）。 */
+  offset?: number
+  /** 最大返回行数（默认 160）。 */
+  limit?: number
+  /** 可选字面量关键词过滤（仅返回命中行及前后少量上下文）。 */
+  query?: string
+  /** 1-based 起始列（默认 1），仅作用于本页第一行；用于超长行被截断后的续读。 */
+  column?: number
+}
+
 /** 一次取回的结果；`found` 保留上游契约，`reason` 是新增的机器可判原因。 */
 interface RecallStoreResult {
   text: string
   found: boolean
+  /** 实际命中的存档 ref（支持裸 toolCallId 回退命中 `ingress:<id>`）。 */
+  resolvedRef?: string
   reason?: RecallLookupReason | 'write_failed'
 }
 
@@ -293,6 +315,16 @@ export class LiveCompactRecallStore {
   /** 查一个 ref：命中给条目（首次查表时完成延迟 sha256 校验），未命中给机器可判原因。 */
   lookup(ref: string): RecallStoreLookup {
     if (this.degraded) return { reason: this.degraded }
+    const direct = this.lookupExact(ref)
+    if (direct.item || direct.reason !== 'missing') return direct
+    // 兼容裸 toolCallId：未显式带 ingress: 前缀时自动回退查 ingress:<ref>。
+    if (ref.length > 0 && !ref.startsWith('ingress:')) {
+      return this.lookupExact(`ingress:${ref}`)
+    }
+    return direct
+  }
+
+  private lookupExact(ref: string): RecallStoreLookup {
     if (this.conflictedIds.has(ref)) return { reason: 'conflict' }
     if (this.corruptIds.has(ref)) return { reason: 'corrupt' }
     const entry = this.verifyStoredEntry(ref)
@@ -724,8 +756,173 @@ export class LiveCompactRecallStore {
   }
 }
 
+function estimateRecallPageTokens(text: string): number {
+  return Math.max(1, estimateLiveCompactTokens(text))
+}
+
 /**
- * `recallResult` 的 Proma 替代：保留 `{text, found}` 契约，新增机器可判 `reason`。
+ * 按行分页/字面量过滤格式化存档原文，并受单页 token 软预算约束。
+ *
+ * 预算用 CJK 感知估算器（与切割/入站同一口径）：纯 len/4 会把中文页的实际 token
+ * 低估约 2.5 倍，违背分页防二次膨胀的初衷。超长单行按预算切片并给出
+ * nextOffset + nextColumn 续读指针（column 入参消费）；query 模式下 offset 是
+ * 过滤后序列的位置而非行号，续读提示给出的 offset 与入参语义自洽。
+ */
+export function formatRecallPage(
+  text: string,
+  options: { offset?: number; limit?: number; query?: string; column?: number },
+): {
+  body: string
+  totalLines: number
+  startLine: number
+  endLine: number
+  truncated: boolean
+  matchedCount?: number
+  nextOffset?: number
+  nextColumn?: number
+} {
+  const allLines = text.length === 0 ? [''] : text.split(/\r?\n/)
+  const totalLines = allLines.length
+  const query = typeof options.query === 'string' && options.query.length > 0
+    ? options.query
+    : undefined
+  const lowerQuery = query?.toLowerCase()
+
+  const indices: number[] = []
+  let matchedCount: number | undefined
+  if (lowerQuery !== undefined) {
+    const picked = new Set<number>()
+    let hits = 0
+    for (let i = 0; i < totalLines; i += 1) {
+      if ((allLines[i] ?? '').toLowerCase().includes(lowerQuery)) {
+        hits += 1
+        if (i > 0) picked.add(i - 1)
+        picked.add(i)
+        if (i + 1 < totalLines) picked.add(i + 1)
+      }
+    }
+    matchedCount = hits
+    indices.push(...Array.from(picked).sort((a, b) => a - b))
+    if (indices.length === 0) {
+      return {
+        body: `（未找到包含 "${query}" 的行；共 ${totalLines} 行）`,
+        totalLines,
+        startLine: 0,
+        endLine: 0,
+        truncated: false,
+        matchedCount: 0,
+      }
+    }
+  } else {
+    for (let i = 0; i < totalLines; i += 1) indices.push(i)
+  }
+
+  const rawOffset = typeof options.offset === 'number' && Number.isFinite(options.offset)
+    ? Math.floor(options.offset)
+    : 1
+  const rawLimit = typeof options.limit === 'number' && Number.isFinite(options.limit)
+    ? Math.floor(options.limit)
+    : DEFAULT_RECALL_PAGE_LINES
+  const rawColumn = typeof options.column === 'number' && Number.isFinite(options.column) && options.column >= 1
+    ? Math.floor(options.column)
+    : 1
+  let startPos = lowerQuery !== undefined
+    ? Math.max(0, Math.min(indices.length, rawOffset - 1))
+    : Math.max(0, Math.min(totalLines, rawOffset - 1))
+  // column 只作用于本页第一行；若该行已被读完（剩余长度不足），顺移到下一行/位置。
+  if (rawColumn > 1) {
+    while (startPos < indices.length && (allLines[indices[startPos]!]?.length ?? 0) <= rawColumn - 1) {
+      startPos += 1
+    }
+  }
+  const pageLimit = Math.max(1, Math.min(1000, rawLimit))
+  const maxTokensBudget = DEFAULT_RECALL_PAGE_MAX_TOKENS
+
+  const rendered: string[] = []
+  let usedTokens = 0
+  let prevIdx = -1
+  let consumed = 0
+  let nextOffset: number | undefined
+  let nextColumn: number | undefined
+  let firstLineNo = 0
+  let lastLineNo = 0
+
+  for (let pos = startPos; pos < indices.length && consumed < pageLimit; pos += 1) {
+    const idx = indices[pos]!
+    const lineText = allLines[idx] ?? ''
+    const effectiveText = pos === startPos && rawColumn > 1 ? lineText.slice(rawColumn - 1) : lineText
+    const prefix = lowerQuery !== undefined ? `${idx + 1}: ` : ''
+    const gap = lowerQuery !== undefined && prevIdx >= 0 && idx > prevIdx + 1 ? '...\n' : ''
+    const piece = `${gap}${prefix}${effectiveText}`
+    const addedTokens = estimateLiveCompactTokens((rendered.length > 0 ? '\n' : '') + piece)
+
+    if (usedTokens + addedTokens > maxTokensBudget) {
+      if (rendered.length === 0) {
+        // 单行超预算：二分找最大可容切片，续读指针留在同一行/位置并给出绝对列号。
+        const frameText = `${gap}${prefix}`
+        let lo = 1
+        let hi = effectiveText.length
+        let sliceLen = 1
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1
+          if (estimateLiveCompactTokens(frameText + effectiveText.slice(0, mid)) <= maxTokensBudget) {
+            sliceLen = mid
+            lo = mid + 1
+          } else {
+            hi = mid - 1
+          }
+        }
+        rendered.push(`${frameText}${effectiveText.slice(0, sliceLen)}`)
+        firstLineNo = idx + 1
+        lastLineNo = idx + 1
+        nextOffset = lowerQuery !== undefined ? pos + 1 : idx + 1
+        nextColumn = rawColumn + sliceLen
+        consumed += 1
+        break
+      }
+      nextOffset = lowerQuery !== undefined ? pos + 1 : idx + 1
+      break
+    }
+
+    rendered.push(piece)
+    usedTokens += addedTokens
+    if (firstLineNo === 0) firstLineNo = idx + 1
+    lastLineNo = idx + 1
+    prevIdx = idx
+    consumed += 1
+  }
+
+  if (nextOffset === undefined && startPos + consumed < indices.length) {
+    const nextIdx = indices[startPos + consumed]!
+    nextOffset = lowerQuery !== undefined ? startPos + consumed + 1 : nextIdx + 1
+  }
+
+  if (rendered.length === 0) {
+    return {
+      body: `（offset 已超出末尾：共 ${totalLines} 行）`,
+      totalLines,
+      startLine: 0,
+      endLine: 0,
+      truncated: false,
+      ...(matchedCount !== undefined ? { matchedCount } : {}),
+    }
+  }
+
+  const truncated = nextOffset !== undefined || nextColumn !== undefined
+  return {
+    body: rendered.join('\n'),
+    totalLines,
+    startLine: firstLineNo,
+    endLine: lastLineNo,
+    truncated,
+    ...(matchedCount !== undefined ? { matchedCount } : {}),
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(nextColumn !== undefined ? { nextColumn } : {}),
+  }
+}
+
+/**
+ * `recallResult` 的 Proma 替代：保留 `{text, found}` 契约，新增机器可判 `reason` 与按行分页/过滤。
  *
  * 文案沿用上游结构（内联原文 / 写文件后给路径 / 未找到时提示可用 ref），
  * 差别只有两点：文件路径用 hash 命名，失败时给出 reason 而不是含糊的「没找到」。
@@ -733,27 +930,58 @@ export class LiveCompactRecallStore {
 export function recallStoreResult(
   store: LiveCompactRecallStore,
   ref: string,
-  toFile = false,
+  optionsOrToFile: boolean | RecallReadOptions = false,
 ): RecallStoreResult {
+  const options: RecallReadOptions = typeof optionsOrToFile === 'boolean'
+    ? { toFile: optionsOrToFile }
+    : optionsOrToFile
+  const toFile = options.toFile === true
+  const hasPageParams = options.offset !== undefined || options.limit !== undefined || options.column !== undefined || (typeof options.query === 'string' && options.query.length > 0)
+
   const lookup = store.lookup(ref)
   const item = lookup.item
   if (item) {
+    if (!toFile && hasPageParams) {
+      const legacy = store.integrityOf(item.id) === 'legacy'
+        ? '（legacy 存档，未做完整性校验）'
+        : ''
+      const page = formatRecallPage(item.text, options)
+      const metaParts = [
+        `共 ${page.totalLines} 行`,
+        page.startLine > 0 ? `当前 L${page.startLine}–L${page.endLine}` : (page.matchedCount !== undefined ? '无匹配行' : '超出末尾'),
+      ]
+      if (page.matchedCount !== undefined) metaParts.push(`命中 ${page.matchedCount} 行`)
+      const continueHint = page.truncated
+        ? `\n[续读提示：还有后续内容，请调用 spine_recall(ref="${item.id}", offset=${page.nextOffset ?? page.endLine + 1}${page.nextColumn ? `, limit=1, column=${page.nextColumn}` : ''}${options.query ? `, query=${JSON.stringify(options.query)}` : ''})]`
+        : ''
+      return {
+        found: true,
+        resolvedRef: item.id,
+        text: `这是 ${item.label} 被切掉的存档原文${legacy}（${metaParts.join('，')}，约 ${estimateRecallPageTokens(page.body)} tok）：\n${page.body}${continueHint}`,
+      }
+    }
     if (!toFile && item.text.length <= RECALL_INLINE_LIMIT) {
       const legacy = store.integrityOf(item.id) === 'legacy'
         ? '（legacy 存档，未做完整性校验）'
         : ''
-      return { found: true, text: `这是 ${item.label} 被切掉的存档原文${legacy}：\n${item.text}` }
+      return {
+        found: true,
+        resolvedRef: item.id,
+        text: `这是 ${item.label} 被切掉的存档原文${legacy}：\n${item.text}`,
+      }
     }
     try {
       const path = store.dump(item)
       return {
         found: true,
+        resolvedRef: item.id,
         text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${safeSliceStart(item.text, 500)}`,
       }
     } catch {
       // 导出失败不能让工具调用崩掉：原文仍在内存里，先给预览。
       return {
         found: true,
+        resolvedRef: item.id,
         reason: 'write_failed',
         text: `${item.label} 的存档原文已找到（共 ${item.text.length} 字），但写入文件失败；开头预览：\n${safeSliceStart(item.text, 500)}`,
       }

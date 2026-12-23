@@ -85,6 +85,12 @@ import {
   recallStoreResult,
 } from './live-compact-recall-store'
 import {
+  computeRateMultipliers,
+  LiveCompactEconomics,
+  resolveModelPriceRates,
+} from './live-compact-economics'
+import { extractIngressRef, tryIngressOffload } from './live-compact-ingress'
+import {
   buildSelfInjectedDetails,
   classifyCustomMessage,
   IMITATION_GUARD_CUSTOM_TYPE,
@@ -291,14 +297,12 @@ export interface LiveCompactExtensionOptions {
    * 把 cut/skip 判定额外落成一行 JSONL（只记判定与数字，不记工具正文）。
    */
   eventsPath?: string
-  /**
-   * 轮中小切开关（PORTING #64；缺省 true，对应设置项 liveCompact.midTurn）。
-   *
-   * Spine 段落卡片模式下，带 `toolResults` 的 `turn_end` 视为步骤边界走受限单刀：
-   * 保留最新 3 轮（含长读轮）、受步间隔/重写预算/缓存前缀门约束；轮末 `turn_end`
-   * 仍跑完整维护并重置预算。关闭或 `SPINE_MID_TURN=0` 时轮中不切（仍更新观测状态）。
-   */
+  /** 轮中小切开关（PORTING #64；缺省 true，对应设置项 liveCompact.midTurn）。 */
   midTurn?: boolean
+  /** 入站大工具结果预归档开关（L0 层，灰度缺省 false；SPINE_INGRESS_OFFLOAD=0 急停）。 */
+  ingressOffload?: boolean
+  /** 费率感知 Cache ROI 与定价悬崖门控（L1 层，缺省 true；SPINE_ECONOMICS_GATE=0 急停）。 */
+  economicsGate?: boolean
   /** 压缩策略；单测缺省 `'spine_cards'`，生产入口按配置透传（缺省 `'observation_masking'`）。 */
   strategy?: LiveCompactStrategy
   /** 模型上下文窗口大小（缺省按 `thresholds.bigGateTokens / 0.9` 推算）。 */
@@ -892,6 +896,23 @@ export function createLiveCompactExtension(
     let lastCompactedFrontierEntryId: string | undefined = resumeState?.lastCompactedFrontierEntryId
     let lastCompactedFrontierToolCallId: string | undefined = resumeState?.lastCompactedFrontierToolCallId
     let hasActiveRecallHistory = resumeState?.hasActiveRecallHistory === true
+    const economics = new LiveCompactEconomics(resumeState?.economics)
+    let economicsDirty = resumeState?.economics !== undefined
+    let recallStepCounter = typeof resumeState?.recallStep === 'number'
+      && Number.isFinite(resumeState.recallStep) && resumeState.recallStep >= 0
+      ? Math.floor(resumeState.recallStep)
+      : 0
+    const pendingIngressRefs = new Map<string, number>()
+    // 跨进程恢复待结算入站项：utility 重启后仍能满窗结算负样本、按实测距离更新 τ。
+    if (resumeState?.pendingIngress && typeof resumeState.pendingIngress === 'object') {
+      for (const [ref, step] of Object.entries(resumeState.pendingIngress).slice(0, 256)) {
+        if (ref.startsWith('ingress:') && typeof step === 'number' && Number.isFinite(step) && step >= 0) {
+          pendingIngressRefs.set(ref, Math.floor(step))
+        }
+      }
+    }
+    // 记录每个被掩码条目落刀时的步数，供 spine_recall 命中时按实测距离更新 τ（不跨进程持久化）。
+    const maskedEntrySteps = new Map<string, number>()
     let observedLlmTurns = lastLlmActivityAt !== undefined ? 1 : 0
     // 轮中小切预算（PORTING #64）：每次 agent run 内有效，终轮 turn_end / agent_start /
     // session_start 重置。step 与 turnIndex + 1 同口径。
@@ -926,6 +947,9 @@ export function createLiveCompactExtension(
         ...(lastCompactedFrontierEntryId !== undefined ? { lastCompactedFrontierEntryId } : {}),
         ...(lastCompactedFrontierToolCallId !== undefined ? { lastCompactedFrontierToolCallId } : {}),
         ...(hasActiveRecallHistory ? { hasActiveRecallHistory: true } : {}),
+        ...(recallStepCounter > 0 ? { recallStep: recallStepCounter } : {}),
+        ...(pendingIngressRefs.size > 0 ? { pendingIngress: Object.fromEntries(pendingIngressRefs) } : {}),
+        ...(economicsDirty ? { economics: economics.toState() } : {}),
       }
       const json = JSON.stringify(snapshot)
       if (json === lastEmittedStateJson) return
@@ -980,23 +1004,91 @@ export function createLiveCompactExtension(
       )
     })
 
+    pi.on('tool_result', (event, ctx) => {
+      // 结算满 τ 窗口仍未被 spine_recall 命中的入站预归档项（负样本回灌经济核 Beta 先验）。
+      let settledAny = false
+      const settleWindow = Math.max(4, Math.round(economics.getTau()))
+      for (const [ref, stepAdded] of pendingIngressRefs) {
+        if (recallStepCounter - stepAdded >= settleWindow) {
+          pendingIngressRefs.delete(ref)
+          economics.observeOffload(false)
+          settledAny = true
+        }
+      }
+      if (settledAny) {
+        economicsDirty = true
+        emitStateChange()
+      }
+
+      if (!options.isEnabled() || options.ingressOffload !== true || process.env.SPINE_INGRESS_OFFLOAD === '0') {
+        return undefined
+      }
+      bindStore(ctx)
+      const idleMs = lastLlmActivityAt !== undefined ? Math.max(0, now() - lastLlmActivityAt) : 0
+      const isCacheCold = lastLlmActivityAt !== undefined && idleMs >= coldCacheTtlMs
+      const res = tryIngressOffload({
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        args: event.input,
+        content: event.content,
+        isError: event.isError,
+        enabled: true,
+        isCacheCold,
+        latestTokens: lastHostTokens ?? 0,
+        modelId: ctx.model?.id,
+        modelCost: ctx.model?.cost,
+        sidecarPath: store.sidecarPath,
+        economics,
+        store,
+        estimateTokens: estimate,
+      })
+      if (!res.offloaded) return undefined
+      hasActiveRecallHistory = true
+      pendingIngressRefs.set(res.ref, recallStepCounter)
+      economicsDirty = true
+      emitStateChange()
+      emit('ingress_offload', {
+        toolName: event.toolName,
+        ref: res.ref,
+        originalTokens: res.originalTokens,
+        previewTokens: res.previewTokens,
+        savedTokens: res.savedTokens,
+        thresholdTokens: res.thresholdTokens,
+        qOffload: Number(res.qOffload.toFixed(4)),
+        cacheCold: isCacheCold,
+      })
+      return { content: res.content }
+    })
+
     // ---- spine_recall：把被卡片切掉的工具原文按卡片上的 ref 取回 ----
     // 注册在工厂主体（扩展加载期）：首轮的工具清单必须已经包含它，
     // 否则模型看到卡片上的 spine_recall 指针却无工具可调，只能重读源文件。
     const recallParameters = Type.Object({
-      ref: Type.String({ description: "The entry id printed on the Spine card's 原文存档 line" }),
+      ref: Type.String({ description: "The entry id (or ingress:<toolCallId>) printed on the Spine card / ingress preview" }),
       toFile: Type.Optional(
         Type.Boolean({ description: 'Write the original to a file and return its path instead of returning it inline' }),
+      ),
+      offset: Type.Optional(
+        Type.Number({ description: 'Optional 1-based start line for paged recall (default 1); with query it is the 1-based position in the filtered list (use the offset from the continuation hint)' }),
+      ),
+      limit: Type.Optional(
+        Type.Number({ description: 'Optional max lines to return per page (default 160)' }),
+      ),
+      query: Type.Optional(
+        Type.String({ description: 'Optional literal substring filter; returns matching lines with 1-line context' }),
+      ),
+      column: Type.Optional(
+        Type.Number({ description: 'Optional 1-based start column for the first returned line; use nextColumn from the continuation hint to read the rest of an over-long line' }),
       ),
     })
     const recallTool: ToolDefinition<typeof recallParameters, { found: boolean; reason?: string }> = {
       name: 'spine_recall',
       label: 'Spine Recall',
       description:
-        '取回被 Spine 卡片切掉的工具原文存档。卡片上的指针只剩摘录；需要确切原文时，用卡片「原文存档」行给出的 ref（条目 id）调用本工具，不要为了拿回被切内容而重新读取源文件。Retrieves the archived original tool output that a Spine extract card replaced, by the entry-id ref printed on the card.',
-      promptSnippet: 'spine_recall: get back tool output a Spine card cut, by the ref on the card',
+        '取回被 Spine 卡片或入站预归档替换的工具原文存档，支持按行分页（offset/limit）、字面量过滤（query）与超长行按列续读（column，用续读提示给出的 nextColumn）。需要确切原文时，用卡片/预览给出的 ref 调用本工具，不要为了拿回被切内容而重新读取源文件。Retrieves archived tool output by ref, with offset/limit paging, literal query filtering and column continuation for over-long lines.',
+      promptSnippet: 'spine_recall: get back archived tool output by ref (supports offset/limit/query)',
       promptGuidelines: [
-        'When a Spine extract card cut tool output you still need, call spine_recall with the ref printed on the card instead of re-reading the source file.',
+        'When a Spine extract card or ingress preview cut tool output you still need, call spine_recall with the ref (optionally with offset/limit/query) instead of re-reading the source file.',
       ],
       parameters: recallParameters,
       async execute(_toolCallId, params, _signal, _onUpdate, toolCtx: ExtensionToolContext) {
@@ -1004,7 +1096,35 @@ export function createLiveCompactExtension(
         // Proma 替代（PORTING #48）：保留 {text, found} 契约，另给机器可判 reason
         // （missing / corrupt / conflict / unreadable / write_failed）。取回失败一律走
         // 文本答复，不抛错：工具层异常会让整个 turn 失败。
-        const result = recallStoreResult(store, params.ref, params.toFile === true)
+        const result = recallStoreResult(store, params.ref, {
+          toFile: params.toFile === true,
+          offset: params.offset,
+          limit: params.limit,
+          query: params.query,
+          column: params.column,
+        })
+        if (result.found) {
+          const hitRef = result.resolvedRef ?? params.ref
+          if (hitRef.startsWith('ingress:')) {
+            const stepAdded = pendingIngressRefs.get(hitRef)
+            if (stepAdded !== undefined) {
+              // 窗口内命中：正样本 + 按实测复用距离更新 τ（不是 archive-miss boost）。
+              pendingIngressRefs.delete(hitRef)
+              economics.observeOffload(true)
+              economics.observeReuse(Math.max(1, recallStepCounter - stepAdded), false)
+            } else {
+              // 迟回读（满窗结算后才读，或进程重启后 pending 丢失）：按归档未命中 boost τ。
+              economics.observeReuse(0, true)
+            }
+          } else {
+            const maskStep = maskedEntrySteps.get(hitRef)
+            if (maskStep !== undefined) {
+              economics.observeReuse(Math.max(1, recallStepCounter - maskStep), false)
+            }
+          }
+          economicsDirty = true
+          emitStateChange()
+        }
         return {
           content: [{ type: 'text', text: result.text }],
           details: result.reason
@@ -1141,6 +1261,8 @@ export function createLiveCompactExtension(
           turnIndex: event.turnIndex,
           result: handled?.result ?? 'skipped',
           cuts: counters.cuts,
+          midTurn: Array.isArray(event.toolResults) && event.toolResults.length > 0,
+          ...(typeof event.turnIndex === 'number' ? { step: event.turnIndex + 1 } : {}),
         })
         if (!handled) return undefined
         return handled.continue === true
@@ -1203,8 +1325,14 @@ export function createLiveCompactExtension(
       const updateTurnObservation = (nextHostTokens?: number, forceEmitState = true): void => {
         lastLlmActivityAt = now()
         observedLlmTurns += 1
+        recallStepCounter += 1
         if (currentCacheRead !== undefined) lastCacheReadTokens = currentCacheRead
-        if (nextHostTokens !== undefined) lastHostTokens = nextHostTokens
+        if (nextHostTokens !== undefined) {
+          lastHostTokens = nextHostTokens
+          economics.observeStep(nextHostTokens)
+          // 步长统计也要落盘：否则无掩码/回读事件的会话重启后刹车统计退回先验。
+          economicsDirty = true
+        }
         if (forceEmitState) emitStateChange()
       }
 
@@ -1259,6 +1387,14 @@ export function createLiveCompactExtension(
       const resolution = resolveEngineForContext(ctx, algorithm)
       const engine = resolution.engine
       const cloud = engine !== 'local'
+
+      // 经济门控启用时，外层静态迟滞 hold 必须让位：持有区间 [minPressure, effectiveUrgent)
+      // 的每轮都要走到 planner 的 ROI 分支才能累积租金、感知定价悬崖/物理刹车；
+      // 否则 cache_warm_hold 在静态 urgent 线前短路，经济核全部失效。
+      // 关闭时（spine_cards / economicsGate=false / env 急停）保留原静态迟滞行为。
+      const economicsGateActive = strategy === 'observation_masking'
+        && options.economicsGate !== false
+        && process.env.SPINE_ECONOMICS_GATE !== '0'
 
       // 上游 1.1.20 轮中小切（PORTING #64）：只在 Spine 段落卡片模式下替换轮中全量维护；
       // observation_masking 保持既有步骤级瘦身行为不变。
@@ -1321,6 +1457,8 @@ export function createLiveCompactExtension(
           midTurn: true,
           midTurnSpent: spent,
           midTurnCwd: typeof ctx.cwd === 'string' ? ctx.cwd : undefined,
+          modelId: ctx.model?.id,
+          modelCost: ctx.model?.cost,
         })
         if (execution.drafts.length === 0 || execution.midTurnPrefix === undefined) {
           return finishMidRun()
@@ -1341,7 +1479,7 @@ export function createLiveCompactExtension(
       // 或进入冷缓存窗口才一次性 batch 压回到 keepRoundTokens。origin 绝对值模式保留上游公式。
       const coldTrigger = isCacheCold && hostTotal >= thresholds.minPressureTokens
       const projectedUrgent = maxTurnGrowth > 0 && hostTotal + maxTurnGrowth >= thresholds.urgentTokens
-      if (cloud && isHysteresisMode && hostTotal < thresholds.urgentTokens && !projectedUrgent && !coldTrigger) {
+      if (cloud && isHysteresisMode && !economicsGateActive && hostTotal < thresholds.urgentTokens && !projectedUrgent && !coldTrigger) {
         turnBase = hostTotal
         updateTurnObservation(hostTotal)
         emit('skip', {
@@ -1379,6 +1517,8 @@ export function createLiveCompactExtension(
         protectedEntryIds,
         counters,
         preRequest: false,
+        modelId: ctx.model?.id,
+        modelCost: ctx.model?.cost,
       })
 
       turnBase = execution.simulatedTotal
@@ -1405,6 +1545,13 @@ export function createLiveCompactExtension(
       midTurn?: boolean
       midTurnSpent?: number
       midTurnCwd?: string
+      modelId?: string
+      modelCost?: {
+        input?: number
+        output?: number
+        cacheRead?: number
+        cacheWrite?: number
+      }
     }): { drafts: ContextEditEntryDraft[]; simulatedTotal: number; midTurnPrefix?: number } => {
       const {
         projected,
@@ -1425,15 +1572,42 @@ export function createLiveCompactExtension(
 
       // ---- P2-A：L1 Observation Masking 路径（保留完整对话骨架，只瘦身旧 toolResult） ----
       if (strategy === 'observation_masking') {
+        const useEconomicsGate = options.economicsGate !== false && process.env.SPINE_ECONOMICS_GATE !== '0'
+        const rates = useEconomicsGate
+          ? resolveModelPriceRates({ modelId: params.modelId, cost: params.modelCost })
+          : undefined
+        const multipliers = rates ? computeRateMultipliers(rates, isCacheCold) : undefined
+        const cliffInfo = useEconomicsGate
+          ? economics.computeEffectiveUrgent({
+              urgentTokens: thresholds.urgentTokens,
+              usableWindow: contextWindow,
+              pricingCliffTokens: rates?.pricingCliffTokens,
+            })
+          : undefined
+        const qOffload = useEconomicsGate ? economics.getOffloadProbability() : undefined
+        const tau = useEconomicsGate ? economics.getTau() : undefined
         const maskPlan = planObservationMaskingBatch({
           projected,
           hostTokens: hostTotal,
           targetTokens: thresholds.keepRoundTokens,
-          urgentTokens: thresholds.urgentTokens,
+          urgentTokens: cliffInfo?.effectiveUrgent ?? thresholds.urgentTokens,
           contextWindow,
           keepRounds: thresholds.keepRounds,
           keepImageRounds: 2,
           isCacheCold,
+          ...(useEconomicsGate && multipliers && cliffInfo
+            ? {
+                economicsGate: {
+                  effectiveUrgent: cliffInfo.effectiveUrgent,
+                  kRewrite: multipliers.kRewrite,
+                  kRtSlice: economics.computeReworkCost(multipliers, hostTotal, 0),
+                  qRecall: qOffload ?? 0,
+                  tau: tau ?? 1,
+                  rentMask: economics.getRentMask(),
+                  kIn: multipliers.kIn,
+                },
+              }
+            : {}),
           protectedEntryIds,
           untrustedBoundaryIds,
           estimateTokens: estimate,
@@ -1441,7 +1615,24 @@ export function createLiveCompactExtension(
           callCommand: algorithm.callCommand,
           callFilePath: algorithm.callFilePath,
         })
+        const economicsTelemetry = useEconomicsGate && cliffInfo
+          ? {
+              effectiveUrgent: cliffInfo.effectiveUrgent,
+              cliffActive: cliffInfo.cliffActive,
+              ...(maskPlan.cacheRewriteCost !== undefined ? { cacheRewriteCost: maskPlan.cacheRewriteCost } : {}),
+              ...(maskPlan.rentMask !== undefined ? { rentMask: maskPlan.rentMask } : {}),
+              ...(qOffload !== undefined ? { qOffload: Number(qOffload.toFixed(4)) } : {}),
+              ...(tau !== undefined ? { tau: Number(tau.toFixed(2)) } : {}),
+              ...(maskPlan.elasticHeld !== undefined ? { elasticHeld: maskPlan.elasticHeld } : {}),
+            }
+          : {}
         if (!maskPlan.ok) {
+          if (useEconomicsGate && !isCacheCold && maskPlan.reason === 'insufficient_cache_roi' && maskPlan.savedTokens > 0
+            && hostTotal < (maskPlan.effectiveUrgent ?? thresholds.urgentTokens)) {
+            economics.addRentMask(maskPlan.savedTokens)
+            economicsDirty = true
+            emitStateChange()
+          }
           emit('skip', {
             reason: maskPlan.reason,
             strategy,
@@ -1451,9 +1642,15 @@ export function createLiveCompactExtension(
             invalidatedSuffixTokens: maskPlan.invalidatedSuffixTokens,
             cacheCold: isCacheCold,
             cacheReadTokens,
+            ...economicsTelemetry,
             ...(preRequest ? { phase: 'cold_cache_pre_request' } : {}),
           })
           return { drafts: [], simulatedTotal: hostTotal }
+        }
+        if (useEconomicsGate) {
+          economics.resetRentMask()
+          economicsDirty = true
+          emitStateChange()
         }
         const boundaryTarget = maskPlan.drafts.find((draft) => untrustedBoundaryIds.has(draft.targetId))
         if (boundaryTarget) {
@@ -1482,7 +1679,7 @@ export function createLiveCompactExtension(
           spanTokens: span.originalTokens,
           cardTokens: span.maskedTokens,
           savedTokens: span.savedTokens,
-          recallRefs: span.recalled ? [span.entryId] : [],
+          recallRefs: span.recalled ? [span.entryId] : (span.ingressRef !== undefined ? [span.ingressRef] : []),
           pointerOnly: true,
           turn: null,
           ...(span.releasedImages > 0 ? { mergedImageCount: span.releasedImages } : {}),
@@ -1491,6 +1688,15 @@ export function createLiveCompactExtension(
         lastCompactedFrontierEntryId = maskPlan.frontierEntryId
         if (maskPlan.frontierToolCallId) lastCompactedFrontierToolCallId = maskPlan.frontierToolCallId
         hasActiveRecallHistory = true
+        // 记录掩码步数：spine_recall 命中这些条目时按实测距离更新 τ（有界，防长会话无界增长）。
+        for (const span of maskPlan.spans) {
+          maskedEntrySteps.set(span.entryId, recallStepCounter)
+        }
+        while (maskedEntrySteps.size > 1000) {
+          const oldest = maskedEntrySteps.keys().next().value
+          if (oldest === undefined) break
+          maskedEntrySteps.delete(oldest)
+        }
 
         if (options.onCut) {
           options.onCut({
@@ -1522,6 +1728,7 @@ export function createLiveCompactExtension(
           cacheCold: isCacheCold,
           cacheReadTokens,
           invalidatedSuffixTokens: maskPlan.invalidatedSuffixTokens,
+          ...economicsTelemetry,
           ...(preRequest ? { phase: 'cold_cache_pre_request' } : {}),
         })
         return { drafts: maskPlan.drafts, simulatedTotal: maskPlan.simulatedTokens }
@@ -1607,8 +1814,12 @@ export function createLiveCompactExtension(
 
         const isPointerOnly = chunk.pointerOnly === true
         const recallItems = buildRecallItems(span)
+        // 入站预归档指针继承（§4.2.3）：原文已在 ingress:<toolCallId> 存档，
+        // 卡片直接给 ingress ref，不把预览二次归档。
+        const ingressPointerItems = buildIngressPointerItems(span)
+        const hintItems = [...recallItems, ...ingressPointerItems]
         let cardText = chunk.card.text
-        if (recallItems.length > 0) cardText += `\n${algorithm.recallHint(recallItems)}`
+        if (hintItems.length > 0) cardText += `\n${algorithm.recallHint(hintItems)}`
         const provisionalCardTokens = estimate(cardText)
         // 上游 1.1.22 #19：卡片成本估算无效（非有限或非正）时保留原文，不得当作通过尺寸门。
         if (!Number.isFinite(provisionalCardTokens) || provisionalCardTokens <= 0) {
@@ -1784,7 +1995,7 @@ export function createLiveCompactExtension(
           spanTokens: chunk.tokens,
           cardTokens,
           savedTokens,
-          recallRefs: recallItems.map((item) => item.id),
+          recallRefs: hintItems.map((item) => item.id),
           pointerOnly: isPointerOnly,
           turn: head.turn ?? null,
           ...(placement.anchor ? { anchorEntryId: placement.anchor.id } : {}),
@@ -1897,6 +2108,8 @@ export function createLiveCompactExtension(
           protectedEntryIds: undefined,
           counters,
           preRequest: true,
+          modelId: session.model?.id,
+          modelCost: session.model?.cost,
         })
         if (execution.drafts.length === 0) return false
 
@@ -2273,15 +2486,31 @@ function cardEntryFor(
 }
 
 /** Bug #6 修复：从被切段里保留全部非空工具结果原文，不再截断第 4 条及以后导致虚假 recall 承诺。 */
+function recallLabelFor(entry: SpanEntry): string {
+  return entry.call
+    ? `${entry.call.name}${entry.call.command ? ` "${entry.call.command}"` : ''}`
+    : 'tool'
+}
+
 function buildRecallItems(span: SpanEntry[]): RecallItem[] {
   return span
-    .filter((entry) => entry.role === 'toolResult' && entry.text.length > 0)
+    .filter((entry) => entry.role === 'toolResult' && entry.text.length > 0 && extractIngressRef(entry.text) === undefined)
     .sort((left, right) => right.text.length - left.text.length)
     .map((entry) => ({
       id: entry.id,
-      label: entry.call
-        ? `${entry.call.name}${entry.call.command ? ` "${entry.call.command}"` : ''}`
-        : 'tool',
+      label: recallLabelFor(entry),
       text: entry.text,
     }))
+}
+
+/** 入站预览的指针继承项：只进卡片 recallHint 与 cut 遥测，不进 putMany（原文已在 ingress 存档）。 */
+function buildIngressPointerItems(span: SpanEntry[]): RecallItem[] {
+  const items: RecallItem[] = []
+  for (const entry of span) {
+    if (entry.role !== 'toolResult' || entry.text.length === 0) continue
+    const ref = extractIngressRef(entry.text)
+    if (ref === undefined) continue
+    items.push({ id: ref, label: recallLabelFor(entry), text: '' })
+  }
+  return items
 }

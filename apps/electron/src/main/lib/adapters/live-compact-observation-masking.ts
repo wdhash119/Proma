@@ -15,6 +15,7 @@ import type { ContextEditEntryDraft, ProjectedSessionEntry } from '@earendil-wor
 import type { ImageContent } from '@earendil-works/pi-ai'
 import { MARK, safeSliceEnd, safeSliceStart } from '@proma/live-compact'
 import type { RecallItem } from '@proma/live-compact'
+import { extractIngressRef } from './live-compact-ingress'
 
 export const OBSERVATION_MASK_HEADER = '[Live Compact · 已归档工具输出]'
 export const IMAGE_RELEASE_NOTE_PREFIX = '[Live Compact] 已释放 '
@@ -43,6 +44,27 @@ interface ObservationMaskingSpan {
   savedTokens: number
   releasedImages: number
   recalled: boolean
+  /** 入站预览指针继承：原文已在 ingress:<toolCallId> 存档，回读 ref 用它而不是 entryId。 */
+  ingressRef?: string
+}
+
+export interface ObservationMaskingEconomicsGate {
+  /** 融合四线 urgentTokens、物理刹车与定价悬崖后的有效紧急线。 */
+  effectiveUrgent: number
+  /** 当前模型缓存重写倍率（kWrite - 1；冷缓存时为 0）。 */
+  kRewrite: number
+  /** 单次切片回读折算成本（相对 cacheRead 单价）。 */
+  kRtSlice: number
+  /** 回读概率估计 q（0..1）。 */
+  qRecall: number
+  /** 预期存活步数 τ（用于判断单次压缩是否回本）。 */
+  tau: number
+  /** 已累计租金 rentMask（热缓存 Ski-Rental）。 */
+  rentMask: number
+  /** 租金倍率 λ（缺省 1.0）。 */
+  lambda?: number
+  /** 写入倍率 kIn；传入时启用 τ 弹性尾部保护（§4.3.3），不传则保持 keepRounds 硬边界行为。 */
+  kIn?: number
 }
 
 interface ObservationMaskingPlanInput {
@@ -54,6 +76,7 @@ interface ObservationMaskingPlanInput {
   keepRounds: number
   keepImageRounds?: number
   isCacheCold: boolean
+  economicsGate?: ObservationMaskingEconomicsGate
   protectedEntryIds?: ReadonlySet<string>
   untrustedBoundaryIds?: ReadonlySet<string>
   estimateTokens: (text: string) => number
@@ -73,6 +96,10 @@ type ObservationMaskingPlanResult =
       invalidatedSuffixTokens: number
       frontierEntryId: string
       frontierToolCallId: string | null
+      effectiveUrgent?: number
+      cacheRewriteCost?: number
+      rentMask?: number
+      elasticHeld?: number
     }
   | {
       ok: false
@@ -80,6 +107,10 @@ type ObservationMaskingPlanResult =
       savedTokens: number
       minRequiredSaved: number
       invalidatedSuffixTokens: number
+      effectiveUrgent?: number
+      cacheRewriteCost?: number
+      rentMask?: number
+      elasticHeld?: number
     }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -300,6 +331,7 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
     keepRounds,
     keepImageRounds = 2,
     isCacheCold,
+    economicsGate,
     protectedEntryIds,
     untrustedBoundaryIds,
     estimateTokens,
@@ -353,6 +385,20 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
     ? 400
     : Math.max(500, Math.min(1200, Math.round(contextWindow * 0.005)))
 
+  const effectiveUrgent = economicsGate?.effectiveUrgent ?? urgentTokens
+  // τ 弹性尾部保护（§4.3.3）：热缓存持有区间内，对超出 keepRounds 但仍位于当前
+  // 活跃用户回合内的结果，按复用概率 q_i=e^{-stepsAgo/τ} 逐条判净收益；
+  // keepRounds 本身仍是不可突破的物理下限，冷缓存/达到 effectiveUrgent 时不启用。
+  const elasticActive = economicsGate !== undefined && economicsGate.kIn !== undefined
+    && !isCacheCold && hostTokens < effectiveUrgent
+  let lastUserIndex = -1
+  if (elasticActive) {
+    for (let i = 0; i < projected.length; i += 1) {
+      if (asRecord(projected[i]?.messages[0])?.role === 'user') lastUserIndex = i
+    }
+  }
+  let elasticHeld = 0
+
   const drafts: ContextEditEntryDraft[] = []
   const recallItems: RecallItem[] = []
   const spans: ObservationMaskingSpan[] = []
@@ -380,6 +426,7 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
     const images = extractEntryImages(item)
     const hasStaleImages = images.length > 0 && i < imageKeepStartIndex
     const alreadyMasked = isObservationMaskedText(text) || text.trimStart().startsWith(MARK)
+    const ingressRef = extractIngressRef(text)
     const callId = typeof firstRecord.toolCallId === 'string' ? firstRecord.toolCallId : null
     const call = callId ? callIndex.get(callId) : undefined
     const toolName = call?.name || (typeof firstRecord.toolName === 'string' ? firstRecord.toolName : 'tool')
@@ -396,6 +443,18 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
       replacementText = hasImageReleaseNote(text)
         ? text
         : `${text}\n${IMAGE_RELEASE_NOTE_PREFIX}${images.length} 张历史图片以节省上下文。`
+    } else if (ingressRef !== undefined) {
+      // L0 已把原文归档在 ingress:<toolCallId>：指针直接继承，不把预览二次归档，
+      // 避免「stub → 预览存档 → ingress」二重跳与冗余存档（设计 §4.2.3 指针继承）。
+      const lines = [
+        OBSERVATION_MASK_HEADER,
+        `工具: ${label} | 入站预归档原文（预览 ${text.length} 字）`,
+        `如需完整原文请调用 spine_recall(ref="${ingressRef}")，勿重复读取原文件。`,
+      ]
+      if (hasStaleImages) {
+        lines.push(`${IMAGE_RELEASE_NOTE_PREFIX}${images.length} 张历史图片以节省上下文。`)
+      }
+      replacementText = lines.join('\n')
     } else if (failed && breakdown.textTokens <= FAILURE_INLINE_KEEP_TOKENS) {
       if (!hasStaleImages) continue
       replacementText = hasImageReleaseNote(text)
@@ -446,6 +505,17 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
     const saved = originalTokens - newTokens
     if (saved < MIN_ENTRY_NET_SAVED_TOKENS) continue
 
+    if (elasticActive && economicsGate && lastUserIndex >= 0 && i > lastUserIndex) {
+      // stepsAgo ≈ 该条目之后的完整工具轮数；净收益 τ·saved − q_i·k_rt,i 非正时持有。
+      const stepsAgo = rounds.reduce((count, round) => count + (round.startIndex > i ? 1 : 0), 0)
+      const qi = Math.exp(-stepsAgo / Math.max(1, economicsGate.tau))
+      const kRtItem = economicsGate.kRtSlice + (economicsGate.kIn ?? 0) * breakdown.textTokens
+      if (economicsGate.tau * saved <= qi * kRtItem) {
+        elasticHeld += 1
+        continue
+      }
+    }
+
     if (firstEditedIndex < 0) firstEditedIndex = i
     if (shouldArchive) {
       recallItems.push({ id: entryId, label, text })
@@ -468,6 +538,7 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
       savedTokens: saved,
       releasedImages: hasStaleImages ? images.length : 0,
       recalled: shouldArchive,
+      ...(ingressRef !== undefined ? { ingressRef } : {}),
     })
     totalSavedTokens += saved
     simulatedTotal = Math.max(0, simulatedTotal - saved)
@@ -483,6 +554,7 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
       savedTokens: 0,
       minRequiredSaved: minBatchSaved,
       invalidatedSuffixTokens: 0,
+      ...(elasticHeld > 0 ? { elasticHeld } : {}),
     }
   }
 
@@ -491,7 +563,65 @@ export function planObservationMaskingBatch(input: ObservationMaskingPlanInput):
     invalidatedSuffixTokens += breakdowns[i]?.total ?? 0
   }
 
-  const ratioFloor = (!isCacheCold && hostTokens < urgentTokens)
+  if (economicsGate) {
+    let cacheRewriteCost = 0
+    let nextRent = Math.max(0, economicsGate.rentMask)
+    if (!isCacheCold && hostTokens < effectiveUrgent) {
+      const kRewrite = Math.max(0, economicsGate.kRewrite)
+      const kRtSlice = Math.max(0, economicsGate.kRtSlice)
+      const qRecall = Math.max(0, Math.min(1, economicsGate.qRecall))
+      cacheRewriteCost = Math.round(kRewrite * invalidatedSuffixTokens + qRecall * drafts.length * kRtSlice)
+      nextRent = Math.max(0, economicsGate.rentMask) + totalSavedTokens
+      const lambda = economicsGate.lambda ?? 1.0
+      const maxPaybackCalls = Math.max(1, Math.round(economicsGate.tau))
+      const roiSatisfied = nextRent >= lambda * cacheRewriteCost
+        && totalSavedTokens * maxPaybackCalls >= cacheRewriteCost
+      if (totalSavedTokens < minBatchSaved || !roiSatisfied) {
+        const rentShortfall = Math.max(0, Math.ceil(lambda * cacheRewriteCost - Math.max(0, economicsGate.rentMask)))
+        return {
+          ok: false,
+          reason: 'insufficient_cache_roi',
+          savedTokens: totalSavedTokens,
+          minRequiredSaved: Math.max(minBatchSaved, rentShortfall),
+          invalidatedSuffixTokens,
+          effectiveUrgent,
+          cacheRewriteCost,
+          rentMask: nextRent,
+          ...(elasticHeld > 0 ? { elasticHeld } : {}),
+        }
+      }
+    } else if (totalSavedTokens < minBatchSaved) {
+      return {
+        ok: false,
+        reason: 'insufficient_cache_roi',
+        savedTokens: totalSavedTokens,
+        minRequiredSaved: minBatchSaved,
+        invalidatedSuffixTokens,
+        effectiveUrgent,
+        cacheRewriteCost,
+        rentMask: nextRent,
+        ...(elasticHeld > 0 ? { elasticHeld } : {}),
+      }
+    }
+
+    return {
+      ok: true,
+      drafts,
+      recallItems,
+      spans,
+      savedTokens: totalSavedTokens,
+      simulatedTokens: simulatedTotal,
+      invalidatedSuffixTokens,
+      frontierEntryId,
+      frontierToolCallId,
+      effectiveUrgent,
+      cacheRewriteCost,
+      rentMask: nextRent,
+      ...(elasticHeld > 0 ? { elasticHeld } : {}),
+    }
+  }
+
+  const ratioFloor = (!isCacheCold && hostTokens < effectiveUrgent)
     ? Math.round(invalidatedSuffixTokens * 0.15)
     : 0
   const minRequiredSaved = Math.max(minBatchSaved, ratioFloor)

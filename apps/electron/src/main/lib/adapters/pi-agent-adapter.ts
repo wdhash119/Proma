@@ -1763,6 +1763,8 @@ export function buildLiveCompactExtensionFactories(
         thresholds: liveCompact.thresholds,
         protectCurrentTurn: liveCompact.protectCurrentTurn,
         midTurn: liveCompact.midTurn,
+        ingressOffload: liveCompact.ingressOffload,
+        economicsGate: liveCompact.economicsGate,
         strategy: liveCompact.strategy ?? 'observation_masking',
         ...(liveCompact.contextWindow !== undefined ? { contextWindow: liveCompact.contextWindow } : {}),
         ...(liveCompact.resumeState ? { resumeState: liveCompact.resumeState } : {}),

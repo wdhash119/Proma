@@ -973,6 +973,18 @@ export interface ProjectInstructionSessionState {
 }
 
 /**
+ * Live Compact 共享经济核的跨进程持久化状态。
+ * 仅保存有界、可校验的数值统计，用于 utility 进程重启后保持费率与回读闭环连续。
+ */
+export interface LiveCompactEconomicsState {
+  offloadAlpha: number
+  offloadBeta: number
+  tau: number
+  stepDeltas: number[]
+  rentMask: number
+}
+
+/**
  * Live Compact 跨进程会话级轻量状态（持久化于 AgentSessionMeta）。
  */
 export interface LiveCompactSessionState {
@@ -985,6 +997,11 @@ export interface LiveCompactSessionState {
   lastCompactedFrontierEntryId?: string
   lastCompactedFrontierToolCallId?: string
   hasActiveRecallHistory?: boolean
+  economics?: LiveCompactEconomicsState
+  /** 待回读结算的入站预归档项（ref → 归档时步数）；随 recallStep 跨进程延续闭环。 */
+  pendingIngress?: Record<string, number>
+  /** 回读步数累计（每次 turn_end 观测 +1）；跨进程恢复保证复用距离口径连续。 */
+  recallStep?: number
 }
 
 export interface AgentSessionMeta {

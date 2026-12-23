@@ -316,3 +316,285 @@ describe('Observation Masking 预览截断（PORTING #66）', () => {
     expect(summary).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
   })
 })
+
+describe('Observation Masking 费率感知门控与定价悬崖（P3）', () => {
+  const buildSameWorkload = (): ProjectedSessionEntry[] => [
+    userEntry('u1', '分析旧日志'),
+    assistantCall('a1', 'c1', 'read', 'read old'),
+    toolResult('t1', 'c1', 'read', bigCode(60_000, 'old')),
+    assistantCall('a2', 'c2', 'read', 'read keep1'),
+    toolResult('t2', 'c2', 'read', bigCode(40_000, 'keep1')),
+    assistantCall('a3', 'c3', 'read', 'read keep2'),
+    toolResult('t3', 'c3', 'read', bigCode(40_000, 'keep2')),
+  ]
+
+  test('Given 相同负载 When 高价差模型（50×）热缓存 Then 拦截并累计 rentMask，攒够租金后放行', () => {
+    const projected = buildSameWorkload()
+    const blocked = plan(projected, {
+      hostTokens: 120_000,
+      urgentTokens: 200_000,
+      contextWindow: 256_000,
+      keepRounds: 2,
+      isCacheCold: false,
+      economicsGate: {
+        effectiveUrgent: 200_000,
+        kRewrite: 49,
+        kRtSlice: 1_000,
+        qRecall: 0.1,
+        tau: 12,
+        rentMask: 0,
+      },
+    })
+    expect(blocked.ok).toBe(false)
+    if (blocked.ok) throw new Error('expected high-spread model to block')
+    expect(blocked.reason).toBe('insufficient_cache_roi')
+    expect(blocked.cacheRewriteCost).toBeGreaterThan(0)
+    expect(blocked.rentMask).toBe(blocked.savedTokens)
+
+    const unlocked = plan(projected, {
+      hostTokens: 120_000,
+      urgentTokens: 200_000,
+      contextWindow: 256_000,
+      keepRounds: 2,
+      isCacheCold: false,
+      economicsGate: {
+        effectiveUrgent: 200_000,
+        kRewrite: 49,
+        kRtSlice: 1_000,
+        qRecall: 0.1,
+        tau: 120,
+        rentMask: blocked.cacheRewriteCost ?? 0,
+      },
+    })
+    expect(unlocked.ok).toBe(true)
+  })
+
+  test('Given 相同负载 When 低价差模型（2×）热缓存 Then 所需租金与重写成本远低于高价差模型（50×）并率先放行', () => {
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', '分析旧日志'),
+      assistantCall('a1', 'c1', 'read', 'read old'),
+      toolResult('t1', 'c1', 'read', bigCode(80_000, 'old')),
+      assistantCall('a2', 'c2', 'read', 'read keep1'),
+      toolResult('t2', 'c2', 'read', bigCode(20_000, 'keep1')),
+      assistantCall('a3', 'c3', 'read', 'read keep2'),
+      toolResult('t3', 'c3', 'read', bigCode(20_000, 'keep2')),
+    ]
+    const lowSpread = plan(projected, {
+      hostTokens: 120_000,
+      urgentTokens: 200_000,
+      contextWindow: 256_000,
+      keepRounds: 2,
+      isCacheCold: false,
+      economicsGate: {
+        effectiveUrgent: 200_000,
+        kRewrite: 1,
+        kRtSlice: 500,
+        qRecall: 0.1,
+        tau: 12,
+        rentMask: 15_000,
+      },
+    })
+    const highSpread = plan(projected, {
+      hostTokens: 120_000,
+      urgentTokens: 200_000,
+      contextWindow: 256_000,
+      keepRounds: 2,
+      isCacheCold: false,
+      economicsGate: {
+        effectiveUrgent: 200_000,
+        kRewrite: 49,
+        kRtSlice: 500,
+        qRecall: 0.1,
+        tau: 12,
+        rentMask: 15_000,
+      },
+    })
+    expect(lowSpread.ok).toBe(true)
+    expect(highSpread.ok).toBe(false)
+  })
+
+  test('Given 1M 窗口但含 200K 定价悬崖 When hostTokens 逼近悬崖达到 effectiveUrgent Then 绕过热缓存重写惩罚提前掩码', () => {
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', '分析旧日志'),
+      assistantCall('a1', 'c1', 'read', 'read old'),
+      toolResult('t1', 'c1', 'read', bigCode(200_000, 'old')),
+      assistantCall('a2', 'c2', 'read', 'read keep1'),
+      toolResult('t2', 'c2', 'read', bigCode(40_000, 'keep1')),
+      assistantCall('a3', 'c3', 'read', 'read keep2'),
+      toolResult('t3', 'c3', 'read', bigCode(40_000, 'keep2')),
+    ]
+    const result = plan(projected, {
+      hostTokens: 185_000,
+      urgentTokens: 750_000,
+      contextWindow: 1_000_000,
+      keepRounds: 2,
+      isCacheCold: false,
+      economicsGate: {
+        effectiveUrgent: 180_000,
+        kRewrite: 49,
+        kRtSlice: 2_000,
+        qRecall: 0.2,
+        tau: 10,
+        rentMask: 0,
+      },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error('expected cliff-active bypass')
+    expect(result.effectiveUrgent).toBe(180_000)
+    expect(result.cacheRewriteCost).toBe(0)
+  })
+})
+
+describe('Observation Masking 入站预览指针继承（设计 §4.2.3）', () => {
+  /** 与 live-compact-ingress 的帧格式同形：头部标记 + 原文存档行带 ingress ref。 */
+  function ingressPreview(ref: string): string {
+    return [
+      '[Live Compact · 入站预览]',
+      'JSON array (400)',
+      `First: ${'x'.repeat(6000)}`,
+      `Last: ${'y'.repeat(6000)}`,
+      `[原文存档: ${ref} | 共 400 行 / 约 30000 tokens（已省约 27000 tokens）]`,
+      `如需查看省略部分，请调用 spine_recall(ref="${ref}", offset=1, limit=160) 或 spine_recall(ref="${ref}", query="...")。`,
+    ].join('\n')
+  }
+
+  test('Given 旧工具结果已是入站预览 When 掩码 Then stub 直接指向 ingress ref 且不二次归档', () => {
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', '分析大 JSON'),
+      assistantCall('a1', 'c1', 'bash', 'cat big.json'),
+      toolResult('t1', 'c1', 'bash', ingressPreview('ingress:call_1')),
+      assistantCall('a2', 'c2', 'read', 'read keep1'),
+      toolResult('t2', 'c2', 'read', bigCode(40_000, 'keep1')),
+      assistantCall('a3', 'c3', 'read', 'read keep2'),
+      toolResult('t3', 'c3', 'read', bigCode(40_000, 'keep2')),
+    ]
+    const result = plan(projected, {
+      contextWindow: 30_000,
+      hostTokens: 30_000,
+      targetTokens: 28_000,
+      urgentTokens: 25_000,
+      keepRounds: 2,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const t1Draft = result.drafts.find((d) => d.targetId === 't1')
+    expect(t1Draft).toBeDefined()
+    const content = t1Draft?.replacement?.content
+    const text = typeof content === 'string' ? content : ''
+    expect(text).toContain('spine_recall(ref="ingress:call_1")')
+    expect(text).not.toContain('spine_recall(ref="t1")')
+    // 原文已在 ingress 存档：不得把预览再归档一份（防冗余与二重失链）。
+    expect(result.recallItems.some((item) => item.id === 't1')).toBe(false)
+    const span = result.spans.find((s) => s.entryId === 't1')
+    expect(span?.recalled).toBe(false)
+    expect(span?.ingressRef).toBe('ingress:call_1')
+  })
+
+  test('Given 普通旧工具结果（非入站预览） When 掩码 Then 仍按 entryId 全量归档（行为不变）', () => {
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', '分析'),
+      assistantCall('a1', 'c1', 'read', 'read old'),
+      toolResult('t1', 'c1', 'read', bigCode(12_000, 'old')),
+      assistantCall('a2', 'c2', 'read', 'read keep1'),
+      toolResult('t2', 'c2', 'read', bigCode(40_000, 'keep1')),
+      assistantCall('a3', 'c3', 'read', 'read keep2'),
+      toolResult('t3', 'c3', 'read', bigCode(40_000, 'keep2')),
+    ]
+    const result = plan(projected, {
+      contextWindow: 30_000,
+      hostTokens: 30_000,
+      targetTokens: 28_000,
+      urgentTokens: 25_000,
+      keepRounds: 2,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.recallItems.some((item) => item.id === 't1')).toBe(true)
+    const span = result.spans.find((s) => s.entryId === 't1')
+    expect(span?.recalled).toBe(true)
+    expect(span?.ingressRef).toBeUndefined()
+  })
+})
+
+describe('Observation Masking τ 弹性尾部保护（设计 §4.3.3）', () => {
+  /** t0 在最后一条 user 之前（旧回合）；t1–t4 在当前活跃用户回合内，keepRounds=2 保护 t3/t4。 */
+  function elasticProjection(): ProjectedSessionEntry[] {
+    return [
+      userEntry('u1', '旧任务'),
+      assistantCall('a0', 'c0', 'read', 'read old'),
+      toolResult('t0', 'c0', 'read', bigCode(60_000, 'old')),
+      userEntry('u2', '当前任务'),
+      assistantCall('a1', 'c1', 'read', 'read r1'),
+      toolResult('t1', 'c1', 'read', bigCode(60_000, 'r1')),
+      assistantCall('a2', 'c2', 'read', 'read r2'),
+      toolResult('t2', 'c2', 'read', bigCode(60_000, 'r2')),
+      assistantCall('a3', 'c3', 'read', 'read r3'),
+      toolResult('t3', 'c3', 'read', bigCode(60_000, 'r3')),
+      assistantCall('a4', 'c4', 'read', 'read r4'),
+      toolResult('t4', 'c4', 'read', bigCode(60_000, 'r4')),
+    ]
+  }
+
+  const baseGate = {
+    effectiveUrgent: 200_000,
+    kRewrite: 1,
+    kRtSlice: 120_000,
+    qRecall: 0.01,
+    tau: 10,
+    rentMask: 500_000,
+  }
+  const baseInput = {
+    hostTokens: 120_000,
+    targetTokens: 70_000,
+    urgentTokens: 200_000,
+    contextWindow: 256_000,
+    keepRounds: 2,
+  }
+
+  test('Given 热缓存持有区间 + 活跃回合内近期结果 When 传 kIn Then 弹性尾部持有近期结果、只掩码最后 user 之前的旧结果', () => {
+    const result = plan(elasticProjection(), {
+      ...baseInput,
+      economicsGate: { ...baseGate, kIn: 10 },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    // t1/t2 超出 keepRounds 但仍在活跃回合内：q_i=e^{-stepsAgo/τ} 高，净收益非正 → 持有。
+    expect(result.drafts.map((d) => d.targetId)).toEqual(['t0'])
+    expect(result.elasticHeld).toBe(2)
+  })
+
+  test('Given 相同负载 When 不传 kIn Then 保持 keepRounds 硬边界行为（旧行为不变）', () => {
+    const result = plan(elasticProjection(), {
+      ...baseInput,
+      economicsGate: { ...baseGate },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.drafts.map((d) => d.targetId)).toEqual(['t0', 't1', 't2'])
+    expect(result.elasticHeld).toBeUndefined()
+  })
+
+  test('Given 达到 effectiveUrgent 或冷缓存 When 弹性条件不成立 Then 旁路弹性保护照常掩码', () => {
+    const urgent = plan(elasticProjection(), {
+      ...baseInput,
+      hostTokens: 210_000,
+      economicsGate: { ...baseGate, kIn: 10 },
+    })
+    expect(urgent.ok).toBe(true)
+    if (urgent.ok) {
+      expect(urgent.drafts.map((d) => d.targetId)).toContain('t1')
+      expect(urgent.elasticHeld).toBeUndefined()
+    }
+
+    const cold = plan(elasticProjection(), {
+      ...baseInput,
+      isCacheCold: true,
+      economicsGate: { ...baseGate, kIn: 10 },
+    })
+    expect(cold.ok).toBe(true)
+    if (cold.ok) {
+      expect(cold.drafts.map((d) => d.targetId)).toContain('t1')
+      expect(cold.elasticHeld).toBeUndefined()
+    }
+  })
+})

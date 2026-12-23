@@ -383,6 +383,44 @@ describe('Live Compact 轮中小切透传', () => {
   })
 })
 
+describe('Live Compact L0/L1 经济开关透传与 origin 强制关', () => {
+  test('Given 设置缺省 When 组装 Then ingressOffload 缺省关、economicsGate 缺省开', () => {
+    const input = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(input?.ingressOffload).toBe(false)
+    expect(input?.economicsGate).toBe(true)
+  })
+
+  test('Given 非 origin 档显式开启 When 组装 Then 两个开关按设置透传', () => {
+    const input = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, ingressOffload: true, economicsGate: false } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(input?.ingressOffload).toBe(true)
+    expect(input?.economicsGate).toBe(false)
+  })
+
+  test('Given origin 档且磁盘残留 ingressOffload=true When 组装 Then 两个开关都强制 false（零影响验收）', () => {
+    // 回归护栏：resolveLiveCompactLineOverrides 会把 origin 降级成 'absolute' 返回，
+    // 强制关必须看设置里的原始 lineMode，否则判断恒真、origin 档照样做 L0 归档。
+    const input = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, lineMode: 'origin', ingressOffload: true, economicsGate: true } },
+      modelId: 'some-unknown-model',
+      configDir: '/tmp/proma',
+    })
+    expect(input?.ingressOffload).toBe(false)
+    expect(input?.economicsGate).toBe(false)
+    expect(input?.strategy).toBe('spine_cards')
+  })
+})
+
 describe('Live Compact 压缩策略与 recall 工具稳定性（P1/P2）', () => {
   test('Given 默认与自定义模式 When 组装 Then 默认策略为 observation_masking；origin 模式强制 spine_cards', () => {
     const defaultInput = buildLiveCompactQueryInput({

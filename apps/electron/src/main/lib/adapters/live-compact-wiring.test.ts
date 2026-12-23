@@ -50,6 +50,8 @@ const liveCompactInput: LiveCompactQueryInput = {
   thresholds: computeLiveCompactThresholds(200_000),
   protectCurrentTurn: true,
   midTurn: true,
+  ingressOffload: false,
+  economicsGate: true,
   configDir: 'D:\\proma-test',
 }
 

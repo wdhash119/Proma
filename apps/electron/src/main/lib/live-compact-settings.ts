@@ -79,6 +79,10 @@ export interface LiveCompactQueryInput {
   protectCurrentTurn: boolean
   /** 轮中小切开关（设置项 midTurn 的生效值，缺省 true）。 */
   midTurn: boolean
+  /** 入站大工具结果预归档开关（L0 层；origin 档位强制 false）。 */
+  ingressOffload: boolean
+  /** 费率感知 Cache ROI 与定价悬崖门控开关（L1 层；缺省 true，origin 档位强制 false）。 */
+  economicsGate: boolean
   /**
    * Live Compact 的事件日志与 recall sidecar 所在配置目录。
    * utility 进程自己去猜配置目录会踩 PROMA_DEV 与打包态的差异，
@@ -211,6 +215,12 @@ export function buildLiveCompactQueryInput(input: {
       // 缺省保护：只有设置里显式 false 才关。
       protectCurrentTurn: input.settings?.liveCompact?.protectCurrentTurn !== false,
       midTurn: input.settings?.liveCompact?.midTurn !== false,
+      // origin 强制关必须看设置里的原始 lineMode：resolveLiveCompactLineOverrides 会把
+      // origin 降级成 'absolute' 返回，用降级后的 lineMode 判断永远为真（死代码）。
+      ingressOffload: input.settings?.liveCompact?.ingressOffload === true
+        && input.settings?.liveCompact?.lineMode !== 'origin',
+      economicsGate: input.settings?.liveCompact?.economicsGate !== false
+        && input.settings?.liveCompact?.lineMode !== 'origin',
       configDir: input.configDir,
       strategy,
       contextWindow,

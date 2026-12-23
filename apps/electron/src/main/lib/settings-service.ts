@@ -107,6 +107,10 @@ export function normalizeLiveCompactSettings(input: unknown): LiveCompactSetting
     protectCurrentTurn: raw.protectCurrentTurn !== false,
     // 轮中小切：缺省开，只有显式 false（或环境变量 SPINE_MID_TURN=0）才关。
     midTurn: raw.midTurn !== false,
+    // 入站大结果预归档（L0 层）：灰度缺省关，只有显式 true 才开。
+    ingressOffload: raw.ingressOffload === true,
+    // 费率感知门控（L1 层）：缺省开，只有显式 false（或环境变量 SPINE_ECONOMICS_GATE=0）才关。
+    economicsGate: raw.economicsGate !== false,
     // 显示压缩事件：缺省开（切割通知与原文召回行都显示），只有显式 false 才隐藏。
     showEvents: raw.showEvents !== false,
     // 三态：只有显式 'absolute' / 'origin' 才保留，其余（含历史脏值）一律回落按窗口比例。

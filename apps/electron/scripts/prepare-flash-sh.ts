@@ -33,8 +33,8 @@ import { copyFile, mkdir, open, readdir, rename, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 /** 上游固定 tag 与二进制实际版本；升级时同步更新 URL、大小与哈希。 */
-const FLASH_SH_TAG = 'v1.1.0'
-const FLASH_SH_VERSION = '1.1.0'
+const FLASH_SH_TAG = 'v1.1.1'
+const FLASH_SH_VERSION = '1.1.1'
 const RELEASE_BASE_URL = `https://github.com/wdhash119/fl-bash/releases/download/${FLASH_SH_TAG}`
 const RAW_BASE_URL = `https://raw.githubusercontent.com/wdhash119/fl-bash/${FLASH_SH_TAG}`
 /** 单文件下载上限，二进制约 2.5 MB，许可文本远小于该值。 */
@@ -62,7 +62,7 @@ const BINARY: Asset = {
   remoteUrl: `${RELEASE_BASE_URL}/flash-sh-windows-x64.exe`,
   localPath: join('target', 'release', 'flash-sh.exe'),
   fileName: 'flash-sh.exe',
-  sha256: '839821cfe6cf444a6a18accc78e46ae1ef0e899de3555a954fd5b4c41e99e40b',
+  sha256: '80e4511e3b38f288d33c78351c87f42667f751c7b930bbf8fd175456e679fb3e',
   sizeBytes: 2_823_680,
 }
 

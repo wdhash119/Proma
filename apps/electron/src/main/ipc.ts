@@ -31,7 +31,7 @@ import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } fr
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
-import { release as osRelease, tmpdir } from 'node:os'
+import { release as osRelease } from 'node:os'
 import { createHash } from 'node:crypto'
 import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS, EXTERNAL_API_IPC_CHANNELS, DIAGNOSTICS_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, QUICK_TASK_IPC_CHANNELS, VOICE_DICTATION_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS, DATA_ROOT_IPC_CHANNELS } from '../types'
@@ -254,6 +254,7 @@ import { promaSelfController } from './lib/proma-self-controller'
 import { appendCheckoutEntry, checkoutFromActiveWorktree } from './lib/session-checkout'
 import { handleChangeRequestsAction } from './lib/change-request-service'
 import { readWorktreeHeadCommit, restoreWorktree } from './lib/session-checkout-restore'
+import { getPreviewTempDir } from './lib/preview-temp-path'
 import {
   applyMemoryImportBundle,
   buildMemoryExportBundle,
@@ -576,7 +577,7 @@ function realpathOrResolve(path: string): string {
 function getAuthorizedRoots(options?: FileAccessOptions): string[] {
   const roots: string[] = [
     getAgentWorkspacesDir(),
-    join(tmpdir(), 'proma-preview'),
+    getPreviewTempDir(),
   ]
 
   const workspaceSlugs = new Set<string>()
@@ -721,6 +722,9 @@ function getExplicitPreviewDirectoryRoots(options?: FileAccessOptions): string[]
   }
 
   add(getAgentCwdForFileAccess(options))
+  // 应用自管的临时预览目录：剪贴板长文本草稿与 Office/PDF 临时页面都写在这里。
+  // 它们不在会话 cwd 下，但点击剪贴板附件时需要在右侧面板正常内联预览。
+  add(getPreviewTempDir())
   const managedSkillBasePath = getManagedSkillBasePath(options)
   add(managedSkillBasePath)
   add(getBundledDefaultSkillsDir())
@@ -4080,12 +4084,11 @@ export function registerIpcHandlers(): void {
         throw new Error('content 必须是字符串')
       }
 
-      const { isAbsolute, join, relative, resolve } = await import('node:path')
-      const { tmpdir } = await import('node:os')
+      const { isAbsolute, relative, resolve } = await import('node:path')
       const { existsSync, mkdirSync } = await import('node:fs')
       const { writeFile } = await import('node:fs/promises')
 
-      const tmpDir = join(tmpdir(), 'proma-preview')
+      const tmpDir = getPreviewTempDir()
       if (!existsSync(tmpDir)) {
         mkdirSync(tmpDir, { recursive: true })
       }

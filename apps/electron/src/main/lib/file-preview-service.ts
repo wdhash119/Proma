@@ -7,7 +7,6 @@
 
 import { basename, join, dirname, extname, resolve, relative, sep, isAbsolute as isAbsolutePath, posix as pathPosix } from 'node:path'
 import { readFileSync, statSync, mkdirSync, existsSync, writeFileSync, unlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createRequire } from 'node:module'
@@ -17,6 +16,7 @@ import { DOMParser } from '@xmldom/xmldom'
 import type { FilePreviewReadResult, OfficePreviewResult } from '@proma/shared'
 import { getBundledOfficeCliPath } from './officecli-manager'
 import { expandHomeDirectory } from './agent-file-path'
+import { getPreviewTempDir } from './preview-temp-path'
 
 const require = createRequire(__filename)
 const PDFJS_PACKAGE = 'pdfjs-dist'
@@ -38,7 +38,7 @@ const execFileAsync = promisify(execFile)
 // ─── 临时文件 ───
 
 function getPreviewTmpDir(): string {
-  const dir = join(tmpdir(), 'proma-preview')
+  const dir = getPreviewTempDir()
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true })
   }

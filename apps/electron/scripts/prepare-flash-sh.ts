@@ -62,8 +62,8 @@ const BINARY: Asset = {
   remoteUrl: `${RELEASE_BASE_URL}/flash-sh-windows-x64.exe`,
   localPath: join('target', 'release', 'flash-sh.exe'),
   fileName: 'flash-sh.exe',
-  sha256: '3d4f75f9a623ea6699a8d7ca562c51f8ce279d1173c5f19807faacf57b525879',
-  sizeBytes: 2_819_584,
+  sha256: '839821cfe6cf444a6a18accc78e46ae1ef0e899de3555a954fd5b4c41e99e40b',
+  sizeBytes: 2_823_680,
 }
 
 /** 旧版 prepare 生成的 shim 文件名；现在只在运行时创建，资源目录残留需要清理。 */

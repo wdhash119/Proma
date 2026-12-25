@@ -70,6 +70,8 @@ function planToState(plan: FoldPlan): LiveCompactFoldPlanState {
     ids: [...plan.ids],
     cardText: plan.cardText,
     summary: plan.summary,
+    ...(plan.correction ? { correction: true } : {}),
+    ...(plan.override ? { override: true } : {}),
     catalog: plan.catalog,
     observation: { ...plan.observation },
   }
@@ -359,7 +361,7 @@ export class PenroFoldRuntime {
       const first = plan.ids[0]
       if (first) this.foldCards.set(first, plan.target)
       this.policy?.onCompacted({
-        kind: plan.observation.kind === 'delete' ? 'append' : 'fold',
+        kind: plan.observation.kind,
         pool: plan.observation.pool,
         removedTokens: plan.observation.removedTokens,
         summaryTokens: plan.observation.summaryTokens,

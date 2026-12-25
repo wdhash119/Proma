@@ -186,3 +186,77 @@ test("grantBoundaryError checks contiguous sequences in grant order", () => {
 // helper guard to keep TS happy about unused type import
 const _groupTypeCheck: FoldGroup | undefined = undefined;
 void _groupTypeCheck;
+
+const summaryItem = (id: string, text: string): FoldItem => ({
+  sourceId: id,
+  message: {
+    role: "assistant",
+    stopReason: "stop",
+    content: [{ type: "text", text: `[Live Compact · 阶段折叠]\n${text}\n[原文存档: fold:${id}]\n<penro_directory>\n- fold:${id}:catalog\n</penro_directory>` }],
+  },
+});
+
+test("experimental correction/override revise a single summary only (P3)", () => {
+  const groups = groupsOf([
+    user("u1", "task"),
+    summaryItem("s1", "old state ".repeat(80)),
+    summaryItem("s2", "other state ".repeat(80)),
+    user("u2", "current"),
+  ]);
+  const ids = groups.filter((g) => g.kind === "summary").map((g) => g.id);
+  assert.equal(ids.length, 2);
+  const decision = {
+    authorizedIds: ids,
+    authorizedWorkIds: [],
+    authorizedSummaryIds: ids,
+    mode: "fold",
+  };
+  const experimentalGrant = makeGrant(groups, decision, { preset: "experimental", fidelityContract: true });
+  assert.ok(experimentalGrant);
+  assert.ok(experimentalGrant?.notice.includes("correction:true"));
+  // correction：标题前缀，且允许在净省不足时补事实。
+  const corrected = planFold(groups, experimentalGrant, [{ start_id: ids[0] ?? "", text: "new fact", correction: true }], { foldId: "c" });
+  assert.ok(corrected[0]?.cardText.startsWith("[Live Compact · 阶段折叠]\nFactual correction to "));
+  assert.ok(corrected[0]?.cardText.includes("new fact"));
+  // override：长摘要（本会 net saving 失败）可原地重写。
+  const overridden = planFold(groups, experimentalGrant, [{ start_id: ids[0] ?? "", text: "x".repeat(4000), override: true }], { foldId: "o" });
+  assert.equal(overridden.length, 1);
+  // correction + override 同开 / correction 多项 / 非 summary 均拒绝。
+  assert.throws(() => planFold(groups, experimentalGrant, [{ start_id: ids[0] ?? "", text: "x", correction: true, override: true }]), /Choose one correction mode/);
+  assert.throws(() => planFold(groups, experimentalGrant, [
+    { start_id: ids[0] ?? "", text: "x", correction: true },
+    { start_id: ids[1] ?? "", text: "y" },
+  ]), /Append one correction at a time/);
+  // latest 预设拒绝 experimental 标志。
+  const latestGrant = makeGrant(groups, decision, tier);
+  assert.ok(latestGrant);
+  assert.throws(() => planFold(groups, latestGrant, [{ start_id: ids[0] ?? "", text: "x", correction: true }]), /experimental only/);
+});
+
+test("disjoint summary merge links earlier fold catalogs from the retained summary (P3)", () => {
+  const groups = groupsOf([
+    user("u1", "task"),
+    summaryItem("s1", "one ".repeat(120)),
+    summaryItem("s2", "two ".repeat(120)),
+    user("u2", "current"),
+  ]);
+  const ids = groups.filter((g) => g.kind === "summary").map((g) => g.id);
+  const grant = makeGrant(groups, {
+    authorizedIds: ids,
+    authorizedWorkIds: [],
+    authorizedSummaryIds: ids,
+    mode: "fold",
+  }, { preset: "experimental", fidelityContract: true });
+  assert.ok(grant);
+  const plans = planFold(groups, grant, [
+    { start_id: ids[0] ?? "", text: null },
+    { start_id: ids[1] ?? "", text: "merged state" },
+  ], { foldId: "m" });
+  // 第一条为 text:null 删除（全 null drafts），第二条保留并带 Merged stage 链接。
+  assert.equal(plans[0]?.summary, null);
+  assert.equal(plans[0]?.observation.kind, "delete");
+  assert.equal(foldDrafts([plans[0]!])[0]?.replacement, null);
+  assert.equal(plans[1]?.summary, "merged state");
+  assert.match(plans[1]?.cardText ?? "", /Merged stage → fold:[^:]+:catalog/);
+  assert.match(plans[1]?.catalog ?? "", /Merged stage → fold:[^:]+:catalog/);
+});

@@ -27,7 +27,9 @@ export interface FoldGroup {
 export interface FoldChange {
     start_id: string;
     end_id?: string;
-    text: string;
+    text: string | null;
+    correction?: boolean;
+    override?: boolean;
 }
 export interface FoldDecisionLike {
     authorizedIds: string[];
@@ -55,7 +57,7 @@ export interface FoldGrant {
     };
 }
 export interface FoldObservation {
-    kind: "fold" | "delete";
+    kind: "fold" | "append" | "delete";
     removedTokens: number;
     summaryTokens: number;
     removedSummaryCount: number;
@@ -66,7 +68,9 @@ export interface FoldPlan {
     target: string;
     ids: string[];
     messages: FoldMessage[];
-    summary: string;
+    summary: string | null;
+    correction?: boolean;
+    override?: boolean;
     cardText: string;
     observation: FoldObservation;
     catalog: string;

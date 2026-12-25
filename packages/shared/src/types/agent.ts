@@ -1008,10 +1008,12 @@ export interface LiveCompactFoldPlanState {
   target: string
   ids: string[]
   cardText: string
-  summary: string
+  summary: string | null
+  correction?: boolean
+  override?: boolean
   catalog: string
   observation: {
-    kind: 'fold' | 'delete'
+    kind: 'fold' | 'append' | 'delete'
     removedTokens: number
     summaryTokens: number
     removedSummaryCount: number

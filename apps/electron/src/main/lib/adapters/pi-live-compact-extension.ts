@@ -1221,6 +1221,8 @@ export function createLiveCompactExtension(
         text: Type.Union([Type.String({ description: 'Summary replacing the completed stages' }), Type.Null({ description: 'Delete the completed stages without a summary' })], {
           description: 'Replacement summary text, or null to delete',
         }),
+        correction: Type.Optional(Type.Boolean({ description: 'Experimental only: append a factual correction to one summary without rewriting it' })),
+        override: Type.Optional(Type.Boolean({ description: 'Experimental only: rewrite one summary in place even without net saving' })),
       }), {
         description: 'For action=fold: ordered changes, 1-8 items',
       })),
@@ -1229,7 +1231,7 @@ export function createLiveCompactExtension(
       name: 'spine_recall',
       label: 'Spine Recall',
       description:
-        '取回被 Spine 卡片或入站预归档替换的工具原文存档，支持按行分页（offset/limit）、字面量过滤（query）与超长行按列续读（column）。需要确切原文时，用卡片/预览给出的 ref 调用本工具，不要重新读取源文件。action=find 可在已完成上下文组中查找；仅当出现 <live_compact_notice> 时，单独调用 action=fold 折叠已完成阶段（changes 用 notice 列出的 ID 与摘要文本）。',
+        '取回被 Spine 卡片、入站预归档或阶段折叠替换的工具原文存档，支持按行分页（offset/limit）、字面量过滤（query）与超长行按列续读（column）；ref 支持 fold:<uuid>#L12-L20 行段与 fold:index 索引。需要确切原文时，用卡片/预览给出的 ref 调用本工具，不要重新读取源文件。action=find 可在已完成上下文组中查找；仅当出现 <live_compact_notice> 时，单独调用 action=fold 折叠已完成阶段（changes 用 notice 列出的 ID 与摘要文本）。',
       promptSnippet: 'spine_recall: get back archived tool output by ref (supports offset/limit/query)',
       promptGuidelines: [
         'When a Spine extract card or ingress preview cut tool output you still need, call spine_recall with the ref (optionally with offset/limit/query) instead of re-reading the source file.',
@@ -1279,14 +1281,18 @@ export function createLiveCompactExtension(
             if (!Array.isArray(params.changes)) throw Error('Expected 1–8 changes')
             const changes: FoldChange[] = params.changes.map((change) => {
               if (!change || typeof change !== 'object') throw Error('Invalid change')
-              const record = change as { start_id?: unknown; end_id?: unknown; text?: unknown }
+              const record = change as { start_id?: unknown; end_id?: unknown; text?: unknown; correction?: unknown; override?: unknown }
               if (typeof record.start_id !== 'string' || record.start_id.length === 0) throw Error('Invalid change start_id')
               if (record.end_id !== undefined && typeof record.end_id !== 'string') throw Error('Invalid change end_id')
               if (record.text !== null && typeof record.text !== 'string') throw Error('Invalid change text')
+              if (record.correction !== undefined && typeof record.correction !== 'boolean') throw Error('Invalid change correction')
+              if (record.override !== undefined && typeof record.override !== 'boolean') throw Error('Invalid change override')
               return {
                 start_id: record.start_id,
                 ...(typeof record.end_id === 'string' ? { end_id: record.end_id } : {}),
-                text: record.text as string,
+                text: record.text as string | null,
+                ...(record.correction === true ? { correction: true } : {}),
+                ...(record.override === true ? { override: true } : {}),
               }
             })
             const result = penroFold.queueFold(_toolCallId, changes, projected, { protectedEntryIds: foldProtectedIds(projected) })
@@ -1304,10 +1310,32 @@ export function createLiveCompactExtension(
         // Proma 替代（PORTING #48）：保留 {text, found} 契约，另给机器可判 reason
         // （missing / corrupt / conflict / unreadable / write_failed）。取回失败一律走
         // 文本答复，不抛错：工具层异常会让整个 turn 失败。
-        const result = recallStoreResult(store, params.ref, {
+        // 折叠目录行段语法：fold:<uuid>#L12-L20（或 #L12）映射到现有 offset/limit 分页。
+        let readRef = params.ref
+        let readOffset = params.offset
+        let readLimit = params.limit
+        const fragment = /^(.+)#L(\d+)(?:-L?(\d+))?$/.exec(readRef)
+        if (fragment) {
+          const start = Number(fragment[2])
+          const end = Number(fragment[3] ?? fragment[2])
+          if (Number.isSafeInteger(start) && start >= 1 && Number.isSafeInteger(end) && end >= start) {
+            readRef = fragment[1] ?? readRef
+            if (readOffset === undefined) readOffset = start
+            if (readLimit === undefined) readLimit = end - start + 1
+          }
+        }
+        if (readRef === 'fold:index') {
+          const folds = store.list(1000).filter((item) => item.id.startsWith('fold:') && !item.id.endsWith(':catalog'))
+          const lines = folds.map((item) => `- ${item.id} [${item.label}] → ${item.id}:catalog`)
+          return {
+            content: [{ type: 'text', text: `阶段折叠索引（共 ${lines.length} 个）：\n${lines.join('\n') || '（暂无阶段折叠）'}` }],
+            details: { found: lines.length > 0 },
+          }
+        }
+        const result = recallStoreResult(store, readRef, {
           toFile: params.toFile === true,
-          offset: params.offset,
-          limit: params.limit,
+          offset: readOffset,
+          limit: readLimit,
           query: params.query,
           column: params.column,
         })

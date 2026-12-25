@@ -38,7 +38,9 @@ export interface FoldGroup {
 export interface FoldChange {
   start_id: string;
   end_id?: string;
-  text: string;
+  text: string | null;
+  correction?: boolean;
+  override?: boolean;
 }
 
 export interface FoldDecisionLike {
@@ -69,7 +71,7 @@ export interface FoldGrant {
 }
 
 export interface FoldObservation {
-  kind: "fold" | "delete";
+  kind: "fold" | "append" | "delete";
   removedTokens: number;
   summaryTokens: number;
   removedSummaryCount: number;
@@ -81,7 +83,9 @@ export interface FoldPlan {
   target: string;
   ids: string[];
   messages: FoldMessage[];
-  summary: string;
+  summary: string | null;
+  correction?: boolean;
+  override?: boolean;
   cardText: string;
   observation: FoldObservation;
   catalog: string;
@@ -240,9 +244,10 @@ export function makeGrant(
     decision.revisionOnly && decision.authorizedIds.length === decision.authorizedSummaryIds.length
       ? "Only revise a summary if a factual correction is needed."
       : decision.urgent ? "Low headroom. Fold completed work now." : "Fold obsolete work if useful. Skip if finishing soon.",
-    `Call ${toolName} alone with action=fold, changes=[{start_id,end_id?,text}].`,
+    `Call ${toolName} alone with action=fold, changes=[{start_id,end_id?,text,correction?,override?}].`,
     "Use listed IDs in order. Each range must be adjacent, of one type and within one user turn.",
-    "Use text:null to delete a completed group only when nothing needs to be preserved.",
+    "Use text:null to delete. To merge disjoint summaries, delete earlier ones and write merged state on the last.",
+    ...(tier.preset === "experimental" ? ["For one summary use correction:true to append a fact, or override:true to rewrite without shrinking."] : []),
     ...(tier.fidelityContract ? [
       "Preserve the latest request and all binding constraints.",
       "Keep exact names, numbers, units and source references.",
@@ -312,11 +317,20 @@ export function planFold(
 ): FoldPlan[] {
   if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
   if (!Array.isArray(changes) || changes.length === 0 || changes.length > 8) throw Error("Expected 1–8 changes");
+  const work: string[] = [];
+  const summaries: string[] = [];
   let previous = -1;
-  const plans: FoldPlan[] = [];
-  for (const change of changes) {
-    if (!change || Object.keys(change).some((k) => !["start_id", "end_id", "text"].includes(k))) throw Error("Invalid change");
-    const { start_id, end_id = start_id, text } = change;
+  const experimental = grant.preset === "experimental";
+  const plans = changes.map((change) => {
+    if (!change || Object.keys(change).some((k) => !["start_id", "end_id", "text", "correction", "override"].includes(k))) {
+      throw Error("Invalid change");
+    }
+    for (const flag of ["correction", "override"] as const) {
+      if (Object.hasOwn(change, flag) && (!experimental || typeof change[flag] !== "boolean")) {
+        throw Error("Expected boolean correction or override in experimental only");
+      }
+    }
+    const { start_id, end_id = start_id, text, correction, override } = change;
     const start = groups.findIndex((g) => g.id === start_id);
     const end = groups.findIndex((g) => g.id === end_id);
     if (start <= previous || end < start || end >= groups.length - 1
@@ -331,41 +345,57 @@ export function planFold(
         throw Error("Protected or stale range");
       }
     }
+    // An intervening unselected summary is not part of either deletion boundary.
     const error = grantBoundaryError(grant, span.map((g) => g.id));
     if (error) throw Error(error);
     const fold = span[0].kind === "summary";
-    if (grant.revisionOnly && fold) throw Error("Revision only");
+    (fold ? summaries : work).push(...span.map((g) => g.id));
+    if (grant.revisionOnly && fold && !correction && !override) throw Error("Revision only");
+    if ((correction || override) && (!fold || span.length !== 1 || text === null || (correction && override))) {
+      throw Error("Choose one correction mode for one summary");
+    }
+    if (correction && changes.length !== 1) throw Error("Append one correction at a time");
     const removedTokens = span.reduce((sum, g) => sum + g.tokens, 0);
-    const target = FOLD_REF_PREFIX + (options.foldId ?? randomUUID());
-    const messages = span.flatMap((g) => g.messages);
-    const ids = span.flatMap((g) => g.ids);
-    const pool = fold ? "fold" : start > groups.findLastIndex((g) => g.kind === "user") ? "active" : "done";
-    const after = groups.findLastIndex((g) => g.kind === "user");
-    plans.push({
-      target,
-      ids,
-      messages,
-      summary: text ?? "",
+    return {
+      target: FOLD_REF_PREFIX + (options.foldId ?? randomUUID()),
+      ids: span.flatMap((g) => g.ids),
+      messages: span.flatMap((g) => g.messages),
+      summary: text,
+      ...(correction ? { correction: true } : {}),
+      ...(override ? { override: true } : {}),
       cardText: "",
       catalog: "",
       observation: {
-        kind: text === null ? "delete" : "fold",
+        kind: text === null ? "delete" : fold ? "fold" : "append",
         removedTokens,
         summaryTokens: 0,
         removedSummaryCount: fold ? span.length : 0,
         removedSummaryTokens: fold ? removedTokens : 0,
-        pool: pool === "active" && start <= after ? "done" : pool as "fold" | "active" | "done",
-      },
-    });
-  }
+        pool: fold ? "fold" : start > groups.findLastIndex((g) => g.kind === "user") ? "active" : "done",
+      } as FoldObservation,
+    };
+  });
+  const deleted = plans.filter((p) => p.summary === null);
+  const primary = plans.find((p) => p.summary !== null);
+  // An explicit null + retained state may bridge unselected, intact groups
+  // of the same kind. Ordinary rewrites still obey the full sequence check.
+  const merge = deleted.some((p) => p.observation.pool === primary?.observation.pool);
+  const ordered = !merge ? [...work, ...summaries] : primary?.observation.pool === "fold" ? work : summaries;
+  const mergeError = ordered.length > 0 ? grantBoundaryError(grant, ordered) : null;
+  if (mergeError) throw Error(mergeError);
   for (const plan of plans) {
-    if (plan.summary === "") continue; // text:null 删除：无摘要、无目录
+    if (plan.summary === null) continue;
     const dir = directory(plan.messages, plan.target);
-    plan.cardText = `${FOLD_HEADER}\n${plan.summary.trim()}\n[原文存档: ${plan.target}]\n${dir.text}`;
-    plan.catalog = dir.catalog;
+    const links = plan === primary ? deleted.map((p) => `- Merged stage → ${p.target}:catalog`) : [];
+    const prefix = plan.correction && changes[0]?.start_id ? `Factual correction to ${changes[0].start_id}: ` : "";
+    plan.cardText = `${FOLD_HEADER}\n${prefix}${plan.summary.trim()}\n[原文存档: ${plan.target}]\n${links.length > 0 ? dir.text.replace(FOLD_DIRECTORY_CLOSE, [...links, FOLD_DIRECTORY_CLOSE].join("\n")) : dir.text}`;
+    plan.catalog = links.length > 0 ? [dir.catalog, ...links].filter(Boolean).join("\n") : dir.catalog;
     plan.observation.summaryTokens = estimateTokens(plan.cardText);
+    const transferred = plan === primary ? deleted.reduce((sum, p) => sum + p.observation.removedTokens, 0) : 0;
     const minimum = plan.observation.kind === "fold" ? 1 : minimumSaving(plan.observation.removedTokens);
-    if (plan.observation.removedTokens - plan.observation.summaryTokens < minimum) throw Error("Insufficient net saving");
+    if (!plan.override && !plan.correction && plan.observation.removedTokens + transferred - plan.observation.summaryTokens < minimum) {
+      throw Error("Insufficient net saving");
+    }
   }
   return plans;
 }
@@ -374,7 +404,7 @@ export function foldDrafts(plans: FoldPlan[]): Array<{ type: "context_edit"; tar
   return plans.flatMap((plan) => plan.ids.map((targetId, index) => ({
     type: "context_edit" as const,
     targetId,
-    replacement: index === 0 && plan.summary !== "" ? { content: [{ type: "text" as const, text: plan.cardText }] } : null,
+    replacement: index === 0 && plan.summary !== null ? { content: [{ type: "text" as const, text: plan.cardText }] } : null,
   })));
 }
 

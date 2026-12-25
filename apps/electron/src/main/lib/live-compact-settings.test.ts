@@ -460,3 +460,38 @@ describe('Live Compact 压缩策略与 recall 工具稳定性（P1/P2）', () =>
     expect(clean).toBeUndefined()
   })
 })
+
+describe('Live Compact Penro 预设与保守度（PORTING #69）', () => {
+  test('Given 自定义预设与保守度 When 组装 Then 下发归一化后的值', () => {
+    const q = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, penroPreset: 'experimental', foldConservatism: 'light' } },
+      modelId: 'deepseek-v4.1-flash',
+      configDir: '/tmp/proma',
+    })
+    expect(q?.penroPreset).toBe('experimental')
+    expect(q?.foldConservatism).toBe('light')
+  })
+
+  test('Given origin 档 When 组装 Then 预设强制 paper-v1 且保守度 auto（保持旧 lambda=1 基线）', () => {
+    const q = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, lineMode: 'origin', penroPreset: 'latest', foldConservatism: 2 } },
+      modelId: 'deepseek-v4.1-flash',
+      configDir: '/tmp/proma',
+    })
+    expect(q?.penroPreset).toBe('paper-v1')
+    expect(q?.foldConservatism).toBe('auto')
+  })
+
+  test('Given 脏值 When 组装 Then 回落 latest/auto', () => {
+    const q = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, penroPreset: 'bogus' as never, foldConservatism: -1 } },
+      modelId: 'm',
+      configDir: '/tmp/proma',
+    })
+    expect(q?.penroPreset).toBe('latest')
+    expect(q?.foldConservatism).toBe('auto')
+  })
+})

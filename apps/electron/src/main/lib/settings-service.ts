@@ -117,6 +117,16 @@ export function normalizeLiveCompactSettings(input: unknown): LiveCompactSetting
     lineMode: raw.lineMode === 'absolute' || raw.lineMode === 'origin' ? raw.lineMode : 'ratio',
     // 压缩策略：缺省 'observation_masking'；只有显式 'spine_cards' 才切回段落抽卡。
     strategy: raw.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking',
+    // Penro 策略预设（PORTING #69）：vnext 归一为 latest，脏值回落 latest。
+    penroPreset: raw.penroPreset === 'paper-v1' || raw.penroPreset === 'experimental' || raw.penroPreset === 'latest'
+      ? raw.penroPreset
+      : 'latest',
+    // 保守度覆盖：auto/light/正数；其余回落 auto。
+    foldConservatism: raw.foldConservatism === 'light' || raw.foldConservatism === 'auto'
+      ? raw.foldConservatism
+      : typeof raw.foldConservatism === 'number' && Number.isFinite(raw.foldConservatism) && raw.foldConservatism > 0
+        ? raw.foldConservatism
+        : 'auto',
     ratios: normalizeLiveCompactLineRatios(raw.ratios),
     absolute: normalizeLiveCompactLineAbsolute(raw.absolute),
   }

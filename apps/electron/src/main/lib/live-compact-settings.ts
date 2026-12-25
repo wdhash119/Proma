@@ -91,12 +91,33 @@ export interface LiveCompactQueryInput {
   configDir: string
   /** 压缩策略：origin 档位强制走 spine_cards，其余按设置选择（默认 observation_masking）。 */
   strategy?: LiveCompactStrategy
+  /** Penro 策略预设（origin 档位强制 paper-v1 保持旧基线）。 */
+  penroPreset?: LiveCompactPenroPreset
+  /** 折叠/压缩保守度覆盖（origin 档位强制 auto，由 paper-v1 固定 lambda=1）。 */
+  foldConservatism?: LiveCompactFoldConservatism
   /** 模型上下文窗口大小（用于自适应门控与事件口径）。 */
   contextWindow?: number
   /** 从会话元数据恢复的跨进程状态。 */
   resumeState?: LiveCompactSessionState
   /** 仅当会话历史上产生过 spine_recall 存档时，即使关闭 Live Compact 也保活 spine_recall 工具注册，稳定工具列表缓存。 */
   keepRecallTool?: boolean
+}
+
+export type LiveCompactPenroPreset = 'latest' | 'paper-v1' | 'experimental'
+export type LiveCompactFoldConservatism = 'auto' | 'light' | number
+
+/** Penro 预设（PORTING #69），手写脏值安全回落到 latest。 */
+export function normalizePenroPreset(raw: unknown): LiveCompactPenroPreset {
+  if (raw === 'vnext' || raw === 'latest') return 'latest'
+  if (raw === 'paper-v1' || raw === 'experimental') return raw
+  return 'latest'
+}
+
+/** 折叠/压缩保守度覆盖；只接受 auto、light 或正有限数，其余回落 auto。 */
+export function normalizeFoldConservatism(raw: unknown): LiveCompactFoldConservatism {
+  if (raw === 'auto' || raw === 'light') return raw
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+  return 'auto'
 }
 
 /** 解析生效的压缩策略。origin 档位（完全复现上游）强制使用 spine_cards；其余默认 observation_masking。 */
@@ -223,6 +244,12 @@ export function buildLiveCompactQueryInput(input: {
         && input.settings?.liveCompact?.lineMode !== 'origin',
       configDir: input.configDir,
       strategy,
+      penroPreset: input.settings?.liveCompact?.lineMode === 'origin'
+        ? 'paper-v1'
+        : normalizePenroPreset(input.settings?.liveCompact?.penroPreset),
+      foldConservatism: input.settings?.liveCompact?.lineMode === 'origin'
+        ? 'auto'
+        : normalizeFoldConservatism(input.settings?.liveCompact?.foldConservatism),
       contextWindow,
       ...(input.meta?.liveCompactState ? { resumeState: input.meta.liveCompactState } : {}),
       ...(keepRecallTool ? { keepRecallTool: true } : {}),

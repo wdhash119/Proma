@@ -69,7 +69,7 @@ import type {
   RecallItem,
   SpanEntry,
 } from '@proma/live-compact'
-import { isToolFailure, MARK } from '@proma/live-compact'
+import { isToolFailure, MARK, resolveModelConservatism } from '@proma/live-compact'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactThresholds } from './live-compact-thresholds'
 import { estimateLiveCompactTokens } from './live-compact-token-estimator'
@@ -305,6 +305,10 @@ export interface LiveCompactExtensionOptions {
   economicsGate?: boolean
   /** 压缩策略；单测缺省 `'spine_cards'`，生产入口按配置透传（缺省 `'observation_masking'`）。 */
   strategy?: LiveCompactStrategy
+  /** Penro 预设（PORTING #69；缺省 `'latest'`，origin 档位强制 `'paper-v1'`）。 */
+  penroPreset?: 'latest' | 'paper-v1' | 'experimental'
+  /** 折叠/压缩保守度覆盖（缺省 `'auto'`）。 */
+  foldConservatism?: 'auto' | 'light' | number
   /** 模型上下文窗口大小（缺省按 `thresholds.bigGateTokens / 0.9` 推算）。 */
   contextWindow?: number
   /** 冷缓存 TTL（毫秒），默认 5 分钟。 */
@@ -1595,6 +1599,10 @@ export function createLiveCompactExtension(
       // ---- P2-A：L1 Observation Masking 路径（保留完整对话骨架，只瘦身旧 toolResult） ----
       if (strategy === 'observation_masking') {
         const useEconomicsGate = options.economicsGate !== false && process.env.SPINE_ECONOMICS_GATE !== '0'
+        // PORTING #69：Penro 模型保守度 lambda（paper-v1 固定 1；auto 把 Flash 等轻量模型识别为 2）。
+        const penroLambda = options.penroPreset === 'paper-v1'
+          ? 1
+          : resolveModelConservatism(params.modelId, options.foldConservatism ?? 'auto').lambda
         const rates = useEconomicsGate
           ? resolveModelPriceRates({ modelId: params.modelId, cost: params.modelCost })
           : undefined
@@ -1626,6 +1634,7 @@ export function createLiveCompactExtension(
                   qRecall: qOffload ?? 0,
                   tau: tau ?? 1,
                   rentMask: economics.getRentMask(),
+                  lambda: penroLambda,
                   kIn: multipliers.kIn,
                 },
               }

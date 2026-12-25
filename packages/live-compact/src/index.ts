@@ -6,7 +6,8 @@
 // Proma 补丁（#43/#53 卡片落点与识别、#54 单调地板、#55 callFilePath 与 CallInfo.filePath
 // 字段保留、#56 卡片尺寸门的估算器注入、#59 截断窗口的全量 prefix 基数、#60 截断窗口的
 // 左侧未压缩量基数、#62 复用 toolCallId 配对、#64/#65 轮中小切与阈值锚点、
-// #66 代理对安全截断与 Latin-1 估算快路、#68 轮中待办保护与系统地板）。
+// #66 代理对安全截断与 Latin-1 估算快路、#68 轮中待办保护与系统地板、
+// #69 Penro Loop v1.2.0 策略核源码引入（Apache-2.0 衍生部分见 NOTICE/LICENSE-PENRO））。
 // #59 与 #60 是两种口径、不能互相替代：#59 是左侧全部 token（卡片用量与 1% 门），
 // #60 是左侧最新 checkpoint 之后的非 checkpoint token（单调地板）。#49 的 CJK 估算
 // 字符类在 0.17.0 上游已一致，只剩本包测试台账，不再算代码差异。
@@ -25,3 +26,4 @@ export * from "./plan.ts";
 export * from "./select.ts";
 export * from "./cooldown.ts";
 export * from "./recall.ts";
+export * from "./penro.ts";

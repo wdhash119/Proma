@@ -76,3 +76,5 @@ cd packages/live-compact && bun run types:generate
 `types:generate` 做两件事：用 tsc 宽松模式（`--declaration --emitDeclarationOnly --noCheck`，`rootDir src --outDir types`）从 `src/index.ts` 产出 `types/*.d.ts`；再由 `scripts/add-dts-banner.ts` 给每份声明加一行中文横幅，并把上游源码里的 `./plan.ts` 这类显式扩展名导入改写为 `./plan`。
 
 生成物必须在算法层变更后再生：改完 `src/` 后重跑该命令并提交 `types/`，否则声明会与实现漂移。**不要手改 `types/` 内容**，改动会在下次生成时丢失。
+
+| `src/penro.ts` | —（新增，PORTING #69） | Penro Loop v1.2.0 策略核：carrot 0.22.0 `extensions/penro.ts` 对齐 DSH 1.3.0；Apache-2.0 衍生部分见 `NOTICE`/`LICENSE-PENRO`，原始 Live Compact 代码仍 MIT |

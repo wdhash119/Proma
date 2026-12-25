@@ -1766,6 +1766,8 @@ export function buildLiveCompactExtensionFactories(
         ingressOffload: liveCompact.ingressOffload,
         economicsGate: liveCompact.economicsGate,
         strategy: liveCompact.strategy ?? 'observation_masking',
+        penroPreset: liveCompact.penroPreset,
+        foldConservatism: liveCompact.foldConservatism,
         ...(liveCompact.contextWindow !== undefined ? { contextWindow: liveCompact.contextWindow } : {}),
         ...(liveCompact.resumeState ? { resumeState: liveCompact.resumeState } : {}),
         ...(runtimeHooks?.onStateChange ? { onStateChange: runtimeHooks.onStateChange } : {}),

@@ -385,6 +385,19 @@ export interface LiveCompactSettings {
    */
   economicsGate?: boolean
   /**
+   * Penro Loop 预设（PORTING #69）；缺省 'latest'。
+   *
+   * - 'latest'：跟随最新默认策略（轻量模型自动 lambda=2）；
+   * - 'paper-v1'：论文 v1 口径（lambda 固定 1）；
+   * - 'experimental'：实验特性（暂只影响后续阶段折叠）。
+   */
+  penroPreset?: 'latest' | 'paper-v1' | 'experimental'
+  /**
+   * 折叠/压缩保守度覆盖；缺省 'auto'（按模型自动识别轻量模型 lambda=2）。
+   * 'light' 或正数可强制保守度；仅影响经济学门控的 lambda，不改变四线阈值。
+   */
+  foldConservatism?: 'auto' | 'light' | number
+  /**
    * 显示压缩事件开关；缺省 true。
    *
    * 纯渲染层开关，不影响切割行为本身：切割事件始终以 system 消息（spine_cut）发射并持久化，

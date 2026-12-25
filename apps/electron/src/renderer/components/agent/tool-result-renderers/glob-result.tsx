@@ -5,6 +5,7 @@
 import * as React from 'react'
 import { CollapsibleResult } from './collapsible-result'
 import { FileTypeIcon } from '@/components/file-browser/FileTypeIcon'
+import { getFileName } from '@/components/ai-elements/file-path-chip-utils'
 
 interface GlobResultRendererProps {
   result: string
@@ -32,7 +33,7 @@ export function GlobResultRenderer({ result, isError }: GlobResultRendererProps)
         <div className="rounded-md bg-muted/20 p-2 space-y-0.5">
           {visibleFiles.map((file, i) => (
             <div key={i} className="flex items-center gap-1.5 text-[12px] font-mono text-foreground/70 py-0.5">
-              <FileTypeIcon name={file.split('/').pop() || file} isDirectory={false} size={12} />
+              <FileTypeIcon name={getFileName(file)} isDirectory={false} size={12} />
               <span className="truncate">{file}</span>
             </div>
           ))}

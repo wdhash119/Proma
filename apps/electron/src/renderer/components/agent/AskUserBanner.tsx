@@ -10,6 +10,9 @@ import { useAtom, useSetAtom } from 'jotai'
 import { Send, X } from 'lucide-react'
 import Markdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
+import { remarkGuardInlineMath, remarkSoftLineBreaks } from '@/lib/markdown-remark-plugins'
 import { Button } from '@/components/ui/button'
 import { SpeechButton } from '@/components/ai-elements/speech-button'
 import {
@@ -30,7 +33,9 @@ import type { AskUserQuestion } from '@proma/shared'
 
 const EMPTY_ANSWER: AskUserQuestionDraft = { selected: [], customText: '', showCustom: false }
 
-const PREVIEW_REMARK_PLUGINS = [remarkGfm]
+const PREVIEW_REMARK_PLUGINS = [remarkGfm, remarkMath, remarkGuardInlineMath, remarkSoftLineBreaks]
+const PREVIEW_REHYPE_PLUGINS = [rehypeKatex]
+const PREVIEW_CONTENT_CLASS = 'text-xs prose prose-sm dark:prose-invert max-w-none break-words prose-p:my-0 prose-headings:my-0.5 prose-li:my-0 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0'
 
 function safeUrlTransform(url: string): string {
   if (url.startsWith('http://') || url.startsWith('https://')) return url
@@ -539,7 +544,15 @@ function QuestionCard({
             {`${questionIndex + 1}-${question.multiSelect ? '多选' : '单选'}${question.header ? `：${question.header}` : ''}`}
           </span>
         )}
-        <p className="text-sm text-foreground">{question.question}</p>
+        <div className="text-sm text-foreground prose prose-sm dark:prose-invert max-w-none break-words prose-p:my-0 prose-headings:my-0.5 prose-li:my-0 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+          <Markdown
+            remarkPlugins={PREVIEW_REMARK_PLUGINS}
+            rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+            urlTransform={safeUrlTransform}
+          >
+            {question.question}
+          </Markdown>
+        </div>
       </div>
 
       {/* 竖向选项 */}
@@ -552,7 +565,7 @@ function QuestionCard({
               key={option.label}
               type="button"
               className={`
-                flex items-center gap-2 px-3 py-2 rounded-lg text-xs transition-all outline-none text-left
+                flex items-start gap-2 px-3 py-2 rounded-lg text-xs transition-all outline-none text-left
                 ${isSelected
                   ? 'bg-primary text-primary-foreground shadow-sm'
                   : 'bg-muted/50 text-foreground/80 hover:bg-muted'
@@ -561,15 +574,17 @@ function QuestionCard({
               `}
               onClick={() => onToggleOption(option.label)}
             >
-              <span className={`text-[10px] shrink-0 ${isSelected ? 'text-primary-foreground/60' : 'text-muted-foreground/50'}`}>
+              <span className={`mt-0.5 text-[10px] shrink-0 ${isSelected ? 'text-primary-foreground/60' : 'text-muted-foreground/50'}`}>
                 {idx + 1}
               </span>
-              <span className="font-medium">{option.label}</span>
-              {option.description && (
-                <span className={`text-[11px] ${isSelected ? 'text-primary-foreground/70' : 'text-muted-foreground'}`}>
-                  {option.description}
-                </span>
-              )}
+              <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="font-medium break-words">{option.label}</span>
+                {option.description && (
+                  <span className={`text-[11px] break-words ${isSelected ? 'text-primary-foreground/70' : 'text-muted-foreground'}`}>
+                    {option.description}
+                  </span>
+                )}
+              </span>
             </button>
           )
         })}
@@ -620,8 +635,12 @@ function QuestionCard({
 
       {/* 选项 Preview（聚焦或选中时展示） */}
       {previewContent && (
-        <div className="mt-2 rounded-lg bg-muted/40 p-3 text-xs prose prose-sm dark:prose-invert max-w-none prose-p:my-0 prose-headings:my-0.5 prose-li:my-0 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-          <Markdown remarkPlugins={PREVIEW_REMARK_PLUGINS} urlTransform={safeUrlTransform}>
+        <div className={`mt-2 rounded-lg bg-muted/40 p-3 ${PREVIEW_CONTENT_CLASS}`}>
+          <Markdown
+            remarkPlugins={PREVIEW_REMARK_PLUGINS}
+            rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+            urlTransform={safeUrlTransform}
+          >
             {previewContent}
           </Markdown>
         </div>

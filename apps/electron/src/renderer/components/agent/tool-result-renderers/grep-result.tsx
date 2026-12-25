@@ -8,6 +8,7 @@
 import * as React from 'react'
 import { cn } from '@/lib/utils'
 import { FileTypeIcon } from '@/components/file-browser/FileTypeIcon'
+import { getFileName } from '@/components/ai-elements/file-path-chip-utils'
 import { CollapsibleResult } from './collapsible-result'
 
 interface GrepResultRendererProps {
@@ -57,20 +58,22 @@ function parseGrepOutput(text: string): GrepFileGroup[] | null {
   return Array.from(groups.entries()).map(([file, fileMatches]) => ({ file, matches: fileMatches }))
 }
 
+/** 转义正则特殊字符，搜索词按字面量高亮 */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 /** 高亮搜索词 */
-function highlightPattern(text: string, pattern: string): React.ReactNode {
+export function highlightPattern(text: string, pattern: string): React.ReactNode {
   if (!pattern) return text
-  try {
-    const regex = new RegExp(`(${pattern})`, 'gi')
-    const parts = text.split(regex)
-    return parts.map((part, i) =>
-      regex.test(part)
-        ? <mark key={i} className="bg-yellow-300/30 text-yellow-200 rounded-sm px-0.5">{part}</mark>
-        : part,
-    )
-  } catch {
-    return text
-  }
+  const regex = new RegExp(`(${escapeRegExp(pattern)})`, 'gi')
+  const parts = text.split(regex)
+  // split 带一个捕获组：奇数下标是匹配到的搜索词，偶数下标是分隔文本
+  return parts.map((part, i) =>
+    i % 2 === 1
+      ? <mark key={i} className="bg-yellow-300/30 text-yellow-200 rounded-sm px-0.5">{part}</mark>
+      : part,
+  )
 }
 
 export function GrepResultRenderer({ result, isError, input }: GrepResultRendererProps): React.ReactElement {
@@ -114,7 +117,7 @@ export function GrepResultRenderer({ result, isError, input }: GrepResultRendere
           <div key={group.file} className="rounded-md overflow-hidden bg-zinc-900 dark:bg-zinc-950">
             {/* 文件头 */}
             <div className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800/50 text-[11px]">
-              <FileTypeIcon name={group.file.split('/').pop() || group.file} isDirectory={false} size={12} />
+              <FileTypeIcon name={getFileName(group.file)} isDirectory={false} size={12} />
               <span className="font-mono text-zinc-300">{group.file}</span>
               <span className="text-zinc-500">({group.matches.length})</span>
             </div>

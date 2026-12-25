@@ -55,8 +55,10 @@ export function normalizeMalformedStrongDelimiters(markdown: string): string {
   let inFence: { marker: '`' | '~'; length: number } | null = null
 
   return markdown.split('\n').map((line) => {
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/)
-    const isCode = Boolean(inFence || fenceMatch || /^(?: {4}|\t)/.test(line))
+    // 引用块里的围栏（`> ``` `）同样是代码，识别前先剥掉 blockquote 前缀。
+    const unquoted = line.replace(/^(?: {0,3}> ?)+/, '')
+    const fenceMatch = unquoted.match(/^ {0,3}(`{3,}|~{3,})/)
+    const isCode = Boolean(inFence || fenceMatch || /^(?: {4}|\t)/.test(unquoted))
 
     if (fenceMatch) {
       const markerText = fenceMatch[1] ?? ''

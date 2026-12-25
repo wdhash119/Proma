@@ -3045,10 +3045,23 @@ body {
 }
 
 /* 对话表格与引用块可读性增强 */
+.message-item .prose {
+  /* 长 URL、长路径、长行内代码与表格单元格允许任意位置断行，避免被内容列的 overflow-hidden 裁切 */
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .message-item .prose table {
   border-collapse: collapse;
   width: 100%;
   font-variant-numeric: tabular-nums;
+}
+
+/* 宽 KaTeX 公式允许横向滚动，而不是溢出后被裁掉 */
+.message-item .prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 0.25em;
 }
 
 .message-item .prose th {

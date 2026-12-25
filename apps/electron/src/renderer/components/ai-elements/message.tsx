@@ -22,8 +22,7 @@ import rehypeKatex from 'rehype-katex'
 import { CalendarDays, ChevronDown, ChevronUp, FileText, ListTodo, Sparkles, Server, MessageSquareText, Quote } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { shouldInspectMermaidCodeBlock, shouldRenderMermaidCodeBlock } from '@/lib/mermaid-detection'
-import { normalizeLatexDelimiters } from '@/lib/normalize-latex'
-import { normalizeMalformedStrongDelimiters } from '@/lib/markdown-emphasis'
+import { remarkGuardInlineMath, remarkHeadingIds, remarkHtmlBreaks } from '@/lib/markdown-remark-plugins'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import {
@@ -34,6 +33,7 @@ import {
 import { CodeBlock, MermaidBlock } from '@proma/ui'
 import { detectLanguage } from '@proma/core'
 import { FilePathChip, ResolvableFilePathChip, isAbsoluteFilePath, isImageFilePath, isLocalFileReference, isRelativeFilePath } from './file-path-chip'
+import { getFileName } from './file-path-chip-utils'
 import { MessageMarkdown } from '@/components/markdown/MessageMarkdown'
 import { buildAgentHistoryQuoteLabel, parseAgentHistoryQuoteMention } from '@/lib/quoted-selection'
 import { createMentionPattern } from '@/lib/mention-patterns'
@@ -400,7 +400,7 @@ function MentionChip({ type, value }: { type: MentionType; value: string }): Rea
   const [referenceId = '', ...labelParts] = isNamedReference ? decoded.split('::') : [decoded]
   const label = labelParts.length > 0 ? labelParts.join('::') : undefined
   const display = type === 'file'
-    ? (decoded.split('/').pop() || decoded)
+    ? (getFileName(decoded) || decoded)
     : type === 'session'
       ? (label || `会话 ${referenceId.slice(0, 8)}`)
       : type === 'todo'
@@ -532,8 +532,11 @@ interface MessageResponseProps {
 }
 
 /** 稳定引用的插件数组，避免 react-markdown 每帧重建插件管线 */
-const REMARK_PLUGINS = [remarkGfm, remarkMath]
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkGuardInlineMath, remarkHeadingIds, remarkHtmlBreaks]
 const REHYPE_PLUGINS = [rehypeKatex]
+
+/** 消息是否仍在流式输出：供 Markdown 自定义组件避免在流式期间做重计算 */
+const MarkdownStreamingContext = React.createContext(false)
 
 /** 允许 mention:// 和本地绝对路径通过 URL 清洗 */
 function mentionUrlTransform(url: string): string {
@@ -548,10 +551,12 @@ const MENTION_URL_RE = /^mention:\/\/(file|skill|mcp|session|todo|calendar_event
 
 /** 外部链接 / mention chip 渲染器 */
 const MarkdownLink = React.memo(function MarkdownLink({
+  node: _node,
   href,
   children: linkChildren,
   ...linkProps
-}: React.AnchorHTMLAttributes<HTMLAnchorElement>): React.ReactElement {
+}: React.AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown }): React.ReactElement {
+  void _node
   const agentBrowserLink = useAgentBrowserLink()
   const pathResolutionContext = React.useContext(BasePathsContext)
   const contextBasePaths = pathResolutionContext?.basePaths
@@ -581,9 +586,29 @@ const MarkdownLink = React.memo(function MarkdownLink({
       href={href}
       onClick={(e) => {
         e.preventDefault()
-        if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
+        if (!href) return
+        if (href.startsWith('#')) {
+          // 页内锚点：限定在当前消息内查找，避免多条消息同名标题串位。
+          let id = href.slice(1)
+          try {
+            id = decodeURIComponent(id)
+          } catch {
+            // 保留原始片段
+          }
+          const container = e.currentTarget.closest('.message-item')
+          const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id
+          const target = container?.querySelector(`#${escaped}`)
+            ?? e.currentTarget.ownerDocument.getElementById(id)
+          target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+          return
+        }
+        if (/^https?:\/\//i.test(href)) {
           if (agentBrowserLink) agentBrowserLink.openLink(href)
           else void window.electronAPI.openExternal(href)
+          return
+        }
+        if (/^(?:mailto|tel):/i.test(href)) {
+          void window.electronAPI.openExternal(href)
         }
       }}
       title={href}
@@ -600,10 +625,12 @@ const MarkdownLink = React.memo(function MarkdownLink({
  * file:resolve-path 解析，避免把本地路径暴露给 renderer，也保留会话授权边界。
  */
 const MarkdownImage = React.memo(function MarkdownImage({
+  node: _node,
   src,
   alt = '',
   ...imageProps
-}: React.ImgHTMLAttributes<HTMLImageElement>): React.ReactElement | null {
+}: React.ImgHTMLAttributes<HTMLImageElement> & { node?: unknown }): React.ReactElement | null {
+  void _node
   const pathResolutionContext = React.useContext(BasePathsContext)
   const contextBasePaths = pathResolutionContext?.basePaths
   const [resolvedSrc, setResolvedSrc] = React.useState<string | null>(null)
@@ -666,6 +693,7 @@ function extractText(node: React.ReactNode): string {
 const MarkdownPre = React.memo(function MarkdownPre({
   children: preChildren,
 }: { children?: React.ReactNode }): React.ReactElement {
+  const isStreaming = React.useContext(MarkdownStreamingContext)
   // react-markdown v10 把 <code> 替换成自定义组件后，type 不再是字符串 'code'，
   // 但 pre 的 code child 要么是原生 'code'（v9 及之前），要么是自定义函数/对象组件（v10+）。
   // 通过 type 形态过滤掉意外混入的其他原生 HTML 元素（如 span/div），降低未来 react-markdown
@@ -677,45 +705,65 @@ const MarkdownPre = React.memo(function MarkdownPre({
       return t === 'code' || typeof t === 'function' || typeof t === 'object'
     }
   ) as React.ReactElement | undefined
+  const codeProps = codeChild?.props as { className?: string; children?: React.ReactNode } | undefined
+  const className = codeProps?.className ?? ''
+  const hasExplicitLang = /\blanguage-\S+/.test(className)
+  const rawCodeForDetection = !codeChild || hasExplicitLang || isStreaming
+    ? ''
+    : extractText(codeProps?.children).replace(/\n$/, '')
+
+  // 未标注语言的代码块：highlight.js 自动检测开销较大且结果会随文本增长变化。
+  // 流式期间先不做检测（避免每帧重算与标题/配色跳变），围栏定型后再补上。
+  const detectedLanguage = React.useMemo(() => {
+    if (!rawCodeForDetection) return 'text'
+    return detectLanguage(rawCodeForDetection)
+  }, [rawCodeForDetection])
 
   if (codeChild) {
-    const codeProps = codeChild.props as { className?: string; children?: React.ReactNode }
-    const className = codeProps.className ?? ''
-    const hasExplicitLang = /\blanguage-\S+/.test(className)
-
     // 先用共享 mermaid 识别（覆盖 language-mermaid/mmd 以及未标语言但内容像 Mermaid 的情况）
     if (shouldInspectMermaidCodeBlock(className)) {
       // normalize Windows/legacy-Mac line endings before feeding to Mermaid parser
-      const mermaidCode = extractText(codeProps.children).replace(/\r\n?/g, '\n').replace(/\n$/, '')
+      const mermaidCode = extractText(codeProps?.children).replace(/\r\n?/g, '\n').replace(/\n$/, '')
       if (shouldRenderMermaidCodeBlock(className, mermaidCode)) {
         return <MermaidBlock code={mermaidCode} onCopy={copyTextToClipboard} />
       }
     }
 
-    // 未标注语言且非 Mermaid 时：highlight.js 自动检测，命中后注入 language-xxx 喂给 CodeBlock 高亮
-    if (!hasExplicitLang) {
-      const rawCode = extractText(codeProps.children).replace(/\n$/, '')
-      const detected = detectLanguage(rawCode)
-      if (detected !== 'text') {
-        const patchedCode = React.cloneElement(codeChild, {
-          className: `${className} language-${detected}`.trim(),
-        } as Partial<React.HTMLAttributes<HTMLElement>>)
-        return <CodeBlock onCopy={copyTextToClipboard}>{patchedCode}</CodeBlock>
-      }
+    if (!hasExplicitLang && detectedLanguage !== 'text') {
+      const patchedCode = React.cloneElement(codeChild, {
+        className: `${className} language-${detectedLanguage}`.trim(),
+      } as Partial<React.HTMLAttributes<HTMLElement>>)
+      return <CodeBlock onCopy={copyTextToClipboard}>{patchedCode}</CodeBlock>
     }
   }
 
   return <CodeBlock onCopy={copyTextToClipboard}>{preChildren}</CodeBlock>
 })
 
+/** Markdown 表格：外包横向滚动容器，避免宽表被消息列的 overflow-hidden 裁切 */
+const MarkdownTable = React.memo(function MarkdownTable({
+  node: _node,
+  children,
+  ...tableProps
+}: React.TableHTMLAttributes<HTMLTableElement> & { node?: unknown }): React.ReactElement {
+  void _node
+  return (
+    <div className="max-w-full overflow-x-auto">
+      <table {...tableProps}>{children}</table>
+    </div>
+  )
+})
+
 /** 行内代码 / 文件路径渲染器 */
 const MarkdownInlineCode = React.memo(function MarkdownInlineCode({
+  node: _node,
   children: codeChildren,
   className: codeClassName,
   basePath,
   basePaths,
   ...codeProps
-}: React.HTMLAttributes<HTMLElement> & { basePath?: string; basePaths?: string[] }): React.ReactElement {
+}: React.HTMLAttributes<HTMLElement> & { basePath?: string; basePaths?: string[]; node?: unknown }): React.ReactElement {
+  void _node
   // 兜底：从 context 读附加 basePaths（避免穿透 SDKMessageRenderer / ContentBlock 等中间层）
   const pathResolutionContext = React.useContext(BasePathsContext)
   const ctxBasePaths = pathResolutionContext?.basePaths
@@ -799,15 +847,17 @@ export const MessageResponse = React.memo(
       a: MarkdownLink,
       img: MarkdownImage,
       pre: MarkdownPre,
+      table: MarkdownTable,
       code: (props: React.HTMLAttributes<HTMLElement>) => (
         <MarkdownInlineCode {...props} basePath={basePath} basePaths={basePaths} />
       ),
     }), [basePath, basePaths])
 
-    const renderedMarkdown = (remarkPlugins?.includes(remarkMentions)
-      ? normalizeNamedReferenceDelimiters(children)
-      : children
-    ).replace(/<!--PROMA_AUTOMATION:[\s\S]*?-->/g, '').trim()
+    const renderedMarkdown = React.useMemo(() => (
+      remarkPlugins?.includes(remarkMentions)
+        ? normalizeNamedReferenceDelimiters(children)
+        : children
+    ).replace(/<!--PROMA_AUTOMATION:[\s\S]*?-->/g, ''), [children, remarkPlugins])
 
     return (
       <div
@@ -821,14 +871,16 @@ export const MessageResponse = React.memo(
           className
         )}
       >
-        <MessageMarkdown
-          source={normalizeLatexDelimiters(normalizeMalformedStrongDelimiters(renderedMarkdown))}
-          remarkPlugins={mergedRemarkPlugins}
-          rehypePlugins={REHYPE_PLUGINS}
-          urlTransform={mentionUrlTransform}
-          components={components}
-          isStreaming={isStreaming}
-        />
+        <MarkdownStreamingContext.Provider value={isStreaming === true}>
+          <MessageMarkdown
+            source={renderedMarkdown}
+            remarkPlugins={mergedRemarkPlugins}
+            rehypePlugins={REHYPE_PLUGINS}
+            urlTransform={mentionUrlTransform}
+            components={components}
+            isStreaming={isStreaming}
+          />
+        </MarkdownStreamingContext.Provider>
       </div>
     )
   },

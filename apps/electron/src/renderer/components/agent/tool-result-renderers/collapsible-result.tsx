@@ -51,7 +51,12 @@ export function CollapsibleResult({
 }: CollapsibleResultProps): React.ReactElement {
   const safeContent = content ?? ''
   const [expanded, setExpanded] = React.useState(false)
-  const needsCollapse = safeContent.length > threshold
+  // 只有预览确实会截断内容时才需要折叠：长单行/少行结果（如压缩 JSON）不足 previewLines，
+  // 折叠后与完整内容完全相同，不应出现点击无效的「展开全部」。
+  const needsCollapse = React.useMemo(() => {
+    if (safeContent.length <= threshold) return false
+    return safeContent.split('\n').length > previewLines
+  }, [safeContent, threshold, previewLines])
 
   const displayContent = React.useMemo(() => {
     if (expanded) return safeContent

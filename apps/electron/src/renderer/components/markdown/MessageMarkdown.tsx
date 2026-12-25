@@ -17,6 +17,7 @@ import {
   reconcileMessageMarkdownBlocks,
   type MessageMarkdownBlock,
 } from '@/lib/message-markdown-blocks'
+import { normalizeChatMarkdownSource } from '@/lib/message-markdown-source'
 import { stabilizeMessageMarkdownStreamTail, demotedPreviewClassName } from '@/lib/message-markdown-stream-tail'
 import { cn } from '@/lib/utils'
 
@@ -101,6 +102,9 @@ export const MessageMarkdown = React.memo(function MessageMarkdown({
         clearTimeout(parseTimerRef.current)
         parseTimerRef.current = null
       }
+      // 同步一次节流快照：同一组件实例之后若重新进入流式（复用/继续生成），
+      // 初始帧不会先闪出上一次的旧文本。
+      setStreamParsedSource((prev) => (prev === source ? prev : source))
       return
     }
     const now = Date.now()
@@ -125,14 +129,21 @@ export const MessageMarkdown = React.memo(function MessageMarkdown({
   // 非流式（含流式刚结束）始终用当前 source，行为与旧实现完全一致。
   const effectiveSource = isStreaming ? streamParsedSource : source
 
+  // 规范化跟随节流后的 source 执行：流式期间不会按 useSmoothStream 的帧率
+  // 对整条消息重复跑（逐行）LaTeX/强调修复与空行裁剪。
+  const normalizedSource = React.useMemo(
+    () => normalizeChatMarkdownSource(effectiveSource),
+    [effectiveSource],
+  )
+
   const blocks = React.useMemo(() => {
-    const parsed = parseMessageMarkdownBlocks(effectiveSource)
+    const parsed = parseMessageMarkdownBlocks(normalizedSource)
     // 流式中先把未定型的尾块降级成纯文本，定型（被空行冻结或自身已闭合）后才换成真元素。
     const stabilized = isStreaming ? stabilizeMessageMarkdownStreamTail(parsed) : parsed
     const reconciled = reconcileMessageMarkdownBlocks(previousBlocksRef.current, stabilized, isStreaming)
     previousBlocksRef.current = reconciled
     return reconciled
-  }, [effectiveSource, isStreaming])
+  }, [normalizedSource, isStreaming])
 
   return (
     <>

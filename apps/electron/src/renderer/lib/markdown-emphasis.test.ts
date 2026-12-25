@@ -100,4 +100,9 @@ describe('markdown 强调修复 > 性能护栏', () => {
       expect(elapsed).toBeLessThan(50)
     }
   })
+
+  test('Given 引用块内的代码围栏 When 归一化 Then 代码内容不被当成粗体改写', () => {
+    const input = '> ```\n> \\*\\*Label:\\*\\*value\n> ```'
+    expect(normalizeMalformedStrongDelimiters(input)).toBe(input)
+  })
 })

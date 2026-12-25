@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { midTurnSkipReason, selectNewestChunk, type SpanEntry } from "../src/select.ts";
+import { midTurnSkipReason, protectedTodoIndex, selectNewestChunk, visibleTodoUpdates, type SpanEntry } from "../src/select.ts";
 import { estimateTokens } from "../src/plan.ts";
 
 function entry(partial: Partial<SpanEntry> & { id: string }): SpanEntry {
@@ -850,4 +850,179 @@ test("midTurnSkipReason anchors cache guards on injected urgentTokens (Proma #64
   // 非法入参仍是 invalid-estimate，不能变成放行。
   assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0, 0), "invalid-estimate");
   assert.equal(midTurnSkipReason(chunk, 50000, 1000, 0, Number.NaN), "invalid-estimate");
+});
+
+function todoRound(todos: unknown, opts: { failed?: boolean; parallel?: boolean } = {}): SpanEntry[] {
+  const todoCall = { id: "plan", name: "todo_write", command: "", filePath: "", todos };
+  const calls = [todoCall];
+  const toolCalls = ["plan"];
+  if (opts.parallel) {
+    const otherCall = { id: "other", name: "bash", command: "ls", filePath: "" };
+    calls.push(otherCall);
+    toolCalls.push("other");
+  }
+  const list: SpanEntry[] = [
+    entry({ id: "aT", text: "calling", tokens: 100, toolCalls, call: null, calls }),
+    entry({
+      id: "tT",
+      role: "toolResult",
+      text: "Updated",
+      tokens: 100,
+      toolResultFor: "plan",
+      isError: opts.failed === true,
+      call: { id: "plan", name: "todo_write", command: "", filePath: "" },
+    }),
+  ];
+  if (opts.parallel) {
+    list.push(entry({
+      id: "tO",
+      role: "toolResult",
+      text: CODE_TEXT,
+      tokens: 100,
+      toolResultFor: "other",
+      call: { id: "other", name: "bash", command: "ls", filePath: "" },
+    }));
+  }
+  return list;
+}
+
+const OPEN_TODOS = [
+  { content: "first", status: "completed" },
+  { content: "verify pending changes", status: "in_progress" },
+  { content: "check second path", status: "pending" },
+];
+
+test("visibleTodoUpdates pairs results on this surface, newest first (1.1.23)", () => {
+  // 最近一次未完成清单就是最新更新，扫描到此为止。
+  const open = sequenced([...base(), ...todoRound(OPEN_TODOS)]);
+  const openUpdates = visibleTodoUpdates(open);
+  assert.equal(openUpdates.length, 1);
+  assert.equal(openUpdates[0].open, true);
+  assert.equal(open[openUpdates[0].index].id, "aT");
+  // 清空或全部完成都算已关闭更新。
+  for (const closed of [[], [{ content: "all done", status: "completed" }]]) {
+    const entries = sequenced([...base(), ...todoRound(closed)]);
+    const updates = visibleTodoUpdates(entries);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].open, false);
+  }
+  // 失败的更新不算更新：它不能让更早的清单重新露出来。
+  const failed = sequenced([...base(), ...todoRound([], { failed: true })]);
+  assert.equal(visibleTodoUpdates(failed).length, 0);
+  // 复用调用 id 时每条结果配自己的调用：后面的失败属于替换，前面的成功仍是未完成。
+  const reused = sequenced([
+    ...base(),
+    entry({
+      id: "aT1",
+      text: "calling",
+      tokens: 100,
+      toolCalls: ["plan"],
+      call: null,
+      calls: [{ id: "plan", name: "todo_write", command: "", filePath: "", todos: OPEN_TODOS }],
+    }),
+    entry({ id: "tT1", role: "toolResult", text: "Updated", tokens: 100, toolResultFor: "plan", call: { id: "plan", name: "todo_write", command: "", filePath: "" } }),
+    entry({
+      id: "aT2",
+      text: "calling",
+      tokens: 100,
+      toolCalls: ["plan"],
+      call: null,
+      calls: [{ id: "plan", name: "todo_write", command: "", filePath: "", todos: [] }],
+    }),
+    entry({ id: "tT2", role: "toolResult", text: "Error: invalid update", tokens: 100, toolResultFor: "plan", isError: true, call: { id: "plan", name: "todo_write", command: "", filePath: "" } }),
+  ]);
+  const reusedUpdates = visibleTodoUpdates(reused);
+  assert.equal(reusedUpdates.length, 1);
+  assert.equal(reusedUpdates[0].open, true);
+  assert.equal(reused[reusedUpdates[0].index].id, "aT1");
+});
+
+test("protectedTodoIndex protects a replacement that would expose an older open list (1.1.23)", () => {
+  const updates = [{ index: 5, open: false }, { index: 2, open: true }];
+  // 只切掉关闭的替换更新、让更早的未完成清单继续存活，会复活旧计划：替换更新受保护。
+  assert.equal(protectedTodoIndex(updates, 5, 9), 5);
+  // 两段一起切走，什么也不会露出来：不保护。
+  assert.equal(protectedTodoIndex(updates, 0, 9), -1);
+  // 切段内的未完成更新本身受保护。
+  assert.equal(protectedTodoIndex([{ index: 3, open: true }], 0, 9), 3);
+  // 切段内没有任何更新：不保护。
+  assert.equal(protectedTodoIndex([{ index: 3, open: true }], 5, 9), -1);
+});
+
+test("mid-turn keeps the open todo batch and cuts the later suffix (1.1.23)", () => {
+  const fixture = () => sequenced([
+    ...base(),
+    ...todoRound(OPEN_TODOS, { parallel: true }),
+    ...rounds(4, 15000, 10),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  // 轮末选段不变：可以跨过待办批次。
+  const turnEndEntries = fixture();
+  const turnEnd = selectNewestChunk(turnEndEntries, { engine: "local" });
+  assert.ok(turnEnd);
+  assert.ok(turnEnd.start <= turnEndEntries.findIndex((e) => e.id === "aT"));
+  // 轮中：整个批次（调用加两条结果）留在原文，只切它后面的后缀并标 todoSplit。
+  const entries = fixture();
+  const mid = selectNewestChunk(entries, { engine: "local", midTurn: true });
+  assert.ok(mid);
+  assert.ok(mid.start > entries.findIndex((e) => e.id === "tO"));
+  assert.equal(mid.todoSplit, true);
+});
+
+test("mid-turn leaves the open list live when neither side saves enough (1.1.23)", () => {
+  const entries = sequenced([
+    ...base(),
+    ...rounds(1, 2000, 1),
+    ...todoRound(OPEN_TODOS),
+    ...rounds(1, 2000, 10),
+    ...rounds(3, 15000, 20),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  assert.equal(selectNewestChunk(entries, { engine: "local", midTurn: true }), null);
+});
+
+test("mid-turn cuts across a cleared todo list as usual (1.1.23)", () => {
+  const entries = sequenced([
+    ...base(),
+    ...todoRound([]),
+    ...rounds(4, 15000, 10),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  const mid = selectNewestChunk(entries, { engine: "local", midTurn: true });
+  assert.ok(mid);
+  assert.equal(mid.todoSplit, undefined);
+  assert.ok(mid.start <= entries.findIndex((e) => e.id === "aT"));
+});
+
+test("midTurnSkipReason applies the todo-split warm margin only (1.1.23)", () => {
+  // saved 16000, rewrite 15000: saved - rewrite = 1000 < framed 9000。
+  const chunk = { tokens: 25000, prefix: 30000, todoSplit: true };
+  assert.equal(midTurnSkipReason(chunk, 61000, 9000, 0), "todo-rewrite-margin");
+  // 相同数字不带 todoSplit 则通过全部门。
+  assert.equal(midTurnSkipReason({ tokens: 25000, prefix: 30000 }, 61000, 9000, 0), null);
+  // 到达高压线（total >= 64000）后余量门让位，硬限制仍然有效。
+  assert.equal(midTurnSkipReason({ tokens: 26000, prefix: 30000, todoSplit: true }, 65000, 6000, 0), null);
+});
+
+test("midTurnSkipReason anchors the todo-split margin on injected urgentTokens (Proma #64/#68)", () => {
+  // total 61000 < 48000 + 16000：默认热提示线内，split 刀触发余量门。
+  const chunk = { tokens: 25000, prefix: 30000, todoSplit: true };
+  assert.equal(midTurnSkipReason(chunk, 61000, 9000, 0, 48000), "todo-rewrite-margin");
+  // 注入 30000：61000 >= 30000 + 16000，已过高热提示线，余量门放行。
+  assert.equal(midTurnSkipReason(chunk, 61000, 9000, 0, 30000), null);
+});
+
+test("a system entry in the middle is a hard floor for selection (1.1.23)", () => {
+  const entries = sequenced([
+    ...base(),
+    ...rounds(2, 15000, 1),
+    entry({ id: "sysMid", role: "system", text: "dynamic system section", tokens: 100 }),
+    ...rounds(4, 15000, 10),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  const chunk = selectNewestChunk(entries, { engine: "cloud", totalTokens: 100000, drain: true });
+  assert.ok(chunk);
+  const sysIndex = entries.findIndex((e) => e.id === "sysMid");
+  assert.ok(chunk.start > sysIndex);
+  assert.equal(entries[chunk.start].id, "a10");
 });

@@ -12,6 +12,7 @@ export interface CallInfo {
     command: string;
     filePath: string;
     seq?: number;
+    todos?: unknown;
 }
 export interface SpanEntry {
     id: string;
@@ -23,6 +24,7 @@ export interface SpanEntry {
     isError?: boolean;
     turn?: number | null;
     call?: CallInfo | null;
+    calls?: CallInfo[];
     backgroundStart?: boolean;
     seq: number;
 }
@@ -35,6 +37,7 @@ export interface Chunk {
     card: Card;
     prefix: number;
     pointerOnly?: boolean;
+    todoSplit?: boolean;
 }
 export declare function isCardEntry(entry: SpanEntry): boolean;
 export declare function isCheckpointEntry(entry: SpanEntry): boolean;
@@ -104,5 +107,12 @@ export declare const MID_TURN_REPEAT_GAIN = 20000;
 export declare function midTurnSkipReason(chunk: {
     tokens: number;
     prefix: number;
+    todoSplit?: boolean;
 }, total: number, framed: number, spent: number, urgentTokens?: number): string | null;
+export interface TodoUpdate {
+    index: number;
+    open: boolean;
+}
+export declare function visibleTodoUpdates(entries: SpanEntry[]): TodoUpdate[];
+export declare function protectedTodoIndex(updates: TodoUpdate[], start: number, end: number): number;
 export declare function selectNewestChunk(entries: SpanEntry[], opts?: SelectOptions): Chunk | null;

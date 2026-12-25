@@ -359,19 +359,40 @@ function toSpanEntries(
     if (untrustedCustom) untrustedBoundaryIds.add(item.sourceEntry.id)
 
     const toolCalls: string[] = []
+    const calls: CallInfo[] = []
     // 与上游一致：工具调用只扫首条消息的内容块（投影里通常一对一，
     // 多条消息的文本仍然全部计入 text）。
     for (const call of readToolCalls(first)) {
       toolCalls.push(call.id)
+      // 上游 1.1.23：把整条调用投影到条目上（含 todo_write 的清单），供轮中待办保护
+      // 在本面配对调用与结果；arguments 为对象直取，JSON 字符串形态尝试解析，失败保持
+      // undefined（选段按保守的未完成清单处理）。
+      let todos: unknown
+      if (call.name === 'todo_write') {
+        let parsed: unknown = call.arguments
+        if (typeof parsed === 'string') {
+          try {
+            parsed = JSON.parse(parsed)
+          } catch {
+            parsed = undefined
+          }
+        }
+        if (parsed && typeof parsed === 'object') {
+          todos = (parsed as Record<string, unknown>).todos
+        }
+      }
       // 上游 1.1.22：复用 toolCallId 时后到调用覆盖索引并记录自己的 seq；
       // 先前已 push 的结果条目仍持有旧的 CallInfo 对象，各自配到自己的调用。
-      callIndex.set(call.id, {
+      const info: CallInfo = {
         id: call.id,
         name: call.name,
         command: algorithm.callCommand(call.name, call.arguments),
         filePath: algorithm.callFilePath(call.arguments),
         seq: entries.length,
-      })
+        ...(todos !== undefined ? { todos } : {}),
+      }
+      callIndex.set(call.id, info)
+      calls.push(info)
     }
 
     const text = messages.map((message) => messageText(message)).join('\n')
@@ -410,6 +431,7 @@ function toSpanEntries(
       isError: role === 'toolResult' && firstRecord?.isError === true,
       turn,
       call: toolResultFor ? callIndex.get(toolResultFor) ?? null : null,
+      ...(calls.length > 0 ? { calls } : {}),
       backgroundStart: toolResultFor ? Boolean(algorithm.backgroundJobId(text)) : false,
       seq: entries.length,
     })

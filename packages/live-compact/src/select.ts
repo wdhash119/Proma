@@ -53,6 +53,15 @@
 // the long-read chunk preempts only on greater net savings
 // (PORTING.md #54). Upstream's forceLongRead context flag and its
 // decision-log diagnostics have no Pi counterpart and stay unported.
+// 1.1.23 (carrot 0.21.0, PORTING.md #68): a mid-turn cut protects the
+// newest successful open todo list — the span is shrunk inside its
+// original window to keep the whole todo batch (call and results)
+// live, a split cut needs one framed card of margin over the rewrite
+// estimate on a warm prompt (todo-rewrite-margin), and the system
+// floor is the LAST system entry with visible text (empty Pi 1.10
+// prompt-diff entries are ignored, PORTING.md #68): dynamic system
+// sections appended mid-turn and everything before them stay
+// protected.
 
 import {
   buildCard,
@@ -104,6 +113,9 @@ export interface CallInfo {
   // 上游 1.1.22：调用条目自身的 seq。结果条目借此配到自己那次调用，不会被同 id
   // 首次调用的位置顶替（见 PORTING.md #62）。
   seq?: number;
+  // 上游 1.1.23：todo_write 调用携带的清单（对象形态，或胶层已解析的 JSON 字符串）。
+  // 只有轮中待办保护会读它；形态未知时保持 undefined（保守当作未完成）。
+  todos?: unknown;
 }
 
 export interface SpanEntry {
@@ -116,6 +128,9 @@ export interface SpanEntry {
   isError?: boolean;
   turn?: number | null;
   call?: CallInfo | null;
+  // 上游 1.1.23：该（assistant）条目按顺序携带的全部工具调用。上游直接读消息内容；
+  // Pi 把调用投影到条目上，选段才能把 todo_write 调用与本面的结果配对。
+  calls?: CallInfo[];
   backgroundStart?: boolean;
   seq: number;
 }
@@ -131,6 +146,9 @@ export interface Chunk {
   // drain minimum-saved rule, the card-usage budget check) key on it.
   prefix: number;
   pointerOnly?: boolean;
+  // 上游 1.1.23：该段是覆盖未完成待办清单的窗口缩小后的一侧（上游 TODO_SPLIT 标记）。
+  // 轮中成本门对这类刀额外要求一张卡片大小的热提示余量。
+  todoSplit?: boolean;
 }
 
 // 1.1.6: the legacy marker is only meaningful at the beginning of an
@@ -258,7 +276,7 @@ export const MID_TURN_REPEAT_GAIN = 20000;
  * 理由见 PORTING.md #64。
  */
 export function midTurnSkipReason(
-  chunk: { tokens: number; prefix: number },
+  chunk: { tokens: number; prefix: number; todoSplit?: boolean },
   total: number,
   framed: number,
   spent: number,
@@ -278,13 +296,69 @@ export function midTurnSkipReason(
       (chunk.prefix < MID_TURN_PREFIX_FLOOR || chunk.prefix * 2 < rewrite * 3)) return "cache-prefix";
   if (spent > 0 && total < urgentTokens + 2 * MID_TURN_PREFIX_FLOOR &&
       saved < MID_TURN_REPEAT_GAIN) return "repeat-gain";
+  // 1.1.23：同一份计划可能被拆成两片都勉强可切。热提示上给重写估算再留一张卡片大小的
+  // 余量；到达高压线后仍按普通硬预算放行。urgentTokens 用入参（PORTING #64/#68）。
+  if (chunk.todoSplit && total < urgentTokens + MID_TURN_PREFIX_FLOOR &&
+      saved - rewrite < framed) return "todo-rewrite-margin";
   return null;
+}
+
+// 1.1.23（上游 visibleTodoUpdates）：todo_write 整表替换计划，结果只报计数，因此最近一次
+// 成功且未完成的清单必须原样留在它所处的 assistant 角色里。结果在当前面上自后向前配对，
+// 绝不按会话级（可能重用的）调用 id：倒序扫描时每条结果配最近一条同 id 的先行调用，随后
+// 从表中删去。成功更新在 todos 非数组（形态未知，按上游保守处理）或任一项 status 非
+// completed 时算未完成（open）；清空（空数组）或全部完成算关闭。最近一次更新 open 时扫描
+// 立即停止——更早的更新不可能被保留它而重新露出来——否则返回全部更新（最新在前）。
+export interface TodoUpdate { index: number; open: boolean }
+export function visibleTodoUpdates(entries: SpanEntry[]): TodoUpdate[] {
+  const updates: TodoUpdate[] = [];
+  const results = new Map<string, boolean>();
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.role === "toolResult" && entry.toolResultFor) {
+      results.set(entry.toolResultFor, Boolean(entry.isError));
+    }
+    if (entry.role !== "assistant") continue;
+    let updated = false;
+    let open = false;
+    for (const call of entry.calls ?? []) {
+      if (!call.id) continue;
+      const failed = results.get(call.id);
+      results.delete(call.id);
+      if (call.name !== "todo_write" || failed !== false) continue;
+      const todos = call.todos;
+      if (!Array.isArray(todos) || todos.some((item) => (item as { status?: unknown } | null)?.status !== "completed")) open = true;
+      updated = true;
+    }
+    if (updated) {
+      updates.push({ index: i, open });
+      if (updates.length === 1 && open) break;
+    }
+  }
+  return updates;
+}
+
+// 1.1.23（上游 protectedTodoIndex）：切段 [start, end] 不得移除的待办更新下标，或 -1。
+// 最新更新落在切段内且自身 open，或切掉它（清空/完成替换）会露出切段之前更早的 open
+// 清单时，该更新受保护。
+export function protectedTodoIndex(updates: TodoUpdate[], start: number, end: number): number {
+  const latest = updates[0];
+  if (!latest || latest.index < start || latest.index > end) return -1;
+  if (latest.open || updates.find((update) => update.index < start)?.open) return latest.index;
+  return -1;
 }
 
 export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}): Chunk | null {
   if (entries.length === 0) return null;
   const engine: Engine = opts.engine ?? "cloud";
-  const first = entries[0].role === "system" ? 1 : 0;
+  // 1.1.23：动态系统段可能在轮中把 system 条目追加到中间。保护整个已准入前缀——地板
+  // 是最后一条**带正文的** system 之后，不是首条（PORTING #68：Pi 1.10 把结构化提示
+  // 差分也投影成 text 为空的 system 条目；把它当地板会冻结其前全部历史，已由真实
+  // AgentSession 探针验证）。数组首条 system 仍按原有口径跳号。
+  let first = entries[0].role === "system" ? 1 : 0;
+  for (let i = entries.length - 1; i >= first; i -= 1) {
+    if (entries[i].role === "system" && entries[i].text.trim() !== "") { first = i + 1; break; }
+  }
 
   // Precompute tool-call / tool-result pairing maps once in O(N).
   const callIndex = new Map<string, number>();
@@ -561,10 +635,14 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   interface EvalOptions {
     requireSizeCheck?: boolean;
     meta?: EvalMeta | null;
+    // 1.1.23：调用方自选的左界（待办缩段传该侧自己的起点，对应上游 evaluateCandidate 的
+    // minStart）；向左扩张与右裁都不得越过它。
+    minStart?: number;
   }
 
   const evaluate = (picked: CutPick, usedLongCut: boolean, evalOpts: EvalOptions = {}): Chunk | null => {
-    const { requireSizeCheck = false, meta = null } = evalOpts;
+    const { requireSizeCheck = false, meta = null, minStart: evalMinStart } = evalOpts;
+    if (picked.start < first) return null;
     if (meta) meta.nextSearchEnd = picked.start - 1;
     // Proma #54（迁移到 1.1.19 的 evaluate 路径）：普通段被拒切或偏小时，若直接切
     // 更靠后的长读轮，新卡会成为 floorCard，把它左侧未压缩的历史永久冻结到官方压缩。
@@ -575,6 +653,8 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (!callId) return null;
       const pairStart = callIndex.get(callId);
       if (pairStart === undefined || pairStart > resultAt) return null;
+      // 1.1.23：指针配对不得从系统地板之后起跳。
+      if (pairStart < first) return null;
       if (meta) meta.nextSearchEnd = pairStart - 1;
       // 1.1.18 (#91): the pointer span closes forward over the rest of
       // its tool pair (parallel calls share one assistant entry, so the
@@ -636,7 +716,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     // expansion is reused when the final start is the furthest one
     // reached (furthestExpanded guard).
     const boundaryFloor = items.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
-    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first);
+    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first, evalMinStart ?? first);
     const buildCardFor = (spanStart: number): Card =>
       buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
     let start = picked.start;
@@ -649,6 +729,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
         const previous = expandedStart - 1;
         if (isCheckpointEntry(entries[previous])) break;
         if (entries[previous].role === "user") break;
+        if (entries[previous].role === "system") break;
         const nextTokens = expandedTokens + entries[previous].tokens;
         if (nextTokens > CHUNK_MAX) break;
         const trialCard = buildCardFor(previous);
@@ -903,20 +984,60 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   const longChunk = longPicked
     ? evaluate(longPicked, true, { meta: longMeta })
     : null;
+  let selected: Chunk | null = null;
   if (ordinaryEntry && longChunk) {
     const longSaved = netSavedOf(longChunk.tokens, longChunk.card.text);
     const longFinishesDrain = !(draining &&
       typeof cutOptions.totalTokens === "number" &&
       cutOptions.totalTokens - longSaved > KEEP_ROUND_TOKENS);
-    if (longSaved > ordinaryEntry.saved &&
-        (longChunk.end <= ordinaryEntry.endIndex || longFinishesDrain)) {
-      return longChunk;
-    }
-    return ordinaryEntry.chunk;
+    selected = longSaved > ordinaryEntry.saved &&
+        (longChunk.end <= ordinaryEntry.endIndex || longFinishesDrain)
+      ? longChunk
+      : ordinaryEntry.chunk;
+  } else if (ordinaryEntry) {
+    selected = ordinaryEntry.chunk;
+  } else if (longChunk) {
+    selected = longChunk;
+  } else {
+    selected = untrimmedNonShrinkingFallback || longMeta.nonShrinkingChunk;
   }
-  if (ordinaryEntry) return ordinaryEntry.chunk;
-  if (longChunk) return longChunk;
-  const nonShrinking = untrimmedNonShrinkingFallback || longMeta.nonShrinkingChunk;
-  if (nonShrinking) return nonShrinking;
+  if (!selected) return null;
+  // 1.1.23 轮中待办保护（上游 selectOrdinary 对 pickOrdinary 的包装）：轮末选段不变。
+  // 轮中切段覆盖受保护的待办更新时，只在它原本的窗口内缩段——用更早的 end 重跑选段可能
+  // 把刀移进之前已缓存的前缀。承载待办调用的整个工具批次保持在一起；先试更靠后（更便宜）
+  // 的后缀侧，再试较早的前缀侧。每一侧须过 chunkMin、指针许可、以该侧起点为左界且打开
+  // 尺寸门评卡，并至少净省 MID_TURN_MIN_GAIN；成切的一侧标 todoSplit，成本门据此加收热提示
+  // 余量。两侧都不行、指针刀、或待办不在任何已结束轮内：不切。
+  if (opts.midTurn !== true) return selected;
+  const todoUpdates = visibleTodoUpdates(entries);
+  if (todoUpdates.length === 0) return selected;
+  const todoIndex = protectedTodoIndex(todoUpdates, selected.start, selected.end);
+  if (todoIndex < 0) return selected;
+  if (selected.pointerOnly) return null;
+  const group = toolRounds.find((round) => {
+    const groupStart = visible[round.start]?.index;
+    const groupEnd = visible[round.end]?.index;
+    return groupStart !== undefined && groupEnd !== undefined && groupStart <= todoIndex && todoIndex <= groupEnd;
+  });
+  if (!group) return null;
+  const groupStart = visible[group.start].index;
+  const groupEnd = visible[group.end].index;
+  const sides: [number, number][] = [
+    [groupEnd + 1, selected.end],
+    [selected.start, groupStart - 1],
+  ];
+  for (const [sideStart, sideEnd] of sides) {
+    if (sideStart > sideEnd || nonUserGainBetween(sideStart, sideEnd) < CHUNK_MIN ||
+        !pointerSpanAllowed(items, sideStart, sideEnd, engine)) continue;
+    const part = evaluate(
+      { start: sideStart, end: sideEnd, tokens: sumTokens(sideStart, sideEnd), gain: nonUserGainBetween(sideStart, sideEnd) },
+      false,
+      { requireSizeCheck: true, minStart: sideStart },
+    );
+    if (!part || part.start < sideStart || part.end > sideEnd) continue;
+    if (protectedTodoIndex(todoUpdates, part.start, part.end) >= 0) continue;
+    if (netSavedOf(part.tokens, part.card.text) < MID_TURN_MIN_GAIN) continue;
+    return { ...part, todoSplit: true };
+  }
   return null;
 }

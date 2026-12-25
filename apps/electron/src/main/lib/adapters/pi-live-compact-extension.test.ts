@@ -4513,6 +4513,52 @@ describe('Live Compact 胶层：调用配对与卡片估算 fail-closed', () => 
     expect(secondResult?.call?.filePath).toBe('/new/b.ts')
   })
 
+  test('Given todo_write 调用 When 构建投影 Then 条目携带完整 calls 与待办清单', () => {
+    const captured: Array<Parameters<LiveCompactAlgorithm['selectNewestChunk']>[0]> = []
+    const callEntry = (id: string, args: unknown): ProjectedSessionEntry =>
+      messageEntry(id, {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'update plan' },
+          { type: 'toolCall', id: 'plan', name: 'todo_write', arguments: args as never },
+        ],
+        api: 'anthropic-messages',
+        provider: 'anthropic',
+        model: 'test-model',
+        usage: emptyUsage(),
+        stopReason: 'toolUse',
+        timestamp: 0,
+      } satisfies AssistantMessage)
+    const harness = install({
+      algorithm: {
+        ...bundledAlgorithm,
+        selectNewestChunk: (entries: Parameters<LiveCompactAlgorithm['selectNewestChunk']>[0]) => {
+          captured.push(entries)
+          return null
+        },
+      },
+    })
+    const objectTodos = [{ content: 'verify', status: 'in_progress' }]
+    const stringTodos = [{ content: 'done', status: 'completed' }]
+    const projected: ProjectedSessionEntry[] = [
+      userEntry('u1', 'please update the plan'),
+      callEntry('a1', { todos: objectTodos }),
+      toolResultEntry('t1', 'plan', 'todo_write', 'Updated'),
+      callEntry('a2', JSON.stringify({ todos: stringTodos })),
+      toolResultEntry('t2', 'plan', 'todo_write', 'Updated'),
+    ]
+    runTurnEnd(harness, projected)
+    expect(captured).toHaveLength(1)
+    const entries = captured[0] ?? []
+    // 对象与 JSON 字符串两种参数形态都被投影成 calls[].todos；坏 JSON 保守留 undefined。
+    const firstCall = entries.find((entry) => entry.id === 'a1')?.calls?.[0]
+    const secondCall = entries.find((entry) => entry.id === 'a2')?.calls?.[0]
+    expect(firstCall?.name).toBe('todo_write')
+    expect(firstCall?.todos).toEqual(objectTodos)
+    expect(secondCall?.todos).toEqual(stringTodos)
+    expect(entries.find((entry) => entry.id === 'a1')?.calls).toHaveLength(1)
+  })
+
   test('Given 试算卡片 token 非有限 When turn_end Then 不落刀并记 invalid_card_estimate/provisional', () => {
     const eventsPath = join(createTemporaryRoot(), 'events.jsonl')
     const harness = install({

@@ -8,11 +8,11 @@ Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**�
 
 | 项 | 值 |
 | --- | --- |
-| Pi 端口基线 | [carrotciallo/pi-live-compact](https://github.com/carrotciallo/pi-live-compact) `0.20.0`（commit `9ce266b`） |
-| DSH 原版 | [MerkyorLynn/dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact) `1.1.20`–`1.1.22` |
+| Pi 端口基线 | [carrotciallo/pi-live-compact](https://github.com/carrotciallo/pi-live-compact) `0.21.0`（commit `dfbfe70`） |
+| DSH 原版 | [MerkyorLynn/dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact) `1.1.20`–`1.1.23` |
 | Pi 原生独立实现（上游对照） | [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) `0.1.8` |
 | 许可 | MIT，见 `LICENSE`，原作者 MerkyorLynn |
-| 基线同步日期 | 2026-12-20（上一基线 0.17.0 / `12ae5c2`，2026-12-14） |
+| 基线同步日期 | 2026-12-25（上一基线 0.20.0 / `9ce266b`，2026-12-20） |
 
 本包**不是** MerkyorLynn Pi 原生实现线的直接代码：算法语义来自 DSH 原版，经 carrotciallo 的 Pi 端口 vendored 进来。MerkyorLynn 的 Pi 原生仓库是同一作者的另一条独立实现线（按单个 toolResult 切、shadow 备份、分页召回），只用于上游对照与致谢，不参与本包运行；`safeSliceStart/End` 与 Latin-1 估算快路借鉴了它的 0.1.7 思路（`PORTING.md` #66）。
 
@@ -25,9 +25,9 @@ Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**�
 | `src/cooldown.ts` | `extensions/cooldown.ts` | 逐字节一致（0.20.0 的 `ProjectedCompactionEntry` 类型化与冷却窗口原样保留） | — |
 | `src/recall.ts` | `extensions/recall.ts` | 导入本地化 + 两处 500 字预览改用 `safeSliceStart`，避免在 emoji／扩展汉字代理对处截断；0.20.0 的 `mode: 0o600`、`tmpdir()` 兜底与写文件失败降级原样保留 | `PORTING.md` #66 |
 | `src/plan.ts` | `extensions/plan.ts` | 按 0.20.0 同步：中文决策误拒三次收窄（#61）、轮中卡片证据折叠与 cwd 相对路径标签（#64）、`safeSliceStart/End` 与 Latin-1 估算快路（#66）。Proma 差异：导出 `CARD_HEADER_LINE_2` 供 `buildCard` 复用、`POINTER_CARD_FOOTER_LINE` 供 `pointerOnlyText`／`isCardEntry` 共用；保留 `callFilePath` 与 `CardSpan.filePath`；`safeSliceStart/End` 另替换卡片可见文本截断 | `PORTING.md` #43、#49、#53、#55、#61、#64、#66（`estimateTokens` 的 CJK 字符类在 0.17.0 已与上游一致：那是相对 DSH 1.1.13 的历史差异，只剩测试台账 #49） |
-| `src/select.ts` | `extensions/select.ts` | 按 0.20.0 同步：`CallInfo.seq` 配对（#62）、`SelectOptions.midTurn/cwd`、`MID_TURN_*` 常量与 `midTurnSkipReason`（`urgentTokens` 入参，缺省 48000）、轮中保留/尾校验/单窗与 `toCardSpan` 的 midTurn 路径门（#64）。Proma 差异：`isCardEntry` 认「toolResult + 完整普通卡头」与「toolResult + 指针卡页脚」为卡片；`CallInfo` 保留必填 `filePath`；`SelectOptions` 另有 `monotonicFloor`、`estimate`、`prefixBase`、`leftUncompactedBase` 四个可选注入 | `PORTING.md` #43、#53、#54、#55、#56、#59、#60、#62、#64 |
+| `src/select.ts` | `extensions/select.ts` | 按 0.21.0 同步：`CallInfo.seq` 配对（#62）、`SelectOptions.midTurn/cwd`、`MID_TURN_*` 常量与 `midTurnSkipReason`（`urgentTokens` 入参，缺省 48000）、轮中保留/尾校验/单窗与 `toCardSpan` 的 midTurn 路径门（#64）；1.1.23 的轮中待办保护（`visibleTodoUpdates`／`protectedTodoIndex`、`calls`/`todos`/`todoSplit`、缩段与 `todo-rewrite-margin`）与「最后一个 system 条目」地板及 `EvalOptions.minStart`（#68）。Proma 差异：`isCardEntry` 认「toolResult + 完整普通卡头」与「toolResult + 指针卡页脚」为卡片；`CallInfo` 保留必填 `filePath`；`SelectOptions` 另有 `monotonicFloor`、`estimate`、`prefixBase`、`leftUncompactedBase` 四个可选注入 | `PORTING.md` #43、#53、#54、#55、#56、#59、#60、#62、#64、#68 |
 | `tests/plan.test.ts`、`tests/recall.test.ts`、`tests/cooldown.test.ts` | 同名 | 只把 `../extensions/*.ts` 导入改写为 `../src/*.ts`；`plan.test.ts` 另加 CJK 字符类、指针卡页脚、决策收窄、代理对截断、Latin-1 快路与轮中证据/路径回归；`recall.test.ts` 另加 safeSlice 预览边界回归 | `PORTING.md` #49、#53、#61、#64、#66 |
-| `tests/select.test.ts` | 同名 | 导入本地化与 `CallInfo.filePath` 夹具，另加 #43/#53/#54/#56/#59/#60/#64 的卡片识别、地板、指针卡、单调地板、估算器注入、窗口 prefix／未压缩量基数、轮中选段与 `urgentTokens` 锚点回归 | `PORTING.md` #43、#53、#54、#55、#56、#59、#60、#64 |
+| `tests/select.test.ts` | 同名 | 导入本地化与 `CallInfo.filePath` 夹具，另加 #43/#53/#54/#56/#59/#60/#64/#68 的卡片识别、地板、指针卡、单调地板、估算器注入、窗口 prefix／未压缩量基数、轮中选段与 `urgentTokens` 锚点、轮中待办保护与系统地板回归 | `PORTING.md` #43、#53、#54、#55、#56、#59、#60、#64、#68 |
 
 `src/index.ts` 是 Proma 自有文件（只做再导出），不在上游受管集合内。
 

@@ -1,0 +1,426 @@
+// Stage-fold pure planning helpers for @proma/live-compact (PORTING #70).
+// Derived from MerkyorLynn/pi-live-compact 0.3.0 src/penro-fold.js +
+// penro-directory.js (MIT + Apache-2.0 portions; see NOTICE/LICENSE-PENRO),
+// adapted to Proma's [原文存档: ...] pointer grammar and single spine_recall tool.
+import { randomUUID } from "node:crypto";
+import { estimateTokens, safeSliceStart } from "./plan.ts";
+
+export const FOLD_HEADER = "[Live Compact · 阶段折叠]";
+export const FOLD_REF_PREFIX = "fold:";
+export const FOLD_DIRECTORY_OPEN = "<penro_directory>";
+export const FOLD_DIRECTORY_CLOSE = "</penro_directory>";
+
+export interface FoldMessage {
+  role?: string;
+  content?: unknown;
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  stopReason?: string;
+}
+
+export interface FoldItem {
+  sourceId: string;
+  message: FoldMessage;
+}
+
+export type FoldGroupKind = "user" | "summary" | "work";
+
+export interface FoldGroup {
+  id: string;
+  kind: FoldGroupKind;
+  ids: string[];
+  messages: FoldMessage[];
+  complete: boolean;
+  tokens: number;
+}
+
+export interface FoldChange {
+  start_id: string;
+  end_id?: string;
+  text: string;
+}
+
+export interface FoldDecisionLike {
+  authorizedIds: string[];
+  authorizedWorkIds: string[];
+  authorizedSummaryIds: string[];
+  foldOnlyAuthorized?: boolean;
+  revisionOnly?: boolean;
+  urgent?: boolean;
+  mode?: string;
+}
+
+export interface FoldGrant {
+  user?: string;
+  spans: Array<[string, string]>;
+  revisionOnly: boolean;
+  preset: string;
+  fidelityContract: boolean;
+  notice: string;
+  retry: boolean;
+  decision: {
+    mode?: string;
+    foldOnlyAuthorized?: boolean;
+    authorizedIds: string[];
+    authorizedWorkIds: string[];
+    authorizedSummaryIds: string[];
+  };
+}
+
+export interface FoldObservation {
+  kind: "fold" | "delete";
+  removedTokens: number;
+  summaryTokens: number;
+  removedSummaryCount: number;
+  removedSummaryTokens: number;
+  pool: "fold" | "active" | "done";
+}
+
+export interface FoldPlan {
+  target: string;
+  ids: string[];
+  messages: FoldMessage[];
+  summary: string;
+  cardText: string;
+  observation: FoldObservation;
+  catalog: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+export function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    const view = asRecord(block);
+    if (!view) continue;
+    if (view.type === "text" && typeof view.text === "string") parts.push(view.text);
+    else if (view.type === "thinking" && typeof view.thinking === "string") parts.push(view.thinking);
+    else if (view.type === "toolCall") {
+      parts.push(String(view.name ?? ""));
+      try {
+        if (view.arguments !== undefined) parts.push(JSON.stringify(view.arguments));
+      } catch {
+        // 不可序列化参数不计入文本
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+function messageText(message: FoldMessage): string {
+  const text = textOf(message.content);
+  if (!message.toolCallId && !message.role) return text;
+  return [message.role ?? "", message.toolCallId ?? "", text].filter(Boolean).join(" ");
+}
+
+function messageTokens(message: FoldMessage): number {
+  return estimateTokens(textOf(message.content));
+}
+
+function calls(message: FoldMessage | undefined): Array<{ id?: string; name?: string; arguments?: unknown }> {
+  if (!message || message.role !== "assistant" || !Array.isArray(message.content)) return [];
+  const out: Array<{ id?: string; name?: string; arguments?: unknown }> = [];
+  for (const block of message.content) {
+    const view = asRecord(block);
+    if (view?.type === "toolCall") {
+      out.push({
+        id: typeof view.id === "string" ? view.id : undefined,
+        name: typeof view.name === "string" ? view.name : undefined,
+        arguments: view.arguments,
+      });
+    }
+  }
+  return out;
+}
+
+export function checkpointId(message: FoldMessage): string | undefined {
+  if (message.role !== "assistant") return undefined;
+  const text = textOf(message.content);
+  const match = /\[原文存档: fold:([A-Za-z0-9_-]+)\]/.exec(text);
+  return match?.[1];
+}
+
+export function fingerprint(group: FoldGroup): string {
+  return JSON.stringify([group.ids, group.messages]);
+}
+
+export function groupsOf(items: FoldItem[]): FoldGroup[] {
+  const groups: FoldGroup[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const { message, sourceId } = items[i];
+    const ids = [sourceId];
+    const messages = [message];
+    const pending = new Map<string, string | undefined>(calls(message).map((call) => [call.id ?? "", call.name]));
+    let complete = message.role === "assistant" && Array.isArray(message.content)
+      && pending.size === calls(message).length && !["aborted", "error", "length"].includes(message.stopReason ?? "");
+    if (message.role === "assistant") {
+      while (items[i + 1]?.message.role === "toolResult") {
+        const result = items[++i];
+        const { toolCallId, toolName } = result.message;
+        if (!toolCallId || pending.get(toolCallId) !== toolName || !pending.delete(toolCallId)) complete = false;
+        ids.push(result.sourceId);
+        messages.push(result.message);
+      }
+    }
+    complete = complete && pending.size === 0 && ids.every(Boolean)
+      && messages.every((m) => Array.isArray(m.content) && !m.content.some((b) => asRecord(b)?.type === "image"));
+    const kind: FoldGroupKind = message.role === "user" ? "user" : checkpointId(message) ? "summary" : "work";
+    const tokens = messages.reduce((sum, m) => sum + messageTokens(m), 0);
+    groups.push({ id: (kind === "summary" ? "x" : "r") + sourceId, kind, ids, messages, complete, tokens });
+  }
+  return groups;
+}
+
+export function activeUser(groups: FoldGroup[]): string | undefined {
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    if (groups[i].kind === "user") return groups[i].id;
+  }
+  return undefined;
+}
+
+export function groupsToNodes(groups: FoldGroup[]): Array<{ id: string; kind: "user" | "summary" | "work"; tokens: number; complete: boolean }> {
+  return groups.map((g) => ({ id: g.id, kind: g.kind, tokens: g.tokens, complete: g.complete }));
+}
+
+export function soloCall(groups: FoldGroup[], callId: string, completed = false, toolName = "spine_recall"): void {
+  const group = groups.at(-1);
+  const outer = calls(group?.messages[0]);
+  if (!callId || outer.length !== 1 || outer[0].id !== callId || outer[0].name !== toolName
+    || group?.messages.length !== (completed ? 2 : 1)
+    || (completed && (!group.complete || group.messages[1].isError))
+    || groups.slice(0, -1).some((g) => !g.complete && calls(g.messages[0]).length > 0)) {
+    throw Error("Fold must be called alone");
+  }
+}
+
+const minimumSaving = (tokens: number): number => Math.max(256, Math.ceil(tokens * 0.01));
+const cue = (text: string): string => safeSliceStart(text.replace(/[<>]/g, "").replace(/\s+/g, " "), 64);
+
+export function makeGrant(
+  groups: FoldGroup[],
+  decision: FoldDecisionLike,
+  tier: { preset: string; fidelityContract: boolean },
+  prior?: FoldGrant,
+  toolName = "spine_recall",
+): FoldGrant | undefined {
+  const allowed = new Set(decision.authorizedIds);
+  const user = activeUser(groups);
+  if (!user) return undefined;
+  const shown: FoldGroup[] = [];
+  let run: FoldGroup[] = [];
+  let tokens = 0;
+  for (const g of groups) {
+    if (shown.length >= 8) break;
+    if (!g.complete || !allowed.has(g.id) || (prior && new Map(prior.spans).get(g.id) !== fingerprint(g))) {
+      run = [];
+      tokens = 0;
+      continue;
+    }
+    if (run.length > 0 && g.kind !== run[0].kind) {
+      run = [];
+      tokens = 0;
+    }
+    run.push(g);
+    tokens += g.tokens;
+    if (run.length + shown.length > 8) tokens -= run.shift()?.tokens ?? 0;
+    if (g.kind === "summary" || tokens >= minimumSaving(tokens) + 90) {
+      shown.push(...run);
+      run = [];
+      tokens = 0;
+    }
+  }
+  const render = (): string => [
+    "<live_compact_notice>",
+    decision.revisionOnly && decision.authorizedIds.length === decision.authorizedSummaryIds.length
+      ? "Only revise a summary if a factual correction is needed."
+      : decision.urgent ? "Low headroom. Fold completed work now." : "Fold obsolete work if useful. Skip if finishing soon.",
+    `Call ${toolName} alone with action=fold, changes=[{start_id,end_id?,text}].`,
+    "Use listed IDs in order. Each range must be adjacent, of one type and within one user turn.",
+    "Use text:null to delete a completed group only when nothing needs to be preserved.",
+    ...(tier.fidelityContract ? [
+      "Preserve the latest request and all binding constraints.",
+      "Keep exact names, numbers, units and source references.",
+      "Distinguish observations from assumptions and proposals.",
+      "Record unresolved questions, failures and next actions.",
+      "Check original evidence before correcting a fact.",
+    ] : ["Keep constraints, decisions, evidence, failures and next actions."]),
+    ...(decision.revisionOnly ? ["Listed summaries allow only correction or override."] : []),
+    ...shown.map((g) => `${g.id} (${g.tokens} tokens, ${g.kind}) ${cue(calls(g.messages[0])[0]?.name ?? textOf(g.messages[0].content))}`),
+    "</live_compact_notice>",
+  ].join("\n");
+  while (shown.length > 0 && estimateTokens(render()) > 800) shown.pop();
+  if (shown.length === 0) return undefined;
+  const spans: Array<[string, string]> = shown.map((g) => [g.id, fingerprint(g)]);
+  const visible = (id: string): boolean => spans.some(([gid]) => gid === id);
+  return {
+    user,
+    spans,
+    revisionOnly: decision.revisionOnly === true,
+    preset: tier.preset,
+    fidelityContract: tier.fidelityContract,
+    notice: render(),
+    retry: prior !== undefined,
+    decision: {
+      ...(decision.mode !== undefined ? { mode: decision.mode } : {}),
+      foldOnlyAuthorized: decision.foldOnlyAuthorized === true,
+      authorizedIds: decision.authorizedIds.filter(visible),
+      authorizedWorkIds: decision.authorizedWorkIds.filter(visible),
+      authorizedSummaryIds: decision.authorizedSummaryIds.filter(visible),
+    },
+  };
+}
+
+export function grantBoundaryError(grant: FoldGrant, requestedIds: string[]): string | null {
+  if (!requestedIds.length || !grant.decision.authorizedIds.length) return "No authorized fold range";
+  const summaries = grant.decision.authorizedSummaryIds;
+  const work = grant.decision.mode === "fold" || grant.decision.foldOnlyAuthorized ? [] : grant.decision.authorizedWorkIds;
+  const summarySet = new Set(summaries);
+  const workSet = new Set(work);
+  const reqSum: string[] = [];
+  const reqWork: string[] = [];
+  for (const id of requestedIds) {
+    if (summarySet.has(id)) reqSum.push(id);
+    else if (workSet.has(id)) reqWork.push(id);
+    else return "Protected fold range";
+  }
+  const seqError = (allowed: string[], requested: string[], kind: string): string | null => {
+    if (requested.length < 2) return null;
+    const order = new Map(allowed.map((id, i) => [id, i]));
+    const indices = requested.map((id) => order.get(id) ?? -1).sort((a, b) => a - b);
+    for (let i = 1; i < indices.length; i += 1) {
+      const prev = indices[i - 1] ?? 0;
+      const cur = indices[i] ?? 0;
+      if (cur === prev) return `Duplicate ${kind} group`;
+      if (cur !== prev + 1) return `Invalid non-contiguous fold boundary in ${kind}`;
+    }
+    return null;
+  };
+  return seqError(summaries, reqSum, "summary") ?? seqError(work, reqWork, "work");
+}
+
+export function planFold(
+  groups: FoldGroup[],
+  grant: FoldGrant | undefined,
+  changes: FoldChange[],
+  options: { foldId?: string; toolName?: string } = {},
+): FoldPlan[] {
+  if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
+  if (!Array.isArray(changes) || changes.length === 0 || changes.length > 8) throw Error("Expected 1–8 changes");
+  let previous = -1;
+  const plans: FoldPlan[] = [];
+  for (const change of changes) {
+    if (!change || Object.keys(change).some((k) => !["start_id", "end_id", "text"].includes(k))) throw Error("Invalid change");
+    const { start_id, end_id = start_id, text } = change;
+    const start = groups.findIndex((g) => g.id === start_id);
+    const end = groups.findIndex((g) => g.id === end_id);
+    if (start <= previous || end < start || end >= groups.length - 1
+      || (text !== null && (typeof text !== "string" || text.trim().length === 0 || text.length > 32000
+        || /<\/?penro_directory\b|\[原文存档: fold:/i.test(text)))) {
+      throw Error("Invalid fold range or summary");
+    }
+    previous = end;
+    const span = groups.slice(start, end + 1);
+    for (const g of span) {
+      if (!g.complete || g.kind !== span[0].kind || new Map(grant.spans).get(g.id) !== fingerprint(g)) {
+        throw Error("Protected or stale range");
+      }
+    }
+    const error = grantBoundaryError(grant, span.map((g) => g.id));
+    if (error) throw Error(error);
+    const fold = span[0].kind === "summary";
+    if (grant.revisionOnly && fold) throw Error("Revision only");
+    const removedTokens = span.reduce((sum, g) => sum + g.tokens, 0);
+    const target = FOLD_REF_PREFIX + (options.foldId ?? randomUUID());
+    const messages = span.flatMap((g) => g.messages);
+    const ids = span.flatMap((g) => g.ids);
+    const pool = fold ? "fold" : start > groups.findLastIndex((g) => g.kind === "user") ? "active" : "done";
+    const after = groups.findLastIndex((g) => g.kind === "user");
+    plans.push({
+      target,
+      ids,
+      messages,
+      summary: text ?? "",
+      cardText: "",
+      catalog: "",
+      observation: {
+        kind: text === null ? "delete" : "fold",
+        removedTokens,
+        summaryTokens: 0,
+        removedSummaryCount: fold ? span.length : 0,
+        removedSummaryTokens: fold ? removedTokens : 0,
+        pool: pool === "active" && start <= after ? "done" : pool as "fold" | "active" | "done",
+      },
+    });
+  }
+  for (const plan of plans) {
+    if (plan.summary === "") continue; // text:null 删除：无摘要、无目录
+    const dir = directory(plan.messages, plan.target);
+    plan.cardText = `${FOLD_HEADER}\n${plan.summary.trim()}\n[原文存档: ${plan.target}]\n${dir.text}`;
+    plan.catalog = dir.catalog;
+    plan.observation.summaryTokens = estimateTokens(plan.cardText);
+    const minimum = plan.observation.kind === "fold" ? 1 : minimumSaving(plan.observation.removedTokens);
+    if (plan.observation.removedTokens - plan.observation.summaryTokens < minimum) throw Error("Insufficient net saving");
+  }
+  return plans;
+}
+
+export function foldDrafts(plans: FoldPlan[]): Array<{ type: "context_edit"; targetId: string; replacement: { content: Array<{ type: "text"; text: string }> } | null }> {
+  return plans.flatMap((plan) => plan.ids.map((targetId, index) => ({
+    type: "context_edit" as const,
+    targetId,
+    replacement: index === 0 && plan.summary !== "" ? { content: [{ type: "text" as const, text: plan.cardText }] } : null,
+  })));
+}
+
+/** 目录：列出相邻旧摘要/存档指针与可分行定位的消息正文（与上游 readable 目录同形）。 */
+export function directory(messages: FoldMessage[], target: string): { text: string; catalog: string } {
+  const links = new Set<string>();
+  for (const message of messages) {
+    const text = textOf(message.content);
+    for (const match of text.matchAll(/\[原文存档: ([A-Za-z0-9_.:-]+)/g)) {
+      const ref = match[1];
+      if (ref && ref !== target) links.add(`- [原文存档: ${ref}]`);
+    }
+    const child = checkpointId(message);
+    if (child && `fold:${child}` !== target) links.add(`- Earlier stage → fold:${child}`);
+  }
+  const lines: string[] = [];
+  let first = 1;
+  let tokens = 0;
+  let label = "";
+  const spans: string[] = [];
+  const flush = (): void => {
+    if (tokens === 0) return;
+    spans.push(`- ${label} [~${tokens} tok] → ${target}#L${first}-L${lines.length}`);
+    first = lines.length + 1;
+    tokens = 0;
+  };
+  for (const message of messages) {
+    const body = textOf(message.content);
+    for (const rawLine of [message.role ?? "message", ...body.split("\n")]) {
+      const part = safeSliceStart(rawLine, 6000);
+      const cost = estimateTokens(part) + 1;
+      if (tokens + cost > 2000) flush();
+      if (tokens === 0) label = message.role ?? "message";
+      tokens += cost;
+      lines.push(part);
+    }
+  }
+  flush();
+  const entries = [...links, ...spans];
+  const inline = [`- ${target}:catalog`];
+  for (const entry of entries) {
+    if (estimateTokens([...inline, entry].join("\n")) > 760) break;
+    inline.push(entry);
+  }
+  return {
+    text: `${FOLD_DIRECTORY_OPEN}\n${inline.join("\n")}\n${FOLD_DIRECTORY_CLOSE}`,
+    catalog: entries.join("\n"),
+  };
+}

@@ -69,7 +69,7 @@ import type {
   RecallItem,
   SpanEntry,
 } from '@proma/live-compact'
-import { isToolFailure, MARK, resolveModelConservatism } from '@proma/live-compact'
+import { groupsOf, isToolFailure, MARK, resolveModelConservatism, textOf, visibleTodoUpdates, type FoldChange } from '@proma/live-compact'
 import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
 import type { LiveCompactThresholds } from './live-compact-thresholds'
 import { estimateLiveCompactTokens } from './live-compact-token-estimator'
@@ -90,6 +90,7 @@ import {
   resolveModelPriceRates,
 } from './live-compact-economics'
 import { extractIngressRef, tryIngressOffload } from './live-compact-ingress'
+import { PenroFoldRuntime } from './live-compact-penro-fold'
 import {
   buildSelfInjectedDetails,
   classifyCustomMessage,
@@ -309,6 +310,10 @@ export interface LiveCompactExtensionOptions {
   penroPreset?: 'latest' | 'paper-v1' | 'experimental'
   /** 折叠/压缩保守度覆盖（缺省 `'auto'`）。 */
   foldConservatism?: 'auto' | 'light' | number
+  /** 阶段折叠（P2，缺省 false；origin 档位强制关）。需 Penro 策略核与 append-only guard 配套。 */
+  stageFold?: boolean
+  /** 追加只读路由保护：auto（默认，检测签名推理/Responses 路由）/ on / off；仅约束阶段折叠。 */
+  appendOnlyGuard?: 'auto' | 'on' | 'off'
   /** 模型上下文窗口大小（缺省按 `thresholds.bigGateTokens / 0.9` 推算）。 */
   contextWindow?: number
   /** 冷缓存 TTL（毫秒），默认 5 分钟。 */
@@ -830,6 +835,34 @@ function readSessionFile(ctx: ExtensionContext): string | undefined {
   }
 }
 
+function appendOnlyGuardReason(
+  mode: 'auto' | 'on' | 'off',
+  model: { id?: string; api?: string } | undefined,
+  messages: readonly unknown[],
+): string | undefined {
+  if (mode === 'off') return undefined
+  if (mode === 'on') return 'forced'
+  const protectedMessage = (message: unknown): boolean => {
+    const record = asRecord(message)
+    if (record?.role !== 'assistant' || !Array.isArray(record.content)) return false
+    return record.content.some((block) => {
+      const view = asRecord(block)
+      if (!view) return false
+      if (view.type === 'redacted_thinking') return true
+      if (view.type !== 'reasoning' && view.type !== 'thinking') return false
+      return [view.signature, view.thinkingSignature, view.encrypted_content, view.encryptedContent]
+        .some((value) => typeof value === 'string' && value.trim().length > 0)
+    })
+  }
+  if (messages.some(protectedMessage)) return 'protected-replay'
+  const name = String(model?.id ?? '').split('/').at(-1) ?? ''
+  const match = /^gpt-(\d+)(?:\.(\d+))?/i.exec(name)
+  if (/^(?:o3|o4)\b/i.test(name) || (match && (Number(match[1]) > 6 || (Number(match[1]) === 6 && Number(match[2] ?? 0) >= 2)))) {
+    if (/(?:^|-)(?:openai-)?responses$/i.test(model?.api ?? '')) return 'responses'
+  }
+  return undefined
+}
+
 /**
  * 创建 Pi inline extension。
  *
@@ -960,9 +993,11 @@ export function createLiveCompactExtension(
       compactionTracker.observe(null)
     }
 
+    let penroFold: PenroFoldRuntime | undefined
     let lastEmittedStateJson = ''
     const emitStateChange = (): void => {
       if (!options.onStateChange) return
+      const penroState = penroFold?.snapshot()
       const snapshot: LiveCompactSessionState = {
         ...(lastOfficialCompactionId !== undefined ? { lastOfficialCompactionId } : {}),
         ...(lastOfficialCompactionAt !== undefined ? { lastOfficialCompactionAt } : {}),
@@ -976,6 +1011,7 @@ export function createLiveCompactExtension(
         ...(recallStepCounter > 0 ? { recallStep: recallStepCounter } : {}),
         ...(pendingIngressRefs.size > 0 ? { pendingIngress: Object.fromEntries(pendingIngressRefs) } : {}),
         ...(economicsDirty ? { economics: economics.toState() } : {}),
+        ...(penroState ? { penro: penroState } : {}),
       }
       const json = JSON.stringify(snapshot)
       if (json === lastEmittedStateJson) return
@@ -990,6 +1026,18 @@ export function createLiveCompactExtension(
 
     // 被切工具原文存档：sidecar 落在会话文件同目录（`<sessionFile>.spine.jsonl`）。
     const store = options.recallStore ?? new LiveCompactRecallStore()
+    // Penro 阶段折叠控制器（P2，PORTING #70）：仅 stageFold 开启时产生有效行为。
+    penroFold = new PenroFoldRuntime(
+      {
+        stageFold: options.stageFold === true,
+        penroPreset: options.penroPreset ?? 'latest',
+        foldConservatism: options.foldConservatism ?? 'auto',
+        contextWindow,
+      },
+      store,
+      emit,
+      resumeState?.penro,
+    )
     const bindStoreForFile = (sessionFile: string | undefined): void => {
       try {
         store.bind(sessionFile)
@@ -1001,6 +1049,23 @@ export function createLiveCompactExtension(
     const bindStore = (ctx: ExtensionContext): void => {
       bindStoreForFile(readSessionFile(ctx))
     }
+    // 折叠保护集合：当前轮受保护条目 + 当前面上全部 todo_write 更新条目（open 清单及其替换项）。
+    const foldProtectedIds = (
+      projected: ProjectedSessionEntry[],
+      extra?: ReadonlySet<string>,
+    ): Set<string> => {
+      const set = new Set<string>(extra ?? [])
+      try {
+        const entries = toSpanEntries(projected, algorithm, estimate).entries
+        for (const update of visibleTodoUpdates(entries)) {
+          const id = entries[update.index]?.id
+          if (id) set.add(id)
+        }
+      } catch {
+        // 估算失败时至少保留调用方传入的保护条目；本轮折叠校验仍会 fail-closed 拒绝无效范围。
+      }
+      return set
+    }
 
     pi.on('session_start', (_event, ctx) => {
       midBudget = null
@@ -1011,6 +1076,7 @@ export function createLiveCompactExtension(
       imitationRetries = 0
       outputRecoveries = 0
       midBudget = null
+      penroFold?.onUserTurn()
       // 跨用户回合将历史最大单轮增长按半衰减，防止早期某次超大读取永久扭曲后续预测。
       if (maxTurnGrowth > 0) maxTurnGrowth = Math.round(maxTurnGrowth * 0.5)
     })
@@ -1028,6 +1094,43 @@ export function createLiveCompactExtension(
         lastCompactedFrontierToolCallId,
         cardMark,
       )
+    })
+
+    // ---- 阶段折叠（P2，PORTING #70）：请求前评估 Penro 经济门槛并注入临时 notice ----
+    pi.on('context', (event, ctx) => {
+      if (!options.isEnabled() || !penroFold?.enabled) return undefined
+      try {
+        bindStore(ctx)
+        const projected = ctx.sessionManager.buildSessionProjection().entries
+        if (projected.length === 0) return undefined
+        const guardMode = options.appendOnlyGuard ?? 'auto'
+        const projectedMessages = projected.flatMap((entry) => entry.messages)
+        const guardReason = appendOnlyGuardReason(guardMode, ctx.model, [...projectedMessages, ...(event.messages ?? [])])
+        if (guardReason) {
+          penroFold.invalidateGrant()
+          emitStateChange()
+          emit('skip', { reason: 'append_only_guard', detail: guardReason })
+          return undefined
+        }
+        const usage = ctx.getContextUsage()
+        const latest = typeof usage?.tokens === 'number' && Number.isFinite(usage.tokens)
+          ? usage.tokens
+          : projected.reduce((sum, entry) => sum + entry.messages.reduce((s, m) => s + estimate(textOf((m as unknown as { content?: unknown }).content)), 0), 0)
+        const notice = penroFold.prepareNotice(projected, latest, ctx.model, ctx.model?.id)
+        emitStateChange()
+        if (!notice) return undefined
+        const messages = event.messages ?? []
+        return {
+          messages: [
+            ...messages,
+            { role: 'user', content: [{ type: 'text' as const, text: notice }], timestamp: Date.now() } as AgentMessage,
+          ],
+        }
+      } catch (error) {
+        penroFold.invalidateGrant()
+        emit('skip', { reason: 'fold_notice_failed', error: error instanceof Error ? error.name : typeof error })
+        return undefined
+      }
     })
 
     pi.on('tool_result', (event, ctx) => {
@@ -1106,12 +1209,27 @@ export function createLiveCompactExtension(
       column: Type.Optional(
         Type.Number({ description: 'Optional 1-based start column for the first returned line; use nextColumn from the continuation hint to read the rest of an over-long line' }),
       ),
+      action: Type.Optional(Type.Union([Type.Literal('read'), Type.Literal('find'), Type.Literal('fold')], {
+        description: 'Action: read (default) retrieves archived output by ref; find searches completed context groups; fold folds completed stages ONLY when a <live_compact_notice> is present',
+      })),
+      queries: Type.Optional(Type.Array(Type.String(), {
+        description: 'For action=find: 1-8 literal queries to search in completed context groups',
+      })),
+      changes: Type.Optional(Type.Array(Type.Object({
+        start_id: Type.String({ description: 'First group ID from the live_compact_notice' }),
+        end_id: Type.Optional(Type.String({ description: 'Optional last group ID; defaults to start_id' })),
+        text: Type.Union([Type.String({ description: 'Summary replacing the completed stages' }), Type.Null({ description: 'Delete the completed stages without a summary' })], {
+          description: 'Replacement summary text, or null to delete',
+        }),
+      }), {
+        description: 'For action=fold: ordered changes, 1-8 items',
+      })),
     })
     const recallTool: ToolDefinition<typeof recallParameters, { found: boolean; reason?: string }> = {
       name: 'spine_recall',
       label: 'Spine Recall',
       description:
-        '取回被 Spine 卡片或入站预归档替换的工具原文存档，支持按行分页（offset/limit）、字面量过滤（query）与超长行按列续读（column，用续读提示给出的 nextColumn）。需要确切原文时，用卡片/预览给出的 ref 调用本工具，不要为了拿回被切内容而重新读取源文件。Retrieves archived tool output by ref, with offset/limit paging, literal query filtering and column continuation for over-long lines.',
+        '取回被 Spine 卡片或入站预归档替换的工具原文存档，支持按行分页（offset/limit）、字面量过滤（query）与超长行按列续读（column）。需要确切原文时，用卡片/预览给出的 ref 调用本工具，不要重新读取源文件。action=find 可在已完成上下文组中查找；仅当出现 <live_compact_notice> 时，单独调用 action=fold 折叠已完成阶段（changes 用 notice 列出的 ID 与摘要文本）。',
       promptSnippet: 'spine_recall: get back archived tool output by ref (supports offset/limit/query)',
       promptGuidelines: [
         'When a Spine extract card or ingress preview cut tool output you still need, call spine_recall with the ref (optionally with offset/limit/query) instead of re-reading the source file.',
@@ -1119,6 +1237,70 @@ export function createLiveCompactExtension(
       parameters: recallParameters,
       async execute(_toolCallId, params, _signal, _onUpdate, toolCtx: ExtensionToolContext) {
         bindStore(toolCtx)
+        const action = params.action ?? 'read'
+        if (action === 'find') {
+          try {
+            const projected = toolCtx.sessionManager.buildSessionProjection().entries
+            const items = projected
+              .filter((entry) => entry.messages.length === 1 && entry.sourceEntry.id)
+              .map((entry) => ({ sourceId: entry.sourceEntry.id, message: entry.messages[0] as unknown as { role?: string; content?: unknown } }))
+            const queries = params.queries ?? (typeof params.query === 'string' && params.query.length > 0 ? [params.query] : [])
+            if (!Array.isArray(queries) || queries.length === 0 || queries.length > 8
+              || queries.some((q) => typeof q !== 'string' || q.trim().length === 0 || q.length > 512)) {
+              return { content: [{ type: 'text', text: 'find 需要 1–8 个非空字面量查询（queries）。' }], details: { found: false, reason: 'invalid_query' } }
+            }
+            const groups = groupsOf(items)
+            const latestUser = groups.map((g) => g.kind).lastIndexOf('user')
+            const matches: Array<{ id: string; tokens: number; cue: string }> = []
+            for (const [index, group] of groups.entries()) {
+              if (!group.complete || index >= latestUser) continue
+              if (matches.length >= 20) break
+              const text = group.messages.map((m) => textOf(m.content)).join('\n')
+              const at = queries.map((q) => text.indexOf(q)).find((pos) => pos >= 0)
+              if (at !== undefined) {
+                matches.push({ id: group.id, tokens: group.tokens, cue: text.slice(Math.max(0, at - 35), Math.max(0, at - 35) + 160) })
+              }
+            }
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ matches, ...(matches.length >= 20 ? { hint: '20 matches reached. Narrow the query or specify a target and line range.' } : {}) }) }],
+              details: { found: matches.length > 0 },
+            }
+          } catch (error) {
+            return { content: [{ type: 'text', text: 'find 失败: ' + (error instanceof Error ? error.message : String(error)) }], details: { found: false, reason: 'find_failed' } }
+          }
+        }
+        if (action === 'fold') {
+          try {
+            if (!penroFold?.enabled || options.stageFold !== true) throw Error('Stage fold disabled')
+            if (!options.isEnabled()) throw Error('Live Compact disabled')
+            const projected = toolCtx.sessionManager.buildSessionProjection().entries
+            const guardReason = appendOnlyGuardReason(options.appendOnlyGuard ?? 'auto', toolCtx.model, projected.flatMap((entry) => entry.messages))
+            if (guardReason) throw Error('Append-only reasoning guard: ' + guardReason)
+            if (!Array.isArray(params.changes)) throw Error('Expected 1–8 changes')
+            const changes: FoldChange[] = params.changes.map((change) => {
+              if (!change || typeof change !== 'object') throw Error('Invalid change')
+              const record = change as { start_id?: unknown; end_id?: unknown; text?: unknown }
+              if (typeof record.start_id !== 'string' || record.start_id.length === 0) throw Error('Invalid change start_id')
+              if (record.end_id !== undefined && typeof record.end_id !== 'string') throw Error('Invalid change end_id')
+              if (record.text !== null && typeof record.text !== 'string') throw Error('Invalid change text')
+              return {
+                start_id: record.start_id,
+                ...(typeof record.end_id === 'string' ? { end_id: record.end_id } : {}),
+                text: record.text as string,
+              }
+            })
+            const result = penroFold.queueFold(_toolCallId, changes, projected, { protectedEntryIds: foldProtectedIds(projected) })
+            emitStateChange()
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ queued: result.queued, targets: result.targets }) }],
+              details: { found: true },
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            emit('skip', { reason: 'fold_rejected', detail: message.slice(0, 120) })
+            return { content: [{ type: 'text', text: 'Fold rejected: ' + message }], details: { found: false, reason: 'fold_rejected' } }
+          }
+        }
         // Proma 替代（PORTING #48）：保留 {text, found} 契约，另给机器可判 reason
         // （missing / corrupt / conflict / unreadable / write_failed）。取回失败一律走
         // 文本答复，不抛错：工具层异常会让整个 turn 失败。
@@ -1367,6 +1549,26 @@ export function createLiveCompactExtension(
       // 按条目 id 反查原始投影：图片保留要拿到 toolResult 消息的真实 image 块。
       const projectedById = new Map(projected.map((item) => [item.sourceEntry.id, item]))
       const projection = toSpanEntries(projected, algorithm, estimate)
+      // ---- 阶段折叠落地（P2，PORTING #70）：pendingFold 优先于本地小切，本轮不再叠加切段 ----
+      if (options.stageFold === true && penroFold?.hasPending) {
+        const guardAtLanding = appendOnlyGuardReason(options.appendOnlyGuard ?? 'auto', ctx.model, projected.flatMap((entry) => entry.messages))
+        if (guardAtLanding) {
+          penroFold.dropPending()
+          emit('skip', { reason: 'append_only_guard', detail: guardAtLanding })
+        } else {
+        const protectedForFold = foldProtectedIds(
+          projected,
+          options.protectCurrentTurn !== false
+            ? new Set<string>([event.messageEntryId, ...event.toolResultEntryIds])
+            : undefined,
+        )
+        const folded = penroFold.drainPending(projected, protectedForFold)
+        if (folded) {
+          emitStateChange()
+          return { entries: folded.drafts, result: 'completed' }
+        }
+        }
+      }
       // 上游 1.1.20：带非空 toolResults 的 turn_end 是一次 run 内的步骤边界（中途）；
       // 末轮（toolResults 为空）才是本轮结束。观测状态两边都更新，turnBase/maxTurnGrowth
       // 只在终轮更新（PORTING #64）。

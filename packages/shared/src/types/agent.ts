@@ -987,6 +987,49 @@ export interface LiveCompactEconomicsState {
 /**
  * Live Compact 跨进程会话级轻量状态（持久化于 AgentSessionMeta）。
  */
+export interface LiveCompactFoldGrantState {
+  user?: string
+  spans: Array<[string, string]>
+  revisionOnly: boolean
+  preset: string
+  fidelityContract: boolean
+  notice: string
+  retry: boolean
+  decision: {
+    mode?: string
+    foldOnlyAuthorized?: boolean
+    authorizedIds: string[]
+    authorizedWorkIds: string[]
+    authorizedSummaryIds: string[]
+  }
+}
+
+export interface LiveCompactFoldPlanState {
+  target: string
+  ids: string[]
+  cardText: string
+  summary: string
+  catalog: string
+  observation: {
+    kind: 'fold' | 'delete'
+    removedTokens: number
+    summaryTokens: number
+    removedSummaryCount: number
+    removedSummaryTokens: number
+    pool: 'fold' | 'active' | 'done'
+  }
+}
+
+export interface LiveCompactPenroState {
+  version: 1
+  preset?: string
+  est?: Record<string, number | number[] | boolean | null>
+  policy?: Record<string, number | boolean | string | null>
+  grant?: LiveCompactFoldGrantState
+  pendingFold?: LiveCompactFoldPlanState[]
+  foldCards?: Record<string, string>
+}
+
 export interface LiveCompactSessionState {
   lastOfficialCompactionId?: string
   lastOfficialCompactionAt?: number
@@ -1002,6 +1045,8 @@ export interface LiveCompactSessionState {
   pendingIngress?: Record<string, number>
   /** 回读步数累计（每次 turn_end 观测 +1）；跨进程恢复保证复用距离口径连续。 */
   recallStep?: number
+  /** Penro 阶段折叠跨进程状态（PORTING #70；仅 stageFold 开启时写入）。 */
+  penro?: LiveCompactPenroState
 }
 
 export interface AgentSessionMeta {

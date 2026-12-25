@@ -495,3 +495,26 @@ describe('Live Compact Penro 预设与保守度（PORTING #69）', () => {
     expect(q?.foldConservatism).toBe('auto')
   })
 })
+
+describe('Live Compact 阶段折叠设置（PORTING #70）', () => {
+  test('Given stageFold 开启 When 非 origin 组装 Then 透传 true 与 appendOnlyGuard（缺省 auto）', () => {
+    const q = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, stageFold: true, appendOnlyGuard: 'on' } },
+      modelId: 'm',
+      configDir: '/tmp/proma',
+    })
+    expect(q?.stageFold).toBe(true)
+    expect(q?.appendOnlyGuard).toBe('on')
+  })
+  test('Given origin 档 When 组装 Then stageFold 强制关闭（零影响基线）', () => {
+    const q = buildLiveCompactQueryInput({
+      meta: { liveCompact: true },
+      settings: { liveCompact: { enabled: true, lineMode: 'origin', stageFold: true } },
+      modelId: 'm',
+      configDir: '/tmp/proma',
+    })
+    expect(q?.stageFold).toBe(false)
+    expect(q?.appendOnlyGuard).toBe('auto')
+  })
+})

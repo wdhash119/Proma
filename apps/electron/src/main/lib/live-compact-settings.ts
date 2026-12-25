@@ -95,6 +95,10 @@ export interface LiveCompactQueryInput {
   penroPreset?: LiveCompactPenroPreset
   /** 折叠/压缩保守度覆盖（origin 档位强制 auto，由 paper-v1 固定 lambda=1）。 */
   foldConservatism?: LiveCompactFoldConservatism
+  /** 阶段折叠（缺省 false；origin 强制 false）。 */
+  stageFold?: boolean
+  /** 追加只读路由保护（缺省 auto）。 */
+  appendOnlyGuard?: 'auto' | 'on' | 'off'
   /** 模型上下文窗口大小（用于自适应门控与事件口径）。 */
   contextWindow?: number
   /** 从会话元数据恢复的跨进程状态。 */
@@ -250,6 +254,11 @@ export function buildLiveCompactQueryInput(input: {
       foldConservatism: input.settings?.liveCompact?.lineMode === 'origin'
         ? 'auto'
         : normalizeFoldConservatism(input.settings?.liveCompact?.foldConservatism),
+      stageFold: input.settings?.liveCompact?.stageFold === true
+        && input.settings?.liveCompact?.lineMode !== 'origin',
+      appendOnlyGuard: input.settings?.liveCompact?.appendOnlyGuard === 'on' || input.settings?.liveCompact?.appendOnlyGuard === 'off'
+        ? input.settings.liveCompact.appendOnlyGuard
+        : 'auto',
       contextWindow,
       ...(input.meta?.liveCompactState ? { resumeState: input.meta.liveCompactState } : {}),
       ...(keepRecallTool ? { keepRecallTool: true } : {}),

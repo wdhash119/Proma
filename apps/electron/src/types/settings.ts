@@ -398,6 +398,17 @@ export interface LiveCompactSettings {
    */
   foldConservatism?: 'auto' | 'light' | number
   /**
+   * 阶段折叠开关（P2，PORTING #70）；缺省 false（实验/灰度）。
+   * 仅在 Penro 策略核可用且非 origin 档位生效；开启后请求前可注入临时 notice，
+   * 模型单独调用 spine_recall(action=fold) 后于 turn_end 落 context_edit 摘要。
+   */
+  stageFold?: boolean
+  /**
+   * 追加只读路由保护（appendOnlyReasoningGuard）；缺省 'auto'。
+   * auto 对签名 thinking / 加密 reasoning 或 Responses 新模型暂停阶段折叠；on 强制；off 关闭。
+   */
+  appendOnlyGuard?: 'auto' | 'on' | 'off'
+  /**
    * 显示压缩事件开关；缺省 true。
    *
    * 纯渲染层开关，不影响切割行为本身：切割事件始终以 system 消息（spine_cut）发射并持久化，

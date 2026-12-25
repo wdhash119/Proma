@@ -1,6 +1,6 @@
 {
   "name": "@proma/live-compact",
-  "version": "0.22.0",
+  "version": "0.22.1",
   "license": "MIT AND Apache-2.0",
   "description": "Proma 第一方 Live Compact 算法层：源自 pi-live-compact / dsh-live-compact（MIT 主许可；Penro Loop v1.2.0 策略核为 Apache-2.0，见 NOTICE/LICENSE-PENRO）",
   "type": "module",

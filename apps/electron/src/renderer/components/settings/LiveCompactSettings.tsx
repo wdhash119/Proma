@@ -206,6 +206,7 @@ export function LiveCompactSettings(): React.ReactElement {
   const [protectSaving, setProtectSaving] = React.useState(false)
   const [midTurnSaving, setMidTurnSaving] = React.useState(false)
   const [ingressSaving, setIngressSaving] = React.useState(false)
+  const [stageFoldSaving, setStageFoldSaving] = React.useState(false)
   const [showEventsSaving, setShowEventsSaving] = React.useState(false)
   const [strategySaving, setStrategySaving] = React.useState(false)
   /** 四条线与取值来源用显式保存按钮：数值型设置不做即时保存，避免半截输入被写盘。 */
@@ -312,6 +313,29 @@ export function LiveCompactSettings(): React.ReactElement {
       toast.error('保存轮中小切开关失败', { description: describeError(error) })
     } finally {
       setMidTurnSaving(false)
+    }
+  }
+
+  /** 阶段折叠开关（P2 实验，缺省关）：乐观更新 + 失败回滚。 */
+  const updateStageFold = async (stageFold: boolean): Promise<void> => {
+    const previous = settings
+    patchSettings({ stageFold })
+    setStageFoldSaving(true)
+    try {
+      const result = await window.electronAPI.updateSettings({
+        liveCompact: { stageFold },
+      })
+      patchSettings({ stageFold: result.liveCompact?.stageFold ?? stageFold })
+      toast.success(
+        stageFold ? '已开启阶段折叠（实验）' : '已关闭阶段折叠',
+        { description: '下一条消息生效；Origin 档位下仍会强制关闭。' },
+      )
+    } catch (error) {
+      console.error('[Live Compact 设置] 保存阶段折叠失败:', error)
+      setSettings(previous)
+      toast.error('保存阶段折叠开关失败', { description: describeError(error) })
+    } finally {
+      setStageFoldSaving(false)
     }
   }
 
@@ -500,6 +524,7 @@ export function LiveCompactSettings(): React.ReactElement {
   const showEvents = settings.showEvents !== false
   const midTurn = settings.midTurn !== false
   const ingressOffload = settings.ingressOffload === true
+  const stageFold = settings.stageFold === true
   const effectiveStrategy: LiveCompactStrategy = settings.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
   const isCustom = source === 'custom'
   const ratioActive = customMode === 'ratio'
@@ -804,6 +829,23 @@ export function LiveCompactSettings(): React.ReactElement {
                   disabled={!isCustom || loading || ingressSaving}
                   onCheckedChange={(checked) => void updateIngressOffload(checked)}
                   aria-label="入站大结果预归档"
+                />
+              </div>
+            </SettingsRow>
+            <SettingsRow
+              label="阶段折叠（实验）"
+              description="缺省关。模型按 Penro 经济学在请求前收到临时折叠提示时，可单独调用 spine_recall(action=fold) 把已完成阶段压成摘要 + 目录；turn_end 才落地，归档失败或范围失效时 fail-closed 拒绝。"
+            >
+              <div className="flex items-center gap-2">
+                <SettingsHelpTip
+                  content="Origin 档位下强制关闭；签名 thinking / 加密 reasoning 或 Responses 新模型会触发追加只读保护而暂停折叠。建议先在非关键会话灰度。"
+                  label="阶段折叠说明"
+                />
+                <Switch
+                  checked={isCustom && stageFold}
+                  disabled={!isCustom || loading || stageFoldSaving}
+                  onCheckedChange={(checked) => void updateStageFold(checked)}
+                  aria-label="阶段折叠"
                 />
               </div>
             </SettingsRow>

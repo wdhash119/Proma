@@ -127,6 +127,10 @@ export function normalizeLiveCompactSettings(input: unknown): LiveCompactSetting
       : typeof raw.foldConservatism === 'number' && Number.isFinite(raw.foldConservatism) && raw.foldConservatism > 0
         ? raw.foldConservatism
         : 'auto',
+    // 阶段折叠默认关（灰度）；只有显式 true 才开。
+    stageFold: raw.stageFold === true,
+    // 追加只读保护：auto/on/off；脏值回落 auto。
+    appendOnlyGuard: raw.appendOnlyGuard === 'on' || raw.appendOnlyGuard === 'off' ? raw.appendOnlyGuard : 'auto',
     ratios: normalizeLiveCompactLineRatios(raw.ratios),
     absolute: normalizeLiveCompactLineAbsolute(raw.absolute),
   }

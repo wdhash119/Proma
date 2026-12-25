@@ -176,7 +176,8 @@ export function isCardEntry(entry: SpanEntry): boolean {
 // Pi's official compaction summaries (upstream isCheckpoint likewise
 // covers both the spine kind and the official compact-checkpoint kind).
 export function isCheckpointEntry(entry: SpanEntry): boolean {
-  return isCardEntry(entry) || entry.role === "compactionSummary";
+  return isCardEntry(entry) || entry.role === "compactionSummary"
+    || (entry.role === "assistant" && entry.text.includes("[Live Compact · 阶段折叠]") && /\[原文存档: fold:/.test(entry.text));
 }
 
 function itemType(entry: SpanEntry): CutItemType {

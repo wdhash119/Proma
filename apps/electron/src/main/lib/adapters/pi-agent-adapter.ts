@@ -1768,6 +1768,8 @@ export function buildLiveCompactExtensionFactories(
         strategy: liveCompact.strategy ?? 'observation_masking',
         penroPreset: liveCompact.penroPreset,
         foldConservatism: liveCompact.foldConservatism,
+        stageFold: liveCompact.stageFold === true,
+        appendOnlyGuard: liveCompact.appendOnlyGuard ?? 'auto',
         ...(liveCompact.contextWindow !== undefined ? { contextWindow: liveCompact.contextWindow } : {}),
         ...(liveCompact.resumeState ? { resumeState: liveCompact.resumeState } : {}),
         ...(runtimeHooks?.onStateChange ? { onStateChange: runtimeHooks.onStateChange } : {}),

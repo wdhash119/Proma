@@ -3,7 +3,7 @@ import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { parseMessageMarkdownBlocks, reconcileMessageMarkdownBlocks } from './message-markdown-blocks'
+import { parseMessageMarkdownBlocks, parseMessageMarkdownBlocksIncremental, reconcileMessageMarkdownBlocks } from './message-markdown-blocks'
 
 describe('聊天 Markdown 顶层分块', () => {
   test('Given 空内容 When 解析 Then 不产生任何块', () => {
@@ -175,5 +175,93 @@ describe('聊天 Markdown 未变块复用同引用', () => {
       false,
     )
     expect(settled[0]?.id).not.toBe(second[0]?.id)
+  })
+})
+
+describe('聊天 Markdown 增量解析一致性', () => {
+  function assertParity(source: string, chunkSize: number): void {
+    let state = parseMessageMarkdownBlocksIncremental(null, '')
+    let streamed = ''
+    for (let index = 0; index < source.length; index += chunkSize) {
+      streamed += source.slice(index, index + chunkSize)
+      state = parseMessageMarkdownBlocksIncremental(state, streamed)
+      expect(state.blocks).toEqual(parseMessageMarkdownBlocks(streamed))
+    }
+  }
+
+  test('Given 同一份源码重复解析 When 增量解析 Then 直接返回同一状态对象', () => {
+    const state = parseMessageMarkdownBlocksIncremental(null, '第一段\n\n第二段')
+    expect(parseMessageMarkdownBlocksIncremental(state, '第一段\n\n第二段')).toBe(state)
+  })
+
+  test('Given 追加新段落 When 增量解析 Then 仅重解析尾部且前缀块保持原对象', () => {
+    const first = parseMessageMarkdownBlocksIncremental(null, '第一段\n\n第二段')
+    const second = parseMessageMarkdownBlocksIncremental(first, '第一段\n\n第二段继续')
+    expect(second.blocks[0]).toBe(first.blocks[0]!)
+    expect(second.blocks).toEqual(parseMessageMarkdownBlocks('第一段\n\n第二段继续'))
+  })
+
+  test('Given 尾块被新内容改造成 setext 标题 When 增量解析 Then 与整篇解析一致', () => {
+    const state = parseMessageMarkdownBlocksIncremental(null, '第一段\n\n第二段')
+    const heading = parseMessageMarkdownBlocksIncremental(state, '第一段\n\n第二段\n---')
+    expect(heading.blocks).toEqual(parseMessageMarkdownBlocks('第一段\n\n第二段\n---'))
+    expect(heading.blocks[1]?.type).toBe('heading')
+  })
+
+  test('Given 列表项跨空行继续 When 增量解析 Then 与整篇解析一致', () => {
+    const state = parseMessageMarkdownBlocksIncremental(null, '前文\n\n- 一\n\n')
+    const next = parseMessageMarkdownBlocksIncremental(state, '前文\n\n- 一\n\n  续列表\n\n后文')
+    expect(next.blocks).toEqual(parseMessageMarkdownBlocks('前文\n\n- 一\n\n  续列表\n\n后文'))
+  })
+
+  test('Given 未闭合围栏继续追加 When 增量解析 Then 闭合后的块与整篇一致', () => {
+    const first = parseMessageMarkdownBlocksIncremental(null, '前文\n\n```ts\nconst a = 1')
+    const closedSource = '前文\n\n```ts\nconst a = 1\nconst b = 2\n```\n\n后文'
+    const closed = parseMessageMarkdownBlocksIncremental(first, closedSource)
+    expect(closed.blocks).toEqual(parseMessageMarkdownBlocks(closedSource))
+  })
+
+  test('Given 追加内容引入链接引用定义 When 增量解析 Then 退回整篇 document 块', () => {
+    const state = parseMessageMarkdownBlocksIncremental(null, '正文 [文档][ref]\n\n')
+    const withDef = '正文 [文档][ref]\n\n[ref]: https://example.com/docs'
+    const next = parseMessageMarkdownBlocksIncremental(state, withDef)
+    expect(next.wholeDocument).toBe(true)
+    expect(next.blocks).toEqual(parseMessageMarkdownBlocks(withDef))
+    expect(next.blocks[0]?.type).toBe('document')
+  })
+
+  test('Given 追加内容引入脚注定义 When 增量解析 Then 退回整篇解析', () => {
+    const state = parseMessageMarkdownBlocksIncremental(null, '第一段\n\n第二段[^1]\n\n')
+    const withFootnote = '第一段\n\n第二段[^1]\n\n[^1]: 脚注内容'
+    const next = parseMessageMarkdownBlocksIncremental(state, withFootnote)
+    expect(next.wholeDocument).toBe(true)
+    expect(next.blocks).toEqual(parseMessageMarkdownBlocks(withFootnote))
+  })
+
+  test('Given 内容被改写或缩短 When 增量解析 Then 退回整篇解析保持一致', () => {
+    const state = parseMessageMarkdownBlocksIncremental(null, '第一段\n\n第二段\n\n第三段')
+    for (const edited of ['改写段落\n\n第二段\n\n第三段', '第一段\n\n第二段']) {
+      const next = parseMessageMarkdownBlocksIncremental(state, edited)
+      expect(next.blocks).toEqual(parseMessageMarkdownBlocks(edited))
+    }
+  })
+
+  test('Given 逐字符流式构建多块文档 When 每步对比整篇解析 Then 结果完全一致', () => {
+    const corpus = [
+      '# 标题\n\n第一段包含 $E = mc^2$。\n\n第二段\n\n- 列表一\n- 列表二\n\n  续列表\n\n```ts\nconst a = 1\n\nconst b = 2\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n> 引用段\n> 第二行\n\n    const x = 1\n\n结尾',
+      '正文引用 [文档][ref]\n\n[ref]: https://example.com/docs\n\n后续段落',
+      '正文[^1]\n\n[^1]: 脚注内容\n\n结尾',
+    ]
+    for (const source of corpus) assertParity(source, 1)
+  })
+
+  test('Given 变长分块追加 When 增量解析 Then 每一步都与整篇解析一致', () => {
+    const source = [
+      '## 小节 A\n\n段落一\n\n- 项目一\n- 项目二\n\n',
+      '段落二带 `code` 与公式 $a+b$。\n\n```json\n{"a": 1}\n```\n\n',
+      '| 名称 | 值 |\n| --- | --- |\n| x | 1 |\n\n',
+      '> 引用一\n> 引用二\n\n最后一段',
+    ].join('')
+    assertParity(source, 7)
   })
 })

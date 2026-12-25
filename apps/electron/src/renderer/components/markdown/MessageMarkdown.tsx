@@ -13,9 +13,10 @@ import * as React from 'react'
 import Markdown, { type Components, type UrlTransform } from 'react-markdown'
 import type { PluggableList } from 'unified'
 import {
-  parseMessageMarkdownBlocks,
+  parseMessageMarkdownBlocksIncremental,
   reconcileMessageMarkdownBlocks,
   type MessageMarkdownBlock,
+  type MessageMarkdownParseState,
 } from '@/lib/message-markdown-blocks'
 import { normalizeChatMarkdownSource } from '@/lib/message-markdown-source'
 import { stabilizeMessageMarkdownStreamTail, demotedPreviewClassName } from '@/lib/message-markdown-stream-tail'
@@ -88,6 +89,7 @@ export const MessageMarkdown = React.memo(function MessageMarkdown({
   isStreaming = false,
 }: MessageMarkdownProps): React.ReactElement {
   const previousBlocksRef = React.useRef<readonly MessageMarkdownBlock[]>([])
+  const parseStateRef = React.useRef<MessageMarkdownParseState | null>(null)
   const [streamParsedSource, setStreamParsedSource] = React.useState(source)
   const latestSourceRef = React.useRef(source)
   const lastParseAtRef = React.useRef(0)
@@ -137,7 +139,11 @@ export const MessageMarkdown = React.memo(function MessageMarkdown({
   )
 
   const blocks = React.useMemo(() => {
-    const parsed = parseMessageMarkdownBlocks(normalizedSource)
+    // 增量解析：只在追加输出时复用冻结前缀块，只重解析尾块所在的尾部文本；
+    // 出现引用/脚注定义、内容被改写或单块文档时自动退回整篇解析。
+    const parseState = parseMessageMarkdownBlocksIncremental(parseStateRef.current, normalizedSource)
+    parseStateRef.current = parseState
+    const parsed = parseState.blocks
     // 流式中先把未定型的尾块降级成纯文本，定型（被空行冻结或自身已闭合）后才换成真元素。
     const stabilized = isStreaming ? stabilizeMessageMarkdownStreamTail(parsed) : parsed
     const reconciled = reconcileMessageMarkdownBlocks(previousBlocksRef.current, stabilized, isStreaming)

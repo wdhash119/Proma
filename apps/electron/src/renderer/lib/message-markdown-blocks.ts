@@ -26,6 +26,37 @@ export interface MessageMarkdownBlock {
   previewType?: string
 }
 
+/**
+ * 增量分块解析状态。
+ *
+ * 保存上一版完整源码、每块在源码中的起始偏移与是否走了整篇回退，
+ * 供下一次追加输出时只重解析最后一个顶层块及之后的尾部。
+ */
+export interface MessageMarkdownParseState {
+  source: string
+  blocks: MessageMarkdownBlock[]
+  startOffsets: number[]
+  /** 是否因链接引用/脚注定义而退化为整篇单块 */
+  wholeDocument: boolean
+}
+
+interface MdastPositionPoint {
+  offset?: number
+}
+
+interface MdastTopLevelNode {
+  type: string
+  depth?: number
+  position?: {
+    start?: MdastPositionPoint
+    end?: MdastPositionPoint
+  }
+}
+
+interface MdastDocument {
+  children: MdastTopLevelNode[]
+}
+
 /** 从 mdast 节点提取几何族；标题携带层级，列表与引用各成一族。 */
 function previewFamilyOf(node: { type: string; depth?: number }): string | undefined {
   switch (node.type) {
@@ -72,6 +103,46 @@ function hashContent(input: string): string {
   return (hash >>> 0).toString(36)
 }
 
+/** 无 offset 的节点（理论上只出现在合成文档中）会被跳过。 */
+function buildBlocks(
+  source: string,
+  tree: MdastDocument,
+): { blocks: MessageMarkdownBlock[]; offsets: number[] } {
+  const blocks: MessageMarkdownBlock[] = []
+  const offsets: number[] = []
+  for (const node of tree.children) {
+    const start = node.position?.start?.offset
+    const end = node.position?.end?.offset
+    if (typeof start !== 'number' || typeof end !== 'number') continue
+    const slice = trimBlankLines(source.slice(start, end))
+    if (slice.length === 0) continue
+    blocks.push({ id: '', source: slice, type: node.type, previewType: previewFamilyOf(node) })
+    offsets.push(start)
+  }
+  return { blocks, offsets }
+}
+
+function emptyParseState(source: string): MessageMarkdownParseState {
+  return { source, blocks: [], startOffsets: [], wholeDocument: false }
+}
+
+/** 整篇解析，返回带起始偏移与回退标记的完整状态 */
+function parseFullState(source: string): MessageMarkdownParseState {
+  if (source.length === 0 || source.trim().length === 0) return emptyParseState(source)
+
+  const tree = markdownProcessor.parse(source) as unknown as MdastDocument
+  // 引用式链接的正文与 definition 必须由同一篇文档解析；拆块会让 [ref] 退化成字面量。
+  // 这类文档整体作为一个块，仍保留空行裁剪以外的全部源码语义。
+  if (tree.children.some(hasDocumentLevelDefinition)) {
+    const whole = trimBlankLines(source)
+    return whole.length > 0
+      ? { source, blocks: [{ id: '', source: whole, type: 'document' }], startOffsets: [0], wholeDocument: true }
+      : emptyParseState(source)
+  }
+  const { blocks, offsets } = buildBlocks(source, tree)
+  return { source, blocks, startOffsets: offsets, wholeDocument: false }
+}
+
 /**
  * 把 Markdown 源码拆成顶层块。
  *
@@ -79,25 +150,55 @@ function hashContent(input: string): string {
  * 无 offset 的节点（理论上只出现在合成文档中）会被跳过。
  */
 export function parseMessageMarkdownBlocks(source: string): MessageMarkdownBlock[] {
-  if (source.length === 0 || source.trim().length === 0) return []
+  return parseFullState(source).blocks
+}
 
-  const tree = markdownProcessor.parse(source)
-  // 引用式链接的正文与 definition 必须由同一篇文档解析；拆块会让 [ref] 退化成字面量。
-  // 这类文档整体作为一个块，仍保留空行裁剪以外的全部源码语义。
-  if (tree.children.some(hasDocumentLevelDefinition)) {
-    const whole = trimBlankLines(source)
-    return whole.length > 0 ? [{ id: '', source: whole, type: 'document' }] : []
+/**
+ * 增量顶层分块解析。
+ *
+ * 仅在「上一版整篇是干净分块 + 新源码以旧源码为前缀」时复用冻结前缀，
+ * 从最后一个顶层块的起始偏移开始重解析尾部：
+ * - 追加内容只可能延长/改造最后一个顶层块或在其后新增块，不会回改更早的块；
+ * - 新尾部若出现链接引用/脚注定义，立即退回整篇解析，保证前置块的引用语义正确；
+ * - 单块文档、内容被改写或缩小时直接整篇解析，不尝试猜测历史边界。
+ */
+export function parseMessageMarkdownBlocksIncremental(
+  previous: MessageMarkdownParseState | null,
+  source: string,
+): MessageMarkdownParseState {
+  if (source.length === 0 || source.trim().length === 0) return emptyParseState(source)
+  if (!previous) return parseFullState(source)
+  if (previous.source === source) return previous
+
+  if (
+    previous.wholeDocument
+    || previous.blocks.length < 2
+    || !source.startsWith(previous.source)
+  ) {
+    return parseFullState(source)
   }
-  const blocks: MessageMarkdownBlock[] = []
-  for (const node of tree.children) {
-    const start = node.position?.start.offset
-    const end = node.position?.end.offset
-    if (typeof start !== 'number' || typeof end !== 'number') continue
-    const slice = trimBlankLines(source.slice(start, end))
-    if (slice.length === 0) continue
-    blocks.push({ id: '', source: slice, type: node.type, previewType: previewFamilyOf(node) })
+
+  const frozenCount = previous.blocks.length - 1
+  const restartOffset = previous.startOffsets[frozenCount]
+  if (typeof restartOffset !== 'number' || restartOffset <= 0) return parseFullState(source)
+
+  const tailSource = source.slice(restartOffset)
+  const tree = markdownProcessor.parse(tailSource) as unknown as MdastDocument
+  // 尾部出现文档级定义：早期块里的引用/脚注可能因此生效，必须整篇重解析
+  if (tree.children.some(hasDocumentLevelDefinition)) return parseFullState(source)
+
+  const tail = buildBlocks(tailSource, tree)
+  if (tail.blocks.length === 0) return parseFullState(source)
+
+  return {
+    source,
+    blocks: [...previous.blocks.slice(0, frozenCount), ...tail.blocks],
+    startOffsets: [
+      ...previous.startOffsets.slice(0, frozenCount),
+      ...tail.offsets.map((offset) => offset + restartOffset),
+    ],
+    wholeDocument: false,
   }
-  return blocks
 }
 
 /**

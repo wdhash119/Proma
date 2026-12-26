@@ -9,24 +9,10 @@
  * 多反引号行内代码）都先整体保护起来，避免把代码字面量误改成数学公式。
  */
 
+import { classifyProtectedMarkdownLines } from './markdown-emphasis'
+
 const PLACEHOLDER = (i: number): string => `\uE000PROMA_LATEX_PROTECT_${i}\uE001`
 const PLACEHOLDER_PATTERN = /\uE000PROMA_LATEX_PROTECT_(\d+)\uE001/g
-
-/** 去掉行首的 blockquote 前缀（`> ` 可连续多层），便于识别引用块内的围栏 */
-function stripBlockquotePrefix(line: string): string {
-  return line.replace(/^(?: {0,3}> ?)+/, '')
-}
-
-/** 围栏起始行：0-3 空格缩进 + 至少三个 ` 或 ~ */
-function matchFenceOpen(line: string): string | null {
-  return stripBlockquotePrefix(line).match(/^ {0,3}(`{3,}|~{3,})/)?.[1] ?? null
-}
-
-/** 围栏结束行：同字符且长度不小于起始围栏，行尾只允许空白 */
-function isFenceClose(line: string, fence: { char: string; length: number }): boolean {
-  const marker = stripBlockquotePrefix(line).match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)?.[1]
-  return !!marker && marker[0] === fence.char && marker.length >= fence.length
-}
 
 /**
  * 保护行内代码跨度（支持多反引号，例如 `` ``a`b`` ``）。
@@ -87,33 +73,11 @@ export function normalizeLatexDelimiters(text: string): string {
     return PLACEHOLDER(i)
   }
 
-  // 先逐行保护块级代码（围栏代码、缩进代码），未闭合围栏一直保护到文本结尾
+  // 先逐行保护块级代码（围栏代码、缩进代码）与多行数学块；
+  // 列表项 / 引用块内紧跟正文的 4+ 空格续行仍是段落正文，继续参与转换。
   const lines = text.split('\n')
-  const protectedLines: string[] = []
-  let fence: { char: string; length: number } | null = null
-
-  for (const line of lines) {
-    if (fence) {
-      protectedLines.push(protect(line))
-      if (isFenceClose(line, fence)) fence = null
-      continue
-    }
-
-    const openMarker = matchFenceOpen(line)
-    if (openMarker) {
-      fence = { char: openMarker[0]!, length: openMarker.length }
-      protectedLines.push(protect(line))
-      continue
-    }
-
-    // 缩进代码块（4 空格或 Tab）。段落续行即便有缩进也一并保护，宁可少转换也不误改代码。
-    if (/^(?: {4}|\t)/.test(line)) {
-      protectedLines.push(protect(line))
-      continue
-    }
-
-    protectedLines.push(line)
-  }
+  const protectedLineFlags = classifyProtectedMarkdownLines(lines)
+  const protectedLines = lines.map((line, index) => (protectedLineFlags[index] ? protect(line) : line))
 
   let working = protectInlineCodeSpans(protectedLines.join('\n'), protect)
 

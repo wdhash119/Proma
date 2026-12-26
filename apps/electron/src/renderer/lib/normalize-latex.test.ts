@@ -44,3 +44,14 @@ describe('LaTeX 分隔符规范化 > 正常转换', () => {
     expect(normalizeLatexDelimiters(source)).toBe(source)
   })
 })
+
+describe('LaTeX 分隔符规范化 > 列表项续行不再是缩进代码', () => {
+  test('Given 列表项内 6 空格续行中的行内公式 When 规范化 Then 正常转为 dollar 形式', () => {
+    expect(normalizeLatexDelimiters('- item\n      \\(x+y\\) 满足')).toBe('- item\n      $x+y$ 满足')
+  })
+
+  test('Given 列表项空行后的缩进代码 When 规范化 Then 保持代码原样', () => {
+    const source = '- item\n\n      \\(x+y\\)'
+    expect(normalizeLatexDelimiters(source)).toBe(source)
+  })
+})

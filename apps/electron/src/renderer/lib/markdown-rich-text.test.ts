@@ -273,3 +273,21 @@ describe('linkify 合成链接防护', () => {
     expect(html).toContain('foo@bar.com')
   })
 })
+
+describe('markdownToHtml 强调分隔符修复', () => {
+  test('Given 算式词内星号与双下划线标识符 When 转 HTML Then 不被当作强调', () => {
+    const html = markdownToHtml('C = O + h*hd + row0*dim; 调用 __init__() 与 __syncthreads()')
+    expect(html).toContain('h*hd')
+    expect(html).toContain('row0*dim')
+    expect(html).not.toContain('<em>')
+    expect(html).toContain('__init__()')
+    expect(html).toContain('__syncthreads()')
+    expect(html).not.toContain('<strong>init')
+  })
+
+  test('Given 正常斜体与多词双下划线粗体 When 转 HTML Then 保留格式', () => {
+    const html = markdownToHtml('*italic* and __bold phrase__')
+    expect(html).toContain('<em>italic</em>')
+    expect(html).toContain('<strong>bold phrase</strong>')
+  })
+})

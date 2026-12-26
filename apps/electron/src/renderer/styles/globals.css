@@ -1572,6 +1572,11 @@ body {
   content: none;
 }
 
+/* 斜体/粗体包裹行内代码时不继承字形倾斜，避免代码看起来像斜体正文（只影响行内 code，不动 pre 内代码块） */
+.prose :not(pre) > code {
+  font-style: normal;
+}
+
 /* ===== FileBrowser 层级引导线：默认隐藏，鼠标悬浮文件树时显示（VS Code 风格） ===== */
 .file-tree-guide {
   opacity: 0;

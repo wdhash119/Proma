@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { normalizeMalformedStrongDelimiters } from './markdown-emphasis'
+import { normalizeInlineEmphasisDelimiters, normalizeMalformedStrongDelimiters } from './markdown-emphasis'
 
 const B = '\\'
 
@@ -104,5 +104,84 @@ describe('markdown 强调修复 > 性能护栏', () => {
   test('Given 引用块内的代码围栏 When 归一化 Then 代码内容不被当成粗体改写', () => {
     const input = '> ```\n> \\*\\*Label:\\*\\*value\n> ```'
     expect(normalizeMalformedStrongDelimiters(input)).toBe(input)
+  })
+})
+
+describe('词内星号修复 > normalizeInlineEmphasisDelimiters', () => {
+  test('Given 算式词内乘号 When 归一化 Then 星号转义为字面量', () => {
+    expect(normalizeInlineEmphasisDelimiters('C pointer = O + h*hd + row0*dim'))
+      .toBe('C pointer = O + h\\*hd + row0\\*dim')
+    expect(normalizeInlineEmphasisDelimiters('elements offset h*96*2=192 bytes'))
+      .toBe('elements offset h\\*96\\*2=192 bytes')
+    expect(normalizeInlineEmphasisDelimiters('RTX 4090*2 cards and 8*8 tiles'))
+      .toBe('RTX 4090\\*2 cards and 8\\*8 tiles')
+  })
+
+  test('Given 词内幂运算双星号 When 归一化 Then 整串转义', () => {
+    expect(normalizeInlineEmphasisDelimiters('x**2 and 2**10')).toBe('x\\*\\*2 and 2\\*\\*10')
+  })
+
+  test('Given 正常斜体与中文斜体 When 归一化 Then 原样保留', () => {
+    const input = '中文这是*重点*内容，English *italic* text and **bold**'
+    expect(normalizeInlineEmphasisDelimiters(input)).toBe(input)
+  })
+
+  test('Given 行内代码 / 链接目标 / HTML 属性 / 行内公式 When 归一化 Then 不转义受保护区域', () => {
+    const input = '`h*hd` [a*b](http://example.com/x*y*z) <span title="a*b">x</span> $h*hd$'
+    expect(normalizeInlineEmphasisDelimiters(input))
+      .toBe('`h*hd` [a\\*b](http://example.com/x*y*z) <span title="a*b">x</span> $h*hd$')
+  })
+
+  test('Given 围栏代码与缩进代码 When 归一化 Then 不改写代码内容', () => {
+    const fenced = '```\na*b and h*hd\n```'
+    expect(normalizeInlineEmphasisDelimiters(fenced)).toBe(fenced)
+    const indented = '    indented a*b and h*hd'
+    expect(normalizeInlineEmphasisDelimiters(indented)).toBe(indented)
+    const afterHeading = '# heading\n    indented a*b'
+    expect(normalizeInlineEmphasisDelimiters(afterHeading)).toBe(afterHeading)
+  })
+
+  test('Given 多行数学块 When 归一化 Then 不改写公式内容', () => {
+    const input = '$$\na*b + c*d\nh*hd\n$$'
+    expect(normalizeInlineEmphasisDelimiters(input)).toBe(input)
+  })
+
+  test('Given 列表项续行中的算式与畸形粗体 When 归一化 Then 续行不再被当成缩进代码', () => {
+    expect(normalizeInlineEmphasisDelimiters('- item\n      continuation h*hd'))
+      .toBe('- item\n      continuation h\\*hd')
+    expect(normalizeMalformedStrongDelimiters('- item\n      **注意:**值'))
+      .toBe('- item\n      **注意:** 值')
+  })
+
+  test('Given 列表项内空行后的缩进代码 When 归一化 Then 保持代码原样', () => {
+    const input = '- item\n\n      **注意:**值 a*b'
+    expect(normalizeMalformedStrongDelimiters(input)).toBe(input)
+    expect(normalizeInlineEmphasisDelimiters(input)).toBe(input)
+  })
+})
+
+describe('双下划线标识符修复 > normalizeInlineEmphasisDelimiters', () => {
+  test('Given 完整双下划线标识符 When 归一化 Then 定界下划线转义为字面量', () => {
+    expect(normalizeInlineEmphasisDelimiters('调用 __init__ 与 __shared__ 内存'))
+      .toBe('调用 \\_\\_init\\_\\_ 与 \\_\\_shared\\_\\_ 内存')
+    expect(normalizeInlineEmphasisDelimiters('self.__dict__ 与 __shfl_down_sync'))
+      .toBe('self.\\_\\_dict\\_\\_ 与 __shfl_down_sync')
+  })
+
+  test('Given 函数式前导双下划线 When 归一化 Then 只转义前导下划线', () => {
+    expect(normalizeInlineEmphasisDelimiters('__syncthreads() 与 __half2float(x)'))
+      .toBe('\\_\\_syncthreads() 与 \\_\\_half2float(x)')
+  })
+
+  test('Given 多词双下划线粗体 / 单下划线变量 / 普通粗体 When 归一化 Then 原样保留', () => {
+    const input = '__bold phrase__ and foo_bar and **bold**'
+    expect(normalizeInlineEmphasisDelimiters(input)).toBe(input)
+  })
+
+  test('Given 行内代码 / 公式 / 围栏代码里的双下划线标识符 When 归一化 Then 不改写', () => {
+    const input = '`__init__` $__shared__$ <span title="__name__">x</span>'
+    expect(normalizeInlineEmphasisDelimiters(input)).toBe(input)
+    const fenced = '```\n__init__()\n```'
+    expect(normalizeInlineEmphasisDelimiters(fenced)).toBe(fenced)
   })
 })

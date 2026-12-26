@@ -1,5 +1,5 @@
 import MarkdownIt from 'markdown-it'
-import { normalizeMalformedStrongDelimiters } from './markdown-emphasis'
+import { normalizeInlineEmphasisDelimiters, normalizeMalformedStrongDelimiters } from './markdown-emphasis'
 
 const VIDEO_EXT_RE = /\.(mp4|webm|ogg|ogv|mov|m4v)(?:[?#].*)?$/i
 const PREVIEW_BLOCK_RE = /^<div\s+[^>]*data-type=(["'])(?:raw-html-block|math-block)\1/i
@@ -441,7 +441,9 @@ function preprocessMarkdown(markdown: string): string {
     .map((chunk) => chunk.code
       ? chunk.text
       : wrapMarkdownDetailsBlocks(separateStandaloneHtmlMediaBlocks(
-        normalizeMarkdownLinePrefixes(normalizeMalformedStrongDelimiters(chunk.text))
+        normalizeMarkdownLinePrefixes(
+          normalizeInlineEmphasisDelimiters(normalizeMalformedStrongDelimiters(chunk.text))
+        )
       )))
     .join('')
 }

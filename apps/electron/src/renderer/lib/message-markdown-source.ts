@@ -6,7 +6,7 @@
  */
 
 import { normalizeLatexDelimiters } from './normalize-latex'
-import { normalizeMalformedStrongDelimiters } from './markdown-emphasis'
+import { normalizeInlineEmphasisDelimiters, normalizeMalformedStrongDelimiters } from './markdown-emphasis'
 
 /**
  * 只裁剪首尾空行，保留首行缩进与尾行空格。
@@ -20,7 +20,9 @@ export function trimOuterBlankLines(source: string): string {
     .replace(/(?:\r?\n[ \t]*)+$/, '')
 }
 
-/** 会话消息完整规范化：裁剪空行 + 修复畸形粗体 + 规范化 LaTeX 分隔符 */
+/** 会话消息完整规范化：裁剪空行 + 修复畸形粗体 + 规范化 LaTeX 分隔符 + 转义代码式强调分隔符 */
 export function normalizeChatMarkdownSource(source: string): string {
-  return normalizeLatexDelimiters(normalizeMalformedStrongDelimiters(trimOuterBlankLines(source)))
+  return normalizeInlineEmphasisDelimiters(
+    normalizeLatexDelimiters(normalizeMalformedStrongDelimiters(trimOuterBlankLines(source)))
+  )
 }

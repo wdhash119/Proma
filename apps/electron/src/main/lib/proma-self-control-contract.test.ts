@@ -82,7 +82,7 @@ describe('Proma 自操作契约', () => {
     const deleteFlow = readAppFile('src/main/lib/agent-session-delete.ts')
 
     // 删除流程已抽取为 IPC 与外部 API 共用的完整清理模块。
-    expect(ipc).toContain('deleteAgentSessionCompletely(id)')
+    expect(ipc).toContain('deleteAgentSessionCompletely(id, { deleteSessionData, deleteDescendants })')
     expect(deleteFlow).toContain('promaSelfController.disposeSession(sessionId)')
   })
 })

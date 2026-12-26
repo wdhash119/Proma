@@ -1810,6 +1810,20 @@ export interface ForkSessionInput {
   forkKind?: 'explore' | 'retry'
 }
 
+/** 删除 Agent 会话时的可选行为。 */
+export interface DeleteAgentSessionOptions {
+  /**
+   * 是否同时删除会话位于 Proma 工作区下的目录与文件（`agent-workspaces/<slug>/<sessionId>`）。
+   * 缺省 true：内部清理与外部 API 保持完整删除；UI 删除弹窗默认显式传 false 保留数据。
+   */
+  deleteSessionData?: boolean
+  /**
+   * 是否级联删除委派子会话（协作/深研子 Agent）。
+   * 缺省 true：外部 API 与内部完整删除保持原有行为；UI 选择「只删这个」时显式传 false。
+   */
+  deleteDescendants?: boolean
+}
+
 /** 快照回退输入（同一会话内回退到指定点） */
 export interface RewindSessionInput {
   /** Proma 会话 ID */

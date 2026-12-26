@@ -155,6 +155,21 @@ function readSessionIndex(roots: StorageRoots): AgentSessionMeta[] {
   return Array.isArray(data?.sessions) ? data.sessions : []
 }
 
+/**
+ * 孤儿判定专用的会话索引读取。
+ *
+ * 索引文件存在但主文件、临时文件与 .bak 都无法解析时返回 null：读失败若退化成
+ * 空引用集，会把全部会话数据误判为孤儿，调用方必须中止扫描/清理。
+ * 索引文件完全不存在（全新安装或从未创建会话）才视为空引用集。
+ */
+function readSessionIndexForOrphanScan(roots: StorageRoots): AgentSessionMeta[] | null {
+  const indexPath = storagePaths(roots).sessionsIndexPath
+  const data = readJsonFileSafe<{ sessions?: AgentSessionMeta[] }>(indexPath)
+  if (Array.isArray(data?.sessions)) return data.sessions
+  if (!existsSync(indexPath) && !existsSync(`${indexPath}.bak`)) return []
+  return null
+}
+
 function readWorkspaceIndex(roots: StorageRoots): AgentWorkspace[] {
   const data = readJsonFileSafe<{ workspaces?: AgentWorkspace[] }>(storagePaths(roots).workspacesIndexPath)
   return Array.isArray(data?.workspaces) ? data.workspaces : []
@@ -167,8 +182,8 @@ function readWorkspaceIndex(roots: StorageRoots): AgentWorkspace[] {
  * 1. `AgentSessionMeta.piSessionFile` —— 唯一直接指向 artifact 文件的字段；
  * 2. `AgentSessionMeta.piEntryBindings` —— 值是 Pi 树内部的 entry ID（UI UUID → entry ID），
  *    不指向文件，因此不贡献引用路径；
- * 3. 运行中会话的 artifact 已在 handleSessionId 时立即写入索引，且新 artifact 的 mtime
- *    必然晚于过期阈值，所以阈值本身构成第二道保护；
+ * 3. 运行中会话的 artifact 已在 handleSessionId 时立即写入索引；清理前还会重新扫描
+ *    并逐条重校验引用，0 天「即时」档不依赖 mtime 阈值兜底；
  * 4. `sdk-config/session-attachments/` 在现有代码中不存在（附件写在会话工作目录
  *    `attachments/` 下），该类目保持「只预览不删除」。
  */
@@ -180,7 +195,11 @@ function collectReferencedArtifacts(sessions: AgentSessionMeta[]): Set<string> {
   return references
 }
 
+/**
+ * 过期截止时间。0 天表示「即时」：不设时间门槛，返回正无穷让所有候选都满足过期条件。
+ */
 function dayCutoff(days: number): number {
+  if (days === 0) return Number.POSITIVE_INFINITY
   const safeDays = Number.isFinite(days) && days > 0 ? days : 30
   return Date.now() - safeDays * 24 * 60 * 60 * 1000
 }
@@ -449,7 +468,10 @@ interface OrphanScanCollection {
 }
 
 function createOrphanScanContext(days: number, roots: StorageRoots): OrphanScanContext {
-  const sessions = readSessionIndex(roots)
+  const sessions = readSessionIndexForOrphanScan(roots)
+  if (sessions === null) {
+    throw new Error(`会话索引无法读取，已中止孤儿数据扫描以避免误判：${storagePaths(roots).sessionsIndexPath}`)
+  }
   return {
     roots,
     cutoff: dayCutoff(days),
@@ -636,7 +658,11 @@ async function collectOrphanEntries(
 }
 
 /** 最近一次扫描的完整路径集合，用于「清理只删预览过的路径」。 */
-let lastScanPreview: { days: number; paths: Map<OrphanCategoryKey, Set<string>> } | null = null
+let lastScanPreview: {
+  days: number
+  configDirKey: string
+  paths: Map<OrphanCategoryKey, Set<string>>
+} | null = null
 
 function toPreview(
   key: OrphanCategoryKey,
@@ -647,6 +673,7 @@ function toPreview(
     label: ORPHAN_CATEGORY_LABELS[key],
     count: entries.length,
     sizeBytes: entries.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+    deletable: !NON_DELETABLE_ORPHAN_CATEGORIES.has(key),
     entries: entries.slice(0, MAX_ORPHAN_ITEM_PREVIEW),
     totalEntries: entries.length,
   }
@@ -672,7 +699,7 @@ export async function scanOrphanData(
   for (const key of order) {
     paths.set(key, new Set((collection.entries.get(key) ?? []).map((entry) => pathKey(entry.path))))
   }
-  lastScanPreview = { days, paths }
+  lastScanPreview = { days, configDirKey: pathKey(roots.configDir), paths }
 
   const categories = order.map((key) => toPreview(key, collection.entries.get(key) ?? []))
   return {
@@ -697,7 +724,10 @@ async function isStillOrphan(
   entryPath: string,
   roots: StorageRoots,
 ): Promise<boolean> {
-  const sessions = readSessionIndex(roots)
+  const sessions = readSessionIndexForOrphanScan(roots)
+  if (sessions === null) {
+    throw new Error(`会话索引无法读取：${storagePaths(roots).sessionsIndexPath}`)
+  }
   const sessionIds = new Set(sessions.map((session) => session.id))
   const paths = storagePaths(roots)
 
@@ -752,8 +782,21 @@ export async function cleanupOrphanData(
     result.errors.push('请先扫描孤儿数据并确认预览结果，再执行清理')
     return result
   }
+  // 预览必须与本次清理的阈值和数据目录一致，避免用旧预览误删或静默跳过。
+  if (preview.days !== days || preview.configDirKey !== pathKey(roots.configDir)) {
+    result.errors.push('清理阈值或数据目录已变化，请重新扫描孤儿数据并确认预览后再清理')
+    return result
+  }
 
-  const collection = await collectOrphanEntries(days, roots)
+  let collection: OrphanScanCollection
+  try {
+    collection = await collectOrphanEntries(days, roots)
+  } catch (error) {
+    result.errors.push(
+      `重新扫描失败，未删除任何数据：${error instanceof Error ? error.message : String(error)}`,
+    )
+    return result
+  }
   const order: OrphanCategoryKey[] = [
     'agent-sessions',
     'sdk-artifacts',
@@ -791,7 +834,17 @@ export async function cleanupOrphanData(
     for (const entry of candidates) {
       const candidateKey = pathKey(entry.path)
       if (!previewedPaths || !previewedPaths.has(candidateKey)) continue
-      if (!(await isStillOrphan(key, entry.path, roots))) {
+      let stillOrphan: boolean
+      try {
+        stillOrphan = await isStillOrphan(key, entry.path, roots)
+      } catch (error) {
+        result.errors.push(
+          `重新校验失败，已停止剩余清理：${error instanceof Error ? error.message : String(error)}`,
+        )
+        lastScanPreview = null
+        return result
+      }
+      if (!stillOrphan) {
         result.errors.push(
           `重新校验后跳过 ${entry.path}：已产生新的引用或索引条目，未删除`,
         )

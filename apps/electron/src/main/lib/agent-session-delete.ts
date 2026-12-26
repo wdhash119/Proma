@@ -6,6 +6,7 @@
  */
 
 import { dirname } from 'node:path'
+import type { DeleteAgentSessionOptions } from '@proma/shared'
 import { deleteAgentSession, getAgentSessionMeta, listAgentSessions, listDelegatedDescendantSessionIds } from './agent-session-manager'
 import { clearAgentQueuedMessages, stopAgentAndDrain } from './agent-service'
 import {
@@ -68,21 +69,27 @@ async function cleanupSessionResources(sessionId: string): Promise<void> {
  *
  * 调用方无需再单独调用 stopSession/deleteAgentSession；重复删除不存在的会话应视为无害。
  */
-export async function deleteAgentSessionCompletely(id: string): Promise<void> {
-  const descendantIds = listDelegatedDescendantSessionIds(id)
+export async function deleteAgentSessionCompletely(
+  id: string,
+  options?: DeleteAgentSessionOptions,
+): Promise<void> {
+  const deleteSessionData = options?.deleteSessionData !== false
+  const deleteDescendants = options?.deleteDescendants !== false
+  const descendantIds = deleteDescendants ? listDelegatedDescendantSessionIds(id) : []
   const allIds = [...descendantIds, id]
   const attachedFiles = allIds.flatMap((sessionId) => getAgentSessionMeta(sessionId)?.attachedFiles ?? [])
 
   // 先清理并删除子会话，再删除主会话；单个子会话失败不阻塞其余会话删除。
+  // 主会话的删除选项必须原样传给被级联的子会话，避免只保留父目录数据。
   for (const childId of descendantIds) {
     try {
       await cleanupSessionResources(childId)
-      deleteAgentSession(childId)
+      deleteAgentSession(childId, { deleteSessionData })
     } catch (error) {
       console.warn(`[Agent 会话] 级联删除委派子会话失败 (${childId}):`, error)
     }
   }
   await cleanupSessionResources(id)
-  deleteAgentSession(id)
+  deleteAgentSession(id, { deleteSessionData })
   releaseAttachedFileWatchers(attachedFiles)
 }

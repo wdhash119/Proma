@@ -5,7 +5,9 @@ import {
   describeRunningSessionsBlock,
   formatBytes,
   formatMigratedAt,
+  formatOrphanCleanupDays,
   getMigrationPercent,
+  normalizeOrphanCleanupDays,
 } from './data-management'
 
 function progress(patch: Partial<DataMigrationProgress>): DataMigrationProgress {
@@ -61,6 +63,30 @@ describe('数据迁移进度换算', () => {
     for (const phase of ['scan', 'copy', 'verify', 'done', 'error'] as const) {
       expect(MIGRATION_PHASE_LABELS[phase].length).toBeGreaterThan(0)
     }
+  })
+})
+
+describe('孤儿清理阈值', () => {
+  test('Given 合法阈值 When 归一化 Then 保留 0/7/30/90', () => {
+    expect(normalizeOrphanCleanupDays(0)).toBe(0)
+    expect(normalizeOrphanCleanupDays(7)).toBe(7)
+    expect(normalizeOrphanCleanupDays(30)).toBe(30)
+    expect(normalizeOrphanCleanupDays(90)).toBe(90)
+  })
+
+  test('Given 缺省或非法值 When 归一化 Then 回落 30 天', () => {
+    expect(normalizeOrphanCleanupDays(undefined)).toBe(30)
+    expect(normalizeOrphanCleanupDays(null)).toBe(30)
+    expect(normalizeOrphanCleanupDays('7')).toBe(30)
+    expect(normalizeOrphanCleanupDays(1)).toBe(30)
+    expect(normalizeOrphanCleanupDays(-1)).toBe(30)
+  })
+
+  test('Given 阈值 When 格式化 Then 0 显示即时，其余显示天数', () => {
+    expect(formatOrphanCleanupDays(0)).toBe('即时')
+    expect(formatOrphanCleanupDays(7)).toBe('7 天')
+    expect(formatOrphanCleanupDays(30)).toBe('30 天')
+    expect(formatOrphanCleanupDays(90)).toBe('90 天')
   })
 })
 

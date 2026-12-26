@@ -74,6 +74,16 @@ export function formatMigratedAt(iso: string | undefined): string | null {
   })
 }
 
+/** 归一化孤儿清理阈值：只接受 0（即时）/7/30/90，其余回落 30。 */
+export function normalizeOrphanCleanupDays(value: unknown): number {
+  return value === 0 || value === 7 || value === 30 || value === 90 ? value : 30
+}
+
+/** 孤儿清理阈值展示文案：0 显示「即时」，其余显示「N 天」。 */
+export function formatOrphanCleanupDays(days: number): string {
+  return days === 0 ? '即时' : `${days} 天`
+}
+
 /** 有运行中会话时禁用迁移/删除/回滚的原因文案；没有则返回 null。 */
 export function describeRunningSessionsBlock(runningSessions: number): string | null {
   if (!Number.isFinite(runningSessions) || runningSessions <= 0) return null

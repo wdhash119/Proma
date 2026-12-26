@@ -57,7 +57,9 @@ import {
   describeRunningSessionsBlock,
   formatBytes,
   formatMigratedAt,
+  formatOrphanCleanupDays,
   getMigrationPercent,
+  normalizeOrphanCleanupDays,
   type StorageStats,
 } from './data-management'
 
@@ -199,7 +201,7 @@ export function DataManagementSettings(): React.ReactElement {
     window.electronAPI.getSettings().then((settings) => {
       setAutoCleanupTemp(settings.autoCleanupTempOnStart !== false)
       setArchivedDays(settings.autoCleanupArchivedDays ?? 0)
-      setOrphanDays(settings.orphanCleanupDays ?? 30)
+      setOrphanDays(normalizeOrphanCleanupDays(settings.orphanCleanupDays))
       setAutoCleanupOrphans(settings.autoCleanupOrphansOnStart === true)
     }).catch(console.error)
   }, [loadRootInfo, loadStats])
@@ -214,6 +216,12 @@ export function DataManagementSettings(): React.ReactElement {
   const runningBlock = rootInfo ? describeRunningSessionsBlock(rootInfo.runningSessions) : null
   const rootBusy = migrating || deletingOld || rollingBack || preflightLoading
   const migrationBlocked = runningBlock !== null || rootBusy
+  const scanCategories = orphanScan?.categories.filter((cat) => cat.count > 0) ?? []
+  const deletableCategories = scanCategories.filter((cat) => cat.deletable)
+  const previewOnlyCategories = scanCategories.filter((cat) => !cat.deletable)
+  const deletableCount = deletableCategories.reduce((sum, cat) => sum + cat.count, 0)
+  const deletableSizeBytes = deletableCategories.reduce((sum, cat) => sum + cat.sizeBytes, 0)
+  const previewOnlyCount = previewOnlyCategories.reduce((sum, cat) => sum + cat.count, 0)
 
   const handleCleanTemp = async (): Promise<void> => {
     setCleaningTemp(true)
@@ -277,10 +285,13 @@ export function DataManagementSettings(): React.ReactElement {
     try {
       const result = await window.electronAPI.storage.scanOrphans(orphanDays)
       setOrphanScan(result)
-      setExpandedCategory(result.categories[0]?.key ?? null)
+      setExpandedCategory(result.categories.find((cat) => cat.count > 0)?.key ?? null)
       if (result.totalCount === 0) toast.success('没有发现可清理的过期数据')
     } catch (e) {
       console.error('[数据管理] 扫描孤儿数据失败:', e)
+      // 扫描失败时清空旧预览，避免继续对过期结果执行清理。
+      setOrphanScan(null)
+      setExpandedCategory(null)
       toast.error(e instanceof Error ? e.message : '扫描孤儿数据失败')
     } finally {
       setScanningOrphans(false)
@@ -290,7 +301,7 @@ export function DataManagementSettings(): React.ReactElement {
   const handleCleanupOrphans = async (): Promise<void> => {
     setCleaningOrphans(true)
     try {
-      const result = await window.electronAPI.storage.cleanupOrphans(orphanDays)
+      const result = await window.electronAPI.storage.cleanupOrphans(orphanScan?.days ?? orphanDays)
       setOrphanResult(result)
       setCleanupConfirmOpen(false)
       setOrphanScan(null)
@@ -496,7 +507,7 @@ export function DataManagementSettings(): React.ReactElement {
 
           <SettingsRow
             label="过期孤儿数据"
-            description="已无会话或索引引用的会话消息、Pi 产物、无主工作区和遗留 SDK 目录；按最后修改时间超过所选天数判定"
+            description="已无会话或索引引用的会话消息、Pi 产物、无主工作区和遗留 SDK 目录；按最后修改时间超过所选阈值判定，选择「即时」不设时间门槛"
           >
             <div className="flex items-center gap-2">
               <Select value={String(orphanDays)} onValueChange={(value) => void handleOrphanDaysChange(value)}>
@@ -504,6 +515,7 @@ export function DataManagementSettings(): React.ReactElement {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="0">即时</SelectItem>
                   <SelectItem value="7">7 天</SelectItem>
                   <SelectItem value="30">30 天</SelectItem>
                   <SelectItem value="90">90 天</SelectItem>
@@ -557,15 +569,15 @@ export function DataManagementSettings(): React.ReactElement {
                 </span>
               </div>
               <span className="text-xs text-muted-foreground tabular-nums">
-                阈值 {orphanScan.days} 天 · {new Date(orphanScan.scannedAt).toLocaleTimeString('zh-CN')}
+                阈值 {formatOrphanCleanupDays(orphanScan.days)} · {new Date(orphanScan.scannedAt).toLocaleTimeString('zh-CN')}
               </span>
             </div>
 
-            {orphanScan.categories.length === 0 ? (
+            {scanCategories.length === 0 ? (
               <p className="text-sm text-muted-foreground">没有发现可清理的过期数据。</p>
             ) : (
               <div className="space-y-1">
-                {orphanScan.categories.map((cat) => {
+                {scanCategories.map((cat) => {
                   const expanded = expandedCategory === cat.key
                   return (
                     <div key={cat.key} className="overflow-hidden rounded-lg border border-border/40">
@@ -580,6 +592,11 @@ export function DataManagementSettings(): React.ReactElement {
                             className={cn('shrink-0 text-muted-foreground transition-transform', expanded && 'rotate-90')}
                           />
                           <span className="truncate text-foreground">{cat.label}</span>
+                          {!cat.deletable && (
+                            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              仅预览
+                            </span>
+                          )}
                         </span>
                         <span className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground tabular-nums">
                           <span>{cat.count} 项</span>
@@ -621,7 +638,7 @@ export function DataManagementSettings(): React.ReactElement {
                 variant="destructive"
                 size="sm"
                 onClick={() => setCleanupConfirmOpen(true)}
-                disabled={cleaningOrphans || orphanScan.totalCount === 0}
+                disabled={cleaningOrphans || deletableCount === 0}
                 className="gap-1.5"
               >
                 <Trash2 size={13} />
@@ -861,16 +878,21 @@ export function DataManagementSettings(): React.ReactElement {
       >
         <div className="space-y-2 text-sm">
           <p>
-            将永久删除 {orphanScan?.totalCount ?? 0} 项无引用数据，合计约 {formatBytes(orphanScan?.totalSizeBytes ?? 0)}。删除后无法恢复。
+            将永久删除 {deletableCount} 项无引用数据，合计约 {formatBytes(deletableSizeBytes)}。删除后无法恢复。
           </p>
-          {orphanScan && orphanScan.categories.length > 0 && (
+          {deletableCategories.length > 0 && (
             <ul className="space-y-0.5 text-xs">
-              {orphanScan.categories.map((cat) => (
+              {deletableCategories.map((cat) => (
                 <li key={cat.key}>
                   {cat.label}：{cat.count} 项（{formatBytes(cat.sizeBytes)}）
                 </li>
               ))}
             </ul>
+          )}
+          {previewOnlyCount > 0 && (
+            <p className="text-xs text-muted-foreground">
+              另有 {previewOnlyCount} 项仅预览数据（引用关系无法确认），不会删除。
+            </p>
           )}
           <p className="text-xs">已归档会话的索引条目会保留，会话消息与产物按上面的规则回收。</p>
         </div>

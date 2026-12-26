@@ -77,9 +77,11 @@ describe('数据管理设置页注册与页面契约', () => {
     ]) {
       expect(page).toContain(field)
     }
-    // 过期阈值提供 7/30/90 天三档。
+    // 过期阈值提供 即时/7/30/90 四档，0 表示即时（不设时间门槛）。
+    expect(page).toContain('<SelectItem value="0">即时</SelectItem>')
     expect(page).toContain('<SelectItem value="7">7 天</SelectItem>')
     expect(page).toContain('<SelectItem value="30">30 天</SelectItem>')
     expect(page).toContain('<SelectItem value="90">90 天</SelectItem>')
+    expect(page).toContain('formatOrphanCleanupDays(orphanScan.days)')
   })
 })

@@ -1546,6 +1546,54 @@ describe('Live Compact sidecar 清理', () => {
   })
 })
 
+describe('删除会话数据选项', () => {
+  function writeWorkspaceSessionFixture(sessionId: string): string {
+    writeAgentWorkspacesIndex([
+      { id: 'workspace-a', name: '工作区 A', slug: 'workspace-a', createdAt: 1, updatedAt: 1 },
+    ])
+    writeAgentSessionsIndex([{
+      id: sessionId,
+      title: '删除数据选项会话',
+      workspaceId: 'workspace-a',
+      createdAt: 1,
+      updatedAt: 1,
+    }])
+    writeAgentSessionJsonl(sessionId, [
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: '你好' }] } }),
+    ])
+    const sessionDir = join(tempHome, '.proma', 'agent-workspaces', 'workspace-a', sessionId)
+    mkdirSync(join(sessionDir, 'attachments'), { recursive: true })
+    writeFileSync(join(sessionDir, 'plan.md'), '保留文件', 'utf-8')
+    writeFileSync(join(sessionDir, 'attachments', 'note.txt'), '附件内容', 'utf-8')
+    return sessionDir
+  }
+
+  test('Given deleteSessionData=false When 删除会话 Then 会话记录删除但工作区目录与文件保留', () => {
+    const id = 'session-keep-workspace-data'
+    const sessionDir = writeWorkspaceSessionFixture(id)
+
+    manager.deleteAgentSession(id, { deleteSessionData: false })
+
+    expect(manager.getAgentSessionMeta(id)).toBeUndefined()
+    expect(existsSync(join(tempHome, '.proma', 'agent-sessions', `${id}.jsonl`))).toBe(false)
+    expect(existsSync(join(sessionDir, 'plan.md'))).toBe(true)
+    expect(existsSync(join(sessionDir, 'attachments', 'note.txt'))).toBe(true)
+  })
+
+  test('Given 缺省或 deleteSessionData=true When 删除会话 Then 工作区会话目录整体删除', () => {
+    const cases: Array<[string, { deleteSessionData?: boolean } | undefined]> = [
+      ['session-delete-workspace-data-default', undefined],
+      ['session-delete-workspace-data-explicit', { deleteSessionData: true }],
+    ]
+
+    for (const [id, options] of cases) {
+      const sessionDir = writeWorkspaceSessionFixture(id)
+      manager.deleteAgentSession(id, options)
+      expect(existsSync(sessionDir)).toBe(false)
+    }
+  })
+})
+
 describe('后台元数据不改变归档态', () => {
   test('Given 已归档会话 When 仅写入 PR 状态或检出日志 Then 保持归档且不刷新排序时间', () => {
     writeAgentSessionsIndex([{

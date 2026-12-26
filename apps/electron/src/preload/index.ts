@@ -26,6 +26,7 @@ import type {
   FileDialogResult,
   FileOrFolderDialogResult,
   AgentSessionMeta,
+  DeleteAgentSessionOptions,
   AgentActiveSessionSnapshot,
   AgentSdkMessagesRequest,
   AgentSdkMessagesResponse,
@@ -607,8 +608,8 @@ export interface ElectronAPI {
   /** 主进程推送：会话的变更请求状态已更新 */
   onChangeRequestsChanged: (callback: (payload: { sessionIds: string[] }) => void) => () => void
 
-  /** 删除 Agent 会话 */
-  deleteAgentSession: (id: string) => Promise<void>
+  /** 删除 Agent 会话；deleteSessionData=true 时同时清理 Proma 工作区下的会话目录与文件 */
+  deleteAgentSession: (id: string, options?: DeleteAgentSessionOptions) => Promise<void>
 
   /** 切换 Agent 会话置顶状态 */
   togglePinAgentSession: (id: string) => Promise<AgentSessionMeta>
@@ -1853,8 +1854,8 @@ const electronAPI: ElectronAPI = {
     return () => { ipcRenderer.removeListener(CHANGE_REQUESTS_IPC_CHANNELS.CHANGED, listener) }
   },
 
-  deleteAgentSession: (id: string) => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.DELETE_SESSION, id)
+  deleteAgentSession: (id: string, options?: DeleteAgentSessionOptions) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.DELETE_SESSION, id, options)
   },
 
   togglePinAgentSession: (id: string) => {

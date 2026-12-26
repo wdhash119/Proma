@@ -556,7 +556,7 @@ export interface AppSettings {
   autoCleanupTempOnStart?: boolean
   /** 自动清理 N 天前已归档会话的 SDK 数据（0 = 禁用，默认 0） */
   autoCleanupArchivedDays?: number
-  /** 过期孤儿数据的天数阈值（7 / 30 / 90，缺省 30） */
+  /** 过期孤儿数据的天数阈值（0=即时，7 / 30 / 90，缺省 30） */
   orphanCleanupDays?: number
   /** 启动时自动清理过期孤儿数据，默认关闭 */
   autoCleanupOrphansOnStart?: boolean
@@ -801,6 +801,8 @@ export interface OrphanCategoryPreview {
   label: string
   count: number
   sizeBytes: number
+  /** 是否可以清理删除；false 表示引用关系无法确认，仅预览 */
+  deletable: boolean
   /** 每类最多 200 条明细 */
   entries: OrphanEntry[]
   totalEntries: number

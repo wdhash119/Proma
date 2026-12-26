@@ -22,6 +22,7 @@ import {
   getAgentSessionsDir,
   getAgentSessionMessagesPath,
   getAgentSessionWorkspacePath,
+  resolveAgentSessionWorkspacePath,
   getAgentWorkspacePath,
   getSdkConfigDir,
 } from './config-paths'
@@ -50,6 +51,7 @@ import type {
   SessionCheckoutEntry,
   AgentSdkMessagesResponse,
   AgentSdkMessagesDelta,
+  DeleteAgentSessionOptions,
 } from '@proma/shared'
 import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
 // 旧格式 → SDKMessage 的转换逻辑下沉到 @proma/session-core 作为唯一真源，避免主进程与渲染层各存一份。
@@ -1185,9 +1187,12 @@ export function updateAgentSessionMeta(
 }
 
 /**
- * 删除会话
+ * 删除会话。
+ *
+ * 默认保持完整清理语义（含 Proma 工作区下的会话目录）；传入
+ * `{ deleteSessionData: false }` 时保留该目录与文件，供删除弹窗默认不勾选时使用。
  */
-export function deleteAgentSession(id: string): void {
+export function deleteAgentSession(id: string, options?: DeleteAgentSessionOptions): void {
   const index = readIndex()
   const idx = index.sessions.findIndex((s) => s.id === id)
 
@@ -1227,12 +1232,12 @@ export function deleteAgentSession(id: string): void {
     console.warn(`[Agent 会话] 清理关联外部 API Key 失败 (${id}):`, error)
   }
 
-  // 清理 session 工作目录
-  if (removed.workspaceId) {
+  // 清理 session 工作目录（仅在需要清理会话数据时；默认保留由调用方显式控制）
+  if (options?.deleteSessionData !== false && removed.workspaceId) {
     const ws = getAgentWorkspace(removed.workspaceId)
     if (ws) {
       try {
-        const sessionDir = getAgentSessionWorkspacePath(ws.slug, id)
+        const sessionDir = resolveAgentSessionWorkspacePath(ws.slug, id)
         if (existsSync(sessionDir)) {
           rmSyncWithRetry(sessionDir, { recursive: true, force: true })
           console.log(`[Agent 会话] 已清理 session 工作目录: ${sessionDir}`)
@@ -1250,7 +1255,7 @@ export function deleteAgentSession(id: string): void {
 /**
  * 删除 Live Compact 的 sidecar 存档（`<piSessionFile>.spine.jsonl`）。
  *
- * 现状：Pi session artifact 本身不随会话删除（只删 Proma 消息文件与 session 工作目录），
+ * 现状：Pi session artifact 本身不随会话删除（只删 Proma 消息文件与可选的 session 工作目录），
  * 所以这里只清 Proma 自己写在 artifact 旁边的存档文件，不动 artifact。
  * 存档是可选衍生物：不存在就跳过，删除失败只告警，不影响会话删除主流程。
  */

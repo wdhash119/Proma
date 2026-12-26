@@ -644,6 +644,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
   /** 待删除对话 ID，非空时显示确认弹窗 */
   const [pendingDeleteId, setPendingDeleteId] = React.useState<string | null>(null)
+  /** 是否同时删除位于 Proma 工作区下的会话目录与文件；默认不勾选以保留数据 */
+  const [deleteSessionData, setDeleteSessionData] = React.useState(false)
   /** 待删除项目 ID，非空时显示项目删除确认弹窗 */
   const [pendingDeleteWorkspaceId, setPendingDeleteWorkspaceId] = React.useState<string | null>(null)
   /** 管家远程指挥设置弹窗：仅管家项目分组菜单可打开，白名单为空时全部拒绝。 */
@@ -1016,6 +1018,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
   /** 请求删除对话（弹出确认框） */
   const handleRequestDelete = React.useCallback((id: string): void => {
+    setDeleteSessionData(false)
     setPendingDeleteId(id)
   }, [])
 
@@ -1024,6 +1027,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     if (!pendingDeleteId) return
 
     const sessionId = pendingDeleteId
+    const deleteOptions = { deleteSessionData, deleteDescendants: cascade }
     // activeSessionId 会把 Preview Tab 归一化为其所属 Agent 会话，不能只比较 Tab ID。
     const deletingActiveSession = activeSessionId === sessionId
     // 级联删除时在发起 IPC 前固定子会话快照，确保删除范围与弹窗展示一致，
@@ -1038,7 +1042,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         const failedChildIds: string[] = []
         for (const childId of childIds) {
           try {
-            await window.electronAPI.deleteAgentSession(childId)
+            await window.electronAPI.deleteAgentSession(childId, deleteOptions)
           } catch (error) {
             console.error(`[侧边栏] 级联删除子会话失败 (${childId}):`, error)
             failedChildIds.push(childId)
@@ -1060,7 +1064,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       }
 
       // 先由主进程确认删除成功，再清理本地状态；失败时保留当前会话与输入，避免假删除。
-      await window.electronAPI.deleteAgentSession(sessionId)
+      await window.electronAPI.deleteAgentSession(sessionId, deleteOptions)
       // 刷新失败不应中断已成功删除会话的本地收尾，否则会残留一个指向已删除数据的 Tab。
       await refreshAgentSidebarSessions(viewMode === 'archived').catch((refreshError) => {
         console.error('[侧边栏] 刷新 Agent 会话列表失败:', refreshError)
@@ -1105,6 +1109,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       toast.error('删除 Agent 会话失败，请重试')
     } finally {
       setPendingDeleteId(null)
+      setDeleteSessionData(false)
     }
   }
 
@@ -2210,14 +2215,18 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   const deleteDialog = (
     <AlertDialog
       open={pendingDeleteId !== null}
-      onOpenChange={(open) => { if (!open) setPendingDeleteId(null) }}
+      onOpenChange={(open) => {
+        if (open) return
+        setPendingDeleteId(null)
+        setDeleteSessionData(false)
+      }}
     >
       <AlertDialogContent
         onKeyDown={(e) => {
           if (e.key !== 'Enter') return
-          // 若焦点已在某个 Action 按钮上，让按钮自身的 onClick 处理（避免重复触发）
+          // 若焦点已在按钮或复选框上，让控件自身处理，避免 Enter 误删会话。
           const target = e.target as HTMLElement
-          if (target.closest('button[role="menuitem"], button[data-radix-dialog-action], button')) return
+          if (target.closest('button, input, textarea, select, [role="checkbox"]')) return
           e.preventDefault()
           // 有子会话时默认不级联，避免 Enter 误删子会话
           void handleConfirmDelete(false)
@@ -2231,6 +2240,20 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               : '删除后将无法恢复，确定要删除这个对话吗？'}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/60 bg-muted/25 px-3 py-2.5 text-left text-sm">
+          <input
+            type="checkbox"
+            checked={deleteSessionData}
+            onChange={(event) => setDeleteSessionData(event.target.checked)}
+            className="mt-0.5 size-4 shrink-0 accent-primary"
+          />
+          <span className="min-w-0">
+            <span className="block font-medium text-foreground">删除会话数据</span>
+            <span className="mt-0.5 block text-xs leading-5 text-muted-foreground">
+              同时清理被删除会话在 Proma 工作区下的目录和文件；不勾选则保留，可稍后在「设置 → 数据管理」中清理。
+            </span>
+          </span>
+        </label>
         <AlertDialogFooter>
           <AlertDialogCancel>取消</AlertDialogCancel>
           {pendingDeleteChildCount > 0 ? (

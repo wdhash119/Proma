@@ -26,7 +26,7 @@ import {
   logRendererDiagnostic,
   normalizeRendererDiagnosticReport,
 } from './lib/app-diagnostics-logger'
-import type { CollaborationBoardState } from '@proma/shared'
+import type { CollaborationBoardState, DeleteAgentSessionOptions } from '@proma/shared'
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
@@ -2688,8 +2688,12 @@ export function registerIpcHandlers(): void {
   // 删除 Agent 会话
   ipcMain.handle(
     AGENT_IPC_CHANNELS.DELETE_SESSION,
-    async (_, id: string): Promise<void> => {
-      await deleteAgentSessionCompletely(id)
+    async (_, id: string, options?: DeleteAgentSessionOptions): Promise<void> => {
+      // 仅当调用方显式传入 false 才保留工作区会话数据或跳过子会话级联；
+      // 旧调用方与内部流程维持原有完整删除行为。
+      const deleteSessionData = options?.deleteSessionData !== false
+      const deleteDescendants = options?.deleteDescendants !== false
+      await deleteAgentSessionCompletely(id, { deleteSessionData, deleteDescendants })
     }
   )
 
@@ -5288,9 +5292,9 @@ export function registerIpcHandlers(): void {
     return cleanupTempFiles()
   })
 
-  /** 孤儿清理阈值只接受 7/30/90，其他值一律按 30 处理。 */
+  /** 孤儿清理阈值只接受 0（即时）/7/30/90，其他值一律按 30 处理。 */
   const normalizeOrphanCleanupDays = (value: unknown): number => {
-    return value === 7 || value === 30 || value === 90 ? value : 30
+    return value === 0 || value === 7 || value === 30 || value === 90 ? value : 30
   }
 
   ipcMain.handle(STORAGE_IPC_CHANNELS.SCAN_ORPHANS, async (_, days: unknown) => {

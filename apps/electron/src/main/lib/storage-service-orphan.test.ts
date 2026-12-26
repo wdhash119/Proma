@@ -295,6 +295,8 @@ describe('孤儿会话 JSONL 与 legacy SDK 目录', () => {
 
     const scan = await scanOrphanData(30, { configDir })
     expect(category(scan, 'session-attachments')?.count).toBe(1)
+    expect(category(scan, 'session-attachments')?.deletable).toBe(false)
+    expect(category(scan, 'agent-sessions')?.deletable).toBe(true)
 
     const cleanup = await cleanupOrphanData(30, { configDir })
     expect(existsSync(attachment)).toBe(true)
@@ -307,6 +309,62 @@ describe('孤儿会话 JSONL 与 legacy SDK 目录', () => {
     expect(scan.totalCount).toBe(0)
     expect(scan.totalSizeBytes).toBe(0)
     expect(scan.categories.every((item) => item.count === 0)).toBe(true)
+  })
+})
+
+describe('孤儿清理边界与即时阈值', () => {
+  test('Given 全新产生的孤儿数据 When 以即时阈值扫描与清理 Then 不等过期直接清理', async () => {
+    const configDir = makeConfigDir()
+    const freshSession = writeFile(configDir, join('agent-sessions', `${FRESH_ORPHAN_ID}.jsonl`), 'line')
+    const referenced = writeFile(configDir, join('agent-sessions', `${ACTIVE_ID}.jsonl`), 'line')
+    const freshArtifact = writeFile(configDir, join('sdk-config', 'sessions', 'fresh-orphan.jsonl'), 'artifact')
+    const freshDir = join(configDir, 'agent-workspaces', WORKSPACE_SLUG, FRESH_ORPHAN_ID)
+    writeFile(configDir, join('agent-workspaces', WORKSPACE_SLUG, FRESH_ORPHAN_ID, 'plan.md'), 'plan')
+    writeIndexes(configDir, [{ id: ACTIVE_ID, title: 'active', updatedAt: Date.now() }])
+
+    const scan = await scanOrphanData(0, { configDir })
+    expect(scan.days).toBe(0)
+    expect(category(scan, 'agent-sessions')?.count).toBe(1)
+    expect(category(scan, 'sdk-artifacts')?.count).toBe(1)
+    expect(category(scan, 'orphan-workspaces')?.count).toBe(1)
+
+    const cleanup = await cleanupOrphanData(0, { configDir })
+    expect(cleanup.deletedCount).toBe(3)
+    expect(existsSync(freshSession)).toBe(false)
+    expect(existsSync(freshArtifact)).toBe(false)
+    expect(existsSync(freshDir)).toBe(false)
+    expect(existsSync(referenced)).toBe(true)
+  })
+
+  test('Given 会话索引损坏 When 扫描或清理 Then 中止并避免误删会话数据', async () => {
+    const configDir = makeConfigDir()
+    const sessionFile = writeFile(configDir, join('agent-sessions', `${ORPHAN_ID}.jsonl`), 'line')
+    writeIndexes(configDir, [])
+    await scanOrphanData(0, { configDir })
+
+    // 主索引与备份都损坏：readJsonFileSafe 返回 null，不能退化成空引用集。
+    writeFileSync(join(configDir, 'agent-sessions.json'), '{ broken', 'utf-8')
+    writeFileSync(join(configDir, 'agent-sessions.json.bak'), '{ broken', 'utf-8')
+
+    await expect(scanOrphanData(0, { configDir })).rejects.toThrow(/会话索引无法读取/)
+
+    const cleanup = await cleanupOrphanData(0, { configDir })
+    expect(cleanup.deletedCount).toBe(0)
+    expect(existsSync(sessionFile)).toBe(true)
+    expect(cleanup.errors.some((error) => error.includes('重新扫描失败'))).toBe(true)
+  })
+
+  test('Given 扫描与清理阈值不一致 When 清理 Then 拒绝删除并提示重新扫描', async () => {
+    const configDir = makeConfigDir()
+    writeIndexes(configDir, [])
+    const orphan = writeFile(configDir, join('agent-sessions', `${ORPHAN_ID}.jsonl`), 'line')
+    age(orphan, 60)
+    await scanOrphanData(30, { configDir })
+
+    const cleanup = await cleanupOrphanData(0, { configDir })
+    expect(cleanup.deletedCount).toBe(0)
+    expect(existsSync(orphan)).toBe(true)
+    expect(cleanup.errors.some((error) => error.includes('重新扫描孤儿数据'))).toBe(true)
   })
 })
 

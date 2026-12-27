@@ -101,6 +101,8 @@ export function SessionApiDialog({
   const [showCreateConfirm, setShowCreateConfirm] = React.useState(false)
   const [snippetTab, setSnippetTab] = React.useState<SnippetTab>('openai-python')
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+  /** 已签发 Key 的显示状态：按 tokenId 记录，关闭弹窗或切换作用域时清空 */
+  const [revealedKeyIds, setRevealedKeyIds] = React.useState<Record<string, boolean>>({})
 
   const activeScopeSessionId = scopeTab === 'global' ? GLOBAL_EXTERNAL_API_SESSION_ID : sessionId
   const scopeTabRef = React.useRef(scopeTab)
@@ -131,11 +133,13 @@ export function SessionApiDialog({
     if (open) {
       setFreshToken(null)
       setRevealFreshToken(false)
+      setRevealedKeyIds({})
       void loadData()
     } else {
-      // 关闭弹窗不保留明文 Key
+      // 关闭弹窗不保留已展开的明文 Key
       setFreshToken(null)
       setRevealFreshToken(false)
+      setRevealedKeyIds({})
       setCopiedKey(null)
       setConfirmRevokeId(null)
       setShowCreateConfirm(false)
@@ -191,7 +195,7 @@ export function SessionApiDialog({
         setTokens((prev) => [result.record, ...prev])
         setTokenName('')
         toast.success(requestScope === 'global' ? '已生成全局编排 API Key' : '已生成会话 API Key', {
-          description: '明文仅展示一次，请及时保存',
+          description: '可随时在下方列表再次显示或复制',
         })
       } else {
         // 创建期间切换了作用域：不把旧作用域结果混入当前列表，重新拉取当前列表。
@@ -233,6 +237,12 @@ export function SessionApiDialog({
       const removed = await window.electronAPI.revokeSessionApiToken(tokenId)
       if (removed) {
         setTokens((prev) => prev.filter((item) => item.id !== tokenId))
+        setRevealedKeyIds((prev) => {
+          if (!prev[tokenId]) return prev
+          const next = { ...prev }
+          delete next[tokenId]
+          return next
+        })
         if (freshToken && tokens.find((item) => item.id === tokenId)) {
           setFreshToken(null)
           setRevealFreshToken(false)
@@ -350,6 +360,7 @@ print(resp.choices[0].message.content)`,
                 setScopeTab('session')
                 setFreshToken(null)
                 setRevealFreshToken(false)
+                setRevealedKeyIds({})
                 setConfirmRevokeId(null)
                 setShowCreateConfirm(false)
               }}
@@ -370,6 +381,7 @@ print(resp.choices[0].message.content)`,
                 setScopeTab('global')
                 setFreshToken(null)
                 setRevealFreshToken(false)
+                setRevealedKeyIds({})
                 setConfirmRevokeId(null)
                 setShowCreateConfirm(false)
               }}
@@ -444,11 +456,11 @@ print(resp.choices[0].message.content)`,
           </div>
         </div>
 
-        {/* 刚生成的明文 Key 一次性展示 */}
+        {/* 刚生成的 Key（默认隐藏，可切换显示并复制） */}
         {freshToken && (
           <div className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3">
             <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-              新 API Key 已生成（明文仅展示这一次，请立即复制保存）
+              新 API Key 已生成（可随时在下方列表再次显示或复制）
             </div>
             <div className="flex items-center gap-2">
               <code className="flex-1 truncate rounded bg-background px-2 py-1.5 text-xs border border-border select-all">
@@ -533,39 +545,82 @@ print(resp.choices[0].message.content)`,
             </div>
           ) : (
             <div className="divide-y divide-border/60 rounded-lg border border-border/70">
-              {tokens.map((item) => (
-                <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-2">
-                      <KeyRound className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="font-medium truncate">{item.name}</span>
-                      <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                        {item.tokenPrefix}
+              {tokens.map((item) => {
+                const fullToken = item.token
+                const revealed = Boolean(fullToken && revealedKeyIds[item.id])
+                return (
+                  <div key={item.id} className="space-y-2 px-3 py-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <KeyRound className="size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="font-medium truncate">{item.name}</span>
+                          <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                            {item.tokenPrefix}
+                          </code>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                          <span>{PERMISSION_LABELS[item.permissionPolicy]}</span>
+                          <span>·</span>
+                          <span>{CONCURRENCY_LABELS[item.concurrencyPolicy]}</span>
+                          <span>·</span>
+                          <span>调用 {item.requestCount} 次</span>
+                          <span>·</span>
+                          <span>最近：{formatTime(item.lastUsedAt)}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {fullToken ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => setRevealedKeyIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                            >
+                              {revealed ? '隐藏' : '显示'}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-xs gap-1"
+                              onClick={() => void copyText(`token-${item.id}`, fullToken)}
+                            >
+                              {copiedKey === `token-${item.id}` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                              复制
+                            </Button>
+                          </>
+                        ) : (
+                          <span
+                            className="px-1 text-[11px] text-muted-foreground"
+                            title="该 Key 由旧版本签发，未保存可回显的密钥；请吊销后重新生成"
+                          >
+                            旧版 Key 不可回显
+                          </span>
+                        )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10 shrink-0"
+                          disabled={revokingId !== null}
+                          onClick={() => void handleRevokeToken(item.id)}
+                        >
+                          <Trash2 className="size-3.5 mr-1" />
+                          {revokingId === item.id ? '吊销中...' : confirmRevokeId === item.id ? '确认吊销' : '吊销'}
+                        </Button>
+                      </div>
+                    </div>
+                    {fullToken && revealed && (
+                      <code className="block break-all rounded bg-background px-2 py-1.5 text-[11px] border border-border select-all">
+                        {fullToken}
                       </code>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                      <span>{PERMISSION_LABELS[item.permissionPolicy]}</span>
-                      <span>·</span>
-                      <span>{CONCURRENCY_LABELS[item.concurrencyPolicy]}</span>
-                      <span>·</span>
-                      <span>调用 {item.requestCount} 次</span>
-                      <span>·</span>
-                      <span>最近：{formatTime(item.lastUsedAt)}</span>
-                    </div>
+                    )}
                   </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10 shrink-0"
-                    disabled={revokingId !== null}
-                    onClick={() => void handleRevokeToken(item.id)}
-                  >
-                    <Trash2 className="size-3.5 mr-1" />
-                    {revokingId === item.id ? '吊销中...' : confirmRevokeId === item.id ? '确认吊销' : '吊销'}
-                  </Button>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>

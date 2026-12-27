@@ -3,8 +3,9 @@
  *
  * 持久化路径：~/.proma/external-api.json
  * 安全设计：
- * - 明文 Token 仅在创建时返回一次，磁盘仅存储 SHA-256 哈希；
- * - 校验时使用 timingSafeEqual 防止时序侧信道；
+ * - 鉴权使用 SHA-256 哈希 + timingSafeEqual 常量时间比较，防止时序侧信道；
+ * - 完整 Token 经 Electron safeStorage 加密后保存在本地，供已签发 Key 再次显示与复制
+ *   （safeStorage 不可用时明文回退并告警，与其它 bot 配置一致）；
  * - 每个 Token 强绑定单一 sessionId，无法跨会话调用。
  */
 
@@ -23,6 +24,7 @@ import {
   type UpdateExternalApiConfigInput,
 } from '@proma/shared'
 import { getAgentSessionsIndexPath, getConfigDir } from './config-paths'
+import { createSecretCipher } from './bot-config-store'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 
 export const DEFAULT_EXTERNAL_API_HOST = '127.0.0.1'
@@ -31,6 +33,14 @@ export const DEFAULT_EXTERNAL_API_PORT = 18765
 const TOKEN_USAGE_PERSIST_INTERVAL_MS = 30_000
 const tokenUsageFlushAt = new Map<string, number>()
 const pendingTokenUsage = new Map<string, { countDelta: number; lastUsedAt: number }>()
+
+/** 已签发 Token 的静态加密器：本地可逆，用于再次显示与复制 */
+const apiTokenCipher = createSecretCipher({
+  label: '外部 API Key',
+  secretLabel: 'API Key',
+  tag: 'safeStorage:v1:',
+  plaintextFallback: true,
+})
 
 interface ExternalApiStoreFile {
   version: 1
@@ -99,8 +109,16 @@ function normalizeHost(value: unknown): string {
 }
 
 function toSummary(record: SessionApiTokenRecord): SessionApiTokenSummary {
-  const { tokenHash: _ignored, ...summary } = record
-  return summary
+  const { tokenHash: _ignored, tokenCipher, ...summary } = record
+  let token: string | undefined
+  if (tokenCipher) {
+    try {
+      token = apiTokenCipher.decrypt(tokenCipher)
+    } catch (error) {
+      console.warn('[ExternalAPI] 解密已签发 API Key 失败，将不支持回显:', error)
+    }
+  }
+  return token ? { ...summary, token } : summary
 }
 
 function readStore(configDir?: string, options: { forWrite?: boolean } = {}): ExternalApiStoreFile {
@@ -151,6 +169,7 @@ function readStore(configDir?: string, options: { forWrite?: boolean } = {}): Ex
         name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '外部调用 Key',
         tokenHash: item.tokenHash,
         tokenPrefix: item.tokenPrefix,
+        ...(typeof item.tokenCipher === 'string' && item.tokenCipher ? { tokenCipher: item.tokenCipher } : {}),
         permissionPolicy: normalizePermissionPolicy(item.permissionPolicy),
         concurrencyPolicy: normalizeConcurrencyPolicy(item.concurrencyPolicy),
         createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
@@ -202,6 +221,14 @@ export function listSessionApiTokens(sessionId: string, configDir?: string): Ses
     .map(toSummary)
 }
 
+/** 列出全部已签发 Token（含会话级与全局编排），按创建时间倒序 */
+export function listAllSessionApiTokens(configDir?: string): SessionApiTokenSummary[] {
+  return readStore(configDir).tokens
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map(toSummary)
+}
+
 export function createSessionApiToken(
   input: CreateSessionApiTokenInput,
   configDir?: string,
@@ -222,6 +249,7 @@ export function createSessionApiToken(
     name: input.name?.trim() || (scope === 'global' ? '全局编排 Key' : '外部 Agent 调用'),
     tokenHash: hashApiToken(rawToken),
     tokenPrefix: `${rawToken.slice(0, 14)}...`,
+    tokenCipher: apiTokenCipher.encrypt(rawToken),
     permissionPolicy: normalizePermissionPolicy(input.permissionPolicy),
     concurrencyPolicy: normalizeConcurrencyPolicy(input.concurrencyPolicy),
     createdAt: Date.now(),

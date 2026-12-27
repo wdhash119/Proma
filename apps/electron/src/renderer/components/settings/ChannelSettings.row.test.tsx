@@ -67,4 +67,21 @@ describe('模型配置页面清理项', () => {
     expect(source).toContain('授予自动放行工具权限？')
     expect(source).toContain('handleConfirmCreateToken')
   })
+
+  test('Given API Key 弹窗 When 查看已签发 Key Then 不再限制只显示一次并支持再次显示与复制', () => {
+    const source = readFileSync(join(import.meta.dir, '../agent/SessionApiDialog.tsx'), 'utf-8')
+    expect(source).not.toContain('明文仅展示一次')
+    expect(source).toContain('revealedKeyIds')
+    expect(source).toContain('旧版 Key 不可回显')
+  })
+
+  test('Given 远程连接设置 When 查看平台列表 Then 包含 API 面板入口', () => {
+    const hubSource = readFileSync(join(import.meta.dir, 'BotHubSettings.tsx'), 'utf-8')
+    expect(hubSource).toContain("id: 'api'")
+    expect(hubSource).toContain('ApiConnectionSettings')
+
+    const panelSource = readFileSync(join(import.meta.dir, 'ApiConnectionSettings.tsx'), 'utf-8')
+    expect(panelSource).toContain('listAllSessionApiTokens')
+    expect(panelSource).toContain('describeApiConnectionMethods')
+  })
 })

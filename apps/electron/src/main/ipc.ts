@@ -17,6 +17,7 @@ import {
 } from './lib/external-api-server'
 import {
   createSessionApiToken,
+  listAllSessionApiTokens,
   listSessionApiTokens,
   normalizeExternalApiHost,
   revokeSessionApiToken,
@@ -6623,6 +6624,11 @@ export function registerIpcHandlers(): void {
       }
       return listSessionApiTokens(sessionId.trim())
     },
+  )
+
+  ipcMain.handle(
+    EXTERNAL_API_IPC_CHANNELS.LIST_ALL_SESSION_TOKENS,
+    async (): Promise<SessionApiTokenSummary[]> => listAllSessionApiTokens(),
   )
 
   ipcMain.handle(

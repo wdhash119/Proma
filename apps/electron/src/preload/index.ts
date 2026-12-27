@@ -703,6 +703,7 @@ export interface ElectronAPI {
   getExternalApiStatus: () => Promise<ExternalApiServerStatus>
   updateExternalApiConfig: (input: UpdateExternalApiConfigInput) => Promise<ExternalApiServerStatus>
   listSessionApiTokens: (sessionId: string) => Promise<SessionApiTokenSummary[]>
+  listAllSessionApiTokens: () => Promise<SessionApiTokenSummary[]>
   createSessionApiToken: (input: CreateSessionApiTokenInput) => Promise<CreateSessionApiTokenResult>
   revokeSessionApiToken: (tokenId: string) => Promise<boolean>
   startSshPortForward: (input: SshPortForwardStartInput) => Promise<SshPortForwardRecord>
@@ -3058,6 +3059,8 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.UPDATE_CONFIG, input),
   listSessionApiTokens: (sessionId: string) =>
     ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.LIST_SESSION_TOKENS, sessionId),
+  listAllSessionApiTokens: () =>
+    ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.LIST_ALL_SESSION_TOKENS),
   createSessionApiToken: (input: CreateSessionApiTokenInput) =>
     ipcRenderer.invoke(EXTERNAL_API_IPC_CHANNELS.CREATE_SESSION_TOKEN, input),
   revokeSessionApiToken: (tokenId: string) =>

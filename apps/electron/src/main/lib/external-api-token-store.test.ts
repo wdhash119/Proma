@@ -11,6 +11,7 @@ import {
   hasAnyExternalApiTokens,
   hashApiToken,
   listSessionApiTokens,
+  listAllSessionApiTokens,
   removeTokensForDeletedSession,
   revokeSessionApiToken,
   sweepOrphanSessionApiTokens,
@@ -111,7 +112,7 @@ describe('external-api-token-store', () => {
     expect(fallback.port).toBe(DEFAULT_EXTERNAL_API_PORT)
   })
 
-  test('creates token, stores only sha256 hash on disk, and verifies scope', () => {
+  test('creates token, stores encrypted token plus sha256 hash on disk, and verifies scope', () => {
     const { token, record } = createSessionApiToken({
       sessionId: 'sess-alpha',
       name: 'CI Agent',
@@ -126,12 +127,17 @@ describe('external-api-token-store', () => {
     expect(record.permissionPolicy).toBe('plan')
     expect(record.concurrencyPolicy).toBe('reject')
     expect(record.requestCount).toBe(0)
+    expect(record.token).toBe(token)
     expect(hasAnyExternalApiTokens(configDir)).toBe(true)
 
-    // Disk file must NOT contain plaintext token
+    // 磁盘不存明文 Token，改用 safeStorage 密文 + SHA-256 哈希
     const rawDisk = readFileSync(join(configDir, 'external-api.json'), 'utf-8')
     expect(rawDisk).not.toContain(token)
     expect(rawDisk).toContain(hashApiToken(token))
+
+    // 已签发 Key 可再次列出并回显完整 Token
+    const listedForDisplay = listSessionApiTokens('sess-alpha', configDir)
+    expect(listedForDisplay[0]?.token).toBe(token)
 
     // Valid token + matching session
     const ok = verifySessionApiToken(token, 'sess-alpha', configDir)
@@ -187,5 +193,41 @@ describe('external-api-token-store', () => {
     expect(listSessionApiTokens('sess-1', configDir)).toHaveLength(0)
     expect(listSessionApiTokens('sess-2', configDir)).toHaveLength(1)
     expect(verifySessionApiToken(t3.token, 'sess-2', configDir)?.scopeMismatch).toBe(false)
+  })
+
+  test('lists all tokens across sessions and global scope for the API settings panel', () => {
+    const sessionToken = createSessionApiToken({ sessionId: 'sess-1', name: '会话 Key' }, configDir)
+    const globalToken = createSessionApiToken({ scope: 'global', name: '全局 Key' }, configDir)
+
+    const all = listAllSessionApiTokens(configDir)
+    expect(all).toHaveLength(2)
+    expect(all.find((item) => item.id === sessionToken.record.id)?.token).toBe(sessionToken.token)
+    expect(all.find((item) => item.id === globalToken.record.id)?.token).toBe(globalToken.token)
+  })
+
+  test('Given 旧版本记录没有可回显密文 When 列出 Then 仍能鉴权但不返回明文', () => {
+    const raw = 'pm_sess_legacy_token_value'
+    const storePath = join(configDir, 'external-api.json')
+    writeFileSync(storePath, JSON.stringify({
+      version: 1,
+      server: { enabled: true, host: '127.0.0.1', port: 18765 },
+      tokens: [{
+        id: 'legacy-token',
+        scope: 'session',
+        sessionId: 'sess-legacy',
+        name: '旧版 Key',
+        tokenHash: hashApiToken(raw),
+        tokenPrefix: `${raw.slice(0, 14)}...`,
+        permissionPolicy: 'inherit',
+        concurrencyPolicy: 'queue',
+        createdAt: 100,
+        requestCount: 0,
+      }],
+    }), 'utf-8')
+
+    const listed = listSessionApiTokens('sess-legacy', configDir)
+    expect(listed).toHaveLength(1)
+    expect(listed[0]?.token).toBeUndefined()
+    expect(verifySessionApiToken(raw, 'sess-legacy', configDir)?.scopeMismatch).toBe(false)
   })
 })

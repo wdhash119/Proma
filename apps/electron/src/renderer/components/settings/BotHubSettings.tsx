@@ -2,11 +2,13 @@
  * BotHubSettings - 多平台机器人连接设置 Hub
  *
  * 左侧平台选择栏 + 右侧配置面板。
- * 支持飞书、Slack、钉钉、微信（WeClaw）四个平台。
+ * 支持飞书、Slack、钉钉、微信（WeClaw）四个平台，以及集中管理会话 API 连接的 API 面板。
  */
 
 import * as React from 'react'
 import { useAtomValue } from 'jotai'
+import { Webhook } from 'lucide-react'
+import type { ExternalApiServerStatus } from '@proma/shared'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
 import { feishuBotStatesAtom } from '@/atoms/feishu-atoms'
@@ -17,6 +19,7 @@ import { FeishuSettings } from './FeishuSettings'
 import { SlackSettings } from './SlackSettings'
 import { DingTalkSettings } from './DingTalkSettings'
 import { WeChatSettings } from './WeChatSettings'
+import { ApiConnectionSettings } from './ApiConnectionSettings'
 import { BotDefaultSettings } from './BotDefaultSettings'
 import { PromaLogoSettings } from './PromaLogoSettings'
 import feishuLogo from '@/assets/bots/feishu.webp'
@@ -27,13 +30,15 @@ import promaLogo from '@/assets/models/proma.png'
 
 // ===== 类型 =====
 
-type BotPlatformId = 'feishu' | 'slack' | 'dingtalk' | 'wechat' | 'defaults' | 'logos'
+type BotPlatformId = 'feishu' | 'slack' | 'dingtalk' | 'wechat' | 'api' | 'defaults' | 'logos'
 
 interface BotPlatformDef {
   id: BotPlatformId
   name: string
   /** Logo 图片 src（有图片时使用） */
   iconSrc?: string
+  /** 矢量图标（无图片时优先于 iconChar） */
+  iconNode?: React.ReactNode
   /** 无图片时显示的字符 */
   iconChar?: string
   iconBgClass: string
@@ -68,6 +73,13 @@ const PLATFORMS: readonly BotPlatformDef[] = [
     iconBgClass: 'bg-orange-500/15',
   },
   {
+    id: 'api',
+    name: 'API',
+    iconNode: <Webhook className="size-4" />,
+    iconBgClass: 'bg-primary/15',
+    iconTextClass: 'text-primary',
+  },
+  {
     id: 'defaults',
     name: '用法',
     iconChar: '⚙',
@@ -98,6 +110,22 @@ function PlatformStatusDot({ platformId }: { platformId: BotPlatformId }): React
   const dingtalkBotStates = useAtomValue(dingtalkBotStatesAtom)
   const slackBotStates = useAtomValue(slackBotStatesAtom)
   const wechatState = useAtomValue(wechatBridgeStateAtom)
+  const [apiStatus, setApiStatus] = React.useState<ExternalApiServerStatus | null>(null)
+
+  React.useEffect(() => {
+    if (platformId !== 'api') return
+    let cancelled = false
+    window.electronAPI.getExternalApiStatus()
+      .then((next) => {
+        if (!cancelled) setApiStatus(next)
+      })
+      .catch(() => {
+        // 状态读取失败时保持未连接状态点
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [platformId])
 
   if (platformId === 'defaults' || platformId === 'logos') return null
 
@@ -106,6 +134,7 @@ function PlatformStatusDot({ platformId }: { platformId: BotPlatformId }): React
     dingtalk: getPlatformStatus(dingtalkBotStates),
     slack: getPlatformStatus(slackBotStates),
     wechat: wechatState.status,
+    api: apiStatus?.error ? 'error' : apiStatus?.running ? 'connected' : 'disconnected',
   }
   const status = statusMap[platformId] ?? 'disconnected'
   const colorClass = BRIDGE_STATUS_COLORS[status as keyof typeof BRIDGE_STATUS_COLORS] ?? 'bg-gray-400'
@@ -155,7 +184,7 @@ function PlatformSidebarItem({
           platform.iconBgClass,
           platform.iconTextClass,
         )}>
-          {platform.iconChar}
+          {platform.iconNode ?? platform.iconChar}
         </div>
       )}
 
@@ -181,6 +210,8 @@ function renderPlatformPanel(id: BotPlatformId): React.ReactElement {
       return <DingTalkSettings />
     case 'wechat':
       return <WeChatSettings />
+    case 'api':
+      return <ApiConnectionSettings />
     case 'defaults':
       return <BotDefaultSettings />
     case 'logos':

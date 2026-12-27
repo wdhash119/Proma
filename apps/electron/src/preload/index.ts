@@ -67,6 +67,7 @@ import type {
   StewardUpdateConfigInput,
   StewardRelayDto,
   StewardRelayListFilter,
+  StewardWorkerMessageEvent,
   AgentSaveFilesInput,
   AgentSaveWorkspaceFilesInput,
   AgentSavedFile,
@@ -740,6 +741,9 @@ export interface ElectronAPI {
 
   /** 中继进入终态（completed / failed）时的脱敏推送，供桌面端即时提醒 */
   onStewardRelaySettled: (callback: (relay: StewardRelayDto) => void) => () => void
+
+  /** 智能会话派出 Worker 的独立系统消息推送 */
+  onStewardWorkerMessage: (callback: (event: StewardWorkerMessageEvent) => void) => () => void
 
   // ===== 工作区能力（MCP + Skill） =====
 
@@ -2023,6 +2027,12 @@ const electronAPI: ElectronAPI = {
     const listener = (_event: Electron.IpcRendererEvent, relay: StewardRelayDto): void => callback(relay)
     ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.SETTLED, listener)
     return () => { ipcRenderer.removeListener(STEWARD_RELAY_IPC_CHANNELS.SETTLED, listener) }
+  },
+
+  onStewardWorkerMessage: (callback: (event: StewardWorkerMessageEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: StewardWorkerMessageEvent): void => callback(payload)
+    ipcRenderer.on(STEWARD_RELAY_IPC_CHANNELS.WORKER_MESSAGE, listener)
+    return () => { ipcRenderer.removeListener(STEWARD_RELAY_IPC_CHANNELS.WORKER_MESSAGE, listener) }
   },
 
   // 工作区能力（MCP + Skill）

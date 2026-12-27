@@ -48,7 +48,7 @@ import { buildPromaSelfTools } from './pi-proma-self-tools'
 import { buildMemoryExtraTools } from './pi-memory-extra-tools'
 import { buildPiCollaborationBoardTools } from '../agent-collaboration-tools'
 import { buildComputerUseTools } from './pi-computer-use-tools'
-import { buildStewardTools } from './pi-steward-tools'
+import { buildStewardTools, buildStewardWorkerReportTools } from './pi-steward-tools'
 import { buildSshWorkspaceTools } from './pi-ssh-tools'
 import { getWorktreeRepos, getAgentWorkspace, listAgentWorkspaces, listAgentWorkspacesWithProjectRootStatus } from '../agent-workspace-manager'
 import { resolveAutomationWorkspace, summarizeAutomationWorkspace } from './automation-workspace'
@@ -135,6 +135,8 @@ interface PiBuiltinToolsContext {
   requestPromaSelfApproval?: import('../proma-self-controller').PromaSelfApprovalRequester
   /** 本轮委派策略快照；与系统提示词同源，保证工具 schema 与文案一致。 */
   delegationPolicy?: DelegationPolicySnapshot
+  /** 智能会话（Router）自身锁定标准模式，不注入 mcp__collaboration__* 工具。 */
+  disableCollaboration?: boolean
 }
 
 function jsonToolResult(payload: unknown): KernelToolResult {
@@ -1713,7 +1715,8 @@ export async function buildPiBuiltinTools(
 
   // collaboration 桥接
   // 协作是 Proma 基础运行时能力；仅由工作区和委派上下文决定是否可用。
-  const collaborationAvailable = !!ctx.workspaceId &&
+  const collaborationAvailable = ctx.disableCollaboration !== true &&
+    !!ctx.workspaceId &&
     ctx.triggeredBy !== 'delegation'
 
   if (collaborationAvailable) {
@@ -1765,6 +1768,13 @@ export async function buildPiBuiltinTools(
     tools.push(...(buildStewardTools({ sessionId: ctx.sessionId, workspaceId: ctx.workspaceId, channelId: ctx.channelId, modelId: ctx.modelId, triggeredBy: ctx.triggeredBy }) as KernelToolDefinition[]))
   } catch (error) {
     console.error('[Pi 桥接] 注入管家工具失败:', error)
+  }
+
+  // 派出项目会话回报工具：仅运行中的 Steward relay 目标会话可见，且只暴露 steward_report。
+  try {
+    tools.push(...(buildStewardWorkerReportTools({ sessionId: ctx.sessionId }) as KernelToolDefinition[]))
+  } catch (error) {
+    console.error('[Pi 桥接] 注入派出会话回报工具失败:', error)
   }
 
   // 未配置 Windows Shell 时，按需提供 Git Bash 安装工具；实际下载与拉起安装器仍经过 Agent 权限确认。

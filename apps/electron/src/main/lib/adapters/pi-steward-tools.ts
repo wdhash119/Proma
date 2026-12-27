@@ -30,10 +30,14 @@ import { isWorkspaceInScope } from '../steward-policy'
 import { notifyStewardProjectsChanged } from '../steward-events'
 import { isAgentSessionBusy } from '../agent-active-session-registry'
 import {
+  answerStewardRelayQuestion,
   cancelStewardRelay,
   createStewardRelay,
+  getActiveStewardRelayForWorkerSession,
   getStewardRelayDto,
   listStewardRelayDtos,
+  reportFromStewardWorker,
+  steerStewardRelay,
   toStewardRelayDto,
 } from '../steward-relay-service'
 import { serializePiToolResultPayload } from './pi-tool-result-json'
@@ -499,6 +503,63 @@ export function buildStewardTools(ctx: StewardToolsContext): KernelToolDefinitio
     }),
 
     defineKernelTool({
+      name: 'steward_steer_relay',
+      label: '实时纠偏派出会话',
+      description: '向正在运行的派出项目会话实时注入指令（默认立即中断当前步骤并转向），也可用于回复其提问。目标已空闲时不会重启会话，请改用 steward_route(assignmentId) 续派。',
+      parameters: Type.Object({
+        relayId: Type.Optional(Type.String({ minLength: 1, description: '可选：目标转发 ID；来自 steward_route / steward_list_relays / 动态上下文。' })),
+        assignmentId: Type.Optional(Type.String({ minLength: 1, description: '可选：目标任务的 assignmentId；与 relayId 至少提供一个。' })),
+        message: Type.String({ minLength: 1, description: '要注入的指令或回复内容。' }),
+        interrupt: Type.Optional(Type.Boolean({ description: '是否立即中断当前步骤并转向；默认 true。传 false 则在当前步骤完成后平滑生效。' })),
+      }),
+      async execute(params) {
+        assertSteward(ctx)
+        const input = params as Record<string, unknown>
+        const relay = await steerStewardRelay({
+          relayId: typeof input.relayId === 'string' ? input.relayId : undefined,
+          assignmentId: typeof input.assignmentId === 'string' ? input.assignmentId : undefined,
+          originSessionId: ctx.sessionId ?? '',
+          message: String(input.message ?? ''),
+          interrupt: typeof input.interrupt === 'boolean' ? input.interrupt : undefined,
+        })
+        return jsonToolResult({
+          relay,
+          note: '指令已注入运行中的派出会话；无需复述其后续正文，等待其回报或完成后按需汇总。',
+        })
+      },
+    }),
+
+    defineKernelTool({
+      name: 'steward_answer_relay',
+      label: '代答派出会话提问',
+      description: '代为回答运行中派出项目会话冒泡上来的 AskUserQuestion 阻塞请求；blockedEventId 可从动态上下文或 steward_get_relay 获取。',
+      parameters: Type.Object({
+        blockedEventId: Type.String({ minLength: 1, description: '阻塞提问 ID（blockedEventId）。' }),
+        answers: Type.Record(Type.String(), Type.String(), { description: '问题或选项标签到答案文本的映射，结构与 AskUserQuestion answers 一致。' }),
+      }),
+      async execute(params) {
+        assertSteward(ctx)
+        const input = params as Record<string, unknown>
+        const rawAnswers = input.answers
+        const answers: Record<string, string> = {}
+        if (rawAnswers && typeof rawAnswers === 'object' && !Array.isArray(rawAnswers)) {
+          for (const [key, value] of Object.entries(rawAnswers as Record<string, unknown>)) {
+            if (typeof value === 'string') answers[key] = value
+          }
+        }
+        const result = answerStewardRelayQuestion(
+          String(input.blockedEventId ?? ''),
+          ctx.sessionId ?? '',
+          answers,
+        )
+        return jsonToolResult({
+          ...result,
+          note: '已回答阻塞提问，派出会话会继续执行；如有后续回报会以异步事件通知。',
+        })
+      },
+    }),
+
+    defineKernelTool({
       name: 'steward_list_relays',
       label: '列出转发',
       description: '查询最近的转发记录与紧凑结果摘要（单条摘要可能被截断）。用户问“刚才那个任务怎么样了”时使用；需要完整结果时再用 steward_get_relay。',
@@ -592,6 +653,47 @@ export function buildStewardTools(ctx: StewardToolsContext): KernelToolDefinitio
           note: config.scope === 'selected' && config.workspaceIds.length === 0
             ? '当前为 selected 但没有配置任何项目，智能会话看不到任何项目内容。'
             : undefined,
+        })
+      },
+    }),
+  ]
+}
+
+/**
+ * 派出项目会话主动回报工具。
+ *
+ * 仅当当前会话处于运行中的 Steward relay 时注入；且只暴露 steward_report 一个工具，
+ * 绝不暴露任何跨项目管理（steward_*）工具。
+ */
+export function buildStewardWorkerReportTools(ctx: { sessionId?: string }): KernelToolDefinition[] {
+  const sessionId = ctx.sessionId?.trim()
+  if (!sessionId) return []
+  if (!getActiveStewardRelayForWorkerSession(sessionId)) return []
+  return [
+    defineKernelTool({
+      name: 'steward_report',
+      label: '向智能会话回报',
+      description: '向来源智能会话回报进展、重要发现或提出需要确认的问题。最终回复会自动展示在智能会话群聊中；finding 与 question 会立即提醒智能会话。',
+      parameters: Type.Object({
+        kind: Type.Union([
+          Type.Literal('progress'),
+          Type.Literal('finding'),
+          Type.Literal('question'),
+        ], { description: '回报类型：progress=进展 / finding=重要发现 / question=需要确认的提问。' }),
+        message: Type.String({ minLength: 1, description: '要回报的简洁内容。' }),
+      }),
+      async execute(params) {
+        const input = params as Record<string, unknown>
+        const kindRaw = input.kind
+        if (kindRaw !== 'progress' && kindRaw !== 'finding' && kindRaw !== 'question') {
+          throw new Error('kind 必须是 progress / finding / question')
+        }
+        const result = reportFromStewardWorker(sessionId, kindRaw, String(input.message ?? ''))
+        return jsonToolResult({
+          ...result,
+          note: kindRaw === 'question'
+            ? '提问已上报给智能会话；请等待回复或继续可独立推进的工作。'
+            : '已向智能会话回报。',
         })
       },
     }),

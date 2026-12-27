@@ -28,6 +28,9 @@ function printApiHelp(): void {
   info('  proma api ask [sessionId] <message...> [--stream|--async]  向会话提问并输出回复')
   info('  proma api run-status <runId>                               查询异步运行状态与结果')
   info('  proma api stop [sessionId]                                 中止当前运行中的任务')
+  info('  proma api relays [sessionId] [--status S] [--workspace ID] [--limit N]  查看智能会话派发任务')
+  info('  proma api relay-cancel [sessionId] <relayId> [--reason R]  中止智能会话运行中派发')
+  info('  proma api execution-mode [sessionId] --mode <standard|delegation|collaboration|deep_research>  切换派出执行模式')
   info('  proma api wechat <status|start|stop|bind|send> [args]      微信远程控制与消息推送')
   info('\n通用选项:')
   info('  --token KEY             API Key（也可通过 PROMA_API_TOKEN 环境变量提供）')
@@ -53,8 +56,8 @@ async function resolveSessionArg(
 
 register({
   name: 'api',
-  summary: '通过本地外部 API 实时调用 Proma 会话（status/session/messages/ask/stop）',
-  usage: 'api <status|session|messages|ask|stop> [args] [--token KEY]',
+  summary: '通过本地外部 API 实时调用 Proma 会话（status/session/messages/ask/stop/relays）',
+  usage: 'api <status|session|messages|ask|stop|relays|relay-cancel|execution-mode> [args] [--token KEY]',
   async run({ args, pathOpts, json }) {
     const sub = args.positionals[0]
     if (!sub || sub === 'help' || sub === '--help' || sub === '-h') {
@@ -232,6 +235,71 @@ register({
         emitJson(result)
       } else {
         emitText(`stopped: ${result.sessionId}`)
+      }
+      return EXIT_OK
+    }
+
+    if (sub === 'relays') {
+      const sessionId = await resolveSessionArg(client, args.positionals[1])
+      const status = strFlag(args.flags, 'status')
+      const workspaceId = strFlag(args.flags, 'workspace', 'workspace-id')
+      const limit = numFlag(args.flags, 'limit')
+      const result = await client.listStewardRelays(sessionId, {
+        ...(status ? { status } : {}),
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      })
+      if (json) {
+        emitJson(result)
+      } else {
+        for (const relay of result.relays) {
+          const modePart = relay.executionMode ? `  mode=${relay.executionMode}` : ''
+          emitText(`${relay.relayId}  [${relay.status}]  ${relay.sessionTitle}  (assignmentId=${relay.assignmentId})${modePart}`)
+        }
+      }
+      return EXIT_OK
+    }
+
+    if (sub === 'relay-cancel') {
+      const first = args.positionals[1]?.trim()
+      const second = args.positionals[2]?.trim()
+      let sessionId: string
+      let relayId: string
+      if (second) {
+        sessionId = await resolveSessionArg(client, first)
+        relayId = second
+      } else if (first) {
+        sessionId = await resolveSessionArg(client)
+        relayId = first
+      } else {
+        throw new UsageError('请指定 relayId：proma api relay-cancel [sessionId] <relayId> [--reason R]')
+      }
+      const reason = strFlag(args.flags, 'reason')
+      const result = await client.cancelStewardRelay(sessionId, relayId, reason)
+      if (json) {
+        emitJson(result)
+      } else {
+        emitText(`${result.alreadySettled ? 'already-settled' : 'cancelled'}: ${result.relay.relayId} [${result.relay.status}]`)
+      }
+      return EXIT_OK
+    }
+
+    if (sub === 'execution-mode') {
+      const sessionId = await resolveSessionArg(client, args.positionals[1])
+      const mode = strFlag(args.flags, 'mode')?.trim()
+      if (mode !== 'standard' && mode !== 'delegation' && mode !== 'collaboration' && mode !== 'deep_research') {
+        throw new UsageError('请通过 --mode 指定执行模式：standard | delegation | collaboration | deep_research')
+      }
+      const body: Record<string, unknown> = { executionMode: mode }
+      const channelId = strFlag(args.flags, 'channel-id')
+      const modelId = strFlag(args.flags, 'model-id')
+      if (channelId) body.channelId = channelId
+      if (modelId) body.modelId = modelId
+      const result = await client.setStewardExecutionMode(sessionId, body)
+      if (json) {
+        emitJson(result)
+      } else {
+        emitText(`${result.sessionId}  dispatchedExecutionMode=${result.dispatchedExecutionMode}`)
       }
       return EXIT_OK
     }

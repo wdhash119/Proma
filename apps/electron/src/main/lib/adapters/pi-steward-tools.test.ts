@@ -889,3 +889,142 @@ describe('Super Agent 并行与取消工具', () => {
     expect(repeat.details.alreadySettled).toBe(true)
   })
 })
+
+describe('Phase 2：实时纠偏、代答与 Worker 回报工具', () => {
+  interface RouteResult {
+    details: {
+      relay: { relayId: string; assignmentId: string; sessionId: string }
+      note: string
+    }
+  }
+
+  function finishRunner(index: number, text: string): void {
+    toolRunnerCallbacks[index]?.onComplete(
+      [{ id: `m-${index}`, role: 'assistant', content: text, createdAt: Date.now() + 5 }],
+      { resultSubtype: 'success' },
+    )
+  }
+
+  test('Given 运行中转发 When 调用 steward_steer_relay Then 注入指令；空闲后提示改用 steward_route', async () => {
+    const steerCalls: Array<{ sessionId: string; message: string; interrupt?: boolean }> = []
+    headlessRegistry.setAgentSteerer(async (sessionId, message, opts) => {
+      steerCalls.push({ sessionId, message, interrupt: opts?.interrupt })
+    })
+    try {
+      const { ctx, projectA } = await setupSteward()
+      const map = buildToolMap(ctx)
+      const routed = await requireTool(map, 'steward_route').execute('call-1', {
+        workspaceId: projectA.id,
+        message: '重构构建脚本',
+      }) as RouteResult
+
+      const result = await requireTool(map, 'steward_steer_relay').execute('call-2', {
+        assignmentId: routed.details.relay.assignmentId,
+        message: '优先修复测试',
+        interrupt: false,
+      }) as { details: { relay: { relayId: string; status: string }; note: string } }
+
+      expect(result.details.relay.relayId).toBe(routed.details.relay.relayId)
+      expect(result.details.relay.status).toBe('running')
+      expect(result.details.note).toContain('已注入')
+      expect(steerCalls).toEqual([{
+        sessionId: routed.details.relay.sessionId,
+        message: '优先修复测试',
+        interrupt: false,
+      }])
+
+      finishRunner(0, '已完成')
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      await expect(requireTool(map, 'steward_steer_relay').execute('call-3', {
+        relayId: routed.details.relay.relayId,
+        message: '继续处理',
+      })).rejects.toThrow('steward_route')
+      expect(steerCalls).toHaveLength(1)
+    } finally {
+      headlessRegistry.setAgentSteerer(async () => {})
+    }
+  })
+
+  test('Given 运行中 Worker 冒泡阻塞提问 When 调用 steward_answer_relay Then 代答并解阻塞', async () => {
+    const { ctx, projectA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const routed = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '需要确认的任务',
+    }) as RouteResult
+
+    const { AgentEventBus } = await import('../agent-event-bus')
+    const { askUserService } = await import('../agent-ask-user-service')
+    const relayService = await import('../steward-relay-service')
+    const bus = new AgentEventBus()
+    relayService.registerStewardRelayEventBus(bus)
+    const controller = new AbortController()
+    const pendingAnswer = askUserService.handleAskUserQuestion(
+      routed.details.relay.sessionId,
+      { questions: [{ question: '是否升级依赖？', header: '确认', options: [{ label: '升级' }, { label: '跳过' }] }] },
+      controller.signal,
+      (request) => {
+        bus.emit(routed.details.relay.sessionId, {
+          kind: 'proma_event',
+          event: { type: 'ask_user_request', request },
+        })
+      },
+    )
+
+    const blocked = relayService.listPendingStewardBlockedEvents(ctx.sessionId ?? '')[0]
+    if (!blocked) throw new Error('应已生成阻塞提问')
+    expect(blocked.question).toContain('是否升级依赖？')
+
+    const answered = await requireTool(map, 'steward_answer_relay').execute('call-2', {
+      blockedEventId: blocked.blockedEventId,
+      answers: { '是否升级依赖？': '升级' },
+    }) as { details: { relayId: string; assignmentId: string; answered: boolean; note: string } }
+
+    expect(answered.details).toMatchObject({
+      relayId: routed.details.relay.relayId,
+      assignmentId: routed.details.relay.assignmentId,
+      answered: true,
+    })
+    expect(answered.details.note).toContain('已回答阻塞提问')
+    expect(relayService.listPendingStewardBlockedEvents(ctx.sessionId ?? '')).toHaveLength(0)
+
+    const result = await pendingAnswer
+    expect(result.behavior).toBe('allow')
+    if (result.behavior === 'allow') {
+      expect(result.updatedInput.answers).toEqual({ '是否升级依赖？': '升级' })
+    }
+  })
+
+  test('Given 派出会话运行中 When 构造 Worker 回报工具 Then 仅暴露 steward_report 且不包含其他 steward_* 工具', async () => {
+    const { ctx, projectA, sessionA } = await setupSteward()
+    const map = buildToolMap(ctx)
+    const routed = await requireTool(map, 'steward_route').execute('call-1', {
+      workspaceId: projectA.id,
+      message: '可回报的任务',
+    }) as RouteResult
+    const workerSessionId = routed.details.relay.sessionId
+
+    const definitions = tools.buildStewardWorkerReportTools({ sessionId: workerSessionId })
+    expect(definitions.map((definition) => definition.name)).toEqual(['steward_report'])
+    expect(definitions.some((definition) => (
+      definition.name.startsWith('steward_') && definition.name !== 'steward_report'
+    ))).toBe(false)
+
+    const reportTool = definitions[0]!
+    const reported = await reportTool.execute(
+      { kind: 'finding', message: '发现关键依赖冲突' } as never,
+      { toolCallId: 'report-1' },
+    ) as unknown as { details: { messageKind: string; relayId: string; assignmentId: string; note: string } }
+    expect(reported.details).toMatchObject({
+      messageKind: 'finding',
+      relayId: routed.details.relay.relayId,
+      assignmentId: routed.details.relay.assignmentId,
+    })
+    expect(reported.details.note).toContain('已向智能会话回报')
+
+    // 非活跃派出会话（普通项目会话 / 智能会话本身 / 缺少会话 ID）不注入 steward_report。
+    expect(tools.buildStewardWorkerReportTools({ sessionId: sessionA.id })).toEqual([])
+    expect(tools.buildStewardWorkerReportTools({ sessionId: ctx.sessionId })).toEqual([])
+    expect(tools.buildStewardWorkerReportTools({})).toEqual([])
+  })
+})

@@ -435,6 +435,57 @@ registerCollaborationBoardIdleWakeObserver((event) => {
   scheduleCoordinatorAutoWake(event.sessionId)
 })
 
+/** 父会话名下是否存在尚未解决的阻塞事件（子 Agent 提问或权限请求）。 */
+function hasUnresolvedBlockedEvents(parentSessionId: string): boolean {
+  for (const be of blockedEvents.values()) {
+    if (be.resolved) continue
+    const record = delegations.get(be.delegationId)
+    if (record?.parentSessionId === parentSessionId) return true
+  }
+  return false
+}
+
+/**
+ * 父会话是否仍有待收敛的后台工作：运行中的委派、未消费的看板唤醒事件、
+ * 未交付的已结束委派、未解决的阻塞事件或待触发的自动唤醒定时器。
+ * 供管家中继等多轮聚合场景判断会话是否可以正式落终态。
+ */
+export function hasPendingDelegationsOrWakes(parentSessionId: string): boolean {
+  if (autoWakeTimers.has(parentSessionId)) return true
+  const hasRunning = Array.from(delegations.values()).some(
+    (item) => item.parentSessionId === parentSessionId && item.status === 'running',
+  )
+  if (hasRunning) return true
+  if (peekPendingCollaborationBoardWakeEvents(parentSessionId).length > 0) return true
+  if (getUnacknowledgedFinishedDelegations(parentSessionId).length > 0) return true
+  return hasUnresolvedBlockedEvents(parentSessionId)
+}
+
+/**
+ * 停止父会话名下全部运行中的子委派，并清理其待触发的自动唤醒定时器。
+ * 返回实际停止的子委派数量。
+ */
+export function stopAllDelegationsForParent(parentSessionId: string): number {
+  let stopped = 0
+  for (const record of Array.from(delegations.values())) {
+    if (record.parentSessionId !== parentSessionId || record.status !== 'running') continue
+    try {
+      stopRegisteredAgent(record.childSessionId)
+    } catch (error) {
+      // stopper 未初始化或子会话已结束都不影响记录收束。
+      console.warn('[协作工具] 停止子委派失败:', error)
+    }
+    markDelegationFinished(record, 'cancelled')
+    stopped++
+  }
+  const timer = autoWakeTimers.get(parentSessionId)
+  if (timer) {
+    clearTimeout(timer)
+    autoWakeTimers.delete(parentSessionId)
+  }
+  return stopped
+}
+
 // ===== 阻塞事件追踪（Level 1: Blocked Event Bubbling） =====
 
 interface BlockedEvent {

@@ -56,6 +56,10 @@ describe('Super Agent 智能会话 Router 提示词与动态上下文', () => {
     expect(prompt).toContain('sessionMode: "new"')
     expect(prompt).toContain('steward_cancel_relay')
     expect(prompt).toContain('<steward_state>')
+    // 自身锁定标准模式；用户配置的派出执行模式作用于 steward_route 派出的项目会话
+    expect(prompt).toContain('智能会话自身保持标准模式调度')
+    expect(prompt).toContain('派出执行模式')
+    expect(prompt).toContain('steward_route')
   })
 
   test('Given 普通项目会话 When buildSystemPrompt Then 不注入智能会话 Router 契约', () => {
@@ -102,5 +106,22 @@ describe('Super Agent 智能会话 Router 提示词与动态上下文', () => {
     expect(dynamic).toContain('health=stalled')
     expect(dynamic).toContain('已补充 3 个接口示例并验证通过')
     expect(dynamic).toContain('</steward_state>')
+    // 未配置派出模式时默认标准模式
+    expect(dynamic).toContain('当前派出项目会话默认执行模式：标准模式')
+  })
+
+  test('Given 智能会话配置协同模式 When buildDynamicContext Then steward_state 展示派出执行模式', () => {
+    const dynamic = buildDynamicContext({
+      workspaceName: '智能会话',
+      stewardContext: {
+        projects: [],
+        running: [],
+        recentSettled: [],
+        dispatchedExecutionMode: 'collaboration',
+      },
+    })
+
+    expect(dynamic).toContain('<steward_state>')
+    expect(dynamic).toContain('当前派出项目会话默认执行模式：协同模式')
   })
 })

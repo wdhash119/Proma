@@ -25,6 +25,7 @@ import { SkillMentionNamesProvider } from './SkillMentionNamesProvider'
 import { ContextUsageBadge } from './ContextUsageBadge'
 import { AskUserBanner } from './AskUserBanner'
 import { CollaborationBoardBar } from './CollaborationBoardBar'
+import { StewardRunningRelaysBar } from './StewardRunningRelaysBar'
 import { ModelSelector } from '@/components/models/ModelSelector'
 import {
   AdvancedModeToggle,
@@ -127,7 +128,7 @@ import { useOpenSession } from '@/hooks/useOpenSession'
 import { draftSessionIdsAtom } from '@/atoms/draft-session-atoms'
 import { sendWithCmdEnterAtom } from '@/atoms/shortcut-atoms'
 import { useOpenPreview } from '@/components/diff/preview-opener'
-import type { AgentDeferredQueueMessageInput, AgentDelegationPolicy, AgentSdkMessagesResponse, AgentSendInput, AgentPendingFile, AgentThinkingLevel, FileDialogLargeFile, FileDialogResult, ModelOption, ReasoningCapability, SDKMessage, SDKUserMessage } from '@proma/shared'
+import type { AgentDeferredQueueMessageInput, AgentDelegationPolicy, AgentSdkMessagesResponse, AgentSendInput, AgentPendingFile, AgentThinkingLevel, FileDialogLargeFile, FileDialogResult, ModelOption, ReasoningCapability, SDKMessage, SDKUserMessage, StewardWorkerMessagePayload } from '@proma/shared'
 import { inferContextWindow, inferReasoningTransport, isCodexFastModeSupportedModel, MAX_ATTACHMENT_SIZE, normalizeDelegationPolicy, normalizeReasoningCapabilityLevel, normalizeReasoningLevel, resolveAgentExecutionMode, resolveReasoningCapability, resolveReasoningProfile } from '@proma/shared'
 import { fileToBase64, formatFileNames, getFileParentPath } from '@/lib/file-utils'
 import { getFilePanelDragData, getMediaTypeFromFilename, INSERT_FILE_MENTION_EVENT, type FilePanelDragItem } from '@/lib/file-panel-drag'
@@ -810,6 +811,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
   // 获取工作区共享文件目录路径（@ 引用时需要搜索）
   const currentWorkspace = workspaces.find((workspace) => workspace.id === currentWorkspaceId)
+  const isStewardWorkspace = currentWorkspace?.kind === 'steward'
   const workspaceSlug = currentWorkspace?.slug ?? null
   const projectRootPath = currentWorkspace?.projectRootPath ?? null
   React.useEffect(() => {
@@ -2636,6 +2638,19 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     })
   }, [])
 
+  const handleReplyStewardWorker = React.useCallback((worker: StewardWorkerMessagePayload): void => {
+    const prefix = `@${worker.workspaceName}（assignmentId=${worker.assignmentId}） `
+    const currentDraft = store.get(agentSessionDraftsAtom).get(sessionId) ?? ''
+    const nextDraft = currentDraft.trim().length > 0
+      ? (currentDraft.startsWith(prefix) ? currentDraft : `${prefix}${currentDraft}`)
+      : prefix
+    setInputContent(nextDraft)
+    setInputHtmlContent('')
+    requestAnimationFrame(() => {
+      inputContainerRef.current?.querySelector<HTMLElement>('.ProseMirror')?.focus()
+    })
+  }, [sessionId, setInputContent, setInputHtmlContent, store])
+
   const handleRewindConfirm = React.useCallback(async (): Promise<void> => {
     if (!pendingRewind) return
     const target = pendingRewind
@@ -3029,7 +3044,10 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   ) : sendButton
 
   const currentExecutionMode = resolveAgentExecutionMode(delegationPolicy)
-  const modelTooltipExtra = `${isSessionThinkingAvailable ? `思考：${THINKING_LEVEL_LABELS[openAIThinkingLevel]}` : (agentThinking?.type === 'adaptive' ? '思考：开启' : '思考：关闭')} · ${EXECUTION_MODE_META[currentExecutionMode].label}模式`
+  const executionModeLabel = EXECUTION_MODE_META[currentExecutionMode].label
+  const modelTooltipExtra = isStewardWorkspace
+    ? `${isSessionThinkingAvailable ? `思考：${THINKING_LEVEL_LABELS[openAIThinkingLevel]}` : (agentThinking?.type === 'adaptive' ? '思考：开启' : '思考：关闭')} · 派出执行模式：${executionModeLabel}模式（本会话：标准）`
+    : `${isSessionThinkingAvailable ? `思考：${THINKING_LEVEL_LABELS[openAIThinkingLevel]}` : (agentThinking?.type === 'adaptive' ? '思考：开启' : '思考：关闭')} · ${executionModeLabel}模式`
 
   const inputTrailingNode = (
     <>
@@ -3073,6 +3091,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
                 currentModel={delegationCurrentModel}
                 disabled={isDelegationChildSession}
                 disabledReason="协作子会话不能再切换执行模式或继续委派"
+                targetScope={isStewardWorkspace ? 'dispatched' : 'self'}
               />
             ) : undefined
           }
@@ -3082,6 +3101,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
               thinkingLevel={openAIThinkingLevel}
               adaptiveThinkingEnabled={agentThinking?.type === 'adaptive'}
               executionMode={currentExecutionMode}
+              targetScope={isStewardWorkspace ? 'dispatched' : 'self'}
             />
           }
           tooltipExtra={modelTooltipExtra}
@@ -3141,6 +3161,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           explorationEnabled={!embedded}
           onAgentHistoryQuoteClick={handleAgentHistoryQuoteClick}
           historyQuoteNavigation={historyQuoteNavigation}
+          onReplyStewardWorker={handleReplyStewardWorker}
         />
 
         {/* AskUserQuestion 交互式问答横幅 */}
@@ -3148,6 +3169,9 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
         {/* 协作模式共享实时看板（有任务时自动出现，支持折叠） */}
         <CollaborationBoardBar sessionId={sessionId} />
+
+        {/* 智能会话后台运行中的派发状态条（仅智能会话且有运行中任务时显示） */}
+        <StewardRunningRelaysBar sessionId={sessionId} enabled={isStewardWorkspace} />
 
         {/* 输入区域 — 交互横幅显示时隐藏，由横幅替代 */}
         {!hasBannerOverlay && (

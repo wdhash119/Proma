@@ -5,7 +5,7 @@
  * 通过 steward_* 工具跨项目观察、指派与验收，不接管项目内的日常会话。
  */
 
-import type { AgentSessionMeta, AgentWorkspace, LocalProjectRootStatus } from './agent'
+import type { AgentExecutionMode, AgentSessionMeta, AgentWorkspace, LocalProjectRootStatus, SDKSystemMessage } from './agent'
 
 /** 管辖范围：all=全部项目；selected=仅 workspaceIds 中的项目。 */
 type StewardScope = 'all' | 'selected'
@@ -172,6 +172,8 @@ export interface StewardRelay {
   channelId?: string
   /** 本轮执行模型；创建时固化。默认继承管家会话模型，可被 steward_route 的 modelId 覆盖。 */
   modelId?: string
+  /** 派出执行模式；创建时从来源智能会话策略解析，用于标识目标会话的运行方式。 */
+  executionMode?: AgentExecutionMode
   status: StewardRelayStatus
   /** 本轮执行开始时间；用于只认本轮新产生的 assistant 文本。 */
   startedAt?: number
@@ -233,6 +235,7 @@ export interface StewardRelayDto {
   status: StewardRelayStatus
   channelId?: string
   modelId?: string
+  executionMode?: AgentExecutionMode
   createdAt: number
   updatedAt: number
   completedAt?: number
@@ -252,4 +255,12 @@ export const STEWARD_RELAY_IPC_CHANNELS = {
   CHANGED: 'steward:relays-changed',
   /** 转发进入终态（completed / failed）时推送脱敏 DTO，供桌面端即时提醒。 */
   SETTLED: 'steward:relay-settled',
+  /** 智能会话派出 Worker 的独立系统消息推送。 */
+  WORKER_MESSAGE: 'steward:worker-message',
 } as const
+
+/** 智能会话派出 Worker 的独立系统消息事件；按来源会话隔离。 */
+export interface StewardWorkerMessageEvent {
+  originSessionId: string
+  message: SDKSystemMessage
+}

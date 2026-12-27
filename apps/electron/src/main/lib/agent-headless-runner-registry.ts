@@ -7,6 +7,7 @@
 
 import type {
   AgentExternalRunSource,
+  AgentInternalTurnMeta,
   AgentMessage,
   AgentSendInput,
 } from '@proma/shared'
@@ -46,16 +47,32 @@ type AgentSteerer = (
 interface CoordinatorWakeRequest {
   sessionId: string
   message: string
+  /** 内部隐藏回合元信息；省略时由调用方回退为 collaboration_wake。 */
+  internalTurn?: AgentInternalTurnMeta
 }
 
 type CoordinatorWaker = (request: CoordinatorWakeRequest) => boolean
 type SessionActivityChecker = (sessionId: string) => boolean
+
+/** 会话轮次结束快照；供管家中继等无法直接依赖 agent-service 的服务订阅。 */
+export interface SessionRunEndedOptions {
+  stoppedByUser?: boolean
+  resultSubtype?: string
+  resultErrors?: string[]
+}
+
+type SessionRunEndedObserver = (
+  sessionId: string,
+  messages: AgentMessage[] | undefined,
+  opts?: SessionRunEndedOptions,
+) => void
 
 let headlessRunner: HeadlessAgentRunner | null = null
 let agentStopper: AgentStopper | null = null
 let agentSteerer: AgentSteerer | null = null
 let coordinatorWaker: CoordinatorWaker | null = null
 let sessionActivityChecker: SessionActivityChecker | null = null
+const sessionRunEndedObservers = new Set<SessionRunEndedObserver>()
 
 export function setHeadlessAgentRunner(runner: HeadlessAgentRunner): void {
   headlessRunner = runner
@@ -75,6 +92,29 @@ export function setCoordinatorWaker(waker: CoordinatorWaker): void {
 
 export function setSessionActivityChecker(checker: SessionActivityChecker): void {
   sessionActivityChecker = checker
+}
+
+/** 注册会话轮次结束观察者；返回取消订阅函数。 */
+export function registerSessionRunEndedObserver(observer: SessionRunEndedObserver): () => void {
+  sessionRunEndedObservers.add(observer)
+  return () => {
+    sessionRunEndedObservers.delete(observer)
+  }
+}
+
+/** 分发给所有已注册的轮次结束观察者；单个观察者异常不影响其他订阅方。 */
+export function notifySessionRunEndedObservers(
+  sessionId: string,
+  messages?: AgentMessage[],
+  opts?: SessionRunEndedOptions,
+): void {
+  for (const observer of Array.from(sessionRunEndedObservers)) {
+    try {
+      observer(sessionId, messages, opts)
+    } catch (error) {
+      console.warn('[Agent 运行注册表] 会话轮次结束观察者执行失败:', error)
+    }
+  }
 }
 
 export function wakeRegisteredCoordinator(request: CoordinatorWakeRequest): boolean {

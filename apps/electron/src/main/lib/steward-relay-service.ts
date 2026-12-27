@@ -17,10 +17,12 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import type {
+  AgentDelegationPolicy,
   AgentMessage,
   AgentSessionMeta,
   CreateStewardRelayInput,
   SDKMessage,
+  SDKSystemMessage,
   StewardConfig,
   StewardRelay,
   StewardRelayDelivery,
@@ -30,11 +32,14 @@ import type {
   StewardRelayResult,
   StewardRelaySessionMode,
   StewardRelayStatus,
+  StewardWorkerMessageKind,
+  StewardWorkerMessagePayload,
 } from '@proma/shared'
-import { truncate } from '@proma/shared'
+import { normalizeDelegationPolicy, resolveAgentExecutionMode, truncate } from '@proma/shared'
 import { getStewardDir, getStewardRelaysPath } from './config-paths'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
 import {
+  appendSDKMessages,
   createAgentSession,
   deleteAgentSession,
   extractSdkMessageText,
@@ -44,10 +49,19 @@ import {
 } from './agent-session-manager'
 import { getAgentWorkspace } from './agent-workspace-manager'
 import { isAgentSessionBusy, listActiveSessionIds } from './agent-active-session-registry'
-import { runRegisteredHeadlessAgent, stopRegisteredAgent } from './agent-headless-runner-registry'
+import {
+  isRegisteredSessionActive,
+  registerSessionRunEndedObserver,
+  runRegisteredHeadlessAgent,
+  steerRegisteredAgent,
+  stopRegisteredAgent,
+  wakeRegisteredCoordinator,
+} from './agent-headless-runner-registry'
+import { hasPendingDelegationsOrWakes, stopAllDelegationsForParent } from './agent-collaboration-tools'
 import { getStewardConfig } from './steward-service'
 import { isWorkspaceInScope } from './steward-policy'
-import { notifyStewardRelaysChanged, notifyStewardRelaySettled } from './steward-events'
+import { notifyStewardRelaysChanged, notifyStewardRelaySettled, notifyStewardWorkerMessage } from './steward-events'
+import { askUserService } from './agent-ask-user-service'
 import { getCurrentBridgeRunOrigin } from './bridge-origin-registry'
 import { sendBridgeText } from './bridge-outbound-registry'
 import { redactSensitiveLogText } from './bridge-log-redaction'
@@ -72,6 +86,13 @@ const DEFAULT_RELAY_SLOW_MS = 5 * 60_000
 const DEFAULT_RELAY_STALLED_MS = 15 * 60_000
 const DEFAULT_WATCHDOG_INTERVAL_MS = 30_000
 const DEFAULT_ORPHAN_GRACE_MS = 30_000
+/** Worker 群聊消息正文截断上限与摘要长度。 */
+const WORKER_MESSAGE_MAX_CHARS = 12_000
+const WORKER_SUMMARY_MAX_CHARS = 160
+/** 单来源会话保留的未读 Worker 群聊消息上限。 */
+const MAX_UNREAD_WORKER_MESSAGES = 50
+/** 智能会话异步唤醒防抖。 */
+const STEWARD_WAKE_DEBOUNCE_MS = 800
 
 const RELAY_STATUSES = new Set<StewardRelayStatus>(['running', 'completed', 'failed', 'cancelled'])
 const DELIVERY_STATUSES = new Set<StewardRelayDelivery['status']>(['not_required', 'pending', 'sent', 'failed'])
@@ -87,6 +108,47 @@ const deliveringRelayIds = new Set<string>()
 const deliveryRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 /** 曾观察到真实运行态的 relay；用于 Watchdog 精准识别「运行中静默失踪」的孤儿任务。 */
 const observedBusyRelayIds = new Set<string>()
+/** 处于多轮委派等待收敛状态的 relay：首轮正常结束但仍有运行中子委派或待唤醒事件。 */
+const awaitingConvergenceRelayIds = new Set<string>()
+/** 各 running relay 的整体超时定时器；跨轮等待期间保持生效，落终态时统一清理。 */
+const relayTimeoutTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/** 待处理智能会话异步唤醒条目；同来源会话在防抖窗口内合并。 */
+interface PendingStewardWakeItem {
+  reason: string
+  dedupeKey?: string
+  relayId?: string
+  assignmentId?: string
+  workspaceName?: string
+  sessionTitle?: string
+  detail?: string
+}
+
+/** 冒泡中的 Worker 阻塞提问；供智能会话代答后解除阻塞。 */
+export interface PendingStewardBlockedEvent {
+  blockedEventId: string
+  relayId: string
+  assignmentId: string
+  originSessionId: string
+  workspaceId: string
+  workspaceName: string
+  sessionTitle: string
+  workerSessionId: string
+  askUserRequestId: string
+  question: string
+  createdAt: number
+}
+
+const stewardWakeBuffer = new Map<string, PendingStewardWakeItem[]>()
+const stewardWakeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+/** 用户主动停止过的智能会话；仅在 notifyStewardOriginRunStarted 时清除。 */
+const stoppedStewardOrigins = new Set<string>()
+/** 多路并发批次：同来源会话并发创建多条 relay 时，同批 relay 均记入此集合。 */
+const multiRelayBatchRelayIds = new Set<string>()
+/** 未读 Worker 群聊消息缓冲（按 originSessionId 隔离），供下一轮注入防失忆。 */
+const unreadWorkerMessages = new Map<string, SDKSystemMessage[]>()
+/** 冒泡中的阻塞提问：blockedEventId -> 待代答记录。 */
+const pendingBlockedQuestions = new Map<string, PendingStewardBlockedEvent>()
 let watchdogTimer: ReturnType<typeof setInterval> | null = null
 
 let relayTimeoutMs = DEFAULT_RELAY_TIMEOUT_MS
@@ -123,6 +185,8 @@ export function setStewardRelayWatchdogForTests(opts?: {
 export function resetStewardRelayRuntimeForTests(): void {
   for (const timer of deliveryRetryTimers.values()) clearTimeout(timer)
   deliveryRetryTimers.clear()
+  for (const timer of relayTimeoutTimers.values()) clearTimeout(timer)
+  relayTimeoutTimers.clear()
   if (watchdogTimer) {
     clearInterval(watchdogTimer)
     watchdogTimer = null
@@ -130,6 +194,14 @@ export function resetStewardRelayRuntimeForTests(): void {
   deliveringRelayIds.clear()
   reservedSessionIds.clear()
   observedBusyRelayIds.clear()
+  awaitingConvergenceRelayIds.clear()
+  for (const timer of stewardWakeTimers.values()) clearTimeout(timer)
+  stewardWakeTimers.clear()
+  stewardWakeBuffer.clear()
+  stoppedStewardOrigins.clear()
+  multiRelayBatchRelayIds.clear()
+  unreadWorkerMessages.clear()
+  pendingBlockedQuestions.clear()
   setStewardRelayWatchdogForTests()
 }
 
@@ -173,7 +245,7 @@ export function runStewardRelayWatchdogSweep(): number {
 
   for (const relay of index.relays) {
     if (relay.status !== 'running' || relay.runOwnerId !== RUN_OWNER_ID) continue
-    const busy = isAgentSessionBusy(relay.sessionId)
+    const busy = isAgentSessionBusy(relay.sessionId) || hasPendingDelegationsOrWakes(relay.sessionId)
     if (busy) {
       observedBusyRelayIds.add(relay.id)
       continue
@@ -584,10 +656,17 @@ function applySettlement(relayId: string, settlement: RelaySettlement): StewardR
   relay.deliveryError = undefined
   writeIndex(index)
   observedBusyRelayIds.delete(relayId)
+  awaitingConvergenceRelayIds.delete(relayId)
+  clearRelayTimeoutTimer(relayId)
   releaseReservation(relay.sessionId, index)
   stopWatchdogIfIdle(index)
   if (relay.status === 'completed' || relay.status === 'failed') {
     notifyStewardRelaySettled(toStewardRelayDto(relay))
+  }
+  try {
+    handleRelaySettledSideEffects(relay)
+  } catch (error) {
+    console.warn('[智能会话] 落终态后的群聊消息/唤醒处理失败:', error)
   }
   return relay
 }
@@ -605,6 +684,51 @@ function settleRun(relayId: string, messages: AgentMessage[] | undefined, opts: 
   void processRelayDeliveryOutbox()
 }
 
+function clearRelayTimeoutTimer(relayId: string): void {
+  const timer = relayTimeoutTimers.get(relayId)
+  if (!timer) return
+  clearTimeout(timer)
+  relayTimeoutTimers.delete(relayId)
+}
+
+/** 本轮结束是否为致命错误或被用户停止（此类结束必须立即落终态，不能等待子委派）。 */
+function isFatalRelayRunEnd(opts: RelayRunCompleteOptions, resultErrors: string[] | undefined): boolean {
+  if (opts.stoppedByUser === true) return true
+  if (resultErrors && resultErrors.length > 0) return true
+  return opts.resultSubtype !== undefined && opts.resultSubtype !== 'success'
+}
+
+/**
+ * 目标项目会话一轮执行结束后的收敛检查（含子代理自动唤醒后的第 2/3… 轮）。
+ * 仅当无待收敛的子委派 / 唤醒事件且会话已空闲，或本轮被停止/出错时，
+ * 才从该会话提取晚于 relay.startedAt 的最新 assistant 回复正式落终态。
+ */
+export function handleStewardRelayTargetRunEnded(
+  sessionId: string,
+  messages: AgentMessage[] | undefined,
+  opts: RelayRunCompleteOptions = {},
+): void {
+  const running = readIndex().relays.filter(
+    (item) => item.sessionId === sessionId && item.status === 'running' && awaitingConvergenceRelayIds.has(item.id),
+  )
+  if (running.length === 0) return
+  if (!isFatalRelayRunEnd(opts, opts.resultErrors)) {
+    if (hasPendingDelegationsOrWakes(sessionId) || isAgentSessionBusy(sessionId)) return
+  }
+  for (const relay of running) {
+    const settlement = classifyRunOutcome(messages, {
+      ...opts,
+      startedAt: relay.startedAt ?? relay.createdAt,
+    })
+    const settled = applySettlement(relay.id, settlement)
+    if (settled) void processRelayDeliveryOutbox()
+  }
+}
+
+registerSessionRunEndedObserver((sessionId, messages, opts) => {
+  handleStewardRelayTargetRunEnded(sessionId, messages, opts ?? {})
+})
+
 function stopRelayTarget(sessionId: string): void {
   try {
     stopRegisteredAgent(sessionId)
@@ -612,6 +736,361 @@ function stopRelayTarget(sessionId: string): void {
     // stopper 未初始化或会话已结束都不影响记录落终态。
     console.warn('[智能会话] 停止中继目标会话失败:', stopError)
   }
+  try {
+    // 级联停止目标会话名下的运行中子委派，避免多 Agent 模式遗留孤儿任务。
+    stopAllDelegationsForParent(sessionId)
+  } catch (cascadeError) {
+    console.warn('[智能会话] 级联停止中继目标子委派失败:', cascadeError)
+  }
+}
+
+// ===== Worker 群聊消息、智能会话异步唤醒与实时纠偏 =====
+
+function resolveWorkspaceDisplayName(workspaceId: string): string {
+  return getAgentWorkspace(workspaceId)?.name ?? workspaceId
+}
+
+function pushUnreadWorkerMessage(originSessionId: string, message: SDKSystemMessage): void {
+  const list = unreadWorkerMessages.get(originSessionId) ?? []
+  list.push(message)
+  if (list.length > MAX_UNREAD_WORKER_MESSAGES) {
+    list.splice(0, list.length - MAX_UNREAD_WORKER_MESSAGES)
+  }
+  unreadWorkerMessages.set(originSessionId, list)
+}
+
+/** 读取尚未消费的 Worker 群聊消息（防失忆注入用）；不改变缓冲。 */
+export function peekUnreadStewardWorkerMessages(originSessionId: string): SDKSystemMessage[] {
+  return [...(unreadWorkerMessages.get(originSessionId) ?? [])]
+}
+
+/** 消费指定来源会话的未读 Worker 群聊消息缓冲。 */
+export function consumeUnreadStewardWorkerMessages(originSessionId: string): SDKSystemMessage[] {
+  const list = unreadWorkerMessages.get(originSessionId) ?? []
+  unreadWorkerMessages.delete(originSessionId)
+  return [...list]
+}
+
+/** 列出某智能会话名下尚未解决的 Worker 阻塞提问。 */
+export function listPendingStewardBlockedEvents(originSessionId: string): PendingStewardBlockedEvent[] {
+  return Array.from(pendingBlockedQuestions.values())
+    .filter((item) => item.originSessionId === originSessionId)
+}
+
+/** 将 Worker 结果 / 进展作为独立系统消息写入来源智能会话群聊流并实时推送。 */
+function appendStewardWorkerMessage(input: {
+  relay: StewardRelay
+  messageKind: StewardWorkerMessageKind
+  message: string
+  blockedEventId?: string
+}): SDKSystemMessage {
+  const { relay, messageKind } = input
+  const now = Date.now()
+  const workspaceName = resolveWorkspaceDisplayName(relay.workspaceId)
+  const originalChars = input.message.length
+  const truncated = originalChars > WORKER_MESSAGE_MAX_CHARS
+  const text = truncated ? truncate(input.message, WORKER_MESSAGE_MAX_CHARS) : input.message
+  const summary = truncate(text.replace(/\s+/g, ' ').trim(), WORKER_SUMMARY_MAX_CHARS) || '派出会话有新进展'
+  const payload: StewardWorkerMessagePayload = {
+    relayId: relay.id,
+    assignmentId: relay.assignmentId,
+    workspaceId: relay.workspaceId,
+    workspaceName,
+    sessionId: relay.sessionId,
+    sessionTitle: relay.sessionTitle,
+    ...(relay.modelId ? { modelId: relay.modelId } : {}),
+    ...(relay.executionMode ? { executionMode: relay.executionMode } : {}),
+    messageKind,
+    ...(input.blockedEventId ? { blockedEventId: input.blockedEventId } : {}),
+    elapsedMs: Math.max(0, now - (relay.startedAt ?? relay.createdAt)),
+    ...(truncated ? { truncated: true, originalChars } : {}),
+    summary,
+  }
+  const message: SDKSystemMessage = {
+    type: 'system',
+    subtype: 'steward_worker_message',
+    uuid: randomUUID(),
+    _createdAt: now,
+    message: text,
+    summary,
+    stewardWorker: payload,
+  }
+  try {
+    appendSDKMessages(relay.origin.sessionId, [message as SDKMessage])
+  } catch (error) {
+    console.warn('[智能会话] 写入 Worker 群聊消息失败:', error)
+  }
+  pushUnreadWorkerMessage(relay.origin.sessionId, message)
+  notifyStewardWorkerMessage({ originSessionId: relay.origin.sessionId, message })
+  return message
+}
+
+function buildStewardWakeMessage(items: PendingStewardWakeItem[]): string {
+  const lines: string[] = ['[智能会话异步事件] 你派出的项目会话有新的进展需要处理：']
+  for (const item of items) {
+    const scope = [
+      item.workspaceName ? `[${item.workspaceName}]` : '',
+      item.sessionTitle ?? '',
+    ].filter(Boolean).join(' ')
+    const detail = item.detail ? ` — ${item.detail}` : ''
+    lines.push(`- (${item.reason})${scope ? ` ${scope}` : ''}${detail}`)
+  }
+  lines.push(
+    '',
+    '说明：派出会话的回复正文已直接展示在当前群聊中，切勿复读正文；请基于以上事件做跨项目汇总、异常处理、代答阻塞或下一步调度。',
+  )
+  return lines.join('\n')
+}
+
+function flushStewardWake(originSessionId: string): void {
+  const items = stewardWakeBuffer.get(originSessionId)
+  if (!items || items.length === 0) return
+  if (stoppedStewardOrigins.has(originSessionId)) return
+  // 智能会话正在执行：保留缓冲，待本轮结束后由 notifyStewardOriginRunEnded 刷出。
+  if (isRegisteredSessionActive(originSessionId)) return
+  const dispatched = wakeRegisteredCoordinator({
+    sessionId: originSessionId,
+    message: buildStewardWakeMessage(items),
+    internalTurn: { kind: 'steward_wake', label: '派出项目会话异步事件' },
+  })
+  if (!dispatched) return
+  stewardWakeBuffer.delete(originSessionId)
+}
+
+function scheduleStewardWake(originSessionId: string, item: PendingStewardWakeItem): void {
+  if (!originSessionId || stoppedStewardOrigins.has(originSessionId)) return
+  const items = stewardWakeBuffer.get(originSessionId) ?? []
+  if (item.dedupeKey && items.some((existing) => existing.dedupeKey === item.dedupeKey)) return
+  items.push(item)
+  stewardWakeBuffer.set(originSessionId, items)
+  const existingTimer = stewardWakeTimers.get(originSessionId)
+  if (existingTimer) clearTimeout(existingTimer)
+  const timer = setTimeout(() => {
+    stewardWakeTimers.delete(originSessionId)
+    flushStewardWake(originSessionId)
+  }, STEWARD_WAKE_DEBOUNCE_MS)
+  timer.unref?.()
+  stewardWakeTimers.set(originSessionId, timer)
+}
+
+/** 智能会话新一轮执行开始：清除用户停止标记。 */
+export function notifyStewardOriginRunStarted(sessionId: string): void {
+  stoppedStewardOrigins.delete(sessionId)
+}
+
+/** 智能会话一轮执行结束：若未停止且有缓冲的异步事件则立即尝试刷出。 */
+export function notifyStewardOriginRunEnded(sessionId: string, opts?: { stoppedByUser?: boolean }): void {
+  if (opts?.stoppedByUser) {
+    stoppedStewardOrigins.add(sessionId)
+    const timer = stewardWakeTimers.get(sessionId)
+    if (timer) {
+      clearTimeout(timer)
+      stewardWakeTimers.delete(sessionId)
+    }
+    return
+  }
+  if (!stewardWakeBuffer.has(sessionId)) return
+  const timer = stewardWakeTimers.get(sessionId)
+  if (timer) {
+    clearTimeout(timer)
+    stewardWakeTimers.delete(sessionId)
+  }
+  flushStewardWake(sessionId)
+}
+
+/** 落终态后的群聊交付与按场景智能唤醒。 */
+function handleRelaySettledSideEffects(relay: StewardRelay): void {
+  for (const [blockedEventId, blocked] of pendingBlockedQuestions) {
+    if (blocked.relayId === relay.id) pendingBlockedQuestions.delete(blockedEventId)
+  }
+  const wasMultiBatch = multiRelayBatchRelayIds.delete(relay.id)
+  if (relay.status !== 'completed' && relay.status !== 'failed') return
+  const workspaceName = resolveWorkspaceDisplayName(relay.workspaceId)
+  const body = relay.status === 'completed'
+    ? (relay.result?.summary ?? NO_NEW_TEXT)
+    : (relay.result?.error ?? relay.error ?? '执行失败')
+  appendStewardWorkerMessage({
+    relay,
+    messageKind: relay.status === 'completed' ? 'result' : 'error',
+    message: body,
+  })
+  const originSessionId = relay.origin.sessionId
+  const hasOtherRunning = readIndex().relays.some(
+    (item) => item.status === 'running' && item.origin.sessionId === originSessionId && item.id !== relay.id,
+  )
+  // 必唤醒：失败（含超时）或多路并发批次收敛；单个独立任务正常完成默认静默交付。
+  if (relay.status === 'failed' || (wasMultiBatch && !hasOtherRunning)) {
+    scheduleStewardWake(originSessionId, {
+      reason: relay.status === 'failed' ? 'relay_failed' : 'multi_batch_converged',
+      dedupeKey: `${relay.status === 'failed' ? 'failed' : 'batch'}:${relay.id}`,
+      relayId: relay.id,
+      assignmentId: relay.assignmentId,
+      workspaceName,
+      sessionTitle: relay.sessionTitle,
+      detail: truncate(body.replace(/\s+/g, ' ').trim(), WORKER_SUMMARY_MAX_CHARS),
+    })
+  }
+}
+
+/** 查出某个 Worker 会话正在运行中的 relay。 */
+export function getActiveStewardRelayForWorkerSession(workerSessionId: string): StewardRelay | undefined {
+  if (!workerSessionId) return undefined
+  return readIndex().relays.find((relay) => relay.sessionId === workerSessionId && relay.status === 'running')
+}
+
+export interface StewardWorkerReportResult {
+  relayId: string
+  assignmentId: string
+  messageKind: StewardWorkerMessageKind
+  messageId: string
+}
+
+/** 派出会话主动回报进展 / 发现 / 提问；finding 与 question 必唤醒智能会话。 */
+export function reportFromStewardWorker(
+  workerSessionId: string,
+  kind: 'progress' | 'finding' | 'question',
+  message: string,
+): StewardWorkerReportResult {
+  const relay = getActiveStewardRelayForWorkerSession(workerSessionId)
+  if (!relay) throw new Error('当前会话不是运行中的派出会话，无法向智能会话回报')
+  const text = message.trim()
+  if (!text) throw new Error('message 不能为空')
+  const appended = appendStewardWorkerMessage({ relay, messageKind: kind, message: text })
+  if (kind === 'finding' || kind === 'question') {
+    scheduleStewardWake(relay.origin.sessionId, {
+      reason: kind,
+      relayId: relay.id,
+      assignmentId: relay.assignmentId,
+      workspaceName: resolveWorkspaceDisplayName(relay.workspaceId),
+      sessionTitle: relay.sessionTitle,
+      detail: truncate(text.replace(/\s+/g, ' ').trim(), WORKER_SUMMARY_MAX_CHARS),
+    })
+  }
+  if (kind === 'question' && relay.origin.platform && relay.origin.chatId) {
+    const notice = `【派出会话需要你确认】${relay.sessionTitle}\n\n${truncate(text, 500)}`
+    void sendBridgeText(relay.origin.platform, relay.origin.chatId, notice, {
+      connectionId: relay.origin.connectionId,
+      contextToken: relay.origin.contextToken,
+      sessionWebhook: relay.origin.sessionWebhook,
+      threadTs: relay.origin.threadTs,
+    }).catch((error: unknown) => {
+      console.warn('[智能会话] 向来源聊天同步 Worker 提问失败:', error)
+    })
+  }
+  const messageId = typeof appended.uuid === 'string' ? appended.uuid : ''
+  return { relayId: relay.id, assignmentId: relay.assignmentId, messageKind: kind, messageId }
+}
+
+export interface SteerStewardRelayInput {
+  relayId?: string
+  assignmentId?: string
+  originSessionId: string
+  message: string
+  interrupt?: boolean
+}
+
+/** 对运行中的派出会话实时纠偏（默认立即中断转向），返回最新的脱敏 DTO。 */
+export async function steerStewardRelay(input: SteerStewardRelayInput): Promise<StewardRelayDto> {
+  const config = getStewardConfig()
+  if (!config.enabled) throw new Error('智能会话未启用')
+  const originSessionId = input.originSessionId.trim()
+  if (!originSessionId) throw new Error('缺少来源会话，无法实时纠偏')
+  const relayId = input.relayId?.trim()
+  const assignmentId = input.assignmentId?.trim()
+  if (!relayId && !assignmentId) throw new Error('需要提供 relayId 或 assignmentId')
+  const message = input.message.trim()
+  if (!message) throw new Error('message 不能为空')
+  const relays = readIndex().relays
+  const relay = relayId
+    ? relays.find((item) => item.id === relayId && item.origin.sessionId === originSessionId)
+    : relays
+      .filter((item) => item.assignmentId === assignmentId && item.origin.sessionId === originSessionId)
+      .sort((a, b) => (b.startedAt ?? b.createdAt) - (a.startedAt ?? a.createdAt))[0]
+  if (!relay || !isRelayWorkspaceInScope(relay.workspaceId, config, new Map())) {
+    throw new Error('转发记录不存在')
+  }
+  if (relay.status !== 'running') {
+    throw new Error(`目标派出会话已空闲（${relay.status}），无法实时纠偏；如需继续该任务请改用 steward_route(assignmentId) 续派`)
+  }
+  await steerRegisteredAgent(relay.sessionId, message, { interrupt: input.interrupt ?? true })
+  return toStewardRelayDto(relay)
+}
+
+/** 为智能会话代答运行中 Worker 冒泡的阻塞提问。 */
+export function answerStewardRelayQuestion(
+  blockedEventId: string,
+  originSessionId: string,
+  answers: Record<string, string>,
+): { relayId: string; assignmentId: string; answered: true } {
+  const blocked = pendingBlockedQuestions.get(blockedEventId)
+  if (!blocked || blocked.originSessionId !== originSessionId.trim()) {
+    throw new Error('阻塞提问不存在，或不属于当前智能会话')
+  }
+  const resolvedSessionId = askUserService.respondToAskUser(blocked.askUserRequestId, answers)
+  if (!resolvedSessionId) {
+    pendingBlockedQuestions.delete(blockedEventId)
+    throw new Error('该阻塞提问已失效或已回答，请到目标会话确认状态')
+  }
+  pendingBlockedQuestions.delete(blockedEventId)
+  return { relayId: blocked.relayId, assignmentId: blocked.assignmentId, answered: true }
+}
+
+let stewardEventBusUnsubscribe: (() => void) | null = null
+let stewardEventBusRef: import('./agent-event-bus').AgentEventBus | null = null
+
+/** 监听活跃 relay 目标会话的阻塞提问冒泡（ask_user_request / ask_user_resolved）。 */
+export function registerStewardRelayEventBus(eventBus: import('./agent-event-bus').AgentEventBus): void {
+  if (stewardEventBusRef === eventBus) return
+  stewardEventBusUnsubscribe?.()
+  stewardEventBusRef = eventBus
+  stewardEventBusUnsubscribe = eventBus.on((sessionId, payload) => {
+    if (payload.kind !== 'proma_event') return
+    const relay = getActiveStewardRelayForWorkerSession(sessionId)
+    if (!relay) return
+    const event = payload.event
+    if (event.type === 'ask_user_request') {
+      const request = event.request
+      const blockedEventId = randomUUID()
+      const questionText = request.questions.map((q) => q.question).join(' / ') || '需要确认后才能继续'
+      const blocked: PendingStewardBlockedEvent = {
+        blockedEventId,
+        relayId: relay.id,
+        assignmentId: relay.assignmentId,
+        originSessionId: relay.origin.sessionId,
+        workspaceId: relay.workspaceId,
+        workspaceName: resolveWorkspaceDisplayName(relay.workspaceId),
+        sessionTitle: relay.sessionTitle,
+        workerSessionId: relay.sessionId,
+        askUserRequestId: request.requestId,
+        question: questionText,
+        createdAt: Date.now(),
+      }
+      pendingBlockedQuestions.set(blockedEventId, blocked)
+      appendStewardWorkerMessage({
+        relay,
+        messageKind: 'blocked_question',
+        message: `Worker 需要确认：${questionText}`,
+        blockedEventId,
+      })
+      scheduleStewardWake(relay.origin.sessionId, {
+        reason: 'blocked_question',
+        dedupeKey: `blocked:${request.requestId}`,
+        relayId: relay.id,
+        assignmentId: relay.assignmentId,
+        workspaceName: blocked.workspaceName,
+        sessionTitle: relay.sessionTitle,
+        detail: truncate(questionText, WORKER_SUMMARY_MAX_CHARS),
+      })
+      return
+    }
+    if (event.type === 'ask_user_resolved') {
+      for (const [blockedEventId, blocked] of pendingBlockedQuestions) {
+        if (blocked.workerSessionId === sessionId && blocked.askUserRequestId === event.requestId) {
+          pendingBlockedQuestions.delete(blockedEventId)
+        }
+      }
+    }
+  })
 }
 
 function deliveryText(relay: StewardRelay): string {
@@ -874,12 +1353,13 @@ function resolveTargetSession(
   sessionMode: StewardRelaySessionMode,
   originSessionId: string,
   channelId: string,
-  modelId?: string,
+  modelId: string | undefined,
+  originPolicy: AgentDelegationPolicy | undefined,
 ): ResolvedTarget {
   const busy = collectBusySessionIds()
 
   if (sessionMode === 'new') {
-    return createAssignmentTarget(workspaceId, channelId, modelId)
+    return createAssignmentTarget(workspaceId, channelId, modelId, originPolicy)
   }
 
   if (assignmentId) {
@@ -888,6 +1368,7 @@ function resolveTargetSession(
       throw new Error('assignmentId 不存在，或未指向任何智能会话转发会话')
     }
     assertAssignmentReusable(session, workspaceId, busy)
+    updateAgentSessionMeta(session.id, { delegationPolicy: originPolicy })
     return { session, assignmentId, created: false }
   }
 
@@ -905,15 +1386,21 @@ function resolveTargetSession(
       if (isSessionBusy(session.id, busy)) {
         throw new Error('目标转发会话正在运行，请稍后再试；如需同项目并行新任务，请传 sessionMode="new"')
       }
+      updateAgentSessionMeta(session.id, { delegationPolicy: originPolicy })
       return { session, assignmentId: latest.assignmentId, created: false }
     }
   }
 
-  return createAssignmentTarget(workspaceId, channelId, modelId)
+  return createAssignmentTarget(workspaceId, channelId, modelId, originPolicy)
 }
 
-/** 新建 relay 会话并写入稳定 assignmentId；元数据失败时清理空会话。 */
-function createAssignmentTarget(workspaceId: string, channelId: string, modelId?: string): ResolvedTarget {
+/** 新建 relay 会话并写入稳定 assignmentId 与继承的执行策略；元数据失败时清理空会话。 */
+function createAssignmentTarget(
+  workspaceId: string,
+  channelId: string,
+  modelId: string | undefined,
+  originPolicy: AgentDelegationPolicy | undefined,
+): ResolvedTarget {
   const workspace = getAgentWorkspace(workspaceId)
   const newAssignmentId = randomUUID()
   const created = createAgentSession(
@@ -923,7 +1410,10 @@ function createAssignmentTarget(workspaceId: string, channelId: string, modelId?
     modelId,
   )
   try {
-    updateAgentSessionMeta(created.id, { sourceStewardAssignmentId: newAssignmentId })
+    updateAgentSessionMeta(created.id, {
+      sourceStewardAssignmentId: newAssignmentId,
+      delegationPolicy: originPolicy,
+    })
   } catch (error) {
     // 元数据写失败时不能留下无法解释的空会话。
     deleteAgentSession(created.id)
@@ -972,6 +1462,7 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
     void processRelayDeliveryOutbox()
   }, relayTimeoutMs)
   timeout.unref?.()
+  relayTimeoutTimers.set(relay.id, timeout)
 
   let lastErrorMessage: string | undefined
   let errorSettleTimer: ReturnType<typeof setTimeout> | undefined
@@ -1012,7 +1503,6 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
       errorSettleTimer.unref?.()
     },
     onComplete: (messages: AgentMessage[] | undefined, opts?: RelayRunCompleteOptions) => {
-      clearTimeout(timeout)
       if (errorSettleTimer) clearTimeout(errorSettleTimer)
       const completeOpts = opts ?? {}
       const resultErrors = completeOpts.resultErrors && completeOpts.resultErrors.length > 0
@@ -1020,7 +1510,18 @@ function startRelayRun(relay: StewardRelay, channelId: string, modelId: string |
         : lastErrorMessage
           ? [lastErrorMessage]
           : undefined
-      settleRun(relay.id, messages, resultErrors ? { ...completeOpts, resultErrors } : completeOpts)
+      const settleOpts = resultErrors ? { ...completeOpts, resultErrors } : completeOpts
+      const current = readIndex().relays.find((item) => item.id === relay.id)
+      if (!current || current.status !== 'running') {
+        clearRelayTimeoutTimer(relay.id)
+        return
+      }
+      // 无致命错误但仍有运行中子委派/待唤醒事件：保持 running，等待后续自动唤醒轮次收敛。
+      if (!isFatalRelayRunEnd(settleOpts, settleOpts.resultErrors) && hasPendingDelegationsOrWakes(relay.sessionId)) {
+        awaitingConvergenceRelayIds.add(relay.id)
+        return
+      }
+      settleRun(relay.id, messages, settleOpts)
     },
     onTitleUpdated: (title) => {
       // 新建的 relay 会话允许 Agent 自动命名覆盖初始「智能会话转发」标题；
@@ -1100,6 +1601,10 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
     throw new Error(`智能会话转发并发已达上限（${MAX_CONCURRENT_RELAYS}），请等待现有任务完成`)
   }
 
+  // 派出执行模式继承：从来源智能会话当前策略归一化，写入目标会话与 relay 记录。
+  const originMeta = getAgentSessionMeta(originSessionId)
+  const originPolicy = normalizeDelegationPolicy(originMeta?.delegationPolicy)
+  const executionMode = resolveAgentExecutionMode(originPolicy)
   const target = resolveTargetSession(
     input.workspaceId,
     assignmentId,
@@ -1107,6 +1612,7 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
     input.originSessionId,
     input.channelId,
     input.modelId,
+    originPolicy,
   )
   // 创建即预留：runner 登记活跃之前，另一个并发创建不能选中同一会话。
   reservedSessionIds.add(target.session.id)
@@ -1123,6 +1629,7 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
     message,
     channelId: input.channelId,
     modelId: input.modelId,
+    executionMode,
     status: 'running',
     startedAt: now,
     runOwnerId: RUN_OWNER_ID,
@@ -1134,6 +1641,14 @@ export function createStewardRelay(input: CreateStewardRelayInput): StewardRelay
 
   const index = readIndex()
   index.relays.push(relay)
+  // 同来源会话已有其他运行中 relay：视为多路并发批次，收敛后必须唤醒智能会话汇总。
+  const concurrentSiblings = index.relays.filter(
+    (item) => item.status === 'running' && item.origin.sessionId === originSessionId && item.id !== relay.id,
+  )
+  if (concurrentSiblings.length > 0) {
+    multiRelayBatchRelayIds.add(relay.id)
+    for (const sibling of concurrentSiblings) multiRelayBatchRelayIds.add(sibling.id)
+  }
   try {
     writeIndex(index)
   } catch (error) {
@@ -1285,6 +1800,7 @@ export function toStewardRelayDto(relay: StewardRelay): StewardRelayDto {
     status: relay.status,
     channelId: relay.channelId,
     modelId: relay.modelId,
+    executionMode: relay.executionMode,
     createdAt: relay.createdAt,
     updatedAt: relay.updatedAt,
     completedAt: relay.completedAt,

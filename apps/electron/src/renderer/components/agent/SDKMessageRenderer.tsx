@@ -35,6 +35,7 @@ import {
 export { getGroupPreview, extractUserText } from '@proma/session-core'
 export type { MessageGroup, AssistantTurn } from '@proma/session-core'
 import { DurationBadge } from './AgentMessages'
+import { StewardWorkerMessageBubble } from './StewardWorkerMessageBubble'
 import {
   Message,
   MessageHeader,
@@ -74,6 +75,7 @@ import type {
   SDKResultMessage,
   AgentEventUsage,
   RecoveryAction,
+  StewardWorkerMessagePayload,
 } from '@proma/shared'
 import type { AgentPendingFile } from '@proma/shared'
 import {
@@ -1262,6 +1264,8 @@ interface MessageGroupRendererProps {
   stoppedByUser?: boolean
   /** 用户在前端选择的模型 ID（优先用于显示名称） */
   sessionModelId?: string
+  /** 智能会话群聊中回复某条 Worker 消息对应的派出会话 */
+  onReplyStewardWorker?: (worker: StewardWorkerMessagePayload) => void
 }
 
 /**
@@ -1310,7 +1314,7 @@ export function getGroupId(group: MessageGroup): string {
 
 // getGroupPreview 已迁移至 @proma/session-core（本文件从该包 import 并 re-export）
 
-export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ group, allMessages, basePath, onFork, onRewind, onAgentHistoryQuoteClick, onCreateTodo, onRetry, onRetryInNewSession, onRetryInBranch, onCompact, onRelinkProjectRoot, onRestoreProjectRoot, historyTurn, isStreaming, stoppedByUser, sessionModelId }: MessageGroupRendererProps): React.ReactElement | null {
+export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ group, allMessages, basePath, onFork, onRewind, onAgentHistoryQuoteClick, onCreateTodo, onRetry, onRetryInNewSession, onRetryInBranch, onCompact, onRelinkProjectRoot, onRestoreProjectRoot, historyTurn, isStreaming, stoppedByUser, sessionModelId, onReplyStewardWorker }: MessageGroupRendererProps): React.ReactElement | null {
   const groupId = getGroupId(group)
 
   if (group.type === 'user') {
@@ -1338,6 +1342,13 @@ export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ g
     }
     if (getSDKCompactStatus(group.message)) return <div {...historySelectionAttributes}><CompactStatusNotice message={group.message} /></div>
     if (subtype === 'permission_denied') return <div {...historySelectionAttributes}><PermissionDeniedNotice message={group.message} /></div>
+    if (subtype === 'steward_worker_message') {
+      return (
+        <div {...historySelectionAttributes}>
+          <StewardWorkerMessageBubble message={group.message} onReply={onReplyStewardWorker} />
+        </div>
+      )
+    }
     // 正常路径下 Live Compact 切割事件随所属 assistant turn 渲染在工具行之间
     // （见 buildAssistantTurnRenderItems 的 events 参数）。只有跨轮补发、找不到所属 turn 的
     // 事件才会被 groupIntoTurns 独立成组，这里兜底一行，保证压缩痕迹不会静默消失。
@@ -1391,5 +1402,6 @@ export const MessageGroupRenderer = React.memo(function MessageGroupRenderer({ g
   && previous.isStreaming === next.isStreaming
   && previous.stoppedByUser === next.stoppedByUser
   && previous.sessionModelId === next.sessionModelId
+  && previous.onReplyStewardWorker === next.onReplyStewardWorker
   && previous.externalMetadataSignature === next.externalMetadataSignature
 ))

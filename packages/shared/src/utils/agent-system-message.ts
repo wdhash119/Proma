@@ -26,6 +26,7 @@ export function getSDKCompactStatus(message: SDKSystemMessage): SDKCompactStatus
 export function isPersistableSDKSystemMessage(message: SDKSystemMessage): boolean {
   return message.subtype === 'spine_cut'
     || message.subtype === 'permission_denied'
+    || message.subtype === 'steward_worker_message'
     || getSDKCompactStatus(message) != null
 }
 
@@ -37,5 +38,7 @@ export function isPersistableSDKSystemMessage(message: SDKSystemMessage): boolea
  * 那样中断 turn、单独成行。
  */
 export function isStandaloneSDKSystemMessage(message: SDKSystemMessage): boolean {
-  return message.subtype === 'permission_denied' || getSDKCompactStatus(message) != null
+  return message.subtype === 'permission_denied'
+    || message.subtype === 'steward_worker_message'
+    || getSDKCompactStatus(message) != null
 }

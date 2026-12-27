@@ -32,6 +32,7 @@ import {
   collectSkillActivations,
   mergeSkillActivations,
   resolveAgentExecutionMode,
+  normalizeDelegationPolicy,
   resolveSessionPersona,
 } from '@proma/shared'
 import type { PromaPermissionMode, AskUserRequest, SDKSystemMessage } from '@proma/shared'
@@ -93,7 +94,12 @@ import { browserController } from './browser-controller'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
 import { isEnabledStewardWorkspace } from './adapters/pi-steward-tools'
 import { listStewardProjectDirectorySync } from './steward-service'
-import { getStewardRouterRelaysSnapshot } from './steward-relay-service'
+import {
+  consumeUnreadStewardWorkerMessages,
+  getActiveStewardRelayForWorkerSession,
+  getStewardRouterRelaysSnapshot,
+  listPendingStewardBlockedEvents,
+} from './steward-relay-service'
 import { formatSshRemoteContextBlock, probeSshRemoteContext } from './ssh-remote-context'
 
 // ===== 类型定义 =====
@@ -1135,8 +1141,20 @@ export class AgentOrchestrator {
         return hasPromaSelfProjectConsent(answers)
       }
 
+      // 智能会话（Router）自身锁定标准模式：用户配置的执行/委派策略只作用于派出的项目会话，
+      // 不作用于智能会话自身，因此提前判定，并关闭其自身的 collaboration 工具注入。
+      const isStewardRouterSession = workspace?.kind === 'steward'
+        && input.triggeredBy !== 'delegation'
+        && input.triggeredBy !== 'automation'
+        && isEnabledStewardWorkspace(workspace.id)
+      const stewardDispatchedPolicy = isStewardRouterSession
+        ? normalizeDelegationPolicy(sessionMeta?.delegationPolicy)
+        : undefined
+
       // 委派策略快照：本轮工具 schema、工具文案与系统提示词共用同一对象，保证同轮一致。
-      const delegationPolicySnapshot = buildDelegationPolicySnapshot(sessionMeta?.delegationPolicy, listChannels())
+      const delegationPolicySnapshot = isStewardRouterSession
+        ? undefined
+        : buildDelegationPolicySnapshot(sessionMeta?.delegationPolicy, listChannels())
 
       const builtinMcpResult = await buildPiBuiltinTools({
         sessionId,
@@ -1155,6 +1173,7 @@ export class AgentOrchestrator {
         productivityTools,
         requestPromaSelfApproval,
         delegationPolicy: delegationPolicySnapshot,
+        disableCollaboration: isStewardRouterSession,
       })
       piBuiltinTools = builtinMcpResult.tools
       const collaborationAvailable = builtinMcpResult.collaborationAvailable
@@ -1170,14 +1189,23 @@ export class AgentOrchestrator {
         }
       }
 
-      const isStewardRouterSession = workspace?.kind === 'steward'
-        && input.triggeredBy !== 'delegation'
-        && input.triggeredBy !== 'automation'
-        && isEnabledStewardWorkspace(workspace.id)
       const stewardDynamicContext = isStewardRouterSession
         ? {
             projects: listStewardProjectDirectorySync(20),
             ...getStewardRouterRelaysSnapshot(sessionId),
+            dispatchedExecutionMode: resolveAgentExecutionMode(stewardDispatchedPolicy),
+            unreadWorkerMessages: consumeUnreadStewardWorkerMessages(sessionId),
+            pendingBlockedEvents: listPendingStewardBlockedEvents(sessionId),
+          }
+        : undefined
+      // 运行中的派出项目会话：注入轻量上下文，提示可用 steward_report 主动回报来源智能会话。
+      const activeWorkerRelay = isStewardRouterSession
+        ? undefined
+        : getActiveStewardRelayForWorkerSession(sessionId)
+      const stewardWorkerContext = activeWorkerRelay
+        ? {
+            assignmentId: activeWorkerRelay.assignmentId,
+            workspaceName: workspace?.name,
           }
         : undefined
 
@@ -1197,6 +1225,7 @@ export class AgentOrchestrator {
         userBrowserContext: browserController.getUserContext(sessionId),
         userVaultContext: vaultUserContext,
         stewardContext: stewardDynamicContext,
+        stewardWorkerContext,
         executionContext: executionDynamicContext,
       })
       // 11.5 注入 mention 引用指令（Skill/MCP/会话）— 仅影响 prompt，不影响持久化

@@ -46,11 +46,13 @@ import { getAgentSessionMeta, markAgentSessionDeleting, updateAgentSessionMeta }
 import { resolveLiveCompactEnabled } from './live-compact-settings'
 import { getSettings } from './settings-service'
 import {
+  notifySessionRunEndedObservers,
   setAgentSteerer,
   setAgentStopper,
   setCoordinatorWaker,
   setHeadlessAgentRunner,
   setSessionActivityChecker,
+  type SessionRunEndedOptions,
 } from './agent-headless-runner-registry'
 import { setActiveSessionIdProvider, setBusySessionIdProvider } from './agent-active-session-registry'
 import { getHeadlessAgentRunTarget } from './agent-headless-run-target'
@@ -84,6 +86,8 @@ export { eventBus as agentEventBus }
 let onCoordinatorRunStarted: ((sessionId: string) => void) | null = null
 let onCoordinatorRunEnded: ((sessionId: string, opts?: { stoppedByUser?: boolean }) => void) | null = null
 let yieldDelegationWaitersForUser: ((sessionId: string) => boolean) | null = null
+let onStewardOriginRunStarted: ((sessionId: string) => void) | null = null
+let onStewardOriginRunEnded: ((sessionId: string, opts?: { stoppedByUser?: boolean }) => void) | null = null
 import('./agent-collaboration-tools').then(({
   registerCollaborationEventBus,
   notifyCoordinatorRunStarted,
@@ -95,6 +99,26 @@ import('./agent-collaboration-tools').then(({
   onCoordinatorRunEnded = notifyCoordinatorRunEnded
   yieldDelegationWaitersForUser = yieldActiveDelegationWaiters
 }).catch(() => { /* collaboration 模块可能未加载 */ })
+import('./steward-relay-service').then(({
+  registerStewardRelayEventBus,
+  notifyStewardOriginRunStarted,
+  notifyStewardOriginRunEnded,
+}) => {
+  registerStewardRelayEventBus(eventBus)
+  onStewardOriginRunStarted = notifyStewardOriginRunStarted
+  onStewardOriginRunEnded = notifyStewardOriginRunEnded
+}).catch(() => { /* 智能会话中继模块可能未加载 */ })
+
+/** 分发给协作模块与已注册的会话轮次结束观察者（如管家中继的多轮收敛）。 */
+function notifySessionRunEnded(
+  sessionId: string,
+  messages?: AgentMessage[],
+  opts?: SessionRunEndedOptions,
+): void {
+  onCoordinatorRunEnded?.(sessionId, { stoppedByUser: opts?.stoppedByUser === true })
+  onStewardOriginRunEnded?.(sessionId, { stoppedByUser: opts?.stoppedByUser === true })
+  notifySessionRunEndedObservers(sessionId, messages, opts)
+}
 
 /**
  * 会话 → renderer 的流事件投递路由。
@@ -425,10 +449,15 @@ export async function runAgent(
           opts?.backgroundTasksPending === true,
           opts?.stoppedByUser === true,
         )
-        onCoordinatorRunEnded?.(input.sessionId, { stoppedByUser: opts?.stoppedByUser === true })
+        notifySessionRunEnded(input.sessionId, messages, {
+          stoppedByUser: opts?.stoppedByUser === true,
+          ...(opts?.resultSubtype !== undefined ? { resultSubtype: opts.resultSubtype } : {}),
+          ...(opts?.resultErrors !== undefined ? { resultErrors: opts.resultErrors } : {}),
+        })
       },
       onRunStarted: ({ startedAt, runGeneration }) => {
         onCoordinatorRunStarted?.(input.sessionId)
+        onStewardOriginRunStarted?.(input.sessionId)
         eventBus.emit(input.sessionId, {
           kind: 'proma_event',
           event: { type: 'run_started', startedAt, runGeneration },
@@ -466,7 +495,7 @@ export async function runAgent(
       })
     }
     agentQueueCoordinator.onRunComplete(input.sessionId, queueMessageId, false, false)
-    onCoordinatorRunEnded?.(input.sessionId, { stoppedByUser: false })
+    notifySessionRunEnded(input.sessionId)
   } finally {
     if (streamRoutes.removeIfOwner(input.sessionId, route.ownerId)) {
       streamForwarder.clear(input.sessionId)
@@ -596,7 +625,11 @@ export async function runAgentHeadless(
           opts?.backgroundTasksPending === true,
           opts?.stoppedByUser === true,
         )
-        onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: opts?.stoppedByUser === true })
+        notifySessionRunEnded(runInput.sessionId, messages, {
+          stoppedByUser: opts?.stoppedByUser === true,
+          ...(opts?.resultSubtype !== undefined ? { resultSubtype: opts.resultSubtype } : {}),
+          ...(opts?.resultErrors !== undefined ? { resultErrors: opts.resultErrors } : {}),
+        })
       },
       onTitleUpdated: (title) => {
         callbacks.onTitleUpdated(title)
@@ -618,6 +651,7 @@ export async function runAgentHeadless(
         // orchestrator 已把会话登记进 activeSessions，启动槽位可以释放。
         releaseHeadlessStart()
         onCoordinatorRunStarted?.(runInput.sessionId)
+        onStewardOriginRunStarted?.(runInput.sessionId)
         // 与 STREAM_COMPLETE 使用同一脱敏投影：不要把 piEntryBindings 等主进程字段发给 renderer。
         const session = getSessionMetaForRenderer(runInput.sessionId)
         eventBus.emit(runInput.sessionId, {
@@ -669,7 +703,7 @@ export async function runAgentHeadless(
       })
     }
     agentQueueCoordinator.onRunComplete(runInput.sessionId, undefined, false, false)
-    onCoordinatorRunEnded?.(runInput.sessionId, { stoppedByUser: false })
+    notifySessionRunEnded(runInput.sessionId)
   } finally {
     releaseHeadlessStart()
     if (route && streamRoutes.removeIfOwner(runInput.sessionId, route.ownerId)) {
@@ -719,7 +753,7 @@ setAgentSteerer(async (sessionId, message, opts) => {
   )
 })
 setSessionActivityChecker((sessionId) => isAgentSessionBusy(sessionId))
-setCoordinatorWaker(({ sessionId, message }) => {
+setCoordinatorWaker(({ sessionId, message, internalTurn }) => {
   if (isAgentSessionBusy(sessionId)) return false
   const meta = getAgentSessionMeta(sessionId)
   if (!meta?.channelId) return false
@@ -732,7 +766,9 @@ setCoordinatorWaker(({ sessionId, message }) => {
     queueMessageId: `collab-wake-${randomUUID()}`,
     startedAt: Date.now(),
     // 内部隐藏回合：模型可见但不会作为用户消息持久化/展示，也不触发乐观气泡或标题生成。
-    internalTurn: { kind: 'collaboration_wake', label: '子 Agent 异步事件唤醒' },
+    ...(internalTurn
+      ? { internalTurn }
+      : { internalTurn: { kind: 'collaboration_wake', label: '子 Agent 异步事件唤醒' } }),
   })
   return disposition === 'started' || disposition === 'queued'
 })

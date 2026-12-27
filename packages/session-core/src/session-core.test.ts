@@ -287,3 +287,66 @@ describe('Live Compact 切割事件归属', () => {
     expect(renderTranscriptMarkdown(toTranscript(groups))).toContain('Spine 压缩：切下 9 段')
   })
 })
+
+describe('智能会话 Worker 群聊消息分组', () => {
+  const workerPayload = {
+    relayId: 'relay-1',
+    assignmentId: 'assignment-1',
+    workspaceId: 'ws-project',
+    workspaceName: '项目甲',
+    sessionId: 'worker-session',
+    sessionTitle: '构建修复',
+    messageKind: 'result',
+    summary: '已完成跨项目构建修复',
+  }
+
+  test('Given Worker 群聊消息出现在 assistant 回复之间 When 分组 Then 独立成组且不合并入 assistant-turn', () => {
+    const raw = jsonl([
+      { type: 'user', message: { content: [{ type: 'text', text: '帮我修复两个项目' }] }, parent_tool_use_id: null },
+      { type: 'assistant', message: { id: 'a1', content: [{ type: 'text', text: '已派发任务' }] }, parent_tool_use_id: null },
+      {
+        type: 'system',
+        subtype: 'steward_worker_message',
+        uuid: 'worker-msg-1',
+        _createdAt: 1700000003000,
+        message: '已完成跨项目构建修复',
+        summary: '已完成跨项目构建修复',
+        stewardWorker: workerPayload,
+      },
+      { type: 'assistant', message: { id: 'a2', content: [{ type: 'text', text: '收到，准备汇总' }] }, parent_tool_use_id: null },
+    ])
+
+    const groups = groupIntoTurns(readSessionMessagesFromString(raw))
+
+    expect(groups.map((group) => group.type)).toEqual(['user', 'assistant-turn', 'system', 'assistant-turn'])
+    const systemGroup = groups[2]!
+    if (systemGroup.type !== 'system') throw new Error('unreachable')
+    expect(systemGroup.message).toMatchObject({
+      subtype: 'steward_worker_message',
+      uuid: 'worker-msg-1',
+      stewardWorker: workerPayload,
+    })
+    const firstTurn = groups[1]!
+    if (firstTurn.type !== 'assistant-turn') throw new Error('unreachable')
+    expect(firstTurn.turnMessages.some((message) => message.type === 'system')).toBe(false)
+    expect(getGroupPreview(systemGroup)).toBe('[项目甲] 已完成跨项目构建修复')
+  })
+
+  test('Given Worker 群聊消息缺少顶层 summary When 生成预览 Then 回退到载荷摘要', () => {
+    const raw = jsonl([
+      {
+        type: 'system',
+        subtype: 'steward_worker_message',
+        uuid: 'worker-msg-2',
+        _createdAt: 1700000004000,
+        message: '已完成跨项目构建修复',
+        stewardWorker: workerPayload,
+      },
+    ])
+
+    const groups = groupIntoTurns(readSessionMessagesFromString(raw))
+
+    expect(groups).toHaveLength(1)
+    expect(getGroupPreview(groups[0]!)).toBe('[项目甲] 已完成跨项目构建修复')
+  })
+})

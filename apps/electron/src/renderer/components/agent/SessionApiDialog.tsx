@@ -6,16 +6,21 @@
  */
 
 import * as React from 'react'
-import { Check, Copy, KeyRound, Plus, Power, Trash2, Webhook } from 'lucide-react'
+import { useAtomValue } from 'jotai'
+import { Check, Copy, KeyRound, Plus, Power, Sparkles, Trash2, Webhook } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   GLOBAL_EXTERNAL_API_SESSION_ID,
+  type AgentExecutionMode,
   type ExternalApiConcurrencyPolicy,
   type ExternalApiPermissionPolicy,
   type ExternalApiServerStatus,
   type ExternalApiTokenScope,
   type SessionApiTokenSummary,
 } from '@proma/shared'
+import { normalizeDelegationPolicy, resolveAgentExecutionMode } from '@proma/shared'
+import { agentSessionsAtom, agentWorkspacesAtom } from '@/atoms/agent-atoms'
+import { Badge } from '@/components/ui/badge'
 import {
   Dialog,
   DialogContent,
@@ -63,6 +68,13 @@ const CONCURRENCY_LABELS: Record<ExternalApiConcurrencyPolicy, string> = {
   reject: '忙碌时返回 409',
 }
 
+const EXECUTION_MODE_LABELS: Record<AgentExecutionMode, string> = {
+  standard: '标准',
+  delegation: '委派',
+  collaboration: '协同',
+  deep_research: '深研',
+}
+
 function formatTime(timestamp?: number): string {
   if (!timestamp) return '尚未使用'
   try {
@@ -83,6 +95,21 @@ export function SessionApiDialog({
   sessionId,
   sessionTitle,
 }: SessionApiDialogProps): React.ReactElement {
+  const sessions = useAtomValue(agentSessionsAtom)
+  const workspaces = useAtomValue(agentWorkspacesAtom)
+  const currentSession = React.useMemo(
+    () => sessions.find((session) => session.id === sessionId),
+    [sessions, sessionId],
+  )
+  const isStewardSession = React.useMemo(() => {
+    const workspaceId = currentSession?.workspaceId
+    if (!workspaceId) return false
+    return workspaces.some((workspace) => workspace.id === workspaceId && workspace.kind === 'steward')
+  }, [currentSession, workspaces])
+  const dispatchedExecutionMode = React.useMemo<AgentExecutionMode>(
+    () => resolveAgentExecutionMode(normalizeDelegationPolicy(currentSession?.delegationPolicy)),
+    [currentSession?.delegationPolicy],
+  )
   const [serverStatus, setServerStatus] = React.useState<ExternalApiServerStatus | null>(null)
   const [tokens, setTokens] = React.useState<SessionApiTokenSummary[]>([])
   const [loading, setLoading] = React.useState(false)
@@ -267,7 +294,57 @@ export function SessionApiDialog({
     : '<YOUR_SESSION_API_KEY>'
   const displayToken = freshToken && revealFreshToken ? freshToken : '<YOUR_SESSION_API_KEY>'
 
-  const snippets: Record<SnippetTab, string> = {
+  const snippets: Record<SnippetTab, string> = isStewardSession ? {
+    'openai-python': `# 当前会话是智能会话：负责跨项目异步调度；派出结果会以 role="worker" 群聊回复呈现
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="${baseUrl}/v1",
+    api_key="${displayToken}",
+)
+
+resp = client.chat.completions.create(
+    model="proma-session:${sessionId}",
+    messages=[{"role": "user", "content": "检查各项目状态，必要时派发修复并汇总"}],
+)
+print(resp.choices[0].message.content)
+
+# 后台派发任务与群聊回复请继续读取 REST API：
+# GET ${baseUrl}/v1/sessions/${sessionId}/steward/relays?status=running
+# GET ${baseUrl}/v1/sessions/${sessionId}/messages?limit=50`,
+    'curl-native': `# 向智能会话发送跨项目调度指令（异步派发结果以 role="worker" 回复）
+curl -X POST "${baseUrl}/v1/sessions/${sessionId}/runs" \\
+  -H "Authorization: Bearer ${displayToken}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"message":"检查各项目并异步派发修复，完成后汇总","mode":"sync"}'
+
+# 查看运行中派发任务（可用 /cancel 中止）与群聊回复（含 role="worker"）
+curl "${baseUrl}/v1/sessions/${sessionId}/steward/relays?status=running" \\
+  -H "Authorization: Bearer ${displayToken}"
+curl "${baseUrl}/v1/sessions/${sessionId}/messages?limit=50" \\
+  -H "Authorization: Bearer ${displayToken}"`,
+    'curl-openai': `# 通过 OpenAI SSE 调用智能会话（跨项目异步调度）
+curl -X POST "${baseUrl}/v1/chat/completions" \\
+  -H "Authorization: Bearer ${displayToken}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"proma-session:${sessionId}","stream":true,"messages":[{"role":"user","content":"请派发跨项目任务并汇总结果"}]}'`,
+    'proma-cli': `# 向智能会话派发跨项目任务，并查看后台派发与群聊回复
+PROMA_API_TOKEN="${displayToken}" proma api ask ${sessionId} "检查各项目并派发修复" --stream
+PROMA_API_TOKEN="${displayToken}" proma api relays ${sessionId} --status running
+PROMA_API_TOKEN="${displayToken}" proma api execution-mode ${sessionId} --mode collaboration`,
+    'mcp-config': JSON.stringify({
+      mcpServers: {
+        [`proma-${sessionId.slice(0, 8)}`]: {
+          command: 'proma',
+          args: ['mcp'],
+          env: {
+            PROMA_API_TOKEN: displayToken,
+            PROMA_API_URL: baseUrl,
+          },
+        },
+      },
+    }, null, 2),
+  } : {
     'openai-python': `from openai import OpenAI
 
 client = OpenAI(
@@ -315,6 +392,29 @@ print(resp.choices[0].message.content)`,
             为「{sessionTitle}」签发独立 Scoped Key，供其他 Agent 通过原生 REST/SSE 或 OpenAI 兼容协议直接调用本会话。
           </DialogDescription>
         </DialogHeader>
+
+        {isStewardSession && (
+          <div className="rounded-lg border border-primary/25 bg-primary/[0.04] px-3 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+              <Sparkles className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <span>智能会话能力</span>
+              <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] font-medium">
+                跨项目调度中枢
+              </Badge>
+              <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] font-medium">
+                自身标准模式
+              </Badge>
+              <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] font-medium">
+                派出执行模式：{EXECUTION_MODE_LABELS[dispatchedExecutionMode]}
+              </Badge>
+            </div>
+            <p className="mt-1.5 leading-relaxed text-muted-foreground">
+              MCP 握手会自动告知主控者当前智能会话的能力与管辖项目；已开放群聊回复读取（派出会话以{' '}
+              <code className="rounded bg-background px-1 py-0.5 text-[10px]">role: "worker"</code>{' '}
+              直接回复）、派发监控与中止，以及派出执行模式控制。
+            </p>
+          </div>
+        )}
 
         {/* 本地服务状态栏 */}
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5 text-xs">

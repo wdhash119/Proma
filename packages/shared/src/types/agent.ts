@@ -471,11 +471,35 @@ export interface SDKResultMessage {
   _channelProvider?: ProviderType
 }
 
+/** 智能会话派出 Worker 的系统消息类型（作为独立系统消息展示）。 */
+export type StewardWorkerMessageKind = 'result' | 'error' | 'progress' | 'finding' | 'question' | 'blocked_question'
+
+/** 智能会话派出 Worker 的脱敏消息载荷；不含 origin / contextToken 等敏感字段。 */
+export interface StewardWorkerMessagePayload {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  workspaceName: string
+  sessionId: string
+  sessionTitle: string
+  modelId?: string
+  executionMode?: AgentExecutionMode
+  messageKind: StewardWorkerMessageKind
+  blockedEventId?: string
+  elapsedMs?: number
+  truncated?: boolean
+  originalChars?: number
+  /** 消息摘要文本；用于系统消息独立展示与分组预览。 */
+  summary?: string
+}
+
 /** SDK system 消息（init / compact_boundary / spine_cut / permission_denied / task_started / task_progress / task_notification） */
 export interface SDKSystemMessage {
   type: 'system'
   subtype?: string
   session_id?: string
+  /** 智能会话派出 Worker 的独立系统消息载荷（subtype = steward_worker_message） */
+  stewardWorker?: StewardWorkerMessagePayload
   /** init: 确认的模型 */
   model?: string
   /** task 相关字段 */
@@ -1695,9 +1719,9 @@ export interface WorkspaceCapabilities {
  * Agent 发送消息的输入参数
  */
 /** 主进程内部隐藏回合的元信息；模型可见但不会作为用户消息展示/持久化。 */
-interface AgentInternalTurnMeta {
-  /** 内部回合类型：协同看板自动唤醒 */
-  kind: 'collaboration_wake'
+export interface AgentInternalTurnMeta {
+  /** 内部回合类型：协同看板自动唤醒 / 智能会话派出项目会话异步事件 */
+  kind: 'collaboration_wake' | 'steward_wake'
   /** 可选：UI 可显示的轻量标签，不进入对话记录 */
   label?: string
 }

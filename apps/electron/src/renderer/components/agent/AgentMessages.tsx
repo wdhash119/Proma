@@ -51,7 +51,7 @@ import { AgentHistorySelectionLayer } from './AgentHistorySelectionLayer'
 import { CompactionNotice, type ContextCompactionProgress } from './CompactionNotice'
 import { AgentArtifactsBar } from './AgentArtifactsBar'
 import { createMessageGroupRenderCache, filterVisibleMessageGroups, groupMessagesForRendering } from './message-group-rendering'
-import type { AgentEventUsage, RetryAttempt, SDKAssistantMessage, SDKMessage, SDKSystemMessage, SDKTextBlock, SDKThinkingBlock } from '@proma/shared'
+import type { AgentEventUsage, RetryAttempt, SDKAssistantMessage, SDKMessage, SDKSystemMessage, SDKTextBlock, SDKThinkingBlock, StewardWorkerMessagePayload } from '@proma/shared'
 import { getSDKCompactStatus } from '@proma/shared'
 import { agentLiveMessagesAtomFamily, agentSessionMessagesStreamStateAtomFamily, liveCompactShowEventsAtom, type AgentStreamState } from '@/atoms/agent-atoms'
 import type { QuotedSelection } from '@/atoms/preview-atoms'
@@ -533,6 +533,8 @@ interface AgentMessagesProps {
   onAgentHistoryQuoteClick?: (quote: QuotedSelection) => void
   /** 输入框 quote chip 请求定位时的精确范围。 */
   historyQuoteNavigation?: AgentHistoryQuoteNavigationRequest | null
+  /** 智能会话群聊中回复某条 Worker 消息对应的派出会话 */
+  onReplyStewardWorker?: (worker: StewardWorkerMessagePayload) => void
 }
 
 const AGENT_HISTORY_QUOTE_HIGHLIGHT_NAME = 'proma-agent-history-quote'
@@ -912,6 +914,8 @@ interface AgentTranscriptHistoryProps {
   onRelinkProjectRoot?: () => void
   onRestoreProjectRoot?: () => void
   onCompact?: () => void
+  /** 智能会话群聊中回复某条 Worker 消息对应的派出会话 */
+  onReplyStewardWorker?: (worker: StewardWorkerMessagePayload) => void
 }
 
 const EMPTY_LIVE_GROUP_SET: ReadonlySet<MessageGroup> = new Set()
@@ -958,6 +962,7 @@ function areTranscriptRowsEqual(
     || previous.onRelinkProjectRoot !== next.onRelinkProjectRoot
     || previous.onRestoreProjectRoot !== next.onRestoreProjectRoot
     || previous.onCompact !== next.onCompact
+    || previous.onReplyStewardWorker !== next.onReplyStewardWorker
   ) {
     return false
   }
@@ -984,6 +989,7 @@ const AgentTranscriptRows = React.memo(function AgentTranscriptRows({
   onRelinkProjectRoot,
   onRestoreProjectRoot,
   onCompact,
+  onReplyStewardWorker,
 }: AgentTranscriptHistoryProps): React.ReactElement {
   const lastAssistantTurnIndex = React.useMemo(
     () => groups.findLastIndex((group) => group.type === 'assistant-turn'),
@@ -1019,6 +1025,7 @@ const AgentTranscriptRows = React.memo(function AgentTranscriptRows({
               onRelinkProjectRoot={shouldDisableActions ? undefined : onRelinkProjectRoot}
               onRestoreProjectRoot={shouldDisableActions ? undefined : onRestoreProjectRoot}
               onCompact={shouldDisableActions ? undefined : onCompact}
+              onReplyStewardWorker={onReplyStewardWorker}
               historyTurn={groupHistoryTurns.get(groupId)}
               isStreaming={isLive || undefined}
               stoppedByUser={isLastAssistantTurn || undefined}
@@ -1055,6 +1062,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
   onRelinkProjectRoot,
   onRestoreProjectRoot,
   onCompact,
+  onReplyStewardWorker,
 }, ref): React.ReactElement {
   const { scrollRef, isAtBottom, stopScroll } = useStickToBottomContext()
   const previousLayoutRef = React.useRef<{
@@ -1145,6 +1153,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
         onRelinkProjectRoot={onRelinkProjectRoot}
         onRestoreProjectRoot={onRestoreProjectRoot}
         onCompact={onCompact}
+        onReplyStewardWorker={onReplyStewardWorker}
       />
       {liveGroups.length > 0 && (
         <AgentTranscriptRows
@@ -1167,6 +1176,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
           onRelinkProjectRoot={onRelinkProjectRoot}
           onRestoreProjectRoot={onRestoreProjectRoot}
           onCompact={onCompact}
+          onReplyStewardWorker={onReplyStewardWorker}
         />
       )}
     </div>
@@ -1194,6 +1204,7 @@ export const AgentMessages = React.memo(function AgentMessages({
   explorationEnabled = true,
   onAgentHistoryQuoteClick,
   historyQuoteNavigation,
+  onReplyStewardWorker,
 }: AgentMessagesProps): React.ReactElement {
   // 高频 token/live message 状态在历史区内闭环，避免唤醒 AgentView 输入框和工具栏。
   const streamState = useAtomValue(agentSessionMessagesStreamStateAtomFamily(sessionId))
@@ -1477,6 +1488,7 @@ export const AgentMessages = React.memo(function AgentMessages({
                 onRelinkProjectRoot={onRelinkProjectRoot}
                 onRestoreProjectRoot={onRestoreProjectRoot}
                 onCompact={onCompact}
+                onReplyStewardWorker={onReplyStewardWorker}
               />
 
               {/* 上下文压缩进度：以对话内单行纯文本呈现，不再占用输入框上方的浮层。 */}

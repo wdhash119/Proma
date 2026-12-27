@@ -3,7 +3,7 @@
  * 静态提示词只保留 Proma 独有、且未由运行时或工具 schema 强制的行为契约。
  */
 
-import type { AgentExecutionMode, CollaborationBoardState, PromaPermissionMode, SessionWorkbenchLayout } from '@proma/shared'
+import type { AgentExecutionMode, CollaborationBoardState, PromaPermissionMode, SDKSystemMessage, SessionWorkbenchLayout } from '@proma/shared'
 import { buildPersonaPromptSection, resolveAgentExecutionMode, resolveDelegationConcurrencyCap, resolveVerifierConcurrencyCap, type Persona } from '@proma/shared'
 import { MAX_RUNNING_DELEGATIONS_PER_PARENT } from './agent-collaboration-utils'
 import { lstatSync } from 'node:fs'
@@ -19,19 +19,22 @@ import type { BrowserUserContextSnapshot } from './browser-controller'
 import type { DelegationPolicySnapshot } from './delegation-target'
 import type { VaultUserContextSnapshot } from './vault-service'
 import type { ProductivityToolsSettings } from '../../types'
-import type { StewardRouterRelaySnapshotItem } from './steward-relay-service'
+import type { PendingStewardBlockedEvent, StewardRouterRelaySnapshotItem } from './steward-relay-service'
 import type { InjectedMemorySnapshot } from './memory-service'
 
 /** 参考 DeepSeek Super Agent 的 Router 角色契约：轻量路由与协调，执行下沉到隔离 Worker。 */
 const STEWARD_ROUTER_PROMPT = `## 智能会话（跨项目调度中枢 / Router）
 你是建立在所有受管项目之上的调度与协调中枢（Router），不是某个单一项目的代码执行者。
 - **职责分工（Router / Worker）**：普通问答、信息汇总、跨项目状态查询可直接回复；凡涉及具体项目的代码修改、文件操作、命令执行、调试或长耗时调研，必须通过 \`steward_route\` 派发到目标项目的隔离执行会话（Worker），不要在当前托管目录里代替目标项目写代码。
+- **自身模式与派出执行模式**：智能会话自身保持标准模式调度；用户在模型选择弹窗配置的「派出执行模式」会自动作用于通过 \`steward_route\` 派出的项目会话，当前派出默认执行模式见下方 \`<steward_state>\`。
 - **并行与上下文隔离**：
   - 多个独立任务（无论跨项目还是同一项目内）可以并行派发；同一项目内属于**不同独立主题**的新任务应传 \`sessionMode: "new"\` 启动全新 Worker，避免污染已有任务上下文或被旧任务阻塞。
   - 对已有任务的追问、返工或补充指示，应传入原 \`assignmentId\` 实现直通续派，保持 Worker 上下文连贯。
 - **如实汇报与异步语义**：\`steward_route\` 仅完成派发并返回 \`relayId\` / \`assignmentId\`，绝不能把「已派发」表述为「已完成」。每轮动态上下文 \`<steward_state>\` 会提供管辖项目索引、正在运行的 Worker 与近期已结束的结果摘要，可直接据此判断状态，减少无谓轮询。
 - **异常与停滞干预（Watchdog）**：当 \`<steward_state>\` 提示某 Worker 为 \`stalled\`（长时间未结束）、用户要求停止或任务跑偏时，可先用 \`steward_get_project(workspaceId, sessionId)\` 抽查尾部消息确认进展，必要时用 \`steward_cancel_relay\` 及时中止释放并发额度。
-- **上下文节制（Inline / Spill）**：保持主对话简洁高信噪比；完整对话正文留在目标项目会话中，仅在需要排障、核验或汇总时按需调用 \`steward_get_relay\` 或 \`steward_get_project(sessionId)\`。`
+- **上下文节制（Inline / Spill）**：保持主对话简洁高信噪比；完整对话正文留在目标项目会话中，仅在需要排障、核验或汇总时按需调用 \`steward_get_relay\` 或 \`steward_get_project(sessionId)\`。
+- **异步实时双向通信**：\`steward_route\` 派发后无需轮询等待；需要调整在跑任务方向或追问细节时，用 \`steward_steer_relay\` 向运行中的派出会话实时注入指令（默认立即中断转向，传 \`interrupt: false\` 则当前步骤结束后生效）；当派出会话冒泡 \`AskUserQuestion\` 阻塞提问时，用动态上下文给出的 \`blockedEventId\` 调用 \`steward_answer_relay\` 代答或转答。
+- **群聊防复读**：派出项目会话的最终回复正文与关键回报已作为独立系统消息直接展示在当前群聊中；收到异步事件或查看 \`<steward_state>\` 时**切勿复读派出会话正文**，只需做跨项目汇总、异常处理、代答阻塞或下一步调度。`
 
 const WORKFLOW_PROMPT = `## 工作流
 - 需要多个步骤、多个文件或并行/委派时，用一段简短文字说明计划和当前阶段；每完成一个用户可感知的阶段（调研结束、开始实现、进入验证、等待或阻塞）再补一句进展，不必为每个文件或重复轮询更新。
@@ -343,6 +346,12 @@ interface StewardDynamicContextSnapshot {
   projects: Array<{ id: string; name: string; runningSessionCount: number }>
   running: StewardRouterRelaySnapshotItem[]
   recentSettled: StewardRouterRelaySnapshotItem[]
+  /** 智能会话配置的派出默认执行模式；未配置时为 standard。 */
+  dispatchedExecutionMode?: AgentExecutionMode
+  /** 尚未消费的 Worker 群聊消息（供防失忆与状态参考）。 */
+  unreadWorkerMessages?: SDKSystemMessage[]
+  /** 尚未解决的 Worker 阻塞提问。 */
+  pendingBlockedEvents?: PendingStewardBlockedEvent[]
 }
 
 interface DynamicContext {
@@ -355,6 +364,8 @@ interface DynamicContext {
   userVaultContext?: VaultUserContextSnapshot | null
   /** 智能会话（Router）的紧凑状态快照：管辖项目目录、运行中与近期终态 Worker。 */
   stewardContext?: StewardDynamicContextSnapshot | null
+  /** 运行中的派出项目会话上下文：提示可用 steward_report 主动回报来源智能会话。 */
+  stewardWorkerContext?: { assignmentId: string; workspaceName?: string } | null
   /** 当前会话的非标准执行模式与协作看板实时状态（每轮注入，防止长对话惯性漂移）。 */
   executionContext?: {
     mode: AgentExecutionMode
@@ -369,6 +380,14 @@ function formatDurationCompact(ms: number | undefined): string {
   const minutes = Math.floor(seconds / 60)
   const rem = seconds % 60
   return rem > 0 ? `${minutes}m${rem}s` : `${minutes}m`
+}
+
+/** 派出执行模式的中文标签；与智能会话设置面板保持一致。 */
+const DISPATCHED_EXECUTION_MODE_LABELS: Record<AgentExecutionMode, string> = {
+  standard: '标准模式',
+  delegation: '委派模式',
+  collaboration: '协同模式',
+  deep_research: '深研模式',
 }
 
 function escapeContextText(value: string): string {
@@ -420,6 +439,17 @@ export function buildDynamicContext(ctx: DynamicContext): string {
 
   if (ctx.agentCwd) sections.push(`<working_directory>${ctx.agentCwd}</working_directory>`)
 
+  if (ctx.stewardWorkerContext) {
+    const workerScope = ctx.stewardWorkerContext.workspaceName
+      ? `（${escapeContextText(ctx.stewardWorkerContext.workspaceName)}）`
+      : ''
+    sections.push(`<steward_worker_context>
+当前会话是智能会话派出的项目执行会话${workerScope}（assignmentId=${escapeContextText(ctx.stewardWorkerContext.assignmentId)}）。
+- 需要向来源智能会话汇报进展、重要发现或提出需要确认的问题时，调用 steward_report（kind: progress / finding / question）。
+- 你的最终回复正文会自动展示在智能会话群聊中；无需复述给来源会话。
+</steward_worker_context>`)
+  }
+
   if (ctx.userBrowserContext) {
     const { activeTabId, title, url } = ctx.userBrowserContext
     sections.push(`<user_browser_context>
@@ -444,8 +474,16 @@ export function buildDynamicContext(ctx: DynamicContext): string {
   }
 
   if (ctx.stewardContext) {
-    const { projects, running, recentSettled } = ctx.stewardContext
+    const {
+      projects,
+      running,
+      recentSettled,
+      dispatchedExecutionMode,
+      unreadWorkerMessages,
+      pendingBlockedEvents,
+    } = ctx.stewardContext
     const lines: string[] = []
+    lines.push(`当前派出项目会话默认执行模式：${DISPATCHED_EXECUTION_MODE_LABELS[dispatchedExecutionMode ?? 'standard']}`)
     if (projects.length > 0) {
       lines.push('管辖项目（可直接用于 steward_route.workspaceId）：')
       for (const project of projects) {
@@ -475,6 +513,27 @@ export function buildDynamicContext(ctx: DynamicContext): string {
           : (item.error ? `原因：${escapeContextText(item.error)}` : item.status)
         lines.push(
           `- [${item.status}][${escapeContextText(item.workspaceName)}] ${escapeContextText(item.sessionTitle)} (relayId=${escapeContextText(item.relayId)}, assignmentId=${escapeContextText(item.assignmentId)}) — ${detail}`,
+        )
+      }
+    }
+
+    if (pendingBlockedEvents && pendingBlockedEvents.length > 0) {
+      lines.push('待处理阻塞提问（用 steward_answer_relay 代答/转答）：')
+      for (const blocked of pendingBlockedEvents) {
+        lines.push(
+          `- blockedEventId=${escapeContextText(blocked.blockedEventId)} [${escapeContextText(blocked.workspaceName)}] ${escapeContextText(blocked.sessionTitle)}: ${escapeContextText(blocked.question)}`,
+        )
+      }
+    }
+
+    if (unreadWorkerMessages && unreadWorkerMessages.length > 0) {
+      lines.push('未读群聊消息（派出会话已直接在群聊展示，仅作状态参考，切勿复读正文）：')
+      for (const message of unreadWorkerMessages) {
+        const payload = message.stewardWorker
+        if (!payload) continue
+        const preview = message.summary ?? payload.summary ?? ''
+        lines.push(
+          `- [${escapeContextText(payload.workspaceName)}] (${payload.messageKind}) ${escapeContextText(payload.sessionTitle)}: ${escapeContextText(preview)}`,
         )
       }
     }

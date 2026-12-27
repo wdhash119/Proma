@@ -14,7 +14,11 @@
 
 import { createInterface } from 'node:readline'
 import { strFlag } from '../args'
-import { PromaApiClient } from '../api-client'
+import {
+  PromaApiClient,
+  type ApiStewardCapabilityInfo,
+  type ApiStewardPendingRelay,
+} from '../api-client'
 import { EXIT_OK } from '../output'
 import { register } from '../registry'
 
@@ -32,6 +36,12 @@ interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown }
 }
 
+export interface McpStewardCapability {
+  isSteward: boolean
+  sessionId?: string
+  steward?: ApiStewardCapabilityInfo
+}
+
 export interface McpSessionBridge {
   resolveSessionId: () => Promise<string>
   listSessions?: (limit: number, workspaceId?: string) => Promise<unknown>
@@ -45,12 +55,22 @@ export interface McpSessionBridge {
     text: string
     error?: string
     durationMs: number
+    pendingRelays?: ApiStewardPendingRelay[]
   }>
   stopSession: (sessionId: string) => Promise<unknown>
   getWeChatStatus?: () => Promise<unknown>
   sendWeChat?: (params: { text: string; chatId?: string; sessionId?: string }) => Promise<unknown>
   /** 可选：当前 Token 作用域，用于对单会话 Key 隐藏全局专属工具。 */
   getTokenScope?: () => Promise<'session' | 'global' | undefined>
+  /** 可选：智能会话派发监控与管理能力。 */
+  listStewardRelays?: (
+    sessionId: string,
+    opts?: { status?: string; workspaceId?: string; limit?: number },
+  ) => Promise<unknown>
+  cancelStewardRelay?: (sessionId: string, relayId: string, reason?: string) => Promise<unknown>
+  setStewardExecutionMode?: (sessionId: string, body: Record<string, unknown>) => Promise<unknown>
+  /** 可选：尽力查询当前连接是否智能会话（应缓存并在网络异常时返回 undefined）。 */
+  getStewardCapability?: () => Promise<McpStewardCapability | undefined>
 }
 
 const MCP_PROTOCOL_VERSION = '2024-11-05'
@@ -185,7 +205,206 @@ const MCP_TOOLS = [
       required: ['text'],
     },
   },
+  {
+    name: 'proma_steward_list_relays',
+    description: '（智能会话专属）查看当前会话派发到各项目的后台任务（relay）列表与状态，可按状态与项目筛选。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标智能会话 ID（可选；单会话 Key 可省略，全局 Key 需显式指定）',
+        },
+        status: {
+          type: 'string',
+          enum: ['running', 'completed', 'failed', 'cancelled'],
+          description: '可选：按派发状态筛选',
+        },
+        workspaceId: {
+          type: 'string',
+          description: '可选：按目标项目工作区 ID 筛选',
+        },
+        limit: {
+          type: 'number',
+          description: '返回数量上限（默认 50，最大 200）',
+        },
+      },
+    },
+  },
+  {
+    name: 'proma_steward_cancel_relay',
+    description: '（智能会话专属）中止一条运行中的跨项目派发任务并释放目标会话。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标智能会话 ID（可选；单会话 Key 可省略，全局 Key 需显式指定）',
+        },
+        relayId: {
+          type: 'string',
+          description: '要中止的派发任务 relayId（可从 proma_steward_list_relays 获取）',
+        },
+        reason: {
+          type: 'string',
+          description: '可选：中止原因',
+        },
+      },
+      required: ['relayId'],
+    },
+  },
+  {
+    name: 'proma_steward_set_execution_mode',
+    description: '（智能会话专属）修改该智能会话向各项目派出任务时使用的执行模式（标准 / 委派 / 协同 / 深研）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: '目标智能会话 ID（可选；单会话 Key 可省略，全局 Key 需显式指定）',
+        },
+        executionMode: {
+          type: 'string',
+          enum: ['standard', 'delegation', 'collaboration', 'deep_research'],
+          description: '派出会话执行模式：standard=标准，delegation=委派，collaboration=协同，deep_research=深研',
+        },
+        mode: {
+          type: 'string',
+          enum: ['default', 'inherit', 'specified'],
+          description: '可选：子 Agent 模型来源策略',
+        },
+        channelId: {
+          type: 'string',
+          description: '可选：mode=specified 时的渠道 ID',
+        },
+        modelId: {
+          type: 'string',
+          description: '可选：mode=specified 时的模型 ID',
+        },
+        maxConcurrent: {
+          type: 'number',
+          description: '可选：并发上限',
+        },
+        thinkingLevel: {
+          type: 'string',
+          enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+          description: '可选：子 Agent 思考强度',
+        },
+        verifierChannelId: {
+          type: 'string',
+          description: '可选：协同模式独立验证模型渠道 ID',
+        },
+        verifierModelId: {
+          type: 'string',
+          description: '可选：协同模式独立验证模型 ID',
+        },
+        verifierThinkingLevel: {
+          type: 'string',
+          enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+          description: '可选：协同模式验证模型思考强度',
+        },
+        verifierMaxConcurrent: {
+          type: 'number',
+          description: '可选：协同模式验证者并发上限',
+        },
+      },
+      required: ['executionMode'],
+    },
+  },
 ] as const
+
+const STEWARD_ONLY_TOOL_NAMES = new Set<string>([
+  'proma_steward_list_relays',
+  'proma_steward_cancel_relay',
+  'proma_steward_set_execution_mode',
+])
+
+const EXECUTION_MODE_LABELS: Record<string, string> = {
+  standard: '标准（standard）',
+  delegation: '委派（delegation）',
+  collaboration: '协同（collaboration）',
+  deep_research: '深研（deep_research）',
+}
+
+async function resolveStewardCapability(bridge: McpSessionBridge): Promise<McpStewardCapability | undefined> {
+  if (bridge.getStewardCapability) {
+    try {
+      return await bridge.getStewardCapability()
+    } catch {
+      // 网络 / 鉴权临时异常不阻断握手与工具列表。
+      return undefined
+    }
+  }
+  // 兜底：自定义桥接未提供 getStewardCapability 时，从作用域与会话信息尽力推断。
+  try {
+    const scope = bridge.getTokenScope ? await bridge.getTokenScope() : undefined
+    if (scope === 'global') {
+      if (!bridge.listSessions) return undefined
+      const listed = await bridge.listSessions(200) as
+        | { sessions?: Array<{ id?: string; workspaceKind?: string; steward?: ApiStewardCapabilityInfo }> }
+        | Array<{ id?: string; workspaceKind?: string; steward?: ApiStewardCapabilityInfo }>
+      const sessions = Array.isArray(listed) ? listed : (listed.sessions ?? [])
+      const stewardSession = sessions.find((session) => (
+        session.workspaceKind === 'steward' && session.steward?.enabled === true
+      ))
+      if (!stewardSession?.id || !stewardSession.steward) return { isSteward: false }
+      return { isSteward: true, sessionId: stewardSession.id, steward: stewardSession.steward }
+    }
+    if (scope === 'session') {
+      const sessionId = await bridge.resolveSessionId()
+      const info = await bridge.getSession(sessionId) as {
+        workspaceKind?: string
+        steward?: ApiStewardCapabilityInfo
+      }
+      if (info.workspaceKind === 'steward' && info.steward?.enabled === true) {
+        return { isSteward: true, sessionId, steward: info.steward }
+      }
+      return { isSteward: false, sessionId }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+function buildStewardInstructions(capability: McpStewardCapability): string {
+  const steward = capability.steward
+  const scope = steward?.scope === 'selected' ? '指定项目' : '全部项目'
+  const selfMode = steward?.selfExecutionMode ?? 'standard'
+  const dispatchMode = steward?.dispatchedExecutionMode ?? 'standard'
+  const modeLabel = EXECUTION_MODE_LABELS[dispatchMode] ?? dispatchMode
+  const projects = steward?.managedProjects ?? []
+  const projectLines = projects.length > 0
+    ? projects.map((project) => (
+        `- ${project.name}（id=${project.id}）${project.runningSessionCount > 0 ? ` · 运行中会话 ${project.runningSessionCount}` : ''}`
+      ))
+    : ['- （当前未配置管辖项目）']
+  return [
+    '当前连接的是 Proma 智能会话（跨项目调度中枢）：自身固定 standard 标准模式，负责跨项目异步调度，不直接修改单个项目文件。',
+    `管辖范围：${scope}；当前「派出会话执行模式」：${modeLabel}（self=${selfMode}）；运行中派发：${steward?.runningRelaysCount ?? 0} 项。`,
+    '管辖项目：',
+    ...projectLines,
+    '',
+    '使用要点：',
+    '1. 通过 proma_send_message 派发任务后，目标项目会话在后台异步执行，并直接以 role: "worker" 在本次智能会话群聊流中回复结果；可用 proma_get_messages 读取群聊回复。',
+    '2. 若本轮结束时仍有运行中的派发，proma_send_message 返回末尾会附带 pendingRelays 提示，请勿把「已派发」误判为「已完成」。',
+    '3. 可用 proma_send_message 对运行中的派出任务实时纠偏 / 追问；也可用 proma_steward_list_relays 监控派发、proma_steward_cancel_relay 中止任务，或用 proma_steward_set_execution_mode 切换派出会话执行模式。',
+  ].join('\n')
+}
+
+function formatPendingRelaysNotice(pendingRelays: ApiStewardPendingRelay[]): string {
+  const lines = pendingRelays.map((relay) => (
+    `- relayId=${relay.relayId} · assignmentId=${relay.assignmentId} · ${relay.sessionTitle}`
+  ))
+  return [
+    '',
+    '',
+    '---',
+    `后台仍有 ${pendingRelays.length} 项派发任务正在运行（pendingRelays）：`,
+    ...lines,
+    '这些任务尚未完成；结果稍后会以 role="worker" 出现在本会话群聊流中，可用 proma_get_messages 读取，或用 proma_steward_list_relays / proma_steward_cancel_relay 管理。',
+  ].join('\n')
+}
 
 export async function handleMcpRequest(
   req: JsonRpcRequest,
@@ -206,6 +425,8 @@ export async function handleMcpRequest(
       : MCP_PROTOCOL_VERSION
     const supportedVersions = new Set([MCP_PROTOCOL_VERSION, '2025-03-26', '2025-06-18'])
     const negotiatedVersion = supportedVersions.has(clientVersion) ? clientVersion : MCP_PROTOCOL_VERSION
+    const capability = await resolveStewardCapability(bridge)
+    const instructions = capability?.isSteward ? buildStewardInstructions(capability) : undefined
     return {
       jsonrpc: '2.0',
       id,
@@ -216,8 +437,9 @@ export async function handleMcpRequest(
         },
         serverInfo: {
           name: 'proma-session-mcp',
-          version: '0.1.5',
+          version: '0.1.7',
         },
+        ...(instructions ? { instructions } : {}),
       },
     }
   }
@@ -234,9 +456,29 @@ export async function handleMcpRequest(
       // 无法读取作用域时保持完整工具列表，具体调用仍由服务端权限校验。
       scope = undefined
     }
-    const tools = scope === 'session'
-      ? MCP_TOOLS.filter((tool) => tool.name !== 'proma_create_session')
-      : MCP_TOOLS
+    const capability = scope === 'global' ? undefined : await resolveStewardCapability(bridge)
+    const showStewardTools = scope === 'global' || capability?.isSteward === true
+    const filteredTools = MCP_TOOLS.filter((tool) => {
+      if (scope === 'session' && tool.name === 'proma_create_session') return false
+      if (!showStewardTools && STEWARD_ONLY_TOOL_NAMES.has(tool.name)) return false
+      return true
+    })
+    const tools = filteredTools.map((tool) => {
+      if (!showStewardTools) return tool
+      if (tool.name === 'proma_send_message') {
+        return {
+          ...tool,
+          description: `${tool.description} 在智能会话场景下，可用于跨项目派发任务，以及对运行中的派出会话实时纠偏或追问；若本轮结束仍有后台派发，结果末尾会附带 pendingRelays 提示。`,
+        }
+      }
+      if (tool.name === 'proma_get_messages') {
+        return {
+          ...tool,
+          description: `${tool.description} 在智能会话场景下会包含派出会话以 role: "worker" 提交的群聊回复。`,
+        }
+      }
+      return tool
+    })
     return {
       jsonrpc: '2.0',
       id,
@@ -344,6 +586,100 @@ export async function handleMcpRequest(
         : undefined
       const sessionId = explicitSessionId ?? await bridge.resolveSessionId()
 
+      if (toolName === 'proma_steward_list_relays') {
+        if (!bridge.listStewardRelays) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持智能会话派发列表' }] },
+          }
+        }
+        const opts: { status?: string; workspaceId?: string; limit?: number } = {}
+        if (typeof toolArgs.status === 'string' && toolArgs.status.trim()) opts.status = toolArgs.status.trim()
+        if (typeof toolArgs.workspaceId === 'string' && toolArgs.workspaceId.trim()) opts.workspaceId = toolArgs.workspaceId.trim()
+        if (typeof toolArgs.limit === 'number' && Number.isFinite(toolArgs.limit)) {
+          opts.limit = Math.max(1, Math.min(200, Math.floor(toolArgs.limit)))
+        }
+        const data = await bridge.listStewardRelays(sessionId, opts)
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
+      if (toolName === 'proma_steward_cancel_relay') {
+        if (!bridge.cancelStewardRelay) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持中止智能会话派发' }] },
+          }
+        }
+        const relayId = typeof toolArgs.relayId === 'string' ? toolArgs.relayId.trim() : ''
+        if (!relayId) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '参数 relayId 不能为空' }] },
+          }
+        }
+        const reason = typeof toolArgs.reason === 'string' && toolArgs.reason.trim()
+          ? toolArgs.reason.trim()
+          : undefined
+        const data = await bridge.cancelStewardRelay(sessionId, relayId, reason)
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
+      if (toolName === 'proma_steward_set_execution_mode') {
+        if (!bridge.setStewardExecutionMode) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: '当前桥接不支持修改智能会话派出执行模式' }] },
+          }
+        }
+        const executionMode = typeof toolArgs.executionMode === 'string' ? toolArgs.executionMode.trim() : ''
+        if (executionMode !== 'standard' && executionMode !== 'delegation'
+          && executionMode !== 'collaboration' && executionMode !== 'deep_research') {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: 'executionMode 必须是 standard / delegation / collaboration / deep_research' }],
+            },
+          }
+        }
+        const body: Record<string, unknown> = { executionMode }
+        const stringFields = ['mode', 'channelId', 'modelId', 'verifierChannelId', 'verifierModelId', 'thinkingLevel', 'verifierThinkingLevel'] as const
+        for (const field of stringFields) {
+          const value = toolArgs[field]
+          if (typeof value === 'string' && value.trim()) body[field] = value.trim()
+        }
+        if (typeof body.mode === 'string' && body.mode !== 'default' && body.mode !== 'inherit' && body.mode !== 'specified') {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { isError: true, content: [{ type: 'text', text: 'mode 必须是 default / inherit / specified' }] },
+          }
+        }
+        for (const field of ['maxConcurrent', 'verifierMaxConcurrent'] as const) {
+          const value = toolArgs[field]
+          if (typeof value === 'number' && Number.isFinite(value)) body[field] = Math.floor(value)
+        }
+        const data = await bridge.setStewardExecutionMode(sessionId, body)
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+        }
+      }
+
       if (toolName === 'proma_get_session') {
         const info = await bridge.getSession(sessionId)
         return {
@@ -413,9 +749,12 @@ export async function handleMcpRequest(
           signal,
         )
         const isError = res.status !== 'completed'
-        const text = isError
+        const baseText = isError
           ? (res.error ? `执行失败 (${res.status}): ${res.error}` : `执行失败 (${res.status})`)
           : res.text
+        const text = res.pendingRelays && res.pendingRelays.length > 0
+          ? `${baseText}${formatPendingRelaysNotice(res.pendingRelays)}`
+          : baseText
         return {
           jsonrpc: '2.0',
           id,
@@ -464,6 +803,8 @@ register({
     let cachedSessionId: string | null = explicitSession || null
     let cachedTokenScope: 'session' | 'global' | undefined
     let tokenScopeResolved = false
+    let cachedStewardCapability: McpStewardCapability | undefined
+    let stewardCapabilityResolved = false
 
     const getClient = (): PromaApiClient => {
       if (!cachedClient) {
@@ -472,12 +813,52 @@ register({
       return cachedClient
     }
 
+    const resolveSessionId = async (): Promise<string> => {
+      if (cachedSessionId) return cachedSessionId
+      cachedSessionId = await getClient().resolveBoundSessionId()
+      return cachedSessionId
+    }
+
+    const getTokenScope = async (): Promise<'session' | 'global' | undefined> => {
+      if (!tokenScopeResolved) {
+        cachedTokenScope = await getClient().getTokenScope()
+        tokenScopeResolved = true
+      }
+      return cachedTokenScope
+    }
+
+    /** 缓存查询当前连接是否为智能会话；异常时优雅降级为 undefined，不阻断 MCP 握手。 */
+    const getStewardCapability = async (): Promise<McpStewardCapability | undefined> => {
+      if (stewardCapabilityResolved) return cachedStewardCapability
+      try {
+        const client = getClient()
+        const scope = await getTokenScope()
+        if (scope === 'global') {
+          const listed = await client.listSessions({ limit: 200 })
+          const stewardSession = listed.sessions.find((session) => (
+            session.workspaceKind === 'steward' && session.steward?.enabled === true
+          ))
+          cachedStewardCapability = stewardSession?.steward
+            ? { isSteward: true, sessionId: stewardSession.id, steward: stewardSession.steward }
+            : { isSteward: false }
+        } else {
+          const sessionId = await resolveSessionId()
+          const info = await client.getSession(sessionId)
+          cachedStewardCapability = info.workspaceKind === 'steward'
+            && info.steward?.enabled === true
+            ? { isSteward: true, sessionId, steward: info.steward }
+            : { isSteward: false, sessionId }
+        }
+      } catch {
+        cachedStewardCapability = undefined
+      } finally {
+        stewardCapabilityResolved = true
+      }
+      return cachedStewardCapability
+    }
+
     const bridge: McpSessionBridge = {
-      async resolveSessionId() {
-        if (cachedSessionId) return cachedSessionId
-        cachedSessionId = await getClient().resolveBoundSessionId()
-        return cachedSessionId
-      },
+      resolveSessionId,
       listSessions: (limit, workspaceId) => getClient().listSessions({ limit, workspaceId }),
       createSession: (input) => getClient().createSession(input),
       getSession: (sessionId) => getClient().getSession(sessionId),
@@ -486,13 +867,11 @@ register({
       stopSession: (sessionId) => getClient().stopSession(sessionId),
       getWeChatStatus: () => getClient().getWeChatStatus(),
       sendWeChat: (params) => getClient().sendWeChat(params),
-      async getTokenScope() {
-        if (!tokenScopeResolved) {
-          cachedTokenScope = await getClient().getTokenScope()
-          tokenScopeResolved = true
-        }
-        return cachedTokenScope
-      },
+      getTokenScope,
+      listStewardRelays: (sessionId, opts) => getClient().listStewardRelays(sessionId, opts),
+      cancelStewardRelay: (sessionId, relayId, reason) => getClient().cancelStewardRelay(sessionId, relayId, reason),
+      setStewardExecutionMode: (sessionId, body) => getClient().setStewardExecutionMode(sessionId, body),
+      getStewardCapability,
     }
 
     const rl = createInterface({

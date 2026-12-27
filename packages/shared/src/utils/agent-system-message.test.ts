@@ -65,4 +65,22 @@ describe('isStandaloneSDKSystemMessage', () => {
     })
     expect(onlyPersistable).toEqual(['spine_cut'])
   })
+
+  test('Given 智能会话派出 Worker 群聊消息 When 判断持久化与独立成组 Then 两者均成立', () => {
+    const message = systemMessage({
+      subtype: 'steward_worker_message',
+      stewardWorker: {
+        relayId: 'relay-1',
+        assignmentId: 'assignment-1',
+        workspaceId: 'ws-project',
+        workspaceName: '项目甲',
+        sessionId: 'worker-session',
+        sessionTitle: '构建修复',
+        messageKind: 'result',
+        summary: '已完成',
+      },
+    })
+    expect(isPersistableSDKSystemMessage(message)).toBe(true)
+    expect(isStandaloneSDKSystemMessage(message)).toBe(true)
+  })
 })

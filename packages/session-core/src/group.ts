@@ -306,6 +306,12 @@ export function getGroupPreview(group: MessageGroup): string {
     if (compactStatus === 'failed') return '上下文压缩失败'
     if (compactStatus === 'noop') return group.message.message ?? '当前上下文无需压缩'
     if (group.message.subtype === 'permission_denied') return '权限检查已拒绝操作'
+    if (group.message.subtype === 'steward_worker_message') {
+      const payload = group.message.stewardWorker
+      const preview = group.message.summary ?? payload?.summary ?? ''
+      if (!payload) return preview
+      return `[${payload.workspaceName}] ${preview}`
+    }
     if (group.message.subtype === 'spine_cut') {
       const rawCount = group.message.spineCutCount
       const count = typeof rawCount === 'number' && Number.isFinite(rawCount)

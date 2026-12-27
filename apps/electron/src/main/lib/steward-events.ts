@@ -6,10 +6,11 @@
  * BrowserWindow。
  */
 
-import type { StewardRelayDto } from '@proma/shared'
+import type { StewardRelayDto, StewardWorkerMessageEvent } from '@proma/shared'
 
 type Listener = () => void
 type SettledRelayListener = (relay: StewardRelayDto) => void
+type WorkerMessageListener = (event: StewardWorkerMessageEvent) => void
 
 const projectListeners = new Set<Listener>()
 
@@ -64,6 +65,25 @@ export function notifyStewardRelaySettled(relay: StewardRelayDto): void {
       listener(relay)
     } catch (error) {
       console.warn('[智能会话] 中继终态通知失败:', error)
+    }
+  }
+}
+
+const workerMessageListeners = new Set<WorkerMessageListener>()
+
+export function onStewardWorkerMessage(listener: WorkerMessageListener): () => void {
+  workerMessageListeners.add(listener)
+  return () => {
+    workerMessageListeners.delete(listener)
+  }
+}
+
+export function notifyStewardWorkerMessage(event: StewardWorkerMessageEvent): void {
+  for (const listener of workerMessageListeners) {
+    try {
+      listener(event)
+    } catch (error) {
+      console.warn('[智能会话] Worker 消息通知失败:', error)
     }
   }
 }

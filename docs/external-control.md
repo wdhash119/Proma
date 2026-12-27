@@ -145,16 +145,19 @@ print(resp.choices[0].message.content)
 | 方法与路径 | 鉴权与作用域 | 说明 |
 | :--- | :--- | :--- |
 | `GET /health` | 无需鉴权 | 健康检查，返回 `{ ok: true, service: "proma-external-api" }` |
-| `GET /v1/models` | `session` / `global` | OpenAI 兼容模型列表（模型 ID 为 `proma-session:<sessionId>`） |
+| `GET /v1/models` | `session` / `global` | OpenAI 兼容模型列表（模型 ID 为 `proma-session:<sessionId>`）；附带 `proma_session` 元数据（`title`、`workspaceKind`、`isSteward`，智能会话附 `dispatchedExecutionMode`、`managedProjectCount`） |
 | `POST /v1/chat/completions` | `session` / `global` | OpenAI 兼容对话补全（支持 `stream: true/false`） |
-| `GET /v1/sessions` | `session` / `global` | 列出可访问会话，支持 `?limit=N&workspaceId=...` |
+| `GET /v1/sessions` | `session` / `global` | 列出可访问会话，支持 `?limit=N&workspaceId=...`；返回 `workspaceKind`，已启用智能会话附带脱敏 `steward` 能力画像 |
 | `POST /v1/sessions` | 仅 `global` | 创建新会话（返回 `201`） |
-| `GET /v1/sessions/:sessionId` | 对应会话或 `global` | 获取会话元信息与 `busy` 状态 |
+| `GET /v1/sessions/:sessionId` | 对应会话或 `global` | 获取会话元信息、`busy` 状态、`workspaceKind`；智能会话附带 `steward` 能力画像 |
 | `DELETE /v1/sessions/:sessionId` | 仅 `global` | 中止并删除指定会话 |
-| `GET /v1/sessions/:sessionId/messages` | 对应会话或 `global` | 获取会话最近用户/助手消息摘要（`?limit=50`，服务端钳制到 1–200） |
-| `POST /v1/sessions/:sessionId/runs` | 对应会话或 `global` | 发起一轮运行，支持 `sync` / `sse` / `async` 三种模式 |
-| `GET /v1/runs/:runId` | 对应会话或 `global` | 查询异步运行状态、回复文本与 Webhook 投递结果 |
+| `GET /v1/sessions/:sessionId/messages` | 对应会话或 `global` | 获取会话最近消息摘要（`?limit=50`，服务端钳制到 1–200）；包含派出会话以 `role: "worker"` 回复的群聊消息 |
+| `POST /v1/sessions/:sessionId/runs` | 对应会话或 `global` | 发起一轮运行，支持 `sync` / `sse` / `async` 三种模式；智能会话结束仍有运行中派发时响应附带 `pendingRelays`，SSE 额外透传 `steward.worker_message` / `steward.relay_settled` |
+| `GET /v1/runs/:runId` | 对应会话或 `global` | 查询异步运行状态、回复文本、Webhook 投递结果与智能会话 `pendingRelays` |
 | `POST /v1/sessions/:sessionId/stop` | 对应会话或 `global` | 中止该会话当前正在执行的任务 |
+| `GET /v1/sessions/:sessionId/steward/relays` | 智能会话或 `global` | 查看智能会话派发任务列表，支持 `?status=&workspaceId=&limit=` |
+| `POST /v1/sessions/:sessionId/steward/relays/:relayId/cancel` | 智能会话或 `global` | 中止运行中派发任务（`permissionPolicy = plan` 返回 `403 permission_denied`） |
+| `PATCH /v1/sessions/:sessionId/steward/execution-mode` | 智能会话或 `global` | 修改派出会话执行模式与委派策略（`plan` 权限同样拒绝写操作） |
 | `GET /v1/channels/wechat/status` | `session` / `global` | 查询微信桥接状态、`hasQrCode` 与会话绑定列表 |
 | `POST /v1/channels/wechat/start` | 仅 `global` | 启动微信长轮询桥接 |
 | `POST /v1/channels/wechat/stop` | 仅 `global` | 停止微信长轮询桥接 |
@@ -204,6 +207,7 @@ print(resp.choices[0].message.content)
 - `tool.start`：工具开始调用（当前仅包含 `runId`、工具调用 `id`、工具名 `name`，不含参数）
 - `tool.end`：工具调用结束（当前仅包含 `runId`、工具调用 `id`、工具名 `name`，不含输出/错误；完整结果可通过非流式响应或会话消息读取）
 - `run.completed` / `run.error`：本轮运行完成或失败
+- 智能会话 SSE 额外透传：`steward.worker_message`（匹配当前来源会话的派出会话群聊消息）与 `steward.relay_settled`（属于当前智能会话的派发终态）
 
 #### 模式 3：异步模式（`mode: "async"`）
 立即返回 `202 Accepted`：
@@ -254,6 +258,25 @@ export function verifyPromaWebhook(rawBody: string, signatureHeader: string, sec
   - 显式指定 `sessionId` 时必须存在有效绑定，否则返回 `wechat_send_failed`（400），不会回退到其它聊天或账号本人；同时指定 `chatId` 与 `sessionId` 时校验二者绑定一致（不一致返回 409）。
   - 单会话 Key 只能推送到自身已绑定的微信聊天，越权返回 `403`、未绑定返回 `404`、微信未连接返回 `503 wechat_not_connected`。
 
+### 4.6 智能会话能力自描述与控制
+
+已启用的智能会话（steward 工作区）既是普通会话也是跨项目调度中枢，外部 API 会显式暴露其能力：
+
+- **会话能力画像**：`GET /v1/sessions`、`GET /v1/sessions/:sessionId` 返回 `workspaceKind: "project" | "steward"`；已启用智能会话附带脱敏 `steward` 对象：
+  - `role: "cross_project_router"`、`enabled`、`scope: "all" | "selected"`
+  - `selfExecutionMode: "standard"`、`dispatchedExecutionMode`、`dispatchedDelegationPolicy?`
+  - `managedProjects: [{ id, name, runningSessionCount }]`、`runningRelaysCount`
+  - `capabilities: string[]`（`cross_project_dispatch`、`async_bidirectional_steer`、`group_chat_worker_reply`、`dispatched_execution_mode_control`、`project_session_management`）
+  - `usageGuide`：中文使用指引；不包含 IM 凭证、Token、origin 或原始消息。
+- **模型自描述**：`GET /v1/models` 的每个模型条目附带 `proma_session`：`{ title, workspaceKind, isSteward, dispatchedExecutionMode?, managedProjectCount? }`。
+- **群聊消息投影**：`GET /v1/sessions/:sessionId/messages` 会把 `subtype = steward_worker_message` 的系统消息投影为 `role: "worker"` 条目：`{ uuid?, role: "worker", text, createdAt?, worker: { relayId, assignmentId, workspaceId, workspaceName, sessionId, sessionTitle, messageKind, executionMode? } }`。
+- **后台派发提示**：`POST /v1/sessions/:sessionId/runs` 完成本轮与 `GET /v1/runs/:runId` 在仍有 `running` 派发时附带 `pendingRelays` 数组（`relayId`、`assignmentId`、`workspaceId`、`sessionId`、`sessionTitle`、`status`、`executionMode?`、`modelId?`、`createdAt`、`updatedAt`、`elapsedMs?`、`health?`、`note?`），避免把“已派发”误判为“已完成”。
+- **派发任务管理**：
+  - `GET /v1/sessions/:sessionId/steward/relays?status=running&workspaceId=...&limit=50`：返回 `{ sessionId, relays }`（脱敏 `StewardRelayDto[]`）。
+  - `POST /v1/sessions/:sessionId/steward/relays/:relayId/cancel`：请求体可选 `{ "reason": "方向跑偏" }`，返回 `{ ok: true, relay, alreadySettled }`；重复取消幂等（`alreadySettled: true`）。
+  - `PATCH /v1/sessions/:sessionId/steward/execution-mode`：支持完整策略 `{ "delegationPolicy": { ... } | null }`，或简写 `{ "executionMode": "standard | delegation | collaboration | deep_research", "mode?": "default | inherit | specified", "channelId?", "modelId?", "maxConcurrent?", "thinkingLevel?", ... }`；经 `normalizeDelegationPolicy` 校验后写入该智能会话元数据，返回 `{ ok: true, sessionId, dispatchedExecutionMode, dispatchedDelegationPolicy }`。
+- **作用域与权限**：三个子路由严格校验路径 `sessionId` 与 Token 归属（跨会话 `403 token_scope_mismatch`、会话不存在 `404`、非启用智能会话 `400 not_steward_session`）；`POST cancel` 与 `PATCH execution-mode` 在 `permissionPolicy = "plan"` 时返回 `403 permission_denied`。SSE 模式透传 `steward.worker_message` 与 `steward.relay_settled` 事件（仅匹配当前智能会话）。
+
 ---
 
 ## 5. CLI 工具（`proma api`）
@@ -282,6 +305,9 @@ export function verifyPromaWebhook(rawBody: string, signatureHeader: string, sec
 | `proma api ask [sessionId] <message...> [--stream\|--async]` | 向会话发送消息（支持 `--timeout`、`--webhook`、`--webhook-secret`、`--notify-wechat`、`--wechat-chat-id`） |
 | `proma api run-status <runId>` | 查询异步运行状态与输出结果 |
 | `proma api stop [sessionId]` | 中止指定会话当前正在运行的任务 |
+| `proma api relays [sessionId] [--status S] [--workspace ID] [--limit N]` | 查看智能会话派发任务列表（支持状态/项目筛选） |
+| `proma api relay-cancel [sessionId] <relayId> [--reason R]` | 中止智能会话运行中的派发任务 |
+| `proma api execution-mode [sessionId] --mode <standard\|delegation\|collaboration\|deep_research>` | 切换智能会话派出执行模式（可选 `--channel-id` / `--model-id`） |
 | `proma api wechat status` | 查看微信桥接状态与绑定列表 |
 | `proma api wechat start \| stop` | 启动或停止微信桥接（需全局 Key） |
 | `proma api wechat bind <chatId> <sessionId>` | 绑定微信聊天到指定会话（需全局 Key） |
@@ -306,13 +332,18 @@ proma api ask "全量跑完回归套件并生成报告" \
 
 # 查询异步结果
 proma api run-status <runId> --json
+
+# 智能会话：派发后查看 / 中止后台任务，并切换派出执行模式
+proma api relays --status running
+proma api relay-cancel relay_xxx --reason "方向跑偏"
+proma api execution-mode --mode collaboration
 ```
 
 ---
 
 ## 6. MCP Server（`proma mcp`）
 
-`proma mcp` 是一个**零外部依赖**的 Stdio MCP Server（JSON-RPC 2.0 over newline-delimited stdin/stdout；默认协议版本 `2024-11-05`，`initialize` 对客户端传入的 `2024-11-05`/`2025-03-26`/`2025-06-18` 做协商，未知版本回落默认版本），可直接接入 Claude Code、Cursor、Codex、Gemini CLI 等外部 Agent。请求按行并发派发（`send_message` 等长耗时工具不会阻塞 `ping`/`stop_session` 等其它请求）；`tools/list` 对单会话 Key 隐藏全局专属的 `proma_create_session`；未知或畸形 JSON 请求会返回标准 JSON-RPC 错误而不是终止进程。
+`proma mcp` 是一个**零外部依赖**的 Stdio MCP Server（JSON-RPC 2.0 over newline-delimited stdin/stdout；默认协议版本 `2024-11-05`，`initialize` 对客户端传入的 `2024-11-05`/`2025-03-26`/`2025-06-18` 做协商，未知版本回落默认版本），可直接接入 Claude Code、Cursor、Codex、Gemini CLI 等外部 Agent。请求按行并发派发（`send_message` 等长耗时工具不会阻塞 `ping`/`stop_session` 等其它请求）；`tools/list` 对单会话 Key 隐藏全局专属的 `proma_create_session`；未知或畸形 JSON 请求会返回标准 JSON-RPC 错误而不是终止进程。连接为已启用智能会话时，握手会在 `InitializeResult.instructions` 中先告知主控者智能会话能力（跨项目异步调度、群聊 `role: "worker"` 回复、`pendingRelays` 提示与派发管理工具），并动态暴露 3 个 `proma_steward_*` 工具。
 
 ### 6.1 启动参数
 
@@ -321,18 +352,23 @@ proma mcp [--session <sessionId>] [--token <apiKey>] [--base-url <url>]
 ```
 也支持直接通过环境变量 `PROMA_API_TOKEN`、`PROMA_SESSION_ID`、`PROMA_API_URL` 注入。使用单会话 Key 且未传 `--session`/`PROMA_SESSION_ID` 时，会通过 `/v1/models` 推断绑定的会话 ID；**全局编排 Key 不会自动推断目标会话，必须显式传 `--session` 或 `PROMA_SESSION_ID`**。`proma api` 的会话推断与读取也遵循同一规则，且 CLI HTTP 请求带超时、禁止自动重定向并限制响应体大小。
 
-### 6.2 暴露工具列表（共 8 个）
+### 6.2 暴露工具列表（8 个基础工具 + 3 个智能会话专属工具）
 
 | 工具名 | 作用 | 权限要求 |
 | :--- | :--- | :--- |
 | `proma_list_sessions` | 列出当前 Key 可访问的会话（支持 `limit`、`workspaceId`） | `session` / `global` |
 | `proma_create_session` | 在 Proma 中新建 Agent 会话（支持 `title`、`workspaceId`） | 仅 `global` |
-| `proma_send_message` | 向 Proma 会话发送消息/任务并返回完整回复（支持 `sessionId`、`message`、`timeoutSec`） | `session` / `global` |
+| `proma_send_message` | 向 Proma 会话发送消息/任务并返回完整回复（支持 `sessionId`、`message`、`timeoutSec`）；智能会话下用于跨项目派发与实时纠偏，若存在运行中派发会在文本末尾附带 `pendingRelays` 提示 | `session` / `global` |
 | `proma_get_session` | 获取会话元信息与忙碌状态 | `session` / `global` |
-| `proma_get_messages` | 读取会话最近消息记录（支持 `limit`） | `session` / `global` |
+| `proma_get_messages` | 读取会话最近消息记录（支持 `limit`）；智能会话下包含派出会话以 `role: "worker"` 提交的群聊回复 | `session` / `global` |
 | `proma_stop_session` | 中止会话当前正在执行的任务 | `session` / `global` |
 | `proma_wechat_status` | 查看微信桥接连接状态与绑定关系 | `session` / `global` |
 | `proma_wechat_send` | 主动向微信发送消息（支持 `text`、`chatId`、`sessionId`） | 对应会话或 `global` |
+| `proma_steward_list_relays` | 查看智能会话后台派发任务列表（支持 `sessionId`、`status`、`workspaceId`、`limit`） | 仅智能会话或 `global` |
+| `proma_steward_cancel_relay` | 中止一条运行中的派发任务（支持 `sessionId`、`relayId`、`reason`） | 仅智能会话或 `global` |
+| `proma_steward_set_execution_mode` | 修改派出会话执行模式与委派策略（支持 `executionMode`、`mode`、渠道/模型、并发与思考强度等） | 仅智能会话或 `global` |
+
+> 动态暴露规则：仅当绑定会话为已启用智能会话，或使用 `global` 作用域 Key 时，才暴露 3 个 `proma_steward_*` 工具并增强 `proma_send_message` / `proma_get_messages` 描述；普通单会话 Key 自动隐藏这些工具且 `initialize` 不返回 Steward `instructions`。握手时的能力查询会缓存，网络异常时优雅降级为 `undefined` 不阻断连接。
 
 ### 6.3 客户端配置示例（Claude Code / Cursor / Codex）
 
@@ -373,12 +409,12 @@ proma mcp [--session <sessionId>] [--token <apiKey>] [--base-url <url>]
 | 微信桥接 | `apps/electron/src/main/lib/wechat-bridge.ts` | 微信长轮询、`lastContextTokens` 缓存、绑定管理与主动消息推送 |
 | 会话级联 | `apps/electron/src/main/lib/agent-session-delete.ts` | 桌面端与外部 API 共用的完整删除流程（墓碑/排空/权限/队列/浏览器/终端/监听器等），最终由 `deleteAgentSession` 清理关联单会话 Token |
 | 微信目标解析 | `apps/electron/src/main/lib/wechat-external-target.ts` | 外部推送微信目标的一对一绑定与严格解析纯函数 |
-| 桌面端 UI | `apps/electron/src/renderer/components/agent/SessionApiDialog.tsx` | 服务开关、会话 Key / 全局 Key 管理、多语言接入片段一键复制 |
+| 桌面端 UI | `apps/electron/src/renderer/components/agent/SessionApiDialog.tsx` | 服务开关、会话 Key / 全局 Key 管理、智能会话能力卡与跨项目调度接入片段 |
 | 入口菜单 | `apps/electron/src/renderer/components/agent/AgentHeader.tsx` | 会话顶部下拉菜单中的「API 访问」入口 |
-| CLI 客户端 | `apps/cli/src/api-client.ts` | 自动读取 `api-server.json`、封装 HTTP/SSE/WeChat 请求 |
+| CLI 客户端 | `apps/cli/src/api-client.ts` | 自动读取 `api-server.json`、封装 HTTP/SSE/WeChat 与智能会话 relays/cancel/execution-mode 请求 |
 | CLI 命令 | `apps/cli/src/commands/api.ts` | `proma api` 全量子命令实现 |
-| MCP 服务 | `apps/cli/src/commands/mcp.ts` | `proma mcp` 零依赖 Stdio JSON-RPC 2.0 MCP Server |
+| MCP 服务 | `apps/cli/src/commands/mcp.ts` | `proma mcp` 零依赖 Stdio JSON-RPC 2.0 MCP Server；动态返回智能会话 `instructions` 与 3 个派发管理工具 |
 | 单元测试 | `apps/electron/src/main/lib/external-api-server.test.ts` | 鉴权、作用域隔离、OpenAI/SSE、异步 Webhook、微信路由与通知作用域测试 |
 | 单元测试 | `apps/electron/src/main/lib/external-api-token-store.test.ts` | Token 哈希存储、损坏保护、作用域与默认策略测试 |
 | 单元测试 | `apps/electron/src/main/lib/wechat-external-target.test.ts` | 外部微信发送目标严格解析测试 |
-| 单元测试 | `apps/cli/src/api-client.test.ts`、`apps/cli/src/commands/mcp.test.ts` | CLI 客户端、服务发现与 MCP 8 工具协议测试 |
+| 单元测试 | `apps/cli/src/api-client.test.ts`、`apps/cli/src/commands/mcp.test.ts` | CLI 客户端、服务发现、智能会话接口与 MCP 工具/能力感知协议测试 |

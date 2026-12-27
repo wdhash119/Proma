@@ -23,6 +23,8 @@ import { isIP } from 'node:net'
 import { dirname, join } from 'node:path'
 import { writeJsonFileAtomic } from './safe-file'
 import type {
+  AgentDelegationPolicy,
+  AgentExecutionMode,
   AgentSendInput,
   AgentSessionMeta,
   AgentStreamPayload,
@@ -35,10 +37,17 @@ import type {
   MemoryUpdateTargetResult,
   PromaPermissionMode,
   SDKMessage,
+  SDKSystemMessage,
   SessionApiTokenRecord,
+  StewardRelayDto,
+  StewardRelayHealth,
+  StewardRelayListFilter,
+  StewardRelayStatus,
+  StewardWorkerMessageEvent,
   UpdateExternalApiConfigInput,
   WeChatBridgeState,
 } from '@proma/shared'
+import { normalizeDelegationPolicy, resolveAgentExecutionMode } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { getAgentWorkspace } from './agent-workspace-manager'
 import {
@@ -60,7 +69,22 @@ import {
   getAgentSessionMeta,
   getAgentSessionSDKMessages,
   listAgentSessions,
+  updateAgentSessionMeta,
 } from './agent-session-manager'
+import {
+  getStewardConfig,
+  isStewardWorkspaceId,
+  listStewardProjectDirectorySync,
+} from './steward-service'
+import {
+  cancelStewardRelay,
+  listStewardRelayDtos,
+  toStewardRelayDto,
+} from './steward-relay-service'
+import {
+  onStewardRelaySettled,
+  onStewardWorkerMessage,
+} from './steward-events'
 import { extractFinalAssistantText, isPartialSDKMessage } from './bridge-agent-message-utils'
 import { getSettings } from './settings-service'
 import { getEnabledModels, listSwitchableChannels } from './bridge-model-utils'
@@ -83,6 +107,60 @@ const MAX_INFLIGHT_RUNS_TOTAL = 100
 const MAX_INFLIGHT_RUNS_PER_SESSION = 20
 const MAX_WEBHOOK_REDIRECTS = 3
 const MAX_WECHAT_NOTIFY_TEXT_CHARS = 2000
+
+/** 智能会话对外能力画像（脱敏；不含 IM 凭证、Token 与原始消息）。 */
+export interface StewardSessionCapability {
+  role: 'cross_project_router'
+  enabled: boolean
+  scope: 'all' | 'selected'
+  selfExecutionMode: 'standard'
+  dispatchedExecutionMode: AgentExecutionMode
+  dispatchedDelegationPolicy?: AgentDelegationPolicy
+  managedProjects: Array<{ id: string; name: string; runningSessionCount: number }>
+  runningRelaysCount: number
+  capabilities: string[]
+  usageGuide: string
+}
+
+/** 会话所属工作区类型与智能会话能力；普通项目会话仅返回 workspaceKind。 */
+export interface SessionCapabilityInfo {
+  workspaceKind: 'project' | 'steward'
+  steward?: StewardSessionCapability
+}
+
+/** 智能会话运行中派发任务在外部 API 响应中的脱敏摘要。 */
+export interface PendingStewardRelaySummary {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  sessionId: string
+  sessionTitle: string
+  status: StewardRelayStatus
+  executionMode?: AgentExecutionMode
+  modelId?: string
+  createdAt: number
+  updatedAt: number
+  elapsedMs?: number
+  health?: StewardRelayHealth
+  note?: string
+}
+
+/** 外部 API 对智能会话能力的依赖注入形状；测试可整体替换。 */
+export interface ExternalApiStewardDeps {
+  getSessionCapability: (sessionId: string, meta: AgentSessionMeta) => SessionCapabilityInfo
+  listRelays: (originSessionId: string, filter?: StewardRelayListFilter) => StewardRelayDto[]
+  cancelRelay: (
+    originSessionId: string,
+    relayId: string,
+    reason?: string,
+  ) => { relay: StewardRelayDto; alreadySettled: boolean }
+  updateDispatchedExecutionMode: (
+    originSessionId: string,
+    policy: AgentDelegationPolicy | undefined,
+  ) => { dispatchedExecutionMode: AgentExecutionMode; dispatchedDelegationPolicy?: AgentDelegationPolicy }
+  onWorkerMessage?: (handler: (event: StewardWorkerMessageEvent) => void) => () => void
+  onRelaySettled?: (handler: (relay: StewardRelayDto) => void) => () => void
+}
 
 export interface ExternalApiServerDeps {
   getConfigDir: () => string
@@ -174,6 +252,8 @@ export interface ExternalApiServerDeps {
       workspaceSlug?: string,
     ) => Promise<MemoryUpdateTargetResult>
   }
+  /** 智能会话能力依赖；未注入时优雅降级为普通项目会话。 */
+  steward?: ExternalApiStewardDeps
 }
 
 interface RunExecutionResult {
@@ -183,6 +263,8 @@ interface RunExecutionResult {
   text: string
   error?: string
   durationMs: number
+  /** 本轮结束时仍处于 running 的智能会话派发摘要；存在时才附带。 */
+  pendingRelays?: PendingStewardRelaySummary[]
 }
 
 interface ExternalRunHooks {
@@ -209,6 +291,8 @@ interface TrackedRunRecord {
   webhookDelivered?: boolean
   wechatNotified?: boolean
   wechatError?: string
+  /** 本轮结束时仍处于 running 的智能会话派发摘要。 */
+  pendingRelays?: PendingStewardRelaySummary[]
 }
 
 /** 判断 IP 是否属于回环/私网/链路本地/保留/组播等禁止作为 Webhook 目标的地址段。 */
@@ -395,6 +479,95 @@ function defaultResolveModelTarget(meta: AgentSessionMeta): { channelId: string;
   }
 }
 
+const STEWARD_CAPABILITY_TAGS = [
+  'cross_project_dispatch',
+  'async_bidirectional_steer',
+  'group_chat_worker_reply',
+  'dispatched_execution_mode_control',
+  'project_session_management',
+] as const
+
+const STEWARD_USAGE_GUIDE = [
+  '智能会话可以跨项目异步派发任务：派发不会立即完成，派出会话的结果会以 role="worker" 的条目直接回复在本会话消息流中。',
+  '可用 GET /v1/sessions/:sessionId/steward/relays 查看或过滤运行中任务，POST /v1/sessions/:sessionId/steward/relays/:relayId/cancel 中止任务；',
+  '可用 PATCH /v1/sessions/:sessionId/steward/execution-mode 修改派出会话的执行模式（standard / delegation / collaboration / deep_research）。',
+].join('')
+
+function defaultGetSessionCapability(sessionId: string, meta: AgentSessionMeta): SessionCapabilityInfo {
+  const config = getStewardConfig()
+  if (!config.enabled || !isStewardWorkspaceId(meta.workspaceId)) {
+    return { workspaceKind: 'project' }
+  }
+  const dispatchedDelegationPolicy = normalizeDelegationPolicy(meta.delegationPolicy)
+  const capability: StewardSessionCapability = {
+    role: 'cross_project_router',
+    enabled: true,
+    scope: config.scope,
+    selfExecutionMode: 'standard',
+    dispatchedExecutionMode: resolveAgentExecutionMode(dispatchedDelegationPolicy),
+    ...(dispatchedDelegationPolicy ? { dispatchedDelegationPolicy } : {}),
+    managedProjects: listStewardProjectDirectorySync(100),
+    runningRelaysCount: listStewardRelayDtos({ originSessionId: sessionId, status: 'running', limit: 200 }).length,
+    capabilities: [...STEWARD_CAPABILITY_TAGS],
+    usageGuide: STEWARD_USAGE_GUIDE,
+  }
+  return { workspaceKind: 'steward', steward: capability }
+}
+
+function toPendingStewardRelaySummary(relay: StewardRelayDto): PendingStewardRelaySummary {
+  return {
+    relayId: relay.relayId,
+    assignmentId: relay.assignmentId,
+    workspaceId: relay.workspaceId,
+    sessionId: relay.sessionId,
+    sessionTitle: relay.sessionTitle,
+    status: relay.status,
+    ...(relay.executionMode ? { executionMode: relay.executionMode } : {}),
+    ...(relay.modelId ? { modelId: relay.modelId } : {}),
+    createdAt: relay.createdAt,
+    updatedAt: relay.updatedAt,
+    ...(relay.elapsedMs !== undefined ? { elapsedMs: relay.elapsedMs } : {}),
+    ...(relay.health ? { health: relay.health } : {}),
+    ...(relay.note ? { note: relay.note } : {}),
+  }
+}
+
+type StewardPolicyUpdateParseResult =
+  | { ok: true; policy: AgentDelegationPolicy | undefined }
+  | { ok: false; message: string }
+
+/** 解析 PATCH execution-mode 请求体：支持完整 delegationPolicy 或简写 executionMode。 */
+function parseStewardPolicyUpdate(body: Record<string, unknown>): StewardPolicyUpdateParseResult {
+  if (Object.prototype.hasOwnProperty.call(body, 'delegationPolicy')) {
+    const raw = body.delegationPolicy
+    if (raw === null) return { ok: true, policy: undefined }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, message: 'delegationPolicy 必须是对象或 null' }
+    }
+    const record = raw as Record<string, unknown>
+    if (record.executionMode === 'standard') return { ok: true, policy: undefined }
+    const normalized = normalizeDelegationPolicy(record)
+    if (!normalized) {
+      return { ok: false, message: 'delegationPolicy 不合法：请提供合法的 executionMode 与 mode/channelId/modelId' }
+    }
+    return { ok: true, policy: normalized }
+  }
+
+  const executionMode = body.executionMode
+  if (executionMode === 'standard') return { ok: true, policy: undefined }
+  if (executionMode !== 'delegation' && executionMode !== 'collaboration' && executionMode !== 'deep_research') {
+    return { ok: false, message: 'executionMode 必须是 standard / delegation / collaboration / deep_research' }
+  }
+  if (body.mode !== undefined && body.mode !== 'default' && body.mode !== 'inherit' && body.mode !== 'specified') {
+    return { ok: false, message: 'mode 必须是 default / inherit / specified' }
+  }
+  const normalized = normalizeDelegationPolicy({ ...body, executionMode, mode: body.mode ?? 'default' })
+  if (!normalized) {
+    return { ok: false, message: '委派策略参数不完整：mode=specified 时必须同时提供 channelId 与 modelId' }
+  }
+  return { ok: true, policy: normalized }
+}
+
 function createDefaultDeps(): ExternalApiServerDeps {
   return {
     getConfigDir,
@@ -415,6 +588,25 @@ function createDefaultDeps(): ExternalApiServerDeps {
     subscribeEvents: (handler) => agentEventBus.on(handler),
     runHeadless: (input, callbacks) => runAgentHeadless(input, callbacks),
     dispatchWebhook: defaultDispatchWebhook,
+    steward: {
+      getSessionCapability: (sessionId, meta) => defaultGetSessionCapability(sessionId, meta),
+      listRelays: (originSessionId, filter) => listStewardRelayDtos({ ...filter, originSessionId }),
+      cancelRelay: (originSessionId, relayId, reason) => {
+        const { relay, alreadySettled } = cancelStewardRelay(relayId, originSessionId, reason)
+        return { relay: toStewardRelayDto(relay), alreadySettled }
+      },
+      updateDispatchedExecutionMode: (originSessionId, policy) => {
+        const normalized = policy ? normalizeDelegationPolicy(policy) : undefined
+        const updated = updateAgentSessionMeta(originSessionId, { delegationPolicy: normalized })
+        const currentPolicy = normalizeDelegationPolicy(updated.delegationPolicy)
+        return {
+          dispatchedExecutionMode: resolveAgentExecutionMode(currentPolicy),
+          ...(currentPolicy ? { dispatchedDelegationPolicy: currentPolicy } : {}),
+        }
+      },
+      onWorkerMessage: (handler) => onStewardWorkerMessage(handler),
+      onRelaySettled: (handler) => onStewardRelaySettled(handler),
+    },
     wechat: {
       getStatus: () => wechatBridge.getStatus(),
       listBindings: () => wechatBridge.listBindings(),
@@ -619,12 +811,25 @@ function extractOpenAiPrompt(messages: unknown): string | null {
   return userText
 }
 
-function summarizeSdkMessages(messages: SDKMessage[], limit: number): Array<{
+interface SummarizedSdkMessage {
   uuid?: string
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'worker'
   text: string
-}> {
-  const items: Array<{ uuid?: string; role: 'user' | 'assistant'; text: string }> = []
+  createdAt?: number
+  worker?: {
+    relayId: string
+    assignmentId: string
+    workspaceId: string
+    workspaceName: string
+    sessionId: string
+    sessionTitle: string
+    messageKind: string
+    executionMode?: AgentExecutionMode
+  }
+}
+
+function summarizeSdkMessages(messages: SDKMessage[], limit: number): SummarizedSdkMessage[] {
+  const items: SummarizedSdkMessage[] = []
   for (const msg of messages) {
     if (msg.type === 'user') {
       const content = (msg as { message?: { content?: unknown } }).message?.content
@@ -654,6 +859,28 @@ function summarizeSdkMessages(messages: SDKMessage[], limit: number): Array<{
           text,
         })
       }
+    } else if (msg.type === 'system' && msg.subtype === 'steward_worker_message') {
+      const systemMessage = msg as SDKSystemMessage
+      const payload = systemMessage.stewardWorker
+      if (!payload) continue
+      const text = typeof systemMessage.message === 'string' ? systemMessage.message : (payload.summary ?? '')
+      const rawCreatedAt = (msg as unknown as Record<string, unknown>)._createdAt
+      items.push({
+        uuid: typeof systemMessage.uuid === 'string' ? systemMessage.uuid : undefined,
+        role: 'worker',
+        text,
+        ...(typeof rawCreatedAt === 'number' && Number.isFinite(rawCreatedAt) ? { createdAt: rawCreatedAt } : {}),
+        worker: {
+          relayId: payload.relayId,
+          assignmentId: payload.assignmentId,
+          workspaceId: payload.workspaceId,
+          workspaceName: payload.workspaceName,
+          sessionId: payload.sessionId,
+          sessionTitle: payload.sessionTitle,
+          messageKind: payload.messageKind,
+          ...(payload.executionMode ? { executionMode: payload.executionMode } : {}),
+        },
+      })
     }
   }
   return items.slice(-Math.max(1, Math.min(limit, 200)))
@@ -695,6 +922,78 @@ export class ExternalApiServer {
       const oldestKey = this.trackedRuns.keys().next().value
       if (oldestKey) this.trackedRuns.delete(oldestKey)
     }
+  }
+
+  private resolveSessionCapability(meta: AgentSessionMeta): SessionCapabilityInfo {
+    const resolved = this.deps.steward?.getSessionCapability(meta.id, meta)
+    return resolved ?? { workspaceKind: 'project' }
+  }
+
+  private buildSessionCapabilityFields(meta: AgentSessionMeta): {
+    workspaceKind: 'project' | 'steward'
+    steward?: StewardSessionCapability
+  } {
+    const capability = this.resolveSessionCapability(meta)
+    return {
+      workspaceKind: capability.workspaceKind,
+      ...(capability.steward ? { steward: capability.steward } : {}),
+    }
+  }
+
+  private buildPromaSessionModelMetadata(meta: AgentSessionMeta): {
+    title: string
+    workspaceKind: 'project' | 'steward'
+    isSteward: boolean
+    dispatchedExecutionMode?: AgentExecutionMode
+    managedProjectCount?: number
+  } {
+    const capability = this.resolveSessionCapability(meta)
+    const steward = capability.steward
+    const isSteward = capability.workspaceKind === 'steward' && steward !== undefined
+    return {
+      title: meta.title,
+      workspaceKind: capability.workspaceKind,
+      isSteward,
+      ...(isSteward && steward
+        ? {
+            dispatchedExecutionMode: steward.dispatchedExecutionMode,
+            managedProjectCount: steward.managedProjects.length,
+          }
+        : {}),
+    }
+  }
+
+  private collectPendingRelays(meta: AgentSessionMeta): PendingStewardRelaySummary[] | undefined {
+    const stewardDeps = this.deps.steward
+    if (!stewardDeps) return undefined
+    const capability = this.resolveSessionCapability(meta)
+    if (capability.workspaceKind !== 'steward' || !capability.steward?.enabled) return undefined
+    try {
+      const relays = stewardDeps.listRelays(meta.id, { status: 'running', limit: 20 })
+      const running = relays.filter((relay) => relay.status === 'running')
+      if (running.length === 0) return undefined
+      return running.map(toPendingStewardRelaySummary)
+    } catch (error) {
+      console.warn('[ExternalAPI] 读取智能会话运行中派发失败:', error)
+      return undefined
+    }
+  }
+
+  private requireStewardSession(
+    res: ServerResponse,
+    meta: AgentSessionMeta,
+  ): { steward: ExternalApiStewardDeps; capability: StewardSessionCapability } | null {
+    const steward = this.deps.steward
+    if (!steward) {
+      sendError(res, 400, 'steward_unavailable', '服务端未接入智能会话能力')
+      return null
+    }
+    const capabilityInfo = this.resolveSessionCapability(meta)
+    if (capabilityInfo.workspaceKind !== 'steward' || !capabilityInfo.steward?.enabled) {
+      sendError(res, 400, 'not_steward_session', '目标会话不是已启用的智能会话')
+      return null
+    }
+    return { steward, capability: capabilityInfo.steward }
   }
 
   getStatus(): ExternalApiServerStatus {
@@ -932,6 +1231,7 @@ export class ExternalApiServer {
             object: 'model',
             created: Math.floor(meta.createdAt / 1000),
             owned_by: 'proma',
+            proma_session: this.buildPromaSessionModelMetadata(meta),
           })),
         })
         return
@@ -946,6 +1246,7 @@ export class ExternalApiServer {
             object: 'model',
             created: Math.floor((meta?.createdAt ?? token.createdAt) / 1000),
             owned_by: 'proma',
+            ...(meta ? { proma_session: this.buildPromaSessionModelMetadata(meta) } : {}),
           },
         ],
       })
@@ -984,6 +1285,7 @@ export class ExternalApiServer {
           busy: this.deps.isSessionBusy(meta.id),
           createdAt: meta.createdAt,
           updatedAt: meta.updatedAt,
+          ...this.buildSessionCapabilityFields(meta),
         })),
       })
       return
@@ -1054,6 +1356,40 @@ export class ExternalApiServer {
       return
     }
 
+    const stewardRelaysMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/steward\/relays$/)
+    if (stewardRelaysMatch && method === 'GET') {
+      const sessionId = decodePathSegment(stewardRelaysMatch[1]!)
+      if (!sessionId) {
+        sendError(res, 400, 'invalid_request', 'sessionId 编码无效')
+        return
+      }
+      await this.handleStewardRelaysList(req, res, sessionId, url)
+      return
+    }
+
+    const stewardRelayCancelMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/steward\/relays\/([^/]+)\/cancel$/)
+    if (stewardRelayCancelMatch && method === 'POST') {
+      const sessionId = decodePathSegment(stewardRelayCancelMatch[1]!)
+      const relayId = decodePathSegment(stewardRelayCancelMatch[2]!)
+      if (!sessionId || !relayId) {
+        sendError(res, 400, 'invalid_request', 'sessionId 或 relayId 编码无效')
+        return
+      }
+      await this.handleStewardRelayCancel(req, res, sessionId, relayId)
+      return
+    }
+
+    const stewardExecutionModeMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/steward\/execution-mode$/)
+    if (stewardExecutionModeMatch && method === 'PATCH') {
+      const sessionId = decodePathSegment(stewardExecutionModeMatch[1]!)
+      if (!sessionId) {
+        sendError(res, 400, 'invalid_request', 'sessionId 编码无效')
+        return
+      }
+      await this.handleStewardExecutionModeUpdate(req, res, sessionId)
+      return
+    }
+
     const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)(?:\/(messages|runs|stop))?$/)
     if (sessionMatch) {
       const sessionId = decodePathSegment(sessionMatch[1]!)
@@ -1080,6 +1416,7 @@ export class ExternalApiServer {
           busy: this.deps.isSessionBusy(sessionId),
           createdAt: meta.createdAt,
           updatedAt: meta.updatedAt,
+          ...this.buildSessionCapabilityFields(meta),
         })
         return
       }
@@ -1119,6 +1456,131 @@ export class ExternalApiServer {
     }
 
     sendError(res, 404, 'not_found', `未知路由: ${method} ${pathname}`)
+  }
+
+  private loadScopedSession(
+    req: IncomingMessage,
+    res: ServerResponse,
+    sessionId: string,
+  ): { token: SessionApiTokenRecord; meta: AgentSessionMeta } | null {
+    const token = this.authenticate(req, res, sessionId)
+    if (!token) return null
+    const meta = this.deps.getSessionMeta(sessionId)
+    if (!meta) {
+      sendError(res, 404, 'session_not_found', `会话不存在: ${sessionId}`)
+      return null
+    }
+    return { token, meta }
+  }
+
+  private async handleStewardRelaysList(
+    req: IncomingMessage,
+    res: ServerResponse,
+    sessionId: string,
+    url: URL,
+  ): Promise<void> {
+    const scoped = this.loadScopedSession(req, res, sessionId)
+    if (!scoped) return
+    const ready = this.requireStewardSession(res, scoped.meta)
+    if (!ready) return
+
+    const rawStatus = url.searchParams.get('status')?.trim() ?? ''
+    let status: StewardRelayStatus | undefined
+    if (rawStatus) {
+      if (rawStatus !== 'running' && rawStatus !== 'completed' && rawStatus !== 'failed' && rawStatus !== 'cancelled') {
+        sendError(res, 400, 'invalid_request', 'status 仅支持 running / completed / failed / cancelled')
+        return
+      }
+      status = rawStatus
+    }
+    const workspaceId = url.searchParams.get('workspaceId')?.trim() || undefined
+    const rawLimit = Number(url.searchParams.get('limit') ?? '50')
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50
+    try {
+      const relays = ready.steward.listRelays(sessionId, {
+        ...(status ? { status } : {}),
+        ...(workspaceId ? { workspaceId } : {}),
+        limit,
+      })
+      sendJson(res, 200, { sessionId, relays })
+    } catch (error) {
+      sendError(res, 500, 'relay_list_failed', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  private async handleStewardRelayCancel(
+    req: IncomingMessage,
+    res: ServerResponse,
+    sessionId: string,
+    relayId: string,
+  ): Promise<void> {
+    const scoped = this.loadScopedSession(req, res, sessionId)
+    if (!scoped) return
+    const ready = this.requireStewardSession(res, scoped.meta)
+    if (!ready) return
+    if (scoped.token.permissionPolicy === 'plan') {
+      sendError(res, 403, 'permission_denied', 'plan 权限策略仅允许只读操作，不能中止派发任务')
+      return
+    }
+    let body: Record<string, unknown>
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'INVALID_JSON'
+      sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+      return
+    }
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined
+    try {
+      const result = ready.steward.cancelRelay(sessionId, relayId, reason)
+      sendJson(res, 200, { ok: true, relay: result.relay, alreadySettled: result.alreadySettled })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (message.includes('不存在')) {
+        sendError(res, 404, 'relay_not_found', message)
+      } else {
+        sendError(res, 400, 'relay_cancel_failed', message)
+      }
+    }
+  }
+
+  private async handleStewardExecutionModeUpdate(
+    req: IncomingMessage,
+    res: ServerResponse,
+    sessionId: string,
+  ): Promise<void> {
+    const scoped = this.loadScopedSession(req, res, sessionId)
+    if (!scoped) return
+    const ready = this.requireStewardSession(res, scoped.meta)
+    if (!ready) return
+    if (scoped.token.permissionPolicy === 'plan') {
+      sendError(res, 403, 'permission_denied', 'plan 权限策略仅允许只读操作，不能修改派出执行模式')
+      return
+    }
+    let body: Record<string, unknown>
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'INVALID_JSON'
+      sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+      return
+    }
+    const parsed = parseStewardPolicyUpdate(body)
+    if (!parsed.ok) {
+      sendError(res, 400, 'invalid_delegation_policy', parsed.message)
+      return
+    }
+    try {
+      const updated = ready.steward.updateDispatchedExecutionMode(sessionId, parsed.policy)
+      sendJson(res, 200, {
+        ok: true,
+        sessionId,
+        dispatchedExecutionMode: updated.dispatchedExecutionMode,
+        dispatchedDelegationPolicy: updated.dispatchedDelegationPolicy ?? null,
+      })
+    } catch (error) {
+      sendError(res, 400, 'execution_mode_update_failed', error instanceof Error ? error.message : String(error))
+    }
   }
 
   private async handleNativeRun(
@@ -1301,14 +1763,61 @@ export class ExternalApiServer {
 
       const abortController = new AbortController()
       const untrackSse = this.trackSseResponse(res, () => abortController.abort())
-      const result = await this.enqueueOrExecuteRun(meta, token, modelTarget, message, timeoutMs, {
-        signal: abortController.signal,
-        onStarted: (runId) => writeSseEvent(res, 'run.started', { runId, sessionId: meta.id }),
-        onTextDelta: (runId, delta) => writeSseEvent(res, 'text.delta', { runId, delta }),
-        onThinkingDelta: (runId, delta) => writeSseEvent(res, 'thinking.delta', { runId, delta }),
-        onToolStart: (runId, id, name) => writeSseEvent(res, 'tool.start', { runId, id, name }),
-        onToolEnd: (runId, id, name) => writeSseEvent(res, 'tool.end', { runId, id, name }),
-      })
+
+      // 智能会话 SSE：透传与当前会话匹配的 Worker 群聊消息与派发终态事件。
+      const stewardSubscriptions: Array<() => void> = []
+      const stewardDeps = this.deps.steward
+      const stewardCapability = this.resolveSessionCapability(meta)
+      if (stewardDeps && stewardCapability.workspaceKind === 'steward' && stewardCapability.steward?.enabled) {
+        const knownRelayIds = new Set<string>()
+        try {
+          for (const relay of stewardDeps.listRelays(meta.id, { limit: 200 })) knownRelayIds.add(relay.relayId)
+        } catch (error) {
+          console.warn('[ExternalAPI] 初始化智能会话转发订阅失败:', error)
+        }
+        const unsubscribeWorker = stewardDeps.onWorkerMessage?.((event) => {
+          if (event.originSessionId !== meta.id) return
+          const relayId = event.message.stewardWorker?.relayId
+          if (relayId) knownRelayIds.add(relayId)
+          writeSseEvent(res, 'steward.worker_message', event)
+        })
+        if (unsubscribeWorker) stewardSubscriptions.push(unsubscribeWorker)
+        const unsubscribeSettled = stewardDeps.onRelaySettled?.((relay) => {
+          if (!knownRelayIds.has(relay.relayId)) {
+            try {
+              for (const item of stewardDeps.listRelays(meta.id, { limit: 200 })) knownRelayIds.add(item.relayId)
+            } catch {
+              /* 查询失败时无法确认归属，不透传 */
+            }
+          }
+          if (!knownRelayIds.has(relay.relayId)) return
+          writeSseEvent(res, 'steward.relay_settled', relay)
+        })
+        if (unsubscribeSettled) stewardSubscriptions.push(unsubscribeSettled)
+      }
+      const cleanupStewardSubscriptions = (): void => {
+        for (const unsubscribe of stewardSubscriptions.splice(0)) {
+          try {
+            unsubscribe()
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      let result: RunExecutionResult
+      try {
+        result = await this.enqueueOrExecuteRun(meta, token, modelTarget, message, timeoutMs, {
+          signal: abortController.signal,
+          onStarted: (runId) => writeSseEvent(res, 'run.started', { runId, sessionId: meta.id }),
+          onTextDelta: (runId, delta) => writeSseEvent(res, 'text.delta', { runId, delta }),
+          onThinkingDelta: (runId, delta) => writeSseEvent(res, 'thinking.delta', { runId, delta }),
+          onToolStart: (runId, id, name) => writeSseEvent(res, 'tool.start', { runId, id, name }),
+          onToolEnd: (runId, id, name) => writeSseEvent(res, 'tool.end', { runId, id, name }),
+        })
+      } finally {
+        cleanupStewardSubscriptions()
+      }
 
       if (result.status === 'completed') {
         writeSseEvent(res, 'run.completed', result)
@@ -1970,6 +2479,7 @@ export class ExternalApiServer {
         if (signal && abortListener) signal.removeEventListener('abort', abortListener)
         const text = finalMessageText || streamedText
         const durationMs = Date.now() - startedAt
+        const pendingRelays = this.collectPendingRelays(meta)
         const existing = this.trackedRuns.get(runId)
         if (existing) {
           existing.status = status
@@ -1977,6 +2487,7 @@ export class ExternalApiServer {
           if (error) existing.error = error
           existing.durationMs = durationMs
           existing.finishedAt = Date.now()
+          if (pendingRelays) existing.pendingRelays = pendingRelays
         }
         resolve({
           runId,
@@ -1985,6 +2496,7 @@ export class ExternalApiServer {
           text,
           ...(error ? { error } : {}),
           durationMs,
+          ...(pendingRelays ? { pendingRelays } : {}),
         })
       }
 

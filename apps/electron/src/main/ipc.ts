@@ -378,7 +378,7 @@ import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFi
 import { normalizeVisibleEmbeddedSessionIds } from './lib/agent-stream-forwarder'
 import { deleteAgentSessionCompletely, releaseAttachedFileWatchers, releaseDirectoryWatcherIfUnreferenced } from './lib/agent-session-delete'
 import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
-import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled } from './lib/steward-events'
+import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled, onStewardWorkerMessage } from './lib/steward-events'
 import { cancelStewardRelay, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
 import {
   assertStewardOriginSession,
@@ -3156,6 +3156,12 @@ export function registerIpcHandlers(): void {
     }
   }
   onStewardRelaySettled(broadcastRelaySettled)
+  const broadcastWorkerMessage = (event: import('@proma/shared').StewardWorkerMessageEvent): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(STEWARD_RELAY_IPC_CHANNELS.WORKER_MESSAGE, event)
+    }
+  }
+  onStewardWorkerMessage(broadcastWorkerMessage)
   // 启动时先 reconcile 旧进程遗留的 running / 过期记录，再推进回传 outbox。
   pruneStewardRelays()
   void processRelayDeliveryOutbox()

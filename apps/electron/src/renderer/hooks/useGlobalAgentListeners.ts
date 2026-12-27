@@ -1962,6 +1962,11 @@ export function useGlobalAgentListeners(): void {
         store.set(currentAgentWorkspaceIdAtom, relay.workspaceId)
       }
       if (relay.status === 'completed') {
+        // 用户正在查看来源智能会话时，群聊结果气泡已直接弹出，不再重复提醒成功 Toast。
+        const activeSessionId = store.get(activeSessionIdAtom)
+        const activeSession = store.get(agentSessionsAtom).find((session) => session.id === activeSessionId)
+        const activeWorkspace = store.get(agentWorkspacesAtom).find((workspace) => workspace.id === activeSession?.workspaceId)
+        if (activeWorkspace?.kind === 'steward') return
         toast.success(`转发完成：${relay.sessionTitle}`, {
           id: `steward-relay-settled-${relay.relayId}`,
           description,
@@ -1976,6 +1981,23 @@ export function useGlobalAgentListeners(): void {
           duration: 8000,
         })
       }
+    })
+
+    // 智能会话派出 Worker 的独立群聊消息：实时追加到来源会话的 liveMessages，
+    // 桌面端打开智能会话时立即像群聊一样弹出新气泡，并按 uuid 去重（与持久化消息合并时同 uuid 替换）。
+    const cleanupStewardWorkerMessage = window.electronAPI.onStewardWorkerMessage?.((event) => {
+      const { originSessionId, message } = event
+      if (!originSessionId || !message) return
+      const messageUuid = typeof (message as unknown as Record<string, unknown>).uuid === 'string'
+        ? (message as unknown as Record<string, unknown>).uuid as string
+        : undefined
+      store.set(agentLiveMessagesAtomFamily(originSessionId), (current) => {
+        if (messageUuid && current.some((item) => (item as unknown as Record<string, unknown>).uuid === messageUuid)) {
+          return current
+        }
+        return [...current, message]
+      })
+      store.set(agentMessageRefreshVersionAtomFamily(originSessionId), (version) => version + 1)
     })
 
     // ===== 4. 标题更新 =====
@@ -2154,6 +2176,7 @@ export function useGlobalAgentListeners(): void {
       cleanupActiveWorktreeUpdated()
       cleanupStewardProjects()
       cleanupStewardRelaySettled?.()
+      cleanupStewardWorkerMessage?.()
       cleanupWatchedFileChanges()
       cleanupQueuedMessageStatus()
       clearInterval(pruneTimer)

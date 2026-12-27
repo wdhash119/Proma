@@ -189,6 +189,8 @@ interface ModelTriggerMetaPillsProps {
   adaptiveThinkingEnabled: boolean
   /** 当前执行模式 */
   executionMode: AgentExecutionMode
+  /** 执行模式作用域：self=当前会话；dispatched=智能会话派出的项目会话 */
+  targetScope?: 'self' | 'dispatched'
 }
 
 function resolveThinkingBarCount(
@@ -219,7 +221,12 @@ export function ModelTriggerMetaPills({
   thinkingLevel,
   adaptiveThinkingEnabled,
   executionMode,
+  targetScope = 'self',
 }: ModelTriggerMetaPillsProps): React.ReactElement {
+  const isDispatched = targetScope === 'dispatched'
+  const executionModeAriaLabel = isDispatched
+    ? `派出执行模式：${EXECUTION_MODE_META[executionMode].label}模式`
+    : `执行模式：${EXECUTION_MODE_META[executionMode].label}模式`
   const thinkingActive = supportsLeveledThinking
     ? thinkingLevel !== 'off'
     : adaptiveThinkingEnabled
@@ -259,7 +266,8 @@ export function ModelTriggerMetaPills({
       </span>
       <span className="h-2.5 w-px bg-border/60" aria-hidden="true" />
       <span
-        aria-label={`执行模式：${modeMeta.label}模式`}
+        aria-label={executionModeAriaLabel}
+        title={isDispatched ? `派出执行模式：${modeMeta.label}模式（智能会话自身保持标准模式）` : undefined}
         className={cn(
           'inline-flex items-center leading-none',
           executionMode === 'standard' ? 'text-muted-foreground/80' : modeMeta.accentTextClass,
@@ -402,6 +410,8 @@ interface ExecutionModePanelProps {
   /** 协作子会话内禁止切换执行模式 */
   disabled?: boolean
   disabledReason?: string
+  /** 执行模式作用域：self=当前会话；dispatched=智能会话派出的项目会话 */
+  targetScope?: 'self' | 'dispatched'
 }
 
 export function ExecutionModePanel({
@@ -410,7 +420,9 @@ export function ExecutionModePanel({
   currentModel,
   disabled = false,
   disabledReason,
+  targetScope = 'self',
 }: ExecutionModePanelProps): React.ReactElement {
+  const isDispatched = targetScope === 'dispatched'
   const channels = useAtomValue(channelsAtom)
   const channelsLoaded = useAtomValue(channelsLoadedAtom)
 
@@ -592,10 +604,14 @@ export function ExecutionModePanel({
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2.5">
         <Tooltip>
           <TooltipTrigger asChild>
-            <span className="cursor-default text-sm font-medium text-foreground">执行模式</span>
+            <span className="cursor-default text-sm font-medium text-foreground">
+              {isDispatched ? '派出执行模式' : '执行模式'}
+            </span>
           </TooltipTrigger>
           <TooltipContent side="top" className="max-w-[240px]">
-            执行模式修改于下一轮生效；悬浮各模式可查看分工说明
+            {isDispatched
+              ? '智能会话自身保持标准模式调度，此处配置将自动应用于派出的项目会话'
+              : '执行模式修改于下一轮生效；悬浮各模式可查看分工说明'}
           </TooltipContent>
         </Tooltip>
         <Tooltip>
@@ -614,6 +630,12 @@ export function ExecutionModePanel({
           </TooltipContent>
         </Tooltip>
       </div>
+
+      {isDispatched ? (
+        <div className="shrink-0 border-b border-border/60 bg-muted/30 px-3.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground">
+          智能会话自身保持标准模式调度，此处配置将自动应用于派出的项目会话
+        </div>
+      ) : null}
 
       {/* 主体：固定高度内可滚动，紧凑间距确保各模式下尽量无需滚动 */}
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto scrollbar-thin px-3.5 py-2.5">
@@ -634,7 +656,7 @@ export function ExecutionModePanel({
         {/* 1 行 4 列执行模式选择器（说明采用悬浮提示，保持界面简洁） */}
         <div
           role="radiogroup"
-          aria-label="执行模式"
+          aria-label={isDispatched ? '派出执行模式' : '执行模式'}
           className="grid grid-cols-4 gap-1.5"
         >
           {EXECUTION_MODE_ORDER.map((modeId) => {

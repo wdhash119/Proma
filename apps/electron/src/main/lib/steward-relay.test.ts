@@ -9,7 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:te
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
-import type { AgentMessage, SDKMessage } from '@proma/shared'
+import type { AgentMessage, SDKMessage, StewardWorkerMessageEvent } from '@proma/shared'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 const originalHome = process.env.HOME
@@ -1508,6 +1508,490 @@ describe('管家中继', () => {
       expect(dto.delivery.lastError).toBe('回传失败 refresh_token=[REDACTED] [已隐藏链接]')
       expect(dto.delivery.lastError).not.toContain('secret-delivery-456')
       expect(dto.delivery.lastError).not.toContain('secret.example')
+    })
+  })
+
+  describe('Phase 1：派出执行模式继承与多轮委派终态聚合', () => {
+    interface DelegateToolDef {
+      name: string
+      execute: (params: unknown, context: { toolCallId: string }) => Promise<{
+        content: Array<{ type: string; text: string }>
+      }>
+    }
+
+    function getTool(tools: unknown[], name: string): DelegateToolDef {
+      const found = (tools as Array<{
+        name: string
+        execute: (params: unknown, context: { toolCallId: string }) => Promise<{
+          content: Array<{ type: string; text: string }>
+        }>
+      }>).find((tool) => tool.name === name)
+      if (!found) throw new Error(`Tool not found: ${name}`)
+      return {
+        name: found.name,
+        execute: (params, context) => found.execute(params, context),
+      }
+    }
+
+    function parseToolPayload(result: { content: Array<{ type: string; text: string }> }): Record<string, unknown> {
+      return JSON.parse(result.content[0]!.text) as Record<string, unknown>
+    }
+
+    /** 让目标转发会话派发一个运行中的子委派，返回子会话与委派 ID。 */
+    async function delegateChildFromRelay(
+      relaySessionId: string,
+      workspaceId: string,
+      toolCallId: string,
+    ): Promise<{ delegationId: string; childSessionId: string }> {
+      const channelMgr = await import('./channel-manager')
+      const channelId = channelMgr.listChannels()[0]?.id
+      if (!channelId) throw new Error('缺少可用渠道')
+      const { buildPiCollaborationTools } = await import('./agent-collaboration-tools')
+      const tools = buildPiCollaborationTools({
+        sessionId: relaySessionId,
+        channelId,
+        workspaceId,
+      })
+      const delegateTool = getTool(tools, 'mcp__collaboration__delegate_agent')
+      const payload = parseToolPayload(await delegateTool.execute({
+        title: '子任务',
+        task: '在后台执行子任务',
+      }, { toolCallId }))
+      const delegation = payload.delegation as { delegationId: string; childSessionId: string }
+      return { delegationId: delegation.delegationId, childSessionId: delegation.childSessionId }
+    }
+
+    /** 等待条件成立，避免依赖固定时长的 sleep。 */
+    async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+      const deadline = Date.now() + timeoutMs
+      while (!predicate()) {
+        if (Date.now() >= deadline) throw new Error('waitFor 等待条件超时')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }
+
+    test('Given 来源智能会话配置协同模式 When 新建派出会话 Then 目标会话继承 delegationPolicy 且 relay 与 DTO 记录 executionMode', async () => {
+      const { workspaceId } = await setupProject()
+      const origin = sessions.createAgentSession('智能会话', 'test-channel', workspaceId)
+      const policy = { executionMode: 'collaboration' as const, mode: 'default' as const }
+      sessions.updateAgentSessionMeta(origin.id, { delegationPolicy: policy })
+
+      const relay = createRelay(workspaceId, { originSessionId: origin.id })
+
+      expect(relay.executionMode).toBe('collaboration')
+      expect(relays.getStewardRelayDto(relay.id)?.executionMode).toBe('collaboration')
+      expect(sessions.getAgentSessionMeta(relay.sessionId)?.delegationPolicy).toEqual(policy)
+    })
+
+    test('Given 智能会话切回标准模式 When 续派已有 assignmentId Then 目标会话 delegationPolicy 同步清空', async () => {
+      const { workspaceId } = await setupProject()
+      const origin = sessions.createAgentSession('智能会话', 'test-channel', workspaceId)
+      const policy = { executionMode: 'collaboration' as const, mode: 'default' as const }
+
+      // 标准模式来源：目标会话无策略，relay 记录 standard
+      const first = createRelay(workspaceId, { originSessionId: origin.id })
+      expect(first.executionMode).toBe('standard')
+      expect(sessions.getAgentSessionMeta(first.sessionId)?.delegationPolicy).toBeUndefined()
+      completeRun(runnerCalls[0], '首轮完成')
+      await settle()
+
+      // 来源切到协同模式后续派：目标会话同步继承
+      sessions.updateAgentSessionMeta(origin.id, { delegationPolicy: policy })
+      const second = createRelay(workspaceId, { originSessionId: origin.id, assignmentId: first.assignmentId })
+      expect(second.sessionId).toBe(first.sessionId)
+      expect(second.executionMode).toBe('collaboration')
+      expect(sessions.getAgentSessionMeta(first.sessionId)?.delegationPolicy).toEqual(policy)
+      completeRun(runnerCalls[1], '次轮完成')
+      await settle()
+
+      // 来源切回标准模式：续派时清空目标会话策略
+      sessions.updateAgentSessionMeta(origin.id, { delegationPolicy: undefined })
+      const third = createRelay(workspaceId, { originSessionId: origin.id })
+      expect(third.sessionId).toBe(first.sessionId)
+      expect(third.executionMode).toBe('standard')
+      expect(sessions.getAgentSessionMeta(first.sessionId)?.delegationPolicy).toBeUndefined()
+    })
+
+    test('Given 目标会话首轮结束但仍有运行中子委派 When 后续轮次收敛 Then 不提前落终态并提取最新 assistant 回复', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId, { originSessionId: 'steward-origin' })
+      const child = await delegateChildFromRelay(relay.sessionId, workspaceId, 'call-converge-1')
+
+      // 首轮结束：子委派仍在运行，relay 保持 running 等待收敛
+      completeRun(runnerCalls[0], '已派发子任务，等待子代理结果')
+      await settle()
+      expect(relays.getStewardRelay(relay.id, 'steward-origin')?.status).toBe('running')
+      expect(relays.getStewardRelay(relay.id, 'steward-origin')?.result).toBeUndefined()
+
+      // 子代理完成 -> 调度自动唤醒（waker 返回 true 视为成功入队并消费唤醒事件）
+      const wakes: Array<{ sessionId: string; message: string }> = []
+      registry.setCoordinatorWaker((request) => {
+        wakes.push(request)
+        return true
+      })
+      try {
+        completeRun(runnerCalls[1], '子任务完成：已修复构建')
+        await waitFor(() => wakes.some((item) => item.sessionId === relay.sessionId))
+
+        // 模拟自动唤醒后的后续轮次结束：通过注册表观察者分发，收敛后正式落终态
+        registry.notifySessionRunEndedObservers(relay.sessionId, [freshMessage('最终汇总：子任务已完成并验证')], {
+          resultSubtype: 'success',
+        })
+        await settle()
+
+        const settled = relays.getStewardRelay(relay.id, 'steward-origin')
+        expect(settled?.status).toBe('completed')
+        expect(settled?.result?.summary).toBe('最终汇总：子任务已完成并验证')
+        expect(child.childSessionId).toBeTruthy()
+      } finally {
+        registry.setCoordinatorWaker(() => false)
+        const collab = await import('./agent-collaboration-tools')
+        collab.stopAllDelegationsForParent(relay.sessionId)
+      }
+    }, 15_000)
+
+    test('Given 目标会话处于子委派等待中 When Watchdog 巡检 Then 不误判为孤儿任务', async () => {
+      const { workspaceId } = await setupProject()
+      relays.setStewardRelayWatchdogForTests({ slowMs: 1_000, stalledMs: 5_000, orphanGraceMs: 1 })
+      const relay = createRelay(workspaceId, { originSessionId: 'steward-origin' })
+      await delegateChildFromRelay(relay.sessionId, workspaceId, 'call-watchdog-1')
+
+      completeRun(runnerCalls[0], '已派发子任务')
+      await settle()
+      expect(relays.getStewardRelay(relay.id, 'steward-origin')?.status).toBe('running')
+
+      // 第一次巡检观察到会话忙碌，进入孤儿候选（即使会话已空闲，子委派未收敛仍视为活跃）
+      busySessionIds.add(relay.sessionId)
+      expect(relays.runStewardRelayWatchdogSweep()).toBe(0)
+      busySessionIds.delete(relay.sessionId)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(relays.runStewardRelayWatchdogSweep()).toBe(0)
+      expect(relays.getStewardRelay(relay.id, 'steward-origin')?.status).toBe('running')
+
+      const collab = await import('./agent-collaboration-tools')
+      collab.stopAllDelegationsForParent(relay.sessionId)
+    })
+
+    test('Given 目标会话名下有运行中子委派 When 取消 relay Then 级联停止子委派', async () => {
+      const { workspaceId } = await setupProject()
+      const relay = createRelay(workspaceId, { originSessionId: 'steward-origin' })
+      const child = await delegateChildFromRelay(relay.sessionId, workspaceId, 'call-cancel-1')
+
+      const { relay: cancelled } = relays.cancelStewardRelay(relay.id, 'steward-origin', '手动中止')
+      expect(cancelled.status).toBe('cancelled')
+      expect(stopCalls).toContain(relay.sessionId)
+      expect(stopCalls).toContain(child.childSessionId)
+      expect(sessions.getAgentSessionMeta(child.childSessionId)?.delegationStatus).toBe('cancelled')
+    })
+  })
+
+  describe('Phase 2：Worker 群聊消息、按场景智能唤醒与实时纠偏', () => {
+    interface StewardWakeRequest {
+      sessionId: string
+      message: string
+      internalTurn?: { kind: string; label?: string }
+    }
+
+    let wakes: StewardWakeRequest[]
+    let activeOriginIds: Set<string>
+    let steerCalls: Array<{ sessionId: string; message: string; interrupt?: boolean }>
+    let workerEvents: StewardWorkerMessageEvent[]
+    let unsubscribeWorkerEvents: (() => void) | null = null
+
+    beforeEach(async () => {
+      wakes = []
+      activeOriginIds = new Set()
+      steerCalls = []
+      workerEvents = []
+      registry.setCoordinatorWaker((request) => {
+        wakes.push({ sessionId: request.sessionId, message: request.message, internalTurn: request.internalTurn })
+        return true
+      })
+      registry.setSessionActivityChecker((sessionId) => activeOriginIds.has(sessionId))
+      registry.setAgentSteerer(async (sessionId, message, opts) => {
+        steerCalls.push({ sessionId, message, interrupt: opts?.interrupt })
+      })
+      const stewardEvents = await import('./steward-events')
+      unsubscribeWorkerEvents = stewardEvents.onStewardWorkerMessage((event) => {
+        workerEvents.push(event)
+      })
+    })
+
+    afterEach(() => {
+      unsubscribeWorkerEvents?.()
+      unsubscribeWorkerEvents = null
+      registry.setCoordinatorWaker(() => false)
+      registry.setSessionActivityChecker(() => false)
+      registry.setAgentSteerer(async () => {})
+    })
+
+    /** 创建真实来源智能会话（带会话元数据），使 Worker 群聊消息能写入其 JSONL。 */
+    async function setupOrigin(): Promise<{ workspaceId: string; originSessionId: string }> {
+      const { workspaceId } = await setupProject()
+      const stewardWorkspace = manager.getStewardWorkspace()
+      if (!stewardWorkspace) throw new Error('智能会话工作区未初始化')
+      const origin = sessions.createAgentSession('智能会话', 'test-channel', stewardWorkspace.id)
+      return { workspaceId, originSessionId: origin.id }
+    }
+
+    function readOriginWorkerMessages(originSessionId: string): Array<Record<string, unknown>> {
+      const filePath = configPaths.getAgentSessionMessagesPath(originSessionId)
+      const raw = readFileSync(filePath, 'utf-8')
+      return raw
+        .trim()
+        .split('\n')
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((record) => record.subtype === 'steward_worker_message')
+    }
+
+    test('Given 单个派发任务正常完成 When 落终态 Then 追加群聊消息到来源会话 JSONL 并推送事件但不唤醒', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      const relay = createRelay(workspaceId, { originSessionId })
+      completeRun(runnerCalls[0], '已完成：构建通过')
+      await settle()
+
+      const messages = readOriginWorkerMessages(originSessionId)
+      expect(messages).toHaveLength(1)
+      const workerMessage = messages[0]!
+      expect(workerMessage.message).toBe('已完成：构建通过')
+      expect(typeof workerMessage.uuid).toBe('string')
+      expect(workerMessage.summary).toBe('已完成：构建通过')
+      const payload = workerMessage.stewardWorker as Record<string, unknown>
+      expect(payload).toMatchObject({
+        relayId: relay.id,
+        assignmentId: relay.assignmentId,
+        workspaceId,
+        workspaceName: '测试项目',
+        sessionId: relay.sessionId,
+        sessionTitle: relay.sessionTitle,
+        messageKind: 'result',
+        summary: '已完成：构建通过',
+      })
+      expect(typeof payload.elapsedMs).toBe('number')
+
+      expect(workerEvents).toHaveLength(1)
+      expect(workerEvents[0]?.originSessionId).toBe(originSessionId)
+      expect(workerEvents[0]?.message.subtype).toBe('steward_worker_message')
+      expect(workerEvents[0]?.message.uuid).toBe(workerMessage.uuid)
+      expect(workerEvents[0]?.message.message).toBe('已完成：构建通过')
+
+      // 单任务正常完成默认静默：写入未读群聊缓冲，但不调度唤醒。
+      expect(relays.peekUnreadStewardWorkerMessages(originSessionId)).toHaveLength(1)
+      expect(relays.peekUnreadStewardWorkerMessages(originSessionId)[0]?.uuid).toBe(workerMessage.uuid)
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(0)
+    })
+
+    test('Given 派发任务失败 When 落终态 Then 写入 error 群聊消息并必唤醒智能会话', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      const relay = createRelay(workspaceId, { originSessionId })
+      completeRun(runnerCalls[0], '中途有输出', { resultSubtype: 'error_max_turns' })
+      await settle()
+
+      const messages = readOriginWorkerMessages(originSessionId)
+      expect(messages).toHaveLength(1)
+      const payload = messages[0]?.stewardWorker as Record<string, unknown>
+      expect(payload.messageKind).toBe('error')
+      expect(messages[0]?.message).toContain('执行异常结束')
+
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(wakes[0]?.sessionId).toBe(originSessionId)
+      expect(wakes[0]?.message).toContain('(relay_failed)')
+      expect(wakes[0]?.message).toContain(relay.sessionTitle)
+      expect(wakes[0]?.internalTurn).toEqual({ kind: 'steward_wake', label: '派出项目会话异步事件' })
+    })
+
+    test('Given 同来源并发多路派发 When 全部收敛 Then 仅最后一路完成后唤醒汇总', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      const first = createRelay(workspaceId, { originSessionId })
+      const second = createRelay(workspaceId, { originSessionId, sessionMode: 'new' })
+      expect(second.sessionId).not.toBe(first.sessionId)
+
+      completeRun(runnerCalls[0], '任务一完成')
+      await settle()
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(0)
+      expect(workerEvents).toHaveLength(1)
+
+      completeRun(runnerCalls[1], '任务二完成')
+      await settle()
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(wakes[0]?.message).toContain('(multi_batch_converged)')
+      expect(wakes[0]?.message).toContain(second.sessionTitle)
+      expect(readOriginWorkerMessages(originSessionId)).toHaveLength(2)
+    })
+
+    test('Given 智能会话正在执行 When 派发触发唤醒 Then 先缓冲并在本轮结束后刷出', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      activeOriginIds.add(originSessionId)
+      const relay = createRelay(workspaceId, { originSessionId })
+      completeRun(runnerCalls[0], '部分输出', { resultSubtype: 'error_tool' })
+      await settle()
+
+      // 会话仍在执行：本轮结束通知只保留缓冲，不派发唤醒。
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(0)
+
+      // 会话空闲后同一缓冲立即刷出。
+      activeOriginIds.delete(originSessionId)
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(wakes[0]?.message).toContain(relay.sessionTitle)
+    })
+
+    test('Given 用户主动停止智能会话 When 期间产生唤醒 Then 拦截且仅在下轮开始后复位', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      createRelay(workspaceId, { originSessionId })
+      completeRun(runnerCalls[0], '有输出', { resultSubtype: 'error_tool' })
+      await settle()
+
+      relays.notifyStewardOriginRunEnded(originSessionId, { stoppedByUser: true })
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(0)
+
+      // 新一轮开始复位停止标记：此前缓冲的失败唤醒可正常刷出。
+      relays.notifyStewardOriginRunStarted(originSessionId)
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(wakes[0]?.message).toContain('(relay_failed)')
+
+      // 再次停止期间新任务产生的唤醒必须被抑制，但终态仍正常落库。
+      relays.notifyStewardOriginRunEnded(originSessionId, { stoppedByUser: true })
+      const second = createRelay(workspaceId, { originSessionId, sessionMode: 'new' })
+      completeRun(runnerCalls[1], '第二路输出', { resultSubtype: 'error_tool' })
+      await settle()
+      relays.notifyStewardOriginRunStarted(originSessionId)
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(relays.getStewardRelay(second.id, originSessionId)?.status).toBe('failed')
+    })
+
+    test('Given 运行中的派发任务 When steerStewardRelay Then 实时注入指令；空闲时提示改用 steward_route', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      const relay = createRelay(workspaceId, { originSessionId })
+
+      const byRelay = await relays.steerStewardRelay({
+        relayId: relay.id,
+        originSessionId,
+        message: '  优先修复构建  ',
+      })
+      expect(byRelay.relayId).toBe(relay.id)
+      expect(byRelay.status).toBe('running')
+      expect(steerCalls).toEqual([{ sessionId: relay.sessionId, message: '优先修复构建', interrupt: true }])
+
+      await relays.steerStewardRelay({
+        assignmentId: relay.assignmentId,
+        originSessionId,
+        message: '补充回归测试',
+        interrupt: false,
+      })
+      expect(steerCalls[1]).toEqual({ sessionId: relay.sessionId, message: '补充回归测试', interrupt: false })
+
+      completeRun(runnerCalls[0], '任务完成')
+      await settle()
+      await expect(relays.steerStewardRelay({
+        relayId: relay.id,
+        originSessionId,
+        message: '继续',
+      })).rejects.toThrow('steward_route')
+      expect(steerCalls).toHaveLength(2)
+    })
+
+    test('Given 运行中的 Worker 会话 When 主动回报 Then progress 不唤醒，finding/question 写入群聊并唤醒', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      const relay = createRelay(workspaceId, { originSessionId })
+
+      const progress = relays.reportFromStewardWorker(relay.sessionId, 'progress', '第一步完成')
+      expect(progress.messageKind).toBe('progress')
+      expect(progress.messageId.length).toBeGreaterThan(0)
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(0)
+
+      const finding = relays.reportFromStewardWorker(relay.sessionId, 'finding', '发现关键依赖版本冲突')
+      expect(finding.messageKind).toBe('finding')
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(wakes[0]?.message).toContain('(finding)')
+      expect(wakes[0]?.message).toContain('发现关键依赖版本冲突')
+
+      const question = relays.reportFromStewardWorker(relay.sessionId, 'question', '需要确认是否升级依赖？')
+      expect(question.messageKind).toBe('question')
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(2)
+      expect(wakes[1]?.message).toContain('(question)')
+
+      const messages = readOriginWorkerMessages(originSessionId)
+      expect(messages).toHaveLength(3)
+      expect(messages.map((message) => (message.stewardWorker as Record<string, unknown>).messageKind))
+        .toEqual(['progress', 'finding', 'question'])
+      expect(workerEvents).toHaveLength(3)
+      expect(relays.peekUnreadStewardWorkerMessages(originSessionId)).toHaveLength(3)
+
+      expect(() => relays.reportFromStewardWorker('not-a-relay-session', 'progress', 'x'))
+        .toThrow('不是运行中的派出会话')
+    })
+
+    test('Given 活跃 Worker 冒泡阻塞提问 When 监听事件总线 Then 写入 blocked_question 并唤醒，代答后解阻塞', async () => {
+      const { workspaceId, originSessionId } = await setupOrigin()
+      const relay = createRelay(workspaceId, { originSessionId })
+      const { AgentEventBus } = await import('./agent-event-bus')
+      const { askUserService } = await import('./agent-ask-user-service')
+      const bus = new AgentEventBus()
+      relays.registerStewardRelayEventBus(bus)
+
+      const controller = new AbortController()
+      const pendingAnswer = askUserService.handleAskUserQuestion(
+        relay.sessionId,
+        { questions: [{ question: '是否继续执行？', header: '确认', options: [{ label: '继续' }, { label: '停止' }] }] },
+        controller.signal,
+        (request) => {
+          bus.emit(relay.sessionId, {
+            kind: 'proma_event',
+            event: { type: 'ask_user_request', request },
+          })
+        },
+      )
+
+      const pending = relays.listPendingStewardBlockedEvents(originSessionId)
+      expect(pending).toHaveLength(1)
+      const blocked = pending[0]!
+      expect(blocked.relayId).toBe(relay.id)
+      expect(blocked.workerSessionId).toBe(relay.sessionId)
+      expect(blocked.question).toBe('是否继续执行？')
+
+      const messages = readOriginWorkerMessages(originSessionId)
+      expect(messages).toHaveLength(1)
+      const payload = messages[0]?.stewardWorker as Record<string, unknown>
+      expect(payload.messageKind).toBe('blocked_question')
+      expect(payload.blockedEventId).toBe(blocked.blockedEventId)
+      expect(messages[0]?.message).toContain('是否继续执行？')
+
+      relays.notifyStewardOriginRunEnded(originSessionId)
+      expect(wakes).toHaveLength(1)
+      expect(wakes[0]?.message).toContain('(blocked_question)')
+
+      expect(() => relays.answerStewardRelayQuestion(
+        blocked.blockedEventId,
+        'other-origin',
+        { '是否继续执行？': '继续' },
+      )).toThrow('阻塞提问不存在')
+
+      const answered = relays.answerStewardRelayQuestion(
+        blocked.blockedEventId,
+        originSessionId,
+        { '是否继续执行？': '继续' },
+      )
+      expect(answered).toEqual({ relayId: relay.id, assignmentId: relay.assignmentId, answered: true })
+      expect(relays.listPendingStewardBlockedEvents(originSessionId)).toHaveLength(0)
+
+      const result = await pendingAnswer
+      expect(result.behavior).toBe('allow')
+      if (result.behavior === 'allow') {
+        expect(result.updatedInput.answers).toEqual({ '是否继续执行？': '继续' })
+      }
     })
   })
 })

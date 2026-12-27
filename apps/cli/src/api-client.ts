@@ -12,6 +12,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs'
+import type { AgentDelegationPolicy, AgentExecutionMode } from '@proma/shared'
 import { getApiServerDiscoveryPath, type PathOptions } from './paths'
 
 interface ApiDiscoveryInfo {
@@ -33,7 +34,27 @@ interface ApiHealthResult {
   service: string
 }
 
-interface ApiSessionInfo {
+export interface ApiStewardManagedProject {
+  id: string
+  name: string
+  runningSessionCount: number
+}
+
+/** 外部 API 返回的智能会话能力画像（与主进程 external-api-server.ts 保持对齐）。 */
+export interface ApiStewardCapabilityInfo {
+  role: 'cross_project_router'
+  enabled: boolean
+  scope: 'all' | 'selected'
+  selfExecutionMode: 'standard'
+  dispatchedExecutionMode: AgentExecutionMode
+  dispatchedDelegationPolicy?: AgentDelegationPolicy
+  managedProjects: ApiStewardManagedProject[]
+  runningRelaysCount: number
+  capabilities: string[]
+  usageGuide: string
+}
+
+export interface ApiSessionInfo {
   id: string
   title: string
   workspaceId: string | null
@@ -41,12 +62,81 @@ interface ApiSessionInfo {
   busy: boolean
   createdAt: number
   updatedAt: number
+  workspaceKind?: 'project' | 'steward'
+  steward?: ApiStewardCapabilityInfo
 }
 
-interface ApiMessageItem {
+export interface ApiWorkerMessageInfo {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  workspaceName: string
+  sessionId: string
+  sessionTitle: string
+  messageKind: string
+  executionMode?: AgentExecutionMode
+}
+
+export interface ApiMessageItem {
   uuid?: string
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'worker'
   text: string
+  createdAt?: number
+  worker?: ApiWorkerMessageInfo
+}
+
+export interface ApiStewardRelay {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  sessionId: string
+  sessionTitle: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  channelId?: string
+  modelId?: string
+  executionMode?: AgentExecutionMode
+  createdAt: number
+  updatedAt: number
+  completedAt?: number
+  elapsedMs?: number
+  health?: 'healthy' | 'slow' | 'stalled'
+  result?: Record<string, unknown>
+  delivery?: Record<string, unknown>
+  note?: string
+}
+
+export interface ApiStewardRelayListResult {
+  sessionId: string
+  relays: ApiStewardRelay[]
+}
+
+export interface ApiStewardCancelResult {
+  ok: boolean
+  relay: ApiStewardRelay
+  alreadySettled: boolean
+}
+
+export interface ApiStewardExecutionModeResult {
+  ok: boolean
+  sessionId: string
+  dispatchedExecutionMode: AgentExecutionMode
+  dispatchedDelegationPolicy: AgentDelegationPolicy | null
+}
+
+export interface ApiStewardPendingRelay {
+  relayId: string
+  assignmentId: string
+  workspaceId: string
+  sessionId: string
+  sessionTitle: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  executionMode?: AgentExecutionMode
+  modelId?: string
+  createdAt: number
+  updatedAt: number
+  elapsedMs?: number
+  health?: 'healthy' | 'slow' | 'stalled'
+  note?: string
 }
 
 interface ApiMessagesResult {
@@ -54,13 +144,14 @@ interface ApiMessagesResult {
   messages: ApiMessageItem[]
 }
 
-interface ApiRunResult {
+export interface ApiRunResult {
   runId: string
   sessionId: string
   status: 'completed' | 'failed' | 'timeout'
   text: string
   error?: string
   durationMs: number
+  pendingRelays?: ApiStewardPendingRelay[]
 }
 
 interface ApiAsyncRunAccepted {
@@ -82,6 +173,7 @@ interface ApiTrackedRunStatus {
   error?: string
   webhookUrl?: string
   webhookDelivered?: boolean
+  pendingRelays?: ApiStewardPendingRelay[]
 }
 
 interface ApiWeChatBinding {
@@ -453,6 +545,41 @@ export class PromaApiClient {
 
   async getRunStatus(runId: string): Promise<ApiTrackedRunStatus> {
     return this.requestJson<ApiTrackedRunStatus>(`/v1/runs/${encodeURIComponent(runId)}`)
+  }
+
+  async listStewardRelays(
+    sessionId: string,
+    opts: { status?: string; workspaceId?: string; limit?: number } = {},
+  ): Promise<ApiStewardRelayListResult> {
+    const params = new URLSearchParams()
+    if (opts.status) params.set('status', opts.status)
+    if (opts.workspaceId) params.set('workspaceId', opts.workspaceId)
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit))
+    const qs = params.toString()
+    return this.requestJson<ApiStewardRelayListResult>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/steward/relays${qs ? `?${qs}` : ''}`,
+    )
+  }
+
+  async cancelStewardRelay(sessionId: string, relayId: string, reason?: string): Promise<ApiStewardCancelResult> {
+    const trimmedReason = reason?.trim()
+    return this.requestJson<ApiStewardCancelResult>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/steward/relays/${encodeURIComponent(relayId)}/cancel`,
+      {
+        method: 'POST',
+        body: trimmedReason ? { reason: trimmedReason } : {},
+      },
+    )
+  }
+
+  async setStewardExecutionMode(
+    sessionId: string,
+    body: Record<string, unknown>,
+  ): Promise<ApiStewardExecutionModeResult> {
+    return this.requestJson<ApiStewardExecutionModeResult>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/steward/execution-mode`,
+      { method: 'PATCH', body },
+    )
   }
 
   async getWeChatStatus(): Promise<ApiWeChatStatus> {

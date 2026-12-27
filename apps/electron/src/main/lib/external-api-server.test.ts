@@ -3,8 +3,24 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentSessionMeta, AgentStreamPayload, MemoryCandidateRecord, SDKMessage, WeChatBridgeState } from '@proma/shared'
-import type { ExternalApiServer as ExternalApiServerClass, ExternalApiServerDeps } from './external-api-server'
+import type {
+  AgentDelegationPolicy,
+  AgentSessionMeta,
+  AgentStreamPayload,
+  MemoryCandidateRecord,
+  SDKMessage,
+  StewardRelayDto,
+  StewardRelayListFilter,
+  StewardWorkerMessageEvent,
+  WeChatBridgeState,
+} from '@proma/shared'
+import { resolveAgentExecutionMode } from '@proma/shared'
+import type {
+  ExternalApiServer as ExternalApiServerClass,
+  ExternalApiServerDeps,
+  SessionCapabilityInfo,
+  StewardSessionCapability,
+} from './external-api-server'
 import { MemoryError } from './memory-service'
 import { createSessionApiToken, verifySessionApiToken } from './external-api-token-store'
 import { reclaimEnvMocks } from './test-support/env-mocks'
@@ -42,6 +58,64 @@ describe('ExternalApiServer', () => {
   let sessions: Map<string, AgentSessionMeta>
   let memoryDocs: Map<string, { content: string; revision: string }>
   let memoryCandidates: MemoryCandidateRecord[]
+  let stewardCapabilities: Map<string, SessionCapabilityInfo>
+  let stewardRelaysByOrigin: Map<string, StewardRelayDto[]>
+  let stewardCancelCalls: Array<{ originSessionId: string; relayId: string; reason?: string }>
+  let stewardModeUpdates: Array<{ originSessionId: string; policy: AgentDelegationPolicy | undefined }>
+  let stewardListCalls: Array<{ originSessionId: string; filter?: StewardRelayListFilter }>
+  let stewardWorkerHandlers: Set<(event: StewardWorkerMessageEvent) => void>
+  let stewardSettledHandlers: Set<(relay: StewardRelayDto) => void>
+  let extraMessagesBySession: Map<string, SDKMessage[]>
+  let duringRunHook: (() => void) | null
+
+  function buildStewardCapability(overrides: Partial<StewardSessionCapability> = {}): StewardSessionCapability {
+    return {
+      role: 'cross_project_router',
+      enabled: true,
+      scope: 'all',
+      selfExecutionMode: 'standard',
+      dispatchedExecutionMode: 'standard',
+      managedProjects: [
+        { id: 'ws-1', name: 'Alpha WS', runningSessionCount: 1 },
+        { id: 'ws-2', name: 'Beta WS', runningSessionCount: 0 },
+      ],
+      runningRelaysCount: 1,
+      capabilities: [
+        'cross_project_dispatch',
+        'async_bidirectional_steer',
+        'group_chat_worker_reply',
+        'dispatched_execution_mode_control',
+        'project_session_management',
+      ],
+      usageGuide: '异步派发结果会以 role="worker" 直接回复；可通过 relays 接口查看或中止任务，并修改派出执行模式。',
+      ...overrides,
+    }
+  }
+
+  function buildRelay(relayId: string, overrides: Partial<StewardRelayDto> = {}): StewardRelayDto {
+    return {
+      relayId,
+      assignmentId: `assignment-${relayId}`,
+      workspaceId: 'ws-2',
+      sessionId: `worker-${relayId}`,
+      sessionTitle: `任务 ${relayId}`,
+      status: 'running',
+      createdAt: 1700000000000,
+      updatedAt: 1700000001000,
+      elapsedMs: 1000,
+      health: 'healthy',
+      delivery: { status: 'not_required', attempts: 0 },
+      ...overrides,
+    }
+  }
+
+  const emitStewardWorkerMessage = (event: StewardWorkerMessageEvent): void => {
+    for (const handler of stewardWorkerHandlers) handler(event)
+  }
+
+  const emitStewardRelaySettled = (relay: StewardRelayDto): void => {
+    for (const handler of stewardSettledHandlers) handler(relay)
+  }
 
   const emitEvent = (sessionId: string, payload: AgentStreamPayload): void => {
     for (const handler of eventHandlers) {
@@ -76,6 +150,15 @@ describe('ExternalApiServer', () => {
       ['beta::MEMORY.md', { content: '# Beta Index\n- secret', revision: sha('# Beta Index\n- secret') }],
     ])
     memoryCandidates = []
+    stewardCapabilities = new Map()
+    stewardRelaysByOrigin = new Map()
+    stewardCancelCalls = []
+    stewardModeUpdates = []
+    stewardListCalls = []
+    stewardWorkerHandlers = new Set()
+    stewardSettledHandlers = new Set()
+    extraMessagesBySession = new Map()
+    duringRunHook = null
     sessions = new Map<string, AgentSessionMeta>([
       ['sess-alpha', {
         id: 'sess-alpha',
@@ -156,7 +239,10 @@ describe('ExternalApiServer', () => {
         sessions.delete(id)
       },
       getSessionMeta: (id) => sessions.get(id),
-      getSessionMessages: (id) => (id === 'sess-alpha' ? mockMessages : []),
+      getSessionMessages: (id) => [
+        ...(id === 'sess-alpha' ? mockMessages : []),
+        ...(extraMessagesBySession.get(id) ?? []),
+      ],
       isSessionBusy: (id) => busySessions.has(id),
       stopSession: (id) => {
         stoppedSessions.push(id)
@@ -182,6 +268,7 @@ describe('ExternalApiServer', () => {
               ],
             },
           } as unknown as AgentStreamPayload)
+          duringRunHook?.()
           callbacks.onComplete()
         } finally {
           busySessions.delete(input.sessionId)
@@ -189,6 +276,65 @@ describe('ExternalApiServer', () => {
       },
       dispatchWebhook: async (url, payload, secret) => {
         webhookCalls.push({ url, payload, secret })
+      },
+      steward: {
+        getSessionCapability: (sessionId) => stewardCapabilities.get(sessionId) ?? { workspaceKind: 'project' },
+        listRelays: (originSessionId, filter) => {
+          stewardListCalls.push({ originSessionId, filter })
+          let relays = [...(stewardRelaysByOrigin.get(originSessionId) ?? [])]
+          if (filter?.status) relays = relays.filter((relay) => relay.status === filter.status)
+          if (filter?.workspaceId) relays = relays.filter((relay) => relay.workspaceId === filter.workspaceId)
+          if (filter?.limit !== undefined) relays = relays.slice(0, filter.limit)
+          return relays
+        },
+        cancelRelay: (originSessionId, relayId, reason) => {
+          stewardCancelCalls.push({ originSessionId, relayId, reason })
+          const list = stewardRelaysByOrigin.get(originSessionId) ?? []
+          const target = list.find((relay) => relay.relayId === relayId)
+          if (!target) throw new Error('转发记录不存在')
+          if (target.status !== 'running') return { relay: { ...target }, alreadySettled: true }
+          const cancelled: StewardRelayDto = {
+            ...target,
+            status: 'cancelled',
+            updatedAt: Date.now(),
+            note: '已取消执行',
+          }
+          list[list.indexOf(target)] = cancelled
+          return { relay: cancelled, alreadySettled: false }
+        },
+        updateDispatchedExecutionMode: (originSessionId, policy) => {
+          stewardModeUpdates.push({ originSessionId, policy })
+          const dispatchedExecutionMode = policy ? resolveAgentExecutionMode(policy) : 'standard'
+          const capability = stewardCapabilities.get(originSessionId)
+          if (capability?.steward) {
+            capability.steward.dispatchedExecutionMode = dispatchedExecutionMode
+            if (policy) capability.steward.dispatchedDelegationPolicy = policy
+            else delete capability.steward.dispatchedDelegationPolicy
+          }
+          const meta = sessions.get(originSessionId)
+          if (meta) {
+            const nextMeta: AgentSessionMeta = { ...meta }
+            if (policy) nextMeta.delegationPolicy = policy
+            else delete nextMeta.delegationPolicy
+            sessions.set(originSessionId, nextMeta)
+          }
+          return {
+            dispatchedExecutionMode,
+            ...(policy ? { dispatchedDelegationPolicy: policy } : {}),
+          }
+        },
+        onWorkerMessage: (handler) => {
+          stewardWorkerHandlers.add(handler)
+          return () => {
+            stewardWorkerHandlers.delete(handler)
+          }
+        },
+        onRelaySettled: (handler) => {
+          stewardSettledHandlers.add(handler)
+          return () => {
+            stewardSettledHandlers.delete(handler)
+          }
+        },
       },
       wechat: {
         getStatus: () => ({ ...wechatState }),
@@ -892,5 +1038,460 @@ describe('ExternalApiServer', () => {
       }),
     })
     expect(conflict.status).toBe(409)
+  })
+
+  test('describes steward capability on sessions and proma_session metadata on /v1/models', async () => {
+    stewardCapabilities.set('sess-alpha', {
+      workspaceKind: 'steward',
+      steward: buildStewardCapability({ dispatchedExecutionMode: 'collaboration' }),
+    })
+
+    const detailRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(detailRes.status).toBe(200)
+    const detail = await detailRes.json() as {
+      workspaceKind: string
+      steward?: StewardSessionCapability
+    }
+    expect(detail.workspaceKind).toBe('steward')
+    expect(detail.steward).toMatchObject({
+      role: 'cross_project_router',
+      enabled: true,
+      scope: 'all',
+      selfExecutionMode: 'standard',
+      dispatchedExecutionMode: 'collaboration',
+      runningRelaysCount: 1,
+    })
+    expect(detail.steward?.managedProjects).toHaveLength(2)
+    expect(detail.steward?.capabilities).toContain('async_bidirectional_steer')
+    expect(detail.steward?.usageGuide).toContain('role="worker"')
+    const serialized = JSON.stringify(detail)
+    expect(serialized).not.toContain('contextToken')
+    expect(serialized).not.toContain('apiKey')
+
+    const listRes = await fetch(`${baseUrl}/v1/sessions`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    const list = await listRes.json() as {
+      sessions: Array<{ id: string; workspaceKind: string; steward?: StewardSessionCapability }>
+    }
+    const alpha = list.sessions.find((session) => session.id === 'sess-alpha')
+    const beta = list.sessions.find((session) => session.id === 'sess-beta')
+    expect(alpha?.workspaceKind).toBe('steward')
+    expect(alpha?.steward?.dispatchedExecutionMode).toBe('collaboration')
+    expect(beta?.workspaceKind).toBe('project')
+    expect(beta?.steward).toBeUndefined()
+
+    const modelsRes = await fetch(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    const models = await modelsRes.json() as {
+      data: Array<{ id: string; proma_session?: Record<string, unknown> }>
+    }
+    expect(models.data[0]?.proma_session).toEqual({
+      title: 'Alpha Session',
+      workspaceKind: 'steward',
+      isSteward: true,
+      dispatchedExecutionMode: 'collaboration',
+      managedProjectCount: 2,
+    })
+
+    const globalModelsRes = await fetch(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    const globalModels = await globalModelsRes.json() as {
+      data: Array<{ id: string; proma_session?: Record<string, unknown> }>
+    }
+    const betaModel = globalModels.data.find((item) => item.id === 'proma-session:sess-beta')
+    expect(betaModel?.proma_session).toEqual({
+      title: 'Beta Session',
+      workspaceKind: 'project',
+      isSteward: false,
+    })
+  })
+
+  test('projects steward_worker_message as role worker in /v1/sessions/:id/messages', async () => {
+    extraMessagesBySession.set('sess-alpha', [{
+      type: 'system',
+      subtype: 'steward_worker_message',
+      uuid: 'w-1',
+      _createdAt: 1700000003000,
+      message: '已完成跨项目构建修复',
+      stewardWorker: {
+        relayId: 'relay-1',
+        assignmentId: 'assignment-1',
+        workspaceId: 'ws-2',
+        workspaceName: 'Beta WS',
+        sessionId: 'worker-session-1',
+        sessionTitle: '构建修复',
+        modelId: 'claude-sonnet-4',
+        executionMode: 'collaboration',
+        messageKind: 'result',
+        elapsedMs: 1200,
+        summary: '已完成跨项目构建修复',
+      },
+    } as unknown as SDKMessage])
+
+    const res = await fetch(`${baseUrl}/v1/sessions/sess-alpha/messages?limit=10`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(res.status).toBe(200)
+    const body = await res.json() as { messages: Array<Record<string, unknown>> }
+    expect(body.messages).toHaveLength(3)
+    expect(body.messages[2]).toEqual({
+      uuid: 'w-1',
+      role: 'worker',
+      text: '已完成跨项目构建修复',
+      createdAt: 1700000003000,
+      worker: {
+        relayId: 'relay-1',
+        assignmentId: 'assignment-1',
+        workspaceId: 'ws-2',
+        workspaceName: 'Beta WS',
+        sessionId: 'worker-session-1',
+        sessionTitle: '构建修复',
+        messageKind: 'result',
+        executionMode: 'collaboration',
+      },
+    })
+  })
+
+  test('attaches pendingRelays to completed steward run responses and tracked run records', async () => {
+    stewardCapabilities.set('sess-alpha', {
+      workspaceKind: 'steward',
+      steward: buildStewardCapability(),
+    })
+    stewardRelaysByOrigin.set('sess-alpha', [
+      buildRelay('relay-running-1', {
+        sessionTitle: '跨项目构建',
+        executionMode: 'collaboration',
+        elapsedMs: 4321,
+        health: 'slow',
+      }),
+    ])
+
+    const runRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: '派发后继续' }),
+    })
+    expect(runRes.status).toBe(200)
+    const runBody = await runRes.json() as {
+      runId: string
+      status: string
+      pendingRelays?: Array<Record<string, unknown>>
+    }
+    expect(runBody.status).toBe('completed')
+    expect(runBody.pendingRelays).toHaveLength(1)
+    expect(runBody.pendingRelays?.[0]).toMatchObject({
+      relayId: 'relay-running-1',
+      assignmentId: 'assignment-relay-running-1',
+      status: 'running',
+      sessionTitle: '跨项目构建',
+      executionMode: 'collaboration',
+      health: 'slow',
+      elapsedMs: 4321,
+    })
+    expect(JSON.stringify(runBody.pendingRelays)).not.toContain('contextToken')
+    expect(stewardListCalls.some((call) => (
+      call.originSessionId === 'sess-alpha' && call.filter?.status === 'running'
+    ))).toBe(true)
+
+    const trackedRes = await fetch(`${baseUrl}/v1/runs/${runBody.runId}`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(trackedRes.status).toBe(200)
+    const tracked = await trackedRes.json() as { pendingRelays?: Array<{ relayId: string }> }
+    expect(tracked.pendingRelays?.[0]?.relayId).toBe('relay-running-1')
+  })
+
+  test('serves scoped steward relays list with filters and rejects non-steward or cross-session access', async () => {
+    stewardCapabilities.set('sess-alpha', {
+      workspaceKind: 'steward',
+      steward: buildStewardCapability(),
+    })
+    stewardRelaysByOrigin.set('sess-alpha', [
+      buildRelay('relay-a-run', { status: 'running', workspaceId: 'ws-2' }),
+      buildRelay('relay-a-done', { status: 'completed', workspaceId: 'ws-1' }),
+    ])
+    stewardRelaysByOrigin.set('sess-beta', [buildRelay('relay-b-run')])
+
+    const filteredRes = await fetch(
+      `${baseUrl}/v1/sessions/sess-alpha/steward/relays?status=running&workspaceId=ws-2&limit=10`,
+      { headers: { Authorization: `Bearer ${tokenAlpha}` } },
+    )
+    expect(filteredRes.status).toBe(200)
+    const filtered = await filteredRes.json() as { sessionId: string; relays: Array<{ relayId: string }> }
+    expect(filtered.sessionId).toBe('sess-alpha')
+    expect(filtered.relays.map((relay) => relay.relayId)).toEqual(['relay-a-run'])
+    expect(stewardListCalls.at(-1)?.filter).toEqual({ status: 'running', workspaceId: 'ws-2', limit: 10 })
+
+    const allRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/relays`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    const all = await allRes.json() as { relays: Array<{ relayId: string }> }
+    expect(all.relays.map((relay) => relay.relayId)).toEqual(['relay-a-run', 'relay-a-done'])
+
+    const invalidStatus = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/relays?status=bogus`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(invalidStatus.status).toBe(400)
+
+    const crossToken = await fetch(`${baseUrl}/v1/sessions/sess-beta/steward/relays`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(crossToken.status).toBe(403)
+
+    const notSteward = await fetch(`${baseUrl}/v1/sessions/sess-beta/steward/relays`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(notSteward.status).toBe(400)
+    expect((await notSteward.json() as { error: { code: string } }).error.code).toBe('not_steward_session')
+
+    const missing = await fetch(`${baseUrl}/v1/sessions/missing-session/steward/relays`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(missing.status).toBe(404)
+  })
+
+  test('cancels steward relay under session scope and enforces plan read-only policy', async () => {
+    stewardCapabilities.set('sess-alpha', {
+      workspaceKind: 'steward',
+      steward: buildStewardCapability(),
+    })
+    stewardRelaysByOrigin.set('sess-alpha', [buildRelay('relay-run-1'), buildRelay('relay-run-2')])
+
+    const cancelRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/relays/relay-run-1/cancel`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ reason: '方向跑偏' }),
+    })
+    expect(cancelRes.status).toBe(200)
+    const cancelled = await cancelRes.json() as {
+      ok: boolean
+      alreadySettled: boolean
+      relay: { relayId: string; status: string; note?: string }
+    }
+    expect(cancelled.ok).toBe(true)
+    expect(cancelled.alreadySettled).toBe(false)
+    expect(cancelled.relay).toMatchObject({
+      relayId: 'relay-run-1',
+      status: 'cancelled',
+      note: '已取消执行',
+    })
+    expect(stewardCancelCalls[0]).toEqual({
+      originSessionId: 'sess-alpha',
+      relayId: 'relay-run-1',
+      reason: '方向跑偏',
+    })
+
+    const repeatRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/relays/relay-run-1/cancel`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(repeatRes.status).toBe(200)
+    expect((await repeatRes.json() as { alreadySettled: boolean }).alreadySettled).toBe(true)
+
+    const missingRelay = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/relays/relay-missing/cancel`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(missingRelay.status).toBe(404)
+
+    const planDenied = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/relays/relay-run-2/cancel`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenReject}` },
+    })
+    expect(planDenied.status).toBe(403)
+    expect((await planDenied.json() as { error: { code: string } }).error.code).toBe('permission_denied')
+    expect(stewardCancelCalls).toHaveLength(3)
+  })
+
+  test('updates steward execution mode from shorthand or delegationPolicy and enforces validation + plan policy', async () => {
+    stewardCapabilities.set('sess-alpha', {
+      workspaceKind: 'steward',
+      steward: buildStewardCapability(),
+    })
+
+    const shorthandRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/execution-mode`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ executionMode: 'collaboration' }),
+    })
+    expect(shorthandRes.status).toBe(200)
+    const shorthand = await shorthandRes.json() as {
+      ok: boolean
+      dispatchedExecutionMode: string
+      dispatchedDelegationPolicy: { executionMode: string; mode: string } | null
+    }
+    expect(shorthand.ok).toBe(true)
+    expect(shorthand.dispatchedExecutionMode).toBe('collaboration')
+    expect(shorthand.dispatchedDelegationPolicy).toEqual({ executionMode: 'collaboration', mode: 'default' })
+    expect(stewardModeUpdates[0]).toEqual({
+      originSessionId: 'sess-alpha',
+      policy: { executionMode: 'collaboration', mode: 'default' },
+    })
+    expect(sessions.get('sess-alpha')?.delegationPolicy).toEqual({
+      executionMode: 'collaboration',
+      mode: 'default',
+    })
+
+    const explicitRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/execution-mode`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        delegationPolicy: {
+          executionMode: 'deep_research',
+          mode: 'specified',
+          channelId: 'ch-1',
+          modelId: 'claude-sonnet-4',
+        },
+      }),
+    })
+    expect(explicitRes.status).toBe(200)
+    const explicit = await explicitRes.json() as {
+      dispatchedExecutionMode: string
+      dispatchedDelegationPolicy: Record<string, unknown>
+    }
+    expect(explicit.dispatchedExecutionMode).toBe('deep_research')
+    expect(explicit.dispatchedDelegationPolicy).toMatchObject({
+      executionMode: 'deep_research',
+      mode: 'specified',
+      channelId: 'ch-1',
+      modelId: 'claude-sonnet-4',
+    })
+
+    const clearRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/execution-mode`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ delegationPolicy: null }),
+    })
+    expect(clearRes.status).toBe(200)
+    expect(await clearRes.json()).toEqual({
+      ok: true,
+      sessionId: 'sess-alpha',
+      dispatchedExecutionMode: 'standard',
+      dispatchedDelegationPolicy: null,
+    })
+    expect(sessions.get('sess-alpha')?.delegationPolicy).toBeUndefined()
+
+    const invalidRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/execution-mode`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ executionMode: 'bogus' }),
+    })
+    expect(invalidRes.status).toBe(400)
+
+    const incompleteRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/execution-mode`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ executionMode: 'delegation', mode: 'specified' }),
+    })
+    expect(incompleteRes.status).toBe(400)
+
+    const planDenied = await fetch(`${baseUrl}/v1/sessions/sess-alpha/steward/execution-mode`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${tokenReject}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ executionMode: 'standard' }),
+    })
+    expect(planDenied.status).toBe(403)
+    expect((await planDenied.json() as { error: { code: string } }).error.code).toBe('permission_denied')
+    expect(stewardModeUpdates).toHaveLength(3)
+  })
+
+  test('streams matching steward worker_message and relay_settled events over native SSE runs', async () => {
+    stewardCapabilities.set('sess-alpha', {
+      workspaceKind: 'steward',
+      steward: buildStewardCapability(),
+    })
+    stewardRelaysByOrigin.set('sess-alpha', [buildRelay('relay-sse-1', { status: 'running' })])
+
+    const workerEvent: StewardWorkerMessageEvent = {
+      originSessionId: 'sess-alpha',
+      message: {
+        type: 'system',
+        subtype: 'steward_worker_message',
+        uuid: 'worker-sse-1',
+        _createdAt: 1700000005000,
+        message: 'Worker 已完成',
+        stewardWorker: {
+          relayId: 'relay-sse-1',
+          assignmentId: 'assignment-relay-sse-1',
+          workspaceId: 'ws-2',
+          workspaceName: 'Beta WS',
+          sessionId: 'worker-relay-sse-1',
+          sessionTitle: '任务 relay-sse-1',
+          messageKind: 'result',
+        },
+      },
+    }
+    const otherWorkerEvent: StewardWorkerMessageEvent = {
+      originSessionId: 'sess-beta',
+      message: {
+        type: 'system',
+        subtype: 'steward_worker_message',
+        uuid: 'worker-sse-other',
+        message: '其他会话消息',
+        stewardWorker: {
+          relayId: 'relay-other',
+          assignmentId: 'assignment-other',
+          workspaceId: 'ws-1',
+          workspaceName: 'Alpha WS',
+          sessionId: 'worker-other',
+          sessionTitle: '其他任务',
+          messageKind: 'result',
+        },
+      },
+    }
+    duringRunHook = () => {
+      emitStewardWorkerMessage(workerEvent)
+      emitStewardWorkerMessage(otherWorkerEvent)
+      emitStewardRelaySettled(buildRelay('relay-sse-1', { status: 'completed' }))
+      emitStewardRelaySettled(buildRelay('relay-other', { status: 'completed' }))
+    }
+
+    const sseRes = await fetch(`${baseUrl}/v1/sessions/sess-alpha/runs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenAlpha}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: '流式监控', mode: 'sse' }),
+    })
+    expect(sseRes.status).toBe(200)
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream')
+    const sseText = await sseRes.text()
+    expect(sseText).toContain('event: steward.worker_message')
+    expect(sseText).toContain('worker-sse-1')
+    expect(sseText).toContain('event: steward.relay_settled')
+    expect(sseText).toContain('relay-sse-1')
+    expect(sseText).not.toContain('worker-sse-other')
+    expect(sseText).not.toContain('relay-other')
+    expect(sseText).toContain('event: run.completed')
   })
 })

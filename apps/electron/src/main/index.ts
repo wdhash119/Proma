@@ -1,3 +1,5 @@
+// 必须最先执行：自身 app.asar 之外的 .asar 路径一律走原生 fs，避免 Electron asar 层缓存文件句柄锁住构建目录
+import './lib/install-asar-fs-guard'
 import { app, BrowserWindow, dialog, Menu, protocol, screen, shell } from 'electron'
 import { join } from 'path'
 import { pathToFileURL } from 'url'

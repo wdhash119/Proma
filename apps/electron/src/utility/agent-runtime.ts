@@ -1,3 +1,5 @@
+// 必须最先执行：Agent 工具读写用户工作区 .asar 时不应触发 Electron asar 归档缓存句柄
+import '../main/lib/install-asar-fs-guard'
 import { randomUUID } from 'node:crypto'
 import {
   AGENT_RUNTIME_METHODS,

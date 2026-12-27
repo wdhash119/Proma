@@ -10,7 +10,9 @@ import { randomUUID } from 'node:crypto'
 import type { CodexOAuthCredentials } from '@proma/shared'
 import type { AssistantMessage, Context, Model, OpenAICodexResponsesOptions } from '@earendil-works/pi-ai/compat'
 import type { Dispatcher } from 'undici'
-import { buildCodexModel } from './pi-model-registry'
+import { createMemoryCredentialStore, createPiAiGateway } from '@proma/agent-kernel'
+import type { KernelSimpleStreamOptions } from '@proma/agent-kernel'
+import { buildKernelModel } from './kernel-model-registry'
 import {
   closePiRequestProxyDispatcher,
   createPiRequestProxyDispatcher,
@@ -18,7 +20,6 @@ import {
   runWithPiRequestProxy,
 } from './pi-request-proxy'
 
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type CodexModel = Model<'openai-codex-responses'>
 type CodexTitleTransport = 'auto' | 'sse'
 
@@ -139,11 +140,19 @@ export async function completeCodexTitleRequest(
  * 无代理时使用 auto（优先 WebSocket），有 HTTP 代理时使用 SSE。请求失败由调用方按产品语义决定降级方式。
  */
 export async function generateCodexTitle(input: CodexTitleGenerationInput): Promise<string | null> {
-  const sdk: PiSdk = await import('@earendil-works/pi-coding-agent')
-  const { modelRuntime, model } = await buildCodexModel(sdk, {
+  const store = createMemoryCredentialStore()
+  await store.modify('openai-codex', async () => ({
+    type: 'oauth',
+    access: input.credentials.access,
+    refresh: input.credentials.refresh,
+    expires: input.credentials.expires,
+    ...(input.credentials.accountId ? { accountId: input.credentials.accountId } : {}),
+  }))
+  const gateway = await createPiAiGateway({ credentials: store })
+  const model = await buildKernelModel(gateway, {
+    provider: 'openai-codex',
     model: input.modelId,
     codexOAuthCredentials: input.credentials,
-    onCodexOAuthCredentialsRefreshed: input.onCredentialsRefreshed,
   })
   const connection = resolveCodexTitleConnectionSettings(input.proxyUrl)
   const dispatcher = await createPiRequestProxyDispatcher({
@@ -151,18 +160,44 @@ export async function generateCodexTitle(input: CodexTitleGenerationInput): Prom
     noProxy: connection.noProxy,
     httpIdleTimeoutMs: TITLE_REQUEST_TIMEOUT_MS,
   })
-
-  return completeCodexTitleRequest(
-    modelRuntime as CodexTitleRuntime,
-    model as CodexModel,
-    input.prompt,
-    {
-      dispatcher,
-      installRequestProxyFetch: installPiRequestProxyFetch,
-      runWithRequestProxy: runWithPiRequestProxy,
-      closeRequestProxyDispatcher: closePiRequestProxyDispatcher,
-    },
-    input.signal,
-    connection.transport,
-  )
+  try {
+    installPiRequestProxyFetch()
+    const options: KernelSimpleStreamOptions = {
+      sessionId: randomUUID(),
+      transport: connection.transport,
+      ...(input.signal ? { signal: input.signal } : {}),
+      maxTokens: TITLE_MAX_OUTPUT_TOKENS,
+      timeoutMs: TITLE_REQUEST_TIMEOUT_MS,
+      toolChoice: 'none',
+    }
+    const response = await runWithPiRequestProxy(dispatcher, () => gateway.complete(
+      model,
+      { messages: [{ role: 'user', content: input.prompt, timestamp: Date.now() }] },
+      options,
+    ))
+    const stored = await store.read('openai-codex')
+    if (
+      stored?.type === 'oauth'
+      && (stored.access !== input.credentials.access
+        || stored.refresh !== input.credentials.refresh
+        || stored.expires !== input.credentials.expires)
+      && typeof stored.access === 'string'
+      && typeof stored.refresh === 'string'
+      && typeof stored.expires === 'number'
+    ) {
+      const refreshed: CodexOAuthCredentials = {
+        access: stored.access,
+        refresh: stored.refresh,
+        expires: stored.expires,
+        ...(typeof stored.accountId === 'string' && stored.accountId ? { accountId: stored.accountId } : {}),
+      }
+      await input.onCredentialsRefreshed?.(refreshed)
+    }
+    if (response.stopReason === 'error' || response.stopReason === 'aborted') {
+      throw new Error(response.errorMessage?.trim() || 'Codex 标题请求未完成')
+    }
+    return extractCodexResponseText(response.content).trim() || null
+  } finally {
+    await closePiRequestProxyDispatcher(dispatcher)
+  }
 }

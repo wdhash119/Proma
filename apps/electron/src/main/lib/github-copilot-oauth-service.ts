@@ -1,51 +1,21 @@
 /**
  * GitHub Copilot 订阅 OAuth 登录服务。
  *
- * Pi SDK 使用 GitHub device-code 登录，并从 Copilot token 取得当前套餐/组织
- * 实际可用的模型。凭据由调用方以 Channel.apiKey + Electron safeStorage 加密持久化；
- * 本服务只使用内存 CredentialStore，绝不写入 ~/.pi。
+ * 使用 @proma/agent-kernel 的 PiAiGateway 直连 pi-ai 的内置 github-copilot
+ * device-code OAuth，并从 Copilot token 取得当前套餐/组织实际可用的模型。
+ * 凭据由调用方以 Channel.apiKey + Electron safeStorage 加密持久化；本服务只使用
+ * 内存 CredentialStore，绝不写入 ~/.pi。
  */
-
 import { shell } from 'electron'
 import type { GithubCopilotOAuthCredentials, GithubCopilotOAuthDeviceCode } from '@proma/shared'
+import { createMemoryCredentialStore, createPiAiGateway } from '@proma/agent-kernel'
 import { runWithOAuthProxyScope } from './oauth-proxy-scope'
 import { onAbort } from './abort-utils'
 
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type OAuthCredential = GithubCopilotOAuthCredentials & { type: 'oauth'; [key: string]: unknown }
-
-let piSdkPromise: Promise<PiSdk> | undefined
 let activeLoginAbort: AbortController | undefined
 
-function loadPiSdk(): Promise<PiSdk> {
-  piSdkPromise ??= import('@earendil-works/pi-coding-agent')
-  return piSdkPromise
-}
-
-function createEphemeralCredentialStore(initial?: OAuthCredential) {
-  let credential = initial
-  return {
-    async read(providerId: string): Promise<OAuthCredential | undefined> {
-      return providerId === 'github-copilot' ? credential : undefined
-    },
-    async list(): Promise<readonly { providerId: string; type: 'oauth' }[]> {
-      return credential ? [{ providerId: 'github-copilot', type: 'oauth' }] : []
-    },
-    async modify(
-      providerId: string,
-      fn: (current: OAuthCredential | undefined) => Promise<OAuthCredential | undefined>,
-    ): Promise<OAuthCredential | undefined> {
-      if (providerId !== 'github-copilot') return undefined
-      credential = await fn(credential)
-      return credential
-    },
-    async delete(providerId: string): Promise<void> {
-      if (providerId === 'github-copilot') credential = undefined
-    },
-  }
-}
-
-function normalizeCredentials(value: unknown): GithubCopilotOAuthCredentials {
+export function normalizeGithubCopilotOAuthCredentials(value: unknown): GithubCopilotOAuthCredentials {
   if (!value || typeof value !== 'object') throw new Error('Pi OAuth 未返回有效 GitHub Copilot 凭据')
   const credential = value as Partial<OAuthCredential>
   if (typeof credential.access !== 'string' || !credential.access
@@ -72,21 +42,17 @@ interface GithubCopilotLoginOptions {
 
 /**
  * 通过 GitHub device-code 授权 Copilot 订阅。
- * Pi 会在登录期间查询服务器端模型策略，并把当前账号实际启用的模型写入凭据。
+ * pi-ai 会在登录期间查询服务器端模型策略，并把当前账号实际启用的模型写入凭据。
  */
 export async function loginGithubCopilotOAuth(options?: GithubCopilotLoginOptions): Promise<GithubCopilotOAuthCredentials> {
-  const sdk = await loadPiSdk()
   activeLoginAbort?.abort()
   const abort = new AbortController()
   activeLoginAbort = abort
 
   try {
     return await runWithOAuthProxyScope(async () => {
-      const runtime = await sdk.ModelRuntime.create({
-        credentials: createEphemeralCredentialStore(),
-        allowModelNetwork: false,
-      })
-      const credentials = await runtime.login('github-copilot', 'oauth', {
+      const gateway = await createPiAiGateway({ credentials: createMemoryCredentialStore() })
+      const credentials = await gateway.login('github-copilot', 'oauth', {
         signal: abort.signal,
         prompt: async (prompt) => {
           if (prompt.type === 'text') return options?.enterpriseUrl?.trim() ?? ''
@@ -108,7 +74,7 @@ export async function loginGithubCopilotOAuth(options?: GithubCopilotLoginOption
           }
         },
       })
-      return normalizeCredentials(credentials)
+      return normalizeGithubCopilotOAuthCredentials(credentials)
     })
   } finally {
     if (activeLoginAbort === abort) activeLoginAbort = undefined
@@ -120,15 +86,15 @@ export function cancelGithubCopilotOAuthLogin(): void {
   activeLoginAbort = undefined
 }
 
-/** 使用 Pi 内置 GitHub Copilot provider 续签 access token，并刷新模型策略。 */
+/** 使用内置 GitHub Copilot provider 续签 access token，并刷新模型策略。 */
 export async function refreshGithubCopilotOAuth(
   credentials: GithubCopilotOAuthCredentials,
 ): Promise<GithubCopilotOAuthCredentials> {
-  const sdk = await loadPiSdk()
   return runWithOAuthProxyScope(async () => {
-    const store = createEphemeralCredentialStore({ type: 'oauth', ...credentials })
-    const runtime = await sdk.ModelRuntime.create({ credentials: store, allowModelNetwork: false })
-    await runtime.getAuth('github-copilot')
-    return normalizeCredentials(await store.read('github-copilot'))
+    const store = createMemoryCredentialStore()
+    await store.modify('github-copilot', async () => ({ type: 'oauth', ...credentials }))
+    const gateway = await createPiAiGateway({ credentials: store })
+    await gateway.getAuth('github-copilot')
+    return normalizeGithubCopilotOAuthCredentials(await store.read('github-copilot'))
   })
 }

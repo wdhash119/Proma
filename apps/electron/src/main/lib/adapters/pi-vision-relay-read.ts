@@ -5,13 +5,10 @@
  * 之前被替换为视觉模型返回的文本 JSON。文本 Read 完全沿用 Pi 原生实现，不触发视觉请求。
  */
 
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
 import { serializePiToolResultPayload } from './pi-tool-result-json'
 import { resolvePathAgainstAgentCwd } from '../agent-file-path'
 import type { InspectImageInput, VisionRelayResult } from '../vision-relay-service'
-
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 
 interface VisionRelayReadOptions {
   /** 图片外发前必须校验在这些已授权目录内。 */
@@ -31,16 +28,16 @@ function buildForcedReadDescription(base: string): string {
   return replaced
 }
 
-function createTextOnlyResult(payload: unknown, isError: boolean): AgentToolResult<unknown> {
+function createTextOnlyResult(payload: unknown, isError: boolean): KernelToolResult {
   const serialized = serializePiToolResultPayload(payload)
   return {
     content: [{ type: 'text', text: serialized.text }],
-    details: serialized.details,
+    details: serialized.details as unknown as KernelToolResult['details'],
     ...(isError ? { isError: true } : {}),
   }
 }
 
-function hasImageContent(result: AgentToolResult<unknown>): boolean {
+function hasImageContent(result: KernelToolResult): boolean {
   return result.content.some((block) => block.type === 'image')
 }
 
@@ -50,29 +47,26 @@ function hasImageContent(result: AgentToolResult<unknown>): boolean {
  * 名称、schema、权限与渲染行为全部继承 Pi 原生定义；只有图片结果被替换为文本。
  */
 export function createVisionRelayReadToolDefinition(
-  sdk: PiSdk,
+  baseDefinition: KernelToolDefinition,
   cwd: string,
   options: VisionRelayReadOptions,
-): ToolDefinition {
-  const baseDefinition = sdk.createReadToolDefinition(cwd) as unknown as ToolDefinition
-  const baseExecute = baseDefinition.execute
-
+): KernelToolDefinition {
   return {
     ...baseDefinition,
     description: buildForcedReadDescription(baseDefinition.description),
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const result = await baseExecute(toolCallId, params, signal, onUpdate, ctx)
+    async execute(params, context) {
+      const result = await baseDefinition.execute(params, context)
       if (!hasImageContent(result)) return result
 
-      // 与 Pi Read 使用同一套路径语义（含 `~` 展开），不复用工具返回的 base64 另起链路。
+      // 与 Read 使用同一套路径语义（含 `~` 展开），不复用工具返回的 base64 另起链路。
       const requestPath = params !== null && typeof params === 'object' && typeof (params as { path?: unknown }).path === 'string'
         ? (params as { path: string }).path
         : ''
-      const imagePath = requestPath ? resolvePathAgainstAgentCwd(requestPath, ctx?.cwd || cwd) : ''
+      const imagePath = requestPath ? resolvePathAgainstAgentCwd(requestPath, context.cwd ?? cwd) : ''
       const inspected = await options.inspectImage({
         imagePath,
         allowedRoots: options.allowedRoots,
-        signal,
+        signal: context.signal ?? new AbortController().signal,
       })
 
       if (!inspected.ok) {

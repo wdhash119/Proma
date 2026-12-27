@@ -12,9 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
-import type { TextContent, ImageContent } from '@earendil-works/pi-ai'
+import type { KernelToolAnnotations, KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
 import type { TSchema } from 'typebox'
 import { Type } from 'typebox'
 import { createManagedProxyFetch, type ManagedProxyFetch } from '../proxy-fetch'
@@ -221,8 +219,8 @@ function stringifyForTool(content: unknown): string {
   }
 }
 
-function convertMcpResult(result: McpCallToolResult): AgentToolResult<unknown> {
-  const content: Array<TextContent | ImageContent> = []
+function convertMcpResult(result: McpCallToolResult): KernelToolResult {
+  const content: KernelToolResult['content'] = []
 
   if ('content' in result && Array.isArray(result.content)) {
     for (const block of result.content) {
@@ -251,9 +249,9 @@ function convertMcpResult(result: McpCallToolResult): AgentToolResult<unknown> {
   }
 
   return {
-    content: sanitizeToolResultImageContent(content),
-    details: result,
-  } as AgentToolResult<unknown>
+    content: sanitizeToolResultImageContent(content as never) as KernelToolResult['content'],
+    details: result as unknown as KernelToolResult['details'],
+  }
 }
 
 /**
@@ -534,10 +532,10 @@ const manager = new PiMcpClientManager()
  */
 export function toPiToolAnnotations(
   annotations: McpToolInfo['annotations'],
-): ToolDefinition['annotations'] | undefined {
+): KernelToolAnnotations | undefined {
   if (!annotations || typeof annotations !== 'object') return undefined
 
-  const hints: NonNullable<ToolDefinition['annotations']> = {}
+  const hints: KernelToolAnnotations = {}
   if (typeof annotations.readOnlyHint === 'boolean') hints.readOnlyHint = annotations.readOnlyHint
   if (typeof annotations.destructiveHint === 'boolean') hints.destructiveHint = annotations.destructiveHint
   if (typeof annotations.idempotentHint === 'boolean') hints.idempotentHint = annotations.idempotentHint
@@ -590,15 +588,15 @@ export function describePiMcpNamespace(
  * 内置 planning/automation 产品工具也用 mcp__ 前缀，但不在白名单里，故永不裁剪。
  * 非 `mcp__` 工具、不在白名单的工具、已带 exposure 的工具都原样返回。
  */
-export function deferMcpToolsForToolSearch(tools: readonly ToolDefinition[], allowed: ReadonlySet<string>): ToolDefinition[] {
-  const serverOf = (tool: ToolDefinition): string | undefined => {
+export function deferMcpToolsForToolSearch(tools: readonly KernelToolDefinition[], allowed: ReadonlySet<string>): KernelToolDefinition[] {
+  const serverOf = (tool: KernelToolDefinition): string | undefined => {
     if (!tool.name.startsWith('mcp__')) return undefined
     const rest = tool.name.slice(5)
     const separator = rest.indexOf('__')
     return separator > 0 ? rest.slice(0, separator) : undefined
   }
-  const isDeferrable = (tool: ToolDefinition): boolean =>
-    allowed.has(tool.name) && serverOf(tool) !== undefined && tool.exposure === undefined
+  const isDeferrable = (tool: KernelToolDefinition): boolean =>
+    allowed.has(tool.name) && serverOf(tool) !== undefined && tool.deferred !== true
   const byServer = new Map<string, { name: string; description?: string }[]>()
   for (const tool of tools) {
     if (!isDeferrable(tool)) continue
@@ -611,11 +609,8 @@ export function deferMcpToolsForToolSearch(tools: readonly ToolDefinition[], all
     const serverName = serverOf(tool)!
     return {
       ...tool,
-      exposure: 'deferred' as const,
-      namespace: {
-        name: `mcp__${serverName}`,
-        description: describePiMcpNamespace(serverName, byServer.get(serverName) ?? []),
-      },
+      deferred: true,
+      namespace: `mcp__${serverName}`,
     }
   })
 }
@@ -627,16 +622,16 @@ export function deferMcpToolsForToolSearch(tools: readonly ToolDefinition[], all
  * 同时注册 tool_search。若未来有调用方误对 buildPiMcpTools 传 deferForToolSearch，
  * 而 adapter 又未注册 tool_search，工具会既不声明也无法检索。这里把该组合拦下。
  */
-export function stripMcpToolSearchFields(tools: readonly ToolDefinition[]): ToolDefinition[] {
+export function stripMcpToolSearchFields(tools: readonly KernelToolDefinition[]): KernelToolDefinition[] {
   return tools.map((tool) => {
     if (!tool.name.startsWith('mcp__')) return tool
-    if (tool.exposure === undefined && tool.namespace === undefined) return tool
-    const { exposure: _exposure, namespace: _namespace, ...rest } = tool
-    return rest as ToolDefinition
+    if (tool.deferred !== true && tool.namespace === undefined) return tool
+    const { deferred: _deferred, namespace: _namespace, ...rest } = tool
+    return rest as KernelToolDefinition
   })
 }
 
-function createPiMcpToolDefinition(binding: McpToolBinding): ToolDefinition {
+function createPiMcpToolDefinition(binding: McpToolBinding): KernelToolDefinition {
   const toolName = mcpToolName(binding.serverName, binding.originalToolName)
   const description = binding.tool.description || `Call MCP tool ${binding.originalToolName} from server ${binding.serverName}`
   const annotations = toPiToolAnnotations(binding.tool.annotations)
@@ -648,12 +643,12 @@ function createPiMcpToolDefinition(binding: McpToolBinding): ToolDefinition {
     promptSnippet: `${toolName}: ${description}`,
     parameters: toTypeBoxSchema(binding.tool.inputSchema),
     ...(annotations ? { annotations } : {}),
-    async execute(_toolCallId, params, signal) {
+    async execute(params, context) {
       const args = isObjectSchema(params) ? params as Record<string, unknown> : {}
-      const result = await binding.manager.callTool(binding.serverName, binding.managerConfig, binding.originalToolName, args, signal)
+      const result = await binding.manager.callTool(binding.serverName, binding.managerConfig, binding.originalToolName, args, context.signal)
       return convertMcpResult(result)
     },
-  } as ToolDefinition
+  } as KernelToolDefinition
 }
 
 /**
@@ -665,8 +660,8 @@ function createPiMcpToolDefinition(binding: McpToolBinding): ToolDefinition {
 export async function buildPiMcpTools(
   mcpServers: PiMcpServers,
   proxyUrl?: string,
-): Promise<ToolDefinition[]> {
-  const tools: ToolDefinition[] = []
+): Promise<KernelToolDefinition[]> {
+  const tools: KernelToolDefinition[] = []
   const proxiedServers = proxyUrl
     ? Object.fromEntries(Object.entries(mcpServers).map(([name, config]) => {
       const type = (config as PiMcpServerConfig).type

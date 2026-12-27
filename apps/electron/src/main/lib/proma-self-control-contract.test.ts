@@ -12,7 +12,7 @@ describe('Proma 自操作契约', () => {
     ]) {
       expect(tools).toContain(`name: '${name}'`)
     }
-    expect(builtin).toContain('buildPromaSelfTools(sdk, ctx)')
+    expect(builtin).toContain('buildPromaSelfTools(ctx)')
   })
 
   test('Given 无可见窗口的来源 When 检查 Then 不注入自操作工具', () => {

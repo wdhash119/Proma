@@ -18,6 +18,8 @@ import type {
   PromaPermissionMode,
   SDKMessage,
 } from '@proma/shared'
+import { defineKernelTool } from '@proma/agent-kernel'
+import type { KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
 import {
   createAgentSession,
   getAgentSessionMeta,
@@ -1774,9 +1776,8 @@ function startDelegation(
  * 只是用 Pi SDK 的 defineTool() + TypeBox schema 包装。
  */
 export function buildPiCollaborationTools(
-  sdk: typeof import('@earendil-works/pi-coding-agent'),
   ctx: CollaborationToolContext,
-): unknown[] {
+): KernelToolDefinition[] {
   const { Type } = require('typebox') as typeof import('typebox')
   // TypeBox 的属性容器类型，用于条件拼装参数时收窄 Record。
   type TSchema = Parameters<typeof Type.Optional>[0]
@@ -1868,7 +1869,7 @@ export function buildPiCollaborationTools(
     ...thinkingLevelParam,
   })
 
-  function piJsonResult(payload: unknown): { content: Array<{ type: 'text'; text: string }>; details: unknown } {
+  function piJsonResult(payload: unknown): { content: KernelToolResult['content']; details: KernelToolResult['details'] } {
     const serialized = serializePiToolResultPayload(payload)
     return {
       content: [{ type: 'text', text: serialized.text }],
@@ -1916,7 +1917,7 @@ export function buildPiCollaborationTools(
     : '可选 thinkingLevel 指定子会话首轮思考强度；模型不支持时运行时会安全归一化。'
 
   return [
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__list_available_agent_models',
       label: '列出可用模型',
       description: '列出当前父会话渠道下已启用、可用于协作子 Agent 的模型。需要给 delegate_agent/delegate_agents 指定 modelId 前应先调用此工具。',
@@ -1925,7 +1926,7 @@ export function buildPiCollaborationTools(
         return piJsonResult(getAvailableAgentModels(ctx))
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__delegate_agent',
       label: '委派子 Agent',
       description: `${policyLead}创建一个真实可见的 Proma 协作子 Agent 会话来并行处理独立子任务。${modelParamsNote}${thinkingLevelNote}返回中的 configuredThinkingLevel/thinkingLevel 表示配置/请求值，不代表模型 capability normalization 后的实际运行档位。委派只表示子会话已启动。`,
@@ -1938,7 +1939,8 @@ export function buildPiCollaborationTools(
         ...delegateModelParams,
         ...thinkingLevelParam,
       }),
-      async execute(toolCallId: string, params: unknown) {
+      async execute(params, context) {
+        const toolCallId = context.toolCallId
         const args = params as DelegateAgentArgs
         const result = piDelegateAgentCalls.getOrCreate(ctx.sessionId, toolCallId, () => {
           const parent = assertCanCreateDelegation(ctx, 1, {
@@ -1965,7 +1967,7 @@ export function buildPiCollaborationTools(
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__delegate_agents',
       label: '批量委派子 Agent',
       description: `${policyLead}批量创建多个真实可见的 Proma 协作子 Agent 会话。${batchModelParamsNote}${thinkingLevelNote}返回中的 configuredThinkingLevels/delegations[].thinkingLevel 表示各项配置/请求值，不代表模型 capability normalization 后的实际运行档位。`,
@@ -1973,7 +1975,8 @@ export function buildPiCollaborationTools(
         sharedContext: Type.Optional(Type.String({ description: '批量子任务共用背景' })),
         items: Type.Array(delegateItemType, { description: `要创建的子会话列表，最多 50 个；本会话同时运行上限 ${concurrencyCap} 个（含已运行的子会话），超出时整批拒绝` }),
       }),
-      async execute(toolCallId: string, params: unknown) {
+      async execute(params, context) {
+        const toolCallId = context.toolCallId
         const args = params as { sharedContext?: string; items: DelegateAgentArgs[] }
         const batch = piDelegateAgentsCalls.getOrCreate(ctx.sessionId, toolCallId, () => {
           const workerRequestedCount = executionMode === 'collaboration'
@@ -2049,7 +2052,7 @@ export function buildPiCollaborationTools(
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__wait_for_delegations',
       label: '等待子会话完成或动态唤醒',
       description: '父会话可选的同步收敛与动态监控等待屏障：等待指定的 Proma 协作子会话完成，或在协同模式下当任意子 Agent 发布重要发现/决策请求、或有任务率先进入 in_review/blocked 时立即返回（status="board_event"）；子 Agent 进入提问/权限阻塞时返回 status="blocked_event"。委派默认是异步事件机制（子会话完成/阻塞会自动唤醒主会话），通常无需调用本工具；仅在当轮必须同步收敛时使用。等待期间用户发送新消息会立即优雅让出（status="yielded_to_user"，不中断任何子会话）。协同模式下默认 mode=any 且 wakeOnBoardEvent=true，需要等待全部结果时可显式传入 mode=all。返回结果仅在本次等待目标中有子会话异常结束（failed/cancelled/interrupted）时标记 isError；board_event、blocked_event、yielded_to_user 与 timeout 均为正常返回。',
@@ -2060,7 +2063,8 @@ export function buildPiCollaborationTools(
         wakeOnBoardEvent: Type.Optional(Type.Boolean({ description: '协同模式下是否在收到重要看板动态（finding/decision_needed/@coordinator）或任务进入 in_review/blocked 时立即唤醒，默认协同模式为 true' })),
         timeoutSeconds: Type.Optional(Type.Number({ description: '最长等待秒数，默认 3600；最大 7200' })),
       }),
-      async execute(_toolCallId: string, params: unknown, signal?: AbortSignal) {
+      async execute(params, context) {
+        const signal = context.signal
         const args = params as {
           delegationIds?: string[]
           mode?: 'all' | 'any'
@@ -2182,7 +2186,7 @@ export function buildPiCollaborationTools(
           : piJsonResult(payload)
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__steer_delegation',
       label: '向运行中子会话下达实时指令',
       description: '在不停止子会话的前提下，向正在运行中的 Proma 协作子会话实时注入方向调整或决策指令（比等它完工再返工更快、更省 token）。默认 interrupt=true 会立即中断子会话当前正在进行的思考/输出或工具步骤并马上转向响应新指令；若希望等待当前轮次工具全部执行完毕后再平滑生效，可显式传 interrupt=false。协同模式下会自动在共享看板记录一条 directive 动态。',
@@ -2191,20 +2195,20 @@ export function buildPiCollaborationTools(
         instruction: Type.String({ description: '要下达的实时指令、决策结论或方向调整说明' }),
         interrupt: Type.Optional(Type.Boolean({ description: '是否立即中断子会话当前正在进行的步骤并马上转向；默认 true（立即生效），传 false 则等待当前轮次工具执行完毕后平滑注入' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as { delegationId: string; instruction: string; interrupt?: boolean }
         const result = await steerDelegation(ctx, args.delegationId, args.instruction, args.interrupt !== false)
         return piJsonResult(result)
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__list_delegations',
       label: '列出协作子会话',
       description: '列出当前父会话创建的 Proma 协作子会话及状态。返回中的 thinkingLevel 表示配置/请求值，不代表模型 capability normalization 后的实际运行档位。',
       parameters: Type.Object({
         includeCompleted: Type.Optional(Type.Boolean({ description: '是否包含已完成委派，默认 true' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as { includeCompleted?: boolean }
         const items = listKnownDelegations(ctx.sessionId)
         const delegationsResult = args.includeCompleted === false
@@ -2217,7 +2221,7 @@ export function buildPiCollaborationTools(
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__get_delegation_results',
       label: '读取子会话结果',
       description: '按委派 ID 按需读取子会话详细结果（wait_for_delegations 仅返回精简预览时调用）。默认单条上限 10000 字符，可传 maxChars（最高 50000）。',
@@ -2225,7 +2229,7 @@ export function buildPiCollaborationTools(
         delegationIds: Type.Array(Type.String(), { description: '要读取结果的委派 ID 列表' }),
         maxChars: Type.Optional(Type.Number({ description: '单条结果最大字符数，默认 10000，上限 50000' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as { delegationIds: string[]; maxChars?: number }
         const requestedMaxChars = Math.max(
           200,
@@ -2259,7 +2263,7 @@ export function buildPiCollaborationTools(
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__set_delegation_thinking_level',
       label: '设置子会话思考强度',
       description: policyThinkingLevel
@@ -2277,7 +2281,7 @@ export function buildPiCollaborationTools(
           Type.Literal('max'),
         ], { description: '新的子会话思考强度' }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         if (policyThinkingLevel) {
           throw new Error(`本会话已由用户固定子会话思考强度为 ${policyThinkingLevel}，无法覆盖`)
         }
@@ -2285,33 +2289,33 @@ export function buildPiCollaborationTools(
         return piJsonResult(setDelegationThinkingLevel(ctx.sessionId, args.delegationId, args.thinkingLevel))
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__stop_delegation',
       label: '停止子会话',
       description: '停止一个正在运行的 Proma 协作子会话。',
       parameters: Type.Object({
         delegationId: Type.String({ description: '要停止的委派 ID' }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as { delegationId: string }
         return piJsonResult(stopDelegation(ctx.sessionId, args.delegationId))
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__stop_delegations',
       label: '批量停止子会话',
       description: '批量停止多个正在运行的 Proma 协作子会话。',
       parameters: Type.Object({
         delegationIds: Type.Array(Type.String(), { description: '要停止的委派 ID 列表' }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as { delegationIds: string[] }
         return piJsonResult({
           results: args.delegationIds.map((delegationId) => stopDelegation(ctx.sessionId, delegationId)),
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__answer_delegation_question',
       label: '代答子会话问题',
       description: '代答协作子会话的阻塞问题或审批权限请求。从 delegation 的 pendingBlockedEvents 获取 blockedEventId。',
@@ -2321,7 +2325,7 @@ export function buildPiCollaborationTools(
         answers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: 'AskUserQuestion 的回答' })),
         permissionBehavior: Type.Optional(Type.Union([Type.Literal('allow'), Type.Literal('deny')])),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as { delegationId: string; blockedEventId: string; answers?: Record<string, string>; permissionBehavior?: 'allow' | 'deny' }
         const blocked = getBlockedEventById(args.blockedEventId)
         if (!blocked) throw new Error(`阻塞事件不存在: ${args.blockedEventId}`)
@@ -2363,7 +2367,7 @@ export function buildPiCollaborationTools(
         return piJsonResult({ answered: false, note: '无法匹配阻塞事件类型' })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__continue_delegation',
       label: '追加后续指令',
       description: '向已完成、已失败、已取消或已中断的协作子会话追加后续指令。子会话保留完整上下文继续在后台异步执行，完成后会自动通过异步事件唤醒主会话（默认 wait=false 不阻塞主会话；仅在明确需要同步等待时传 wait=true）。',
@@ -2372,7 +2376,8 @@ export function buildPiCollaborationTools(
         message: Type.String({ description: '追加给子 Agent 的后续指令' }),
         wait: Type.Optional(Type.Boolean({ description: '是否同步阻塞等待子会话完成；默认 false（异步运行，完成后自动唤醒主会话）' })),
       }),
-      async execute(_toolCallId: string, params: unknown, signal?: AbortSignal) {
+      async execute(params, context) {
+        const signal = context.signal
         const args = params as { delegationId: string; message: string; wait?: boolean }
         const record = getDelegationRecordForContinuation(ctx, args.delegationId)
         if (!record) throw new Error(`未找到当前会话下的委派: ${args.delegationId}`)
@@ -2480,7 +2485,7 @@ export function buildPiCollaborationTools(
       },
     }),
     ...(executionMode === 'collaboration'
-      ? buildPiCollaborationBoardTools(sdk, {
+      ? buildPiCollaborationBoardTools({
           boardSessionId: ctx.sessionId,
           actorName: 'coordinator',
           actorRole: 'coordinator',
@@ -2572,7 +2577,6 @@ function assertCollaborationBoardTaskPatchAllowed(input: {
 }
 
 export function buildPiCollaborationBoardTools(
-  sdk: typeof import('@earendil-works/pi-coding-agent'),
   options: {
     boardSessionId: string
     actorName: string
@@ -2580,7 +2584,7 @@ export function buildPiCollaborationBoardTools(
     /** 缺省时协调器（allowCreate=true）按 coordinator 处理，其余按 worker 处理。 */
     actorRole?: CollaborationBoardActorRole
   },
-): unknown[] {
+): KernelToolDefinition[] {
   const { Type } = require('typebox') as typeof import('typebox')
   const boardStatusType = Type.Union([
     Type.Literal('todo'),
@@ -2590,7 +2594,7 @@ export function buildPiCollaborationBoardTools(
     Type.Literal('blocked'),
   ], { description: '看板任务状态：todo / in_progress / in_review / done / blocked' })
 
-  function toResult(payload: unknown): { content: Array<{ type: 'text'; text: string }>; details: unknown } {
+  function toResult(payload: unknown): { content: KernelToolResult['content']; details: KernelToolResult['details'] } {
     const serialized = serializePiToolResultPayload(payload)
     return {
       content: [{ type: 'text', text: serialized.text }],
@@ -2598,8 +2602,8 @@ export function buildPiCollaborationBoardTools(
     }
   }
 
-  const tools: unknown[] = [
-    sdk.defineTool({
+  const tools: KernelToolDefinition[] = [
+    defineKernelTool({
       name: 'mcp__collaboration__board_get',
       label: '读取共享协同看板',
       description: '读取共享协同看板的任务状态、归属范围与近期公共动态（默认返回最近 15 条动态且省略已 done 任务的冗长描述）。',
@@ -2607,7 +2611,7 @@ export function buildPiCollaborationBoardTools(
         messageLimit: Type.Optional(Type.Number({ description: '返回的最近动态条数，默认 15，上限 100' })),
         includeDoneDescriptions: Type.Optional(Type.Boolean({ description: '是否包含已 done 任务的完整 description，默认 false' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = (params ?? {}) as { messageLimit?: number; includeDoneDescriptions?: boolean }
         const board = getCollaborationBoard(options.boardSessionId)
         const limit = Math.max(0, Math.min(args.messageLimit ?? BOARD_GET_DEFAULT_MESSAGE_LIMIT, 100))
@@ -2623,7 +2627,7 @@ export function buildPiCollaborationBoardTools(
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__board_update_task',
       label: '更新共享协同看板任务',
       description: '更新共享实时协同看板中指定任务的状态、负责人、归属范围、关联委派 ID 或核验/进展备注。工作 Agent 完成置为 in_review；verifier 核验通过置为 done，发现问题置为 blocked 并写清原因。',
@@ -2637,7 +2641,7 @@ export function buildPiCollaborationBoardTools(
         title: Type.Optional(Type.String({ description: '更新后的任务标题' })),
         description: Type.Optional(Type.String({ description: '更新后的任务说明' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as {
           taskId: string
           status?: CollaborationBoardTaskStatus
@@ -2680,7 +2684,7 @@ export function buildPiCollaborationBoardTools(
         })
       },
     }),
-    sdk.defineTool({
+    defineKernelTool({
       name: 'mcp__collaboration__board_post_message',
       label: '发布协同看板动态',
       description: '在共享实时协同看板的公共动态流中发布消息（任务简报、接口约定、重要发现、决策求助、协调器实时指令或 verifier 审查意见）。工作 Agent 在执行中途若有影响其他成员的重要发现或需协调器立即决策，务必传 kind="finding" 或 "decision_needed"（并提及 coordinator），会立即唤醒等待中的协调器做出调整。',
@@ -2696,7 +2700,7 @@ export function buildPiCollaborationBoardTools(
         mentions: Type.Optional(Type.Array(Type.String(), { description: '提及的成员名列表（如 ["coordinator", "worker-api", "verifier"] 或 ["all"]）' })),
         taskId: Type.Optional(Type.String({ description: '可选关联的看板任务 ID（例如 T-1）' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         const args = params as {
           content: string
           kind?: CollaborationBoardMessageKind
@@ -2717,7 +2721,7 @@ export function buildPiCollaborationBoardTools(
 
   if (options.allowCreate) {
     tools.push(
-      sdk.defineTool({
+      defineKernelTool({
         name: 'mcp__collaboration__board_create_tasks',
         label: '创建共享协同看板任务',
         description: '协调器在共享实时协同看板上批量创建拆分后的无冲突任务项，为每项任务指派具名工作 Agent（如 worker-core / worker-ui）或 verifier，并写明归属文件/模块边界（ownedScope）与验收标准。',
@@ -2735,7 +2739,7 @@ export function buildPiCollaborationBoardTools(
             { minItems: 1, description: '要创建的看板任务列表' },
           ),
         }),
-        async execute(_toolCallId: string, params: unknown) {
+        async execute(params) {
           const args = params as {
             tasks: Array<{
               title: string

@@ -1,32 +1,52 @@
+/**
+ * 内核重试分类器回归（迁移自旧 Pi native retry 测试）。
+ *
+ * 旧 Pi 补丁已移除；重试判定统一由 @proma/agent-kernel 的 RetryTracker/classifyRetryError 负责。
+ */
 import { describe, expect, test } from 'bun:test'
-import { isRetryableAssistantError, retryAssistantCall, type AssistantMessage } from '@earendil-works/pi-ai/compat'
+import { classifyRetryError, RetryTracker } from '@proma/agent-kernel'
 
-function failedAssistant(errorMessage: string): AssistantMessage {
-  return {
-    role: 'assistant',
-    content: [],
-    stopReason: 'error',
-    errorMessage,
-  } as unknown as AssistantMessage
+function retryable(message: string): boolean {
+  return classifyRetryError({ errorMessage: message, stopReason: 'error' }).retryable
 }
 
-describe('Pi native retry classifier', () => {
+function classify(message: string) {
+  return classifyRetryError({ errorMessage: message, stopReason: 'error' })
+}
+
+function runOnce(message: string) {
+  let calls = 1
+  const tracker = new RetryTracker({
+    maxRetries: 1,
+    maxTotalRetries: 1,
+    baseDelayMs: 0,
+    maxDelayMs: 0,
+    maxTotalDelayMs: 1_000,
+    jitterRatio: 0,
+  })
+  const decision = tracker.schedule({ errorMessage: message, classification: classify(message) })
+  if (decision.retry) {
+    calls += 1
+    return { calls, stopReason: 'stop' as const }
+  }
+  return { calls, stopReason: 'error' as const }
+}
+
+describe('内核 retry classifier', () => {
   test('classifies an OpenAI Responses terminal-event stream interruption as retryable', () => {
-    expect(isRetryableAssistantError(
-      failedAssistant('OpenAI Responses stream ended before a terminal response event'),
-    )).toBe(true)
+    expect(retryable('OpenAI Responses stream ended before a terminal response event')).toBe(true)
   })
 
   test('classifies an OpenAI-compatible terminal-event stream interruption as retryable', () => {
-    expect(isRetryableAssistantError(
-      failedAssistant('Error Code undefined: Upstream Responses stream ended before a terminal event'),
-    )).toBe(true)
+    const c = classify('Error Code undefined: Upstream Responses stream ended before a terminal event')
+    expect(c.retryable).toBe(true)
+    expect(c.category).toBe('stream')
   })
 
   test('classifies a corrupted upstream JSON response as retryable', () => {
-    expect(isRetryableAssistantError(
-      failedAssistant('Unexpected non-whitespace character after JSON at position 199 (line 2 column 1)'),
-    )).toBe(true)
+    const c = classify('Unexpected non-whitespace character after JSON at position 199 (line 2 column 1)')
+    expect(c.retryable).toBe(true)
+    expect(c.category).toBe('malformed')
   })
 
   test.each([
@@ -36,31 +56,22 @@ describe('Pi native retry classifier', () => {
     'Connection error. Failed to fetch',
     'TypeError: Failed to fetch',
   ])('classifies transient transport interruption "%s" as retryable', (errorMessage) => {
-    expect(isRetryableAssistantError(failedAssistant(errorMessage))).toBe(true)
+    expect(retryable(errorMessage)).toBe(true)
   })
 
-  test('retries Failed to fetch through Pi’s actual native retry loop', async () => {
-    let calls = 0
-    const result = await retryAssistantCall(async () => {
-      calls += 1
-      return calls === 1
-        ? failedAssistant('TypeError: Failed to fetch')
-        : { role: 'assistant', content: [], stopReason: 'stop' } as unknown as AssistantMessage
-    }, { enabled: true, maxRetries: 1, baseDelayMs: 0 }, undefined)
-
-    expect(calls).toBe(2)
+  test('retries Failed to fetch through kernel retry loop', () => {
+    const result = runOnce('TypeError: Failed to fetch')
+    expect(result.calls).toBe(2)
     expect(result.stopReason).toBe('stop')
   })
 
   test('does not broadly retry unrelated stream-ended errors', () => {
-    expect(isRetryableAssistantError(
-      failedAssistant('stream ended before the model emitted a local marker'),
-    )).toBe(false)
+    expect(retryable('stream ended before the model emitted a local marker')).toBe(false)
   })
 
   test('keeps non-transient quota failures non-retryable', () => {
-    expect(isRetryableAssistantError(
-      failedAssistant('429 insufficient_quota: billing limit reached'),
-    )).toBe(false)
+    const c = classify('429 insufficient_quota: billing limit reached')
+    expect(c.retryable).toBe(false)
+    expect(c.category).toBe('non_retryable')
   })
 })

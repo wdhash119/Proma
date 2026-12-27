@@ -10,12 +10,10 @@ import {
   CODEX_GPT_54_MINI_CONTEXT_WINDOW,
   CODEX_GPT_56_CONTEXT_WINDOW,
   CODEX_GPT_6_CONTEXT_WINDOW,
-  extractZhipuCodingTeamApiToken,
   inferContextWindow,
   inferCodexAlignedGPT5ContextWindow,
   inferModelCapabilities,
   getGeminiModelCapability,
-  isGpt6AstraFamily,
   isMimoV26Model,
   normalizeModelCapabilityOverrides,
   normalizeModelIdForInference,
@@ -24,30 +22,15 @@ import {
   type ModelCapabilityOverrides,
   type ModelCapabilitySummary,
   type ModelModality,
-  type CodexOAuthCredentials,
-  type GithubCopilotOAuthCredentials,
-  type XaiOAuthCredentials,
   type ReasoningCapability,
   type ReasoningTransport,
   type ProviderType,
 } from '@proma/shared'
-import {
-  getPromaUserAgent,
-  normalizeAnthropicBaseUrlForSdk,
-  normalizeOpenAIBaseUrlForSdk,
-  resolveAnthropicMessagesUrl,
-} from '@proma/core'
 import type { Api, KnownProvider, Model } from '@earendil-works/pi-ai/compat'
-import type { PiAgentQueryOptions } from './pi-agent-adapter'
-import { rememberXaiOAuthCredentials, refreshXaiOAuthCredentialsSerial } from '../xai-oauth-credentials'
-import { isOfficialOpenCodeGoBaseUrl } from '../opencode-go-plan-quota'
-import { supportsPiDeveloperRole } from './pi-provider-compat'
 
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type PiAiCompat = typeof import('@earendil-works/pi-ai/compat')
 type PiCatalogModel = Model<Api>
 type PiModelCost = PiCatalogModel['cost']
-type PiRequestHeaders = Record<string, string>
 type PiCatalogModelPatch = Pick<PiCatalogModel, 'id'> & Partial<PiCatalogModel>
 
 interface PiModelDefaults {
@@ -175,174 +158,8 @@ function shouldForcePiAdaptiveThinking(
 
 const CODEX_56_THINKING_LEVEL_MAP = compilePiReasoningCapabilities('openai-responses', 'gpt-5.6')?.thinkingLevelMap
 
-type CodexRuntimeCredential = CodexOAuthCredentials & {
-  type: 'oauth'
-  [key: string]: unknown
-}
 
 /** Pi 内置 Codex provider 所需的最小模型与 OAuth 输入。 */
-interface CodexModelInput {
-  model?: string
-  codexOAuthCredentials?: CodexOAuthCredentials
-  onCodexOAuthCredentialsRefreshed?: (credentials: CodexOAuthCredentials) => void | Promise<void>
-}
-
-/** Pi 内置 xAI provider 所需的最小模型与 OAuth 输入。 */
-interface XaiModelInput {
-  channelId?: string
-  model?: string
-  xaiOAuthCredentials?: XaiOAuthCredentials
-  onXaiOAuthCredentialsRefreshed?: (credentials: XaiOAuthCredentials) => void | Promise<void>
-}
-
-/** Pi 内置 GitHub Copilot provider 所需的最小模型与 OAuth 输入。 */
-interface GithubCopilotModelInput {
-  model?: string
-  githubCopilotOAuthCredentials?: GithubCopilotOAuthCredentials
-  onGithubCopilotOAuthCredentialsRefreshed?: (credentials: GithubCopilotOAuthCredentials) => void | Promise<void>
-}
-
-function createCodexRuntimeCredentialStore(
-  initial: CodexOAuthCredentials,
-  onRefreshed?: PiAgentQueryOptions['onCodexOAuthCredentialsRefreshed'],
-) {
-  let credential: CodexRuntimeCredential | undefined = { type: 'oauth', ...initial }
-
-  return {
-    async read(providerId: string): Promise<CodexRuntimeCredential | undefined> {
-      return providerId === 'openai-codex' ? credential : undefined
-    },
-    async list(): Promise<readonly { providerId: string; type: 'oauth' }[]> {
-      return credential ? [{ providerId: 'openai-codex', type: 'oauth' }] : []
-    },
-    async modify(
-      providerId: string,
-      fn: (current: CodexRuntimeCredential | undefined) => Promise<CodexRuntimeCredential | undefined>,
-    ): Promise<CodexRuntimeCredential | undefined> {
-      if (providerId !== 'openai-codex') return undefined
-      const previous = credential
-      credential = await fn(credential)
-
-      if (credential && (
-        previous?.access !== credential.access
-        || previous?.refresh !== credential.refresh
-        || previous?.expires !== credential.expires
-        || previous?.accountId !== credential.accountId
-      )) {
-        try {
-          await onRefreshed?.(credential)
-        } catch (error) {
-          console.warn('[Pi Codex OAuth] 刷新后的凭据回写失败，将在下次执行前重试:', error)
-        }
-      }
-      return credential
-    },
-    async delete(providerId: string): Promise<void> {
-      if (providerId === 'openai-codex') credential = undefined
-    },
-  }
-}
-
-type GithubCopilotRuntimeCredential = GithubCopilotOAuthCredentials & {
-  type: 'oauth'
-  [key: string]: unknown
-}
-
-function createGithubCopilotRuntimeCredentialStore(
-  initial: GithubCopilotOAuthCredentials,
-  onRefreshed?: PiAgentQueryOptions['onGithubCopilotOAuthCredentialsRefreshed'],
-) {
-  let credential: GithubCopilotRuntimeCredential | undefined = { type: 'oauth', ...initial }
-
-  return {
-    async read(providerId: string): Promise<GithubCopilotRuntimeCredential | undefined> {
-      return providerId === 'github-copilot' ? credential : undefined
-    },
-    async list(): Promise<readonly { providerId: string; type: 'oauth' }[]> {
-      return credential ? [{ providerId: 'github-copilot', type: 'oauth' }] : []
-    },
-    async modify(
-      providerId: string,
-      fn: (current: GithubCopilotRuntimeCredential | undefined) => Promise<GithubCopilotRuntimeCredential | undefined>,
-    ): Promise<GithubCopilotRuntimeCredential | undefined> {
-      if (providerId !== 'github-copilot') return undefined
-      const previous = credential
-      credential = await fn(credential)
-      if (credential && (
-        previous?.access !== credential.access
-        || previous?.refresh !== credential.refresh
-        || previous?.expires !== credential.expires
-        || previous?.enterpriseUrl !== credential.enterpriseUrl
-        || JSON.stringify(previous?.availableModelIds) !== JSON.stringify(credential.availableModelIds)
-      )) {
-        try {
-          await onRefreshed?.(credential)
-        } catch (error) {
-          console.warn('[Pi GitHub Copilot OAuth] 刷新后的凭据回写失败，将在下次执行前重试:', error)
-        }
-      }
-      return credential
-    },
-    async delete(providerId: string): Promise<void> {
-      if (providerId === 'github-copilot') credential = undefined
-    },
-  }
-}
-
-type XaiRuntimeCredential = XaiOAuthCredentials & {
-  type: 'oauth'
-  [key: string]: unknown
-}
-
-function createXaiRuntimeCredentialStore(
-  channelId: string,
-  initial: XaiOAuthCredentials,
-  onRefreshed?: PiAgentQueryOptions['onXaiOAuthCredentialsRefreshed'],
-) {
-  let credential: XaiRuntimeCredential | undefined = { type: 'oauth', ...rememberXaiOAuthCredentials(channelId, initial) }
-
-  return {
-    async read(providerId: string): Promise<XaiRuntimeCredential | undefined> {
-      return providerId === 'xai' ? credential : undefined
-    },
-    async list(): Promise<readonly { providerId: string; type: 'oauth' }[]> {
-      return credential ? [{ providerId: 'xai', type: 'oauth' }] : []
-    },
-    async modify(
-      providerId: string,
-      fn: (current: XaiRuntimeCredential | undefined) => Promise<XaiRuntimeCredential | undefined>,
-    ): Promise<XaiRuntimeCredential | undefined> {
-      if (providerId !== 'xai' || !credential) return undefined
-      const previous = credential
-      const refreshed = await refreshXaiOAuthCredentialsSerial(
-        channelId,
-        credential,
-        async (latest) => {
-          const next = await fn({ type: 'oauth', ...latest })
-          if (!next) throw new Error('Pi xAI OAuth 刷新未返回凭据')
-          return { access: next.access, refresh: next.refresh, expires: next.expires }
-        },
-      )
-      credential = { type: 'oauth', ...refreshed }
-      if (
-        previous.access !== credential.access
-        || previous.refresh !== credential.refresh
-        || previous.expires !== credential.expires
-      ) {
-        try {
-          await onRefreshed?.(credential)
-        } catch (error) {
-          console.warn('[Pi xAI OAuth] 刷新后的凭据回写失败，将在下次执行前重试:', error)
-        }
-      }
-      return credential
-    },
-    async delete(providerId: string): Promise<void> {
-      if (providerId === 'xai') credential = undefined
-    },
-  }
-}
-
 /**
  * Pi 0.85.0 已在 catalog 中原生声明 experimental vision 变体。
  * 常规 Flash 的视觉能力仍由 Proma 已验证的渠道契约兜底，不改变实际模型 ID、协议或推理参数。
@@ -998,77 +815,9 @@ async function computeModelCapabilitySummary(
 }
 
 /** 将手动覆盖应用到已构建的目录模型（订阅渠道的内置模型路径）。 */
-function patchCatalogModelWithOverrides(
-  model: PiCatalogModel,
-  modelCapabilities: ModelCapabilityOverrides | undefined,
-): PiCatalogModel {
-  const overrides = normalizeModelCapabilityOverrides(modelCapabilities)
-  if (!overrides) return model
-  const next: PiCatalogModel = { ...model }
-  if (overrides.contextWindow !== undefined) next.contextWindow = overrides.contextWindow
-  if (overrides.maxOutputTokens !== undefined) next.maxTokens = overrides.maxOutputTokens
-  if (overrides.imageInput !== undefined) next.input = applyImageInputOverride([...model.input], overrides.imageInput)
-  if (overrides.reasoning !== undefined) {
-    next.reasoning = overrides.reasoning
-    if (!overrides.reasoning) next.thinkingLevelMap = undefined
-  }
-  return next
-}
 
-function normalizePiBaseUrl(baseUrl: string | undefined, provider: ProviderType, api = normalizePiApi(provider)): string | undefined {
-  if (!baseUrl) return undefined
-  const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, '')
-  if (api === 'anthropic-messages') {
-    return normalizeAnthropicBaseUrlForSdk(resolveAnthropicMessagesUrl(normalizedBaseUrl, provider))
-  }
-  if (api === 'openai-responses' || provider === 'custom') {
-    return normalizeOpenAIBaseUrlForSdk(normalizedBaseUrl)
-  }
-  // Pi 的 Google adapter 把 `model.baseUrl` 视为已包含 API 版本的完整根路径，
-  // 并明确禁用 Google SDK 自行追加 apiVersion。渠道配置仍以协议根
-  // `https://generativelanguage.googleapis.com` 保存；若这里直接传入，Agent 会请求
-  // `/models/...` 而不是 `/v1beta/models/...`，导致 404。Chat adapter 自己拼 v1beta，
-  // 因此只在 Pi runtime 注册时补齐，且保留用户已填写的 v1/v1beta（含代理路径）。
-  if (api === 'google-generative-ai' && !/\/v1(?:beta)?$/i.test(normalizedBaseUrl)) {
-    return `${normalizedBaseUrl}/v1beta`
-  }
-  return normalizedBaseUrl
-}
 
-function requiresPromaUserAgent(provider: ProviderType): boolean {
-  return provider === 'kimi-coding'
-    || provider === 'opencode-go-openai'
-    || provider === 'xiaomi-token-plan'
-    || provider === 'qwen-token-plan'
-    || provider === 'zhipu-coding'
-    || provider === 'zhipu-coding-team'
-}
 
-function buildPiRequestHeaders(
-  provider: ProviderType,
-  apiKey: string,
-  api: Api,
-  sessionId?: string,
-): PiRequestHeaders | undefined {
-  if (provider === 'opencode-go-openai') {
-    return {
-      Authorization: `Bearer ${apiKey}`,
-      'User-Agent': getPromaUserAgent(),
-      'x-opencode-session': sessionId?.trim() || 'proma-opencode-session',
-    }
-  }
-  if (api !== 'anthropic-messages') return undefined
-
-  const headers: PiRequestHeaders = {
-    Authorization: `Bearer ${apiKey}`,
-  }
-
-  if (requiresPromaUserAgent(provider)) {
-    headers['User-Agent'] = getPromaUserAgent()
-  }
-
-  return headers
-}
 
 /**
  * 解析出用于 Pi runtime 认证的真实 API token。
@@ -1078,9 +827,6 @@ function buildPiRequestHeaders(
  * 必须先提取其中的 apiKey，否则整串会被塞进 `Authorization: Bearer` 头导致 401。
  * 与渠道认证解析保持一致。
  */
-function resolvePiApiKey(provider: ProviderType, apiKey: string): string {
-  return provider === 'zhipu-coding-team' ? extractZhipuCodingTeamApiToken(apiKey) : apiKey
-}
 
 /**
  * 剥离模型 ID 上的 `[1m]` 扩展上下文后缀。
@@ -1094,22 +840,6 @@ function stripLegacyAgentSdkContextSuffix(modelId: string | undefined): string |
 }
 
 /** Preserve validated ChatGPT Codex Astra SKU request IDs without accepting near matches. */
-function createCodexAstraFamilyModel(
-  models: readonly PiCatalogModel[],
-  modelId: string,
-): PiCatalogModel | undefined {
-  if (!isGpt6AstraFamily(modelId)) return undefined
-
-  const baseline = findCatalogModelById(models, 'gpt-6-astra')
-  if (!baseline) return undefined
-  if (baseline.id === modelId) return baseline
-
-  return {
-    ...baseline,
-    id: modelId,
-    name: `GPT-6 Astra (${modelId})`,
-  }
-}
 
 function mergeCodexModels(models: readonly PiCatalogModel[]): PiCatalogModel[] {
   const merged = models.map((model) => ({ ...model }))
@@ -1160,91 +890,9 @@ async function getCodexCatalogModels(): Promise<PiCatalogModel[]> {
  * 因此将 Proma 已刷新过的完整凭据放入一次性内存 OAuth credential store，
  * 按真实 expires 刷新并回写 Proma，避免读写全局 ~/.pi 认证文件。
  */
-export async function buildCodexModel(sdk: PiSdk, input: CodexModelInput) {
-  if (!input.codexOAuthCredentials) {
-    throw new Error('ChatGPT (Codex) OAuth 凭据缺失，请重新登录')
-  }
-
-  const modelRuntime = await sdk.ModelRuntime.create({
-    credentials: createCodexRuntimeCredentialStore(
-      input.codexOAuthCredentials,
-      input.onCodexOAuthCredentialsRefreshed,
-    ),
-    allowModelNetwork: false,
-  })
-
-  const resolvedModelId = stripLegacyAgentSdkContextSuffix(input.model)
-  const runtimeModels = modelRuntime.getModels('openai-codex').filter(isSupportedCodexModel)
-  const codexModels = await getCodexCatalogModels()
-  const model = resolvedModelId
-    ? findCatalogModelById(codexModels, resolvedModelId)
-      ?? runtimeModels.find((candidate) => candidate.id === resolvedModelId)
-      ?? createCodexAstraFamilyModel(codexModels, resolvedModelId)
-    : runtimeModels[0]
-
-  if (!model) {
-    if (resolvedModelId) {
-      throw new Error(`未找到指定的 ChatGPT (Codex) 模型: ${resolvedModelId}`)
-    }
-    throw new Error('未找到可用的 ChatGPT (Codex) 模型，请确认已登录并升级 Pi 运行时')
-  }
-  return { modelRuntime, model }
-}
-
-/**
- * List Codex models through Pi's availability abstraction. Codex currently uses
- * Pi's catalog, while a future provider-level subscription filter will be honored automatically.
- */
-export async function listCodexModels(
-  credentials: CodexOAuthCredentials,
-): Promise<{ id: string; name: string }[]> {
-  const sdk = await import('@earendil-works/pi-coding-agent')
-  const modelRuntime = await sdk.ModelRuntime.create({
-    credentials: createCodexRuntimeCredentialStore(credentials),
-    allowModelNetwork: false,
-  })
-  return (await modelRuntime.getAvailable('openai-codex'))
-    .filter(isSupportedCodexModel)
-    .map((model) => ({ id: model.id, name: model.name }))
-}
-
 async function getXaiCatalogModels(): Promise<PiCatalogModel[]> {
   const { getModels } = await loadPiAiCompat()
   return [...getModels('xai')]
-}
-
-/**
- * 为 xAI（Grok/X 订阅）OAuth 渠道构建 Pi 内置模型。
- *
- * xAI 的 device-code token 不等同于 xAI API key，必须注入内存 CredentialStore
- * 并使用内置 `xai` provider，不能退回 registerProvider() 的 API key 路径。
- */
-async function buildXaiModel(sdk: PiSdk, input: XaiModelInput) {
-  if (!input.xaiOAuthCredentials || !input.channelId) {
-    throw new Error('xAI OAuth 凭据或渠道标识缺失，请重新登录')
-  }
-  const modelRuntime = await sdk.ModelRuntime.create({
-    credentials: createXaiRuntimeCredentialStore(
-      input.channelId,
-      input.xaiOAuthCredentials,
-      input.onXaiOAuthCredentialsRefreshed,
-    ),
-    allowModelNetwork: false,
-  })
-  const resolvedModelId = stripLegacyAgentSdkContextSuffix(input.model)
-  const xaiModels = await getXaiCatalogModels()
-  const model = (resolvedModelId ? modelRuntime.getModel('xai', resolvedModelId) : undefined)
-    ?? (resolvedModelId ? findCatalogModelById(xaiModels, resolvedModelId) : undefined)
-    ?? modelRuntime.getModels('xai')[0]
-  if (!model) {
-    throw new Error('未找到可用的 xAI（Grok）模型，请确认订阅已授权并升级 Pi 运行时')
-  }
-  return { modelRuntime, model }
-}
-
-/** 列出 Pi SDK 内置的 xAI（Grok）模型 ID，供订阅登录后拉取模型使用。 */
-export async function listXaiModels(): Promise<{ id: string; name: string }[]> {
-  return (await getXaiCatalogModels()).map((m) => ({ id: m.id, name: m.name }))
 }
 
 async function getGithubCopilotCatalogModels(): Promise<PiCatalogModel[]> {
@@ -1252,103 +900,4 @@ async function getGithubCopilotCatalogModels(): Promise<PiCatalogModel[]> {
   return [...getModels('github-copilot')]
 }
 
-/**
- * GitHub Copilot 的模型可见性由订阅套餐、组织策略和已启用模型决定。
- * 因此必须用携带凭据的 ModelRuntime 读取过滤后的目录，不能退回全量 catalog。
- */
-async function buildGithubCopilotModel(sdk: PiSdk, input: GithubCopilotModelInput) {
-  if (!input.githubCopilotOAuthCredentials) {
-    throw new Error('GitHub Copilot 登录凭据无效或缺失，请重新登录')
-  }
-  const modelRuntime = await sdk.ModelRuntime.create({
-    credentials: createGithubCopilotRuntimeCredentialStore(
-      input.githubCopilotOAuthCredentials,
-      input.onGithubCopilotOAuthCredentialsRefreshed,
-    ),
-    allowModelNetwork: false,
-  })
-  const resolvedModelId = stripLegacyAgentSdkContextSuffix(input.model)
-  const availableModels = await modelRuntime.getAvailable('github-copilot')
-  const model = resolvedModelId
-    ? availableModels.find((candidate) => candidate.id === resolvedModelId)
-    : availableModels[0]
-  if (!model) {
-    if (resolvedModelId) throw new Error(`GitHub Copilot 当前订阅不支持模型: ${resolvedModelId}`)
-    throw new Error('未找到可用的 GitHub Copilot 模型，请确认订阅已授权且至少启用一个模型')
-  }
-  return { modelRuntime, model }
-}
-
-/** 列出当前 GitHub Copilot 凭据实际允许使用的模型。 */
-export async function listGithubCopilotModels(credentials: GithubCopilotOAuthCredentials): Promise<{ id: string; name: string }[]> {
-  const sdk = await import('@earendil-works/pi-coding-agent')
-  const modelRuntime = await sdk.ModelRuntime.create({
-    credentials: createGithubCopilotRuntimeCredentialStore(credentials),
-    allowModelNetwork: false,
-  })
-  return (await modelRuntime.getAvailable('github-copilot')).map((model) => ({ id: model.id, name: model.name }))
-}
-
-export async function buildModel(sdk: PiSdk, input: PiAgentQueryOptions) {
-  // 订阅渠道使用 Pi 内置目录模型，手动覆盖在构建后统一补丁。
-  if (input.provider === 'openai-codex') {
-    const built = await buildCodexModel(sdk, input)
-    return { ...built, model: patchCatalogModelWithOverrides(built.model, input.modelCapabilities) }
-  }
-  if (input.provider === 'xai') {
-    const built = await buildXaiModel(sdk, input)
-    return { ...built, model: patchCatalogModelWithOverrides(built.model, input.modelCapabilities) }
-  }
-  if (input.provider === 'github-copilot') {
-    const built = await buildGithubCopilotModel(sdk, input)
-    return { ...built, model: patchCatalogModelWithOverrides(built.model, input.modelCapabilities) }
-  }
-  const providerName = `proma-${input.provider}-${input.sessionId}`
-  const resolvedApiKey = resolvePiApiKey(input.provider, input.apiKey)
-  // pi runtime 统一剥离历史 `[1m]` 后缀：无论上游从哪条路径传入，注册与查找都用干净 ID。
-  const resolvedModelId = stripLegacyAgentSdkContextSuffix(input.model)
-  const modelRuntime = await sdk.ModelRuntime.create({ allowModelNetwork: false })
-  const modelDefaults = await resolvePiModelDefaults({
-    provider: input.provider,
-    model: resolvedModelId,
-    modelCapabilities: input.modelCapabilities,
-  })
-  const useOpenCodeGoCatalogRoute = input.provider === 'opencode-go-openai'
-    && isOfficialOpenCodeGoBaseUrl(input.baseUrl)
-    && Boolean(modelDefaults.catalogBaseUrl)
-  const api = useOpenCodeGoCatalogRoute ? modelDefaults.api : normalizePiApi(input.provider)
-  const baseUrl = useOpenCodeGoCatalogRoute
-    ? modelDefaults.catalogBaseUrl!.trim().replace(/\/+$/, '')
-    : normalizePiBaseUrl(input.baseUrl, input.provider, api)
-  if (!baseUrl) {
-    throw new Error(`渠道 ${input.channelName ?? input.provider} 缺少 Base URL`)
-  }
-  const headers = buildPiRequestHeaders(input.provider, resolvedApiKey, api, input.sessionId)
-  const compat = {
-    ...modelDefaults.compat,
-    ...(supportsPiDeveloperRole(input.provider) ? {} : { supportsDeveloperRole: false }),
-  }
-  modelRuntime.registerProvider(providerName, {
-    name: input.channelName ?? providerName,
-    apiKey: resolvedApiKey,
-    ...(headers ? { headers } : {}),
-    api,
-    baseUrl,
-    models: [{
-      id: resolvedModelId ?? 'default',
-      name: resolvedModelId ?? 'Default',
-      api,
-      baseUrl,
-      reasoning: modelDefaults.reasoning,
-      ...(modelDefaults.thinkingLevelMap ? { thinkingLevelMap: modelDefaults.thinkingLevelMap } : {}),
-      ...(Object.keys(compat).length > 0 ? { compat } : {}),
-      input: modelDefaults.input,
-      cost: modelDefaults.cost,
-      contextWindow: modelDefaults.contextWindow,
-      maxTokens: modelDefaults.maxTokens,
-    }],
-  })
-  const model = modelRuntime.getModel(providerName, resolvedModelId ?? 'default')
-  if (!model) throw new Error(`Pi model registration failed: ${resolvedModelId ?? 'default'}`)
-  return { modelRuntime, model }
-}
+export { listCodexModels, listXaiModels, listGithubCopilotModels } from './kernel-model-registry'

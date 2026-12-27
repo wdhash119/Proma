@@ -22,6 +22,7 @@ import {
   createFlashShBashOperations,
   normalizeFlashShScript,
 } from './flash-sh-bash-operations'
+import { appendWindowsBaseModeInstruction, isKernelBashToolAvailable, selectKernelBuiltinShellTool } from './proma-system-prompt'
 
 // 适配器模块会间接触达 electron 单例。electron / node:os 的 mock 统一由
 // ../test-support/env-mocks 注册（完整形状 + 行为句柄）；本文件不依赖 app/dialog 的具体
@@ -29,10 +30,6 @@ import {
 // ../test-support/vision-relay-mock，不再在本文件里 mock.module）。
 reclaimEnvMocks()
 reclaimVisionRelayMock()
-
-const adapter = await import('./pi-agent-adapter')
-// 预加载 Pi SDK：首次 transpile 会吃满单测 5s 预算，放在用例外避免冷启动误报超时。
-const sdk = await import('@earendil-works/pi-coding-agent')
 
 afterEach(() => {
   // 本文件不依赖 electron / 视觉中继的具体行为，复位只是防止状态泄漏给同进程后续文件。
@@ -370,20 +367,20 @@ describe('flash-sh 收尾兜底', () => {
 
 describe('Pi 适配器 flash-sh 接线', () => {
   test('Given shellKind 为 flash-sh When 选择内置 Shell Then 使用 Bash 工具', () => {
-    expect(adapter.selectPiBuiltinShellTool('win32', createFlashShRuntimeEnv())).toBe('bash')
-    expect(adapter.isPiBashToolAvailable('win32', createFlashShRuntimeEnv())).toBe(true)
+    expect(selectKernelBuiltinShellTool('win32', createFlashShRuntimeEnv())).toBe('bash')
+    expect(isKernelBashToolAvailable('win32', createFlashShRuntimeEnv())).toBe(true)
   })
 
   test('Given Git Bash / WSL When 选择内置 Shell Then 行为保持不变', () => {
-    expect(adapter.selectPiBuiltinShellTool('win32', { shellKind: 'git-bash' })).toBe('bash')
-    expect(adapter.selectPiBuiltinShellTool('win32', { shellKind: 'wsl' })).toBe('bash')
-    expect(adapter.selectPiBuiltinShellTool('win32', undefined)).toBe('powershell')
-    expect(adapter.isPiBashToolAvailable('darwin', undefined)).toBe(true)
+    expect(selectKernelBuiltinShellTool('win32', { shellKind: 'git-bash' })).toBe('bash')
+    expect(selectKernelBuiltinShellTool('win32', { shellKind: 'wsl' })).toBe('bash')
+    expect(selectKernelBuiltinShellTool('win32', undefined)).toBe('powershell')
+    expect(isKernelBashToolAvailable('darwin', undefined)).toBe(true)
   })
 
   // Windows 专属文案：非 Windows 平台 appendWindowsBaseModeInstruction 原样返回，不能在这里断言。
   test.skipIf(!isWindows)('Given flash-sh 会话 When 注入系统提示 Then 说明 TTY、后台进程与 Terminal 边界', () => {
-    const prompt = adapter.appendWindowsBaseModeInstruction('BASE', createFlashShRuntimeEnv())
+    const prompt = appendWindowsBaseModeInstruction('BASE', createFlashShRuntimeEnv())
 
     expect(prompt.startsWith('BASE')).toBe(true)
     expect(prompt).toContain('<runtime_capabilities>')
@@ -395,7 +392,7 @@ describe('Pi 适配器 flash-sh 接线', () => {
   })
 
   test.skipIf(!isWindows)('Given 无可用 Bash 的 Windows When 注入系统提示 Then 不再误称只缺 Git Bash / WSL', () => {
-    const powershell = adapter.appendWindowsBaseModeInstruction('BASE', undefined)
+    const powershell = appendWindowsBaseModeInstruction('BASE', undefined)
 
     expect(powershell).toContain('PowerShell')
     expect(powershell).toContain('flash-sh')
@@ -403,17 +400,17 @@ describe('Pi 适配器 flash-sh 接线', () => {
   })
 
   test.skipIf(isWindows)('Given 非 Windows 平台 When 注入系统提示 Then 原样返回', () => {
-    expect(adapter.appendWindowsBaseModeInstruction('BASE', createFlashShRuntimeEnv())).toBe('BASE')
-    expect(adapter.appendWindowsBaseModeInstruction('BASE', undefined)).toBe('BASE')
+    expect(appendWindowsBaseModeInstruction('BASE', createFlashShRuntimeEnv())).toBe('BASE')
+    expect(appendWindowsBaseModeInstruction('BASE', undefined)).toBe('BASE')
   })
 
   test('Given Git Bash 会话 When 注入系统提示 Then 不追加 runtime_capabilities', () => {
-    expect(adapter.appendWindowsBaseModeInstruction('BASE', { env: {}, shellKind: 'git-bash' })).toBe('BASE')
+    expect(appendWindowsBaseModeInstruction('BASE', { env: {}, shellKind: 'git-bash' })).toBe('BASE')
   })
 
   test.skipIf(!hasFlashShBinary)('Given shellKind 为 flash-sh When 执行 Then 由 flash-sh 承接而非 Git Bash', async () => {
     const sink: string[] = []
-    const operations = adapter.createPromaBashOperations(sdk, createFlashShRuntimeEnv())
+    const operations = createFlashShBashOperations(FLASH_SH_PATH)
 
     const result = await operations.exec('echo $0', process.cwd(), {
       onData: (data) => { sink.push(data.toString('utf8')) },

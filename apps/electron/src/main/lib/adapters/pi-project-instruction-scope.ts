@@ -1,5 +1,4 @@
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import type { ContextWithSystemEvent, ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { normalizeProjectInstructionSessionState } from '@proma/shared'
 import type { ProjectInstructionSessionState, ProjectInstructionSourceSnapshot } from '@proma/shared'
 import {
@@ -30,8 +29,17 @@ interface ProjectInstructionScopeOptions {
   supportsMidConvoSystemMessages?: boolean
 }
 
-/** context_with_system 事件里的消息类型（避免直接依赖 pi-agent-core 的内部类型）。 */
-type ContextMessage = ContextWithSystemEvent['messages'][number]
+interface ContextMessage {
+  role?: string
+  content?: unknown
+  timestamp?: number
+}
+
+interface ScopeExtensionApi {
+  on(event: 'tool_call', handler: (event: { toolName: string; input: unknown }) => unknown): unknown
+  on(event: 'before_agent_start', handler: (event: { systemPrompt: string }) => unknown): unknown
+  on(event: 'context_with_system', handler: (event: { messages: ContextMessage[] }) => unknown): unknown
+}
 
 interface ScopedToolCall {
   toolName: string
@@ -192,7 +200,7 @@ export class ProjectInstructionScopeController {
     }
   }
 
-  createExtension(): (pi: ExtensionAPI) => void {
+  createExtension(): (pi: ScopeExtensionApi) => void {
     return (pi) => {
       // 路径工具只负责记录状态，始终返回放行（undefined），首次调用即可成功。
       pi.on('tool_call', (event) => this.beforeToolCall({

@@ -10,8 +10,8 @@
  */
 
 import { Type } from 'typebox'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import { defineKernelTool } from '@proma/agent-kernel'
+import type { KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
 import { getMainWindow } from './main-window-store'
 import type {
   AgentStreamPayload,
@@ -2526,8 +2526,8 @@ class FeishuBridge {
    * 构建绑定到当前群 chatId 的 Pi read-only custom tool。chatId 不暴露为模型参数，
    * 避免任意 tool call 越权读取其他群聊。
    */
-  private buildPiFeishuChatHistoryTool(chatId: string): ToolDefinition {
-    return {
+  private buildPiFeishuChatHistoryTool(chatId: string): KernelToolDefinition {
+    return defineKernelTool({
       name: 'mcp__feishu_chat__fetch_group_chat_history',
       label: '读取飞书群聊历史',
       description: '获取当前飞书群聊的更多历史消息。当需要补充群聊上下文时使用；返回发送者、时间和内容。',
@@ -2536,7 +2536,7 @@ class FeishuBridge {
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: '要获取的消息数量，默认 20，最多 50。' })),
         before_timestamp: Type.Optional(Type.Number({ description: '获取此 Unix 毫秒时间戳之前的消息，用于向前翻页。' })),
       }),
-      execute: async (_toolCallId, args): Promise<AgentToolResult<unknown>> => {
+      execute: async (args): Promise<KernelToolResult> => {
         const input = args && typeof args === 'object' ? args as Record<string, unknown> : {}
         const limit = typeof input.limit === 'number' ? input.limit : undefined
         const beforeTimestamp = typeof input.before_timestamp === 'number' ? input.before_timestamp : undefined
@@ -2545,7 +2545,7 @@ class FeishuBridge {
           return {
             content: [{ type: 'text', text: '没有更多历史消息。' }],
             details: { count: 0 },
-          } as AgentToolResult<unknown>
+          } as KernelToolResult
         }
 
         const oldestTimestamp = messages[0]?.createTime
@@ -2556,9 +2556,9 @@ class FeishuBridge {
             text: `${formatted}${oldestTimestamp ? `\n\n（如需更早的消息，使用 before_timestamp: ${oldestTimestamp}）` : ''}`,
           }],
           details: { count: messages.length, oldestTimestamp },
-        } as AgentToolResult<unknown>
+        } as KernelToolResult
       },
-    } as ToolDefinition
+    })
   }
 
   /**

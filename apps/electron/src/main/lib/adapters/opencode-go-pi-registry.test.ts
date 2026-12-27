@@ -1,34 +1,73 @@
+/**
+ * OpenCode Go 渠道模型路由（迁移自旧 Pi ModelRuntime 注册测试）。
+ *
+ * 新内核统一经 kernel-model-registry.buildKernelModel + PiAiGateway.registerApiKeyProvider，
+ * 这里用捕获型 fake gateway 验证协议路由、官方端点校验与请求头注入。
+ */
 import { describe, expect, test } from 'bun:test'
-import { buildModel, resolvePiImageInputCapability, resolvePiVisionRelayRoute } from './pi-model-registry'
+import type { PiAiGateway } from '@proma/agent-kernel'
+import { buildKernelModel, type KernelModel, type KernelModelBuildInput } from './kernel-model-registry'
 
-function createCapturingSdk() {
-  const registered: Array<{ name: string; config: Record<string, unknown> }> = []
-  const models = new Map<string, Record<string, unknown>>()
+interface RegisteredProvider {
+  id: string
+  api: string
+  baseUrl: string
+  headers?: Record<string, string>
+}
 
-  const sdk = {
-    ModelRuntime: {
-      create: async () => ({
-        registerProvider(name: string, config: Record<string, unknown>) {
-          registered.push({ name, config })
-          const list = Array.isArray(config.models) ? config.models : []
-          for (const model of list) {
-            models.set(`${name}:${model.id}`, model)
-          }
-        },
-        getModel(name: string, id: string) {
-          return models.get(`${name}:${id}`)
-        },
-      }),
-    },
-  }
-
+function catalogModel(id: string, api: string, baseUrl: string): Record<string, unknown> {
   return {
-    sdk: sdk as unknown as Parameters<typeof buildModel>[0],
-    registered,
+    id,
+    name: id,
+    api,
+    baseUrl,
+    provider: 'opencode-go',
+    reasoning: true,
+    input: ['text', 'image'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 64_000,
+    headers: {},
   }
 }
 
-function createInput(overrides: Record<string, unknown>): Parameters<typeof buildModel>[1] {
+function createCapturingGateway(): { gateway: PiAiGateway; registered: RegisteredProvider[] } {
+  const registered: RegisteredProvider[] = []
+  const builtinModels: Record<string, KernelModel[]> = {
+    'opencode-go': [
+      catalogModel('claude-haiku-5-5', 'anthropic-messages', 'https://opencode.ai/inference/go/anthropic'),
+      catalogModel('gpt-6-luna', 'openai-responses', 'https://opencode.ai/inference/go/openai/v1'),
+    ] as unknown as KernelModel[],
+  }
+  const gateway = {
+    async getBuiltinProviders() {
+      return ['opencode-go', 'opencode', 'google']
+    },
+    async getBuiltinModels(name: string) {
+      return builtinModels[name] ?? []
+    },
+    async registerApiKeyProvider(config: RegisteredProvider & { models: Array<Record<string, unknown>> }) {
+      registered.push({
+        id: config.id,
+        api: config.api,
+        baseUrl: config.baseUrl,
+        ...(config.headers ? { headers: config.headers } : {}),
+      })
+      const models = config.models.map((model) => ({
+        ...model,
+        api: model.api ?? config.api,
+        baseUrl: config.baseUrl,
+        provider: config.id,
+        headers: config.headers ?? {},
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }))
+      return { getModels: () => models }
+    },
+  } as unknown as PiAiGateway
+  return { gateway, registered }
+}
+
+function createInput(overrides: Partial<KernelModelBuildInput> = {}): KernelModelBuildInput {
   return {
     provider: 'opencode-go-openai',
     apiKey: 'oc_sk_test_key',
@@ -36,41 +75,40 @@ function createInput(overrides: Record<string, unknown>): Parameters<typeof buil
     model: 'claude-haiku-5-5',
     sessionId: 'sess-opencode-123',
     channelName: 'OpenCode Go',
-    workspacePath: '/tmp',
     ...overrides,
-  } as unknown as Parameters<typeof buildModel>[1]
+  }
 }
 
-describe('OpenCode Go Pi 模型注册与多协议路由', () => {
+describe('OpenCode Go 内核模型注册与多协议路由', () => {
   test('为官方端点请求自动附加 User-Agent 与稳定 x-opencode-session 头，并按目录路由原生协议', async () => {
-    const { sdk, registered } = createCapturingSdk()
+    const { gateway, registered } = createCapturingGateway()
 
-    const builtAnthropic = await buildModel(sdk, createInput({
+    const builtAnthropic = await buildKernelModel(gateway, createInput({
       model: 'claude-haiku-5-5',
       sessionId: 'sess-opencode-123',
     }))
 
-    expect(builtAnthropic.model.api).toBe('anthropic-messages')
-    expect(builtAnthropic.model.baseUrl).toBe('https://opencode.ai/inference/go/anthropic')
-    const headers = registered[0]?.config.headers as Record<string, string>
+    expect(builtAnthropic.api).toBe('anthropic-messages')
+    expect(builtAnthropic.baseUrl).toBe('https://opencode.ai/inference/go/anthropic')
+    const headers = registered[0]?.headers as Record<string, string>
     expect(headers.Authorization).toBe('Bearer oc_sk_test_key')
     expect(headers['User-Agent']).toMatch(/^Proma\//)
     expect(headers['x-opencode-session']).toBe('sess-opencode-123')
 
-    const builtResponses = await buildModel(sdk, createInput({
+    const builtResponses = await buildKernelModel(gateway, createInput({
       model: 'gpt-6-luna',
       sessionId: 'sess-opencode-456',
     }))
 
-    expect(builtResponses.model.api).toBe('openai-responses')
-    expect(builtResponses.model.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
-    expect((registered[1]?.config.headers as Record<string, string>)['x-opencode-session']).toBe('sess-opencode-456')
+    expect(builtResponses.api).toBe('openai-responses')
+    expect(builtResponses.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
+    expect(registered[1]?.headers?.['x-opencode-session']).toBe('sess-opencode-456')
   })
 
   test('第三方代理地址不改写为官方域名，回退到 OpenAI Chat Completions', async () => {
-    const { sdk } = createCapturingSdk()
+    const { gateway } = createCapturingGateway()
 
-    const built = await buildModel(sdk, createInput({
+    const built = await buildKernelModel(gateway, createInput({
       apiKey: 'oc_sk_proxy',
       baseUrl: 'https://proxy.example.com/opencode/v1',
       model: 'claude-haiku-5-5',
@@ -78,11 +116,12 @@ describe('OpenCode Go Pi 模型注册与多协议路由', () => {
       channelName: 'OpenCode Proxy',
     }))
 
-    expect(built.model.api).toBe('openai-completions')
-    expect(built.model.baseUrl).toBe('https://proxy.example.com/opencode/v1')
+    expect(built.api).toBe('openai-completions')
+    expect(built.baseUrl).toBe('https://proxy.example.com/opencode/v1')
   })
 
   test('视觉能力与 Vision Relay 正常识别 OpenCode Go 多模态模型', async () => {
+    const { resolvePiImageInputCapability, resolvePiVisionRelayRoute } = await import('./pi-model-registry')
     expect(await resolvePiImageInputCapability('opencode-go-openai', 'kimi-k3.1-pro')).toBe('supported')
     expect(await resolvePiImageInputCapability('opencode-go-openai', 'deepseek-v4-pro')).toBe('unsupported')
     expect(await resolvePiVisionRelayRoute('opencode-go-openai', 'kimi-k3.1-pro')).toEqual({
@@ -90,16 +129,16 @@ describe('OpenCode Go Pi 模型注册与多协议路由', () => {
     })
   })
 
-  test('Given 官方端点且模型仅在其它 provider 目录（gemini-2.5-pro）When 构建模型 Then 不借用第三方 baseUrl 防止跨域外发 Key', async () => {
-    const { sdk, registered } = createCapturingSdk()
-    const built = await buildModel(sdk, createInput({
+  test('Given 官方端点且模型仅在其他 provider 目录（gemini-2.5-pro）When 构建模型 Then 不借用第三方 baseUrl 防止跨域外发 Key', async () => {
+    const { gateway, registered } = createCapturingGateway()
+    const built = await buildKernelModel(gateway, createInput({
       model: 'gemini-2.5-pro',
       sessionId: 'sess-foreign-catalog',
     }))
 
-    expect(built.model.api).toBe('openai-completions')
-    expect(built.model.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
-    const config = registered[0]?.config as { baseUrl?: string; headers?: Record<string, string> } | undefined
+    expect(built.api).toBe('openai-completions')
+    expect(built.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
+    const config = registered[0]
     expect(config?.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
     expect(config?.headers?.Authorization).toBe('Bearer oc_sk_test_key')
   })

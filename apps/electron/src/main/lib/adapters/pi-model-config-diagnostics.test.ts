@@ -1,35 +1,8 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { describe, expect, test } from 'bun:test'
 import {
   createPiModelConfigWarningReporter,
   extractModelConfigWarning,
-  type PiModelConfigDiagnosticsSource,
 } from './pi-model-config-diagnostics'
-
-interface RealModelRuntimeModule {
-  ModelRuntime: {
-    create: (options: { modelsPath: string; allowModelNetwork: false }) => Promise<PiModelConfigDiagnosticsSource>
-  }
-}
-
-/** 绕开 Bun 对 pi-coding-agent 顶层桶文件的跨文件 mock，但执行真实实现。 */
-async function createRealModelRuntime(modelsPath: string): Promise<PiModelConfigDiagnosticsSource> {
-  const require = createRequire(import.meta.url)
-  const packageJsonPath = require.resolve('@earendil-works/pi-coding-agent/package.json')
-  const moduleUrl = pathToFileURL(join(dirname(packageJsonPath), 'dist', 'core', 'model-runtime.js')).href
-  const { ModelRuntime } = await import(moduleUrl) as RealModelRuntimeModule
-  return ModelRuntime.create({ modelsPath, allowModelNetwork: false })
-}
-
-const temporaryRoots: string[] = []
-
-afterEach(() => {
-  for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true })
-})
 
 describe('Pi 模型配置诊断', () => {
   test('Given 正常 runtime When 没有配置错误 Then 不报告', () => {
@@ -69,16 +42,11 @@ describe('Pi 模型配置诊断', () => {
     expect(warnings).toEqual(['Provider "proma-deepseek-session-a": invalid override'])
   })
 
-  test('Given 临时非法 models.json When 真实 ModelRuntime 读取 Then 得到可见 warning', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'proma-model-diagnostics-'))
-    temporaryRoots.push(root)
-    const modelsPath = join(root, 'models.json')
-    writeFileSync(modelsPath, '{ "providers": { ', 'utf8')
-
-    const runtime = await createRealModelRuntime(modelsPath)
-    const warning = extractModelConfigWarning(runtime.getError())
+  test('Given models.json 解析失败 When 提取诊断 Then 保留失败原因与文件路径', () => {
+    const error = 'Failed to parse models.json: Unexpected end of JSON input\n\nFile: C:\\tmp\\models.json'
+    const warning = extractModelConfigWarning(error)
     expect(warning).toContain('Failed to parse models.json')
-    expect(warning).toContain(modelsPath)
+    expect(warning).toContain('models.json')
   })
 
   test('Given 诊断读取自身失败 When 报告 Then 不影响会话', () => {

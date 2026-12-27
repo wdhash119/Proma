@@ -1,4 +1,3 @@
-import type { AfterProviderResponseEvent, ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import type { PiRetryUpdate } from './pi-retry-control'
 
 /**
@@ -10,10 +9,10 @@ import type { PiRetryUpdate } from './pi-retry-control'
  * - 只把确定信息（HTTP 状态、`Retry-After` 语义、本轮响应序号、观测时间）转成结构化回调，
  *   由调用方决定如何呈现；本模块不推断原因、不计算新的重试策略。
  *
- * 事件时序（依据 `@earendil-works/pi-coding-agent@1.10.0` 与 `@earendil-works/pi-ai` 源码）：
+ * 事件时序（依据旧 Pi coding-agent 与 pi-ai 源码）：
  * 1. `createAgentSession` 把 `onResponse` 挂到 Agent 配置上（`core/sdk.js`
  *    `handleProviderResponse`），仅当注册了 `after_provider_response` handler 时才 emit。
- * 2. `@earendil-works/pi-agent-core` 的 `streamAssistantResponse` 以
+ * 2. 旧 Pi agent-core 的 `streamAssistantResponse` 以
  *    `streamFunction(model, context, { ...config, ... })` 调用 provider stream，
  *    因此 `onResponse` 会随 options 一起传入自定义 streamFunction（含 Codex Fast Mode 的包装）。
  * 3. provider 传输层在拿到 HTTP 响应时立刻 await `options.onResponse({ status, headers })`，
@@ -239,6 +238,15 @@ export function createProviderResponseTracker(now: () => number = Date.now): {
   }
 }
 
+interface AfterProviderResponseEvent {
+  readonly status: number
+  readonly headers: Record<string, string> | undefined
+}
+
+interface ProviderResponseObserverApi {
+  on(event: 'after_provider_response', handler: (event: AfterProviderResponseEvent) => void): unknown
+}
+
 export interface ProviderResponseObserverOptions {
   /** 本轮标识，供调用方关联观测；当前 renderer 不直接接收该字段。 */
   readonly runStartedAt: number
@@ -258,13 +266,13 @@ export interface ProviderResponseObserverOptions {
  */
 export function createProviderResponseObserverExtension(
   options: ProviderResponseObserverOptions,
-): (pi: ExtensionAPI) => void {
+): (pi: ProviderResponseObserverApi) => void {
   const readNow = options.now ?? ((): number => Date.now())
   const reportError = options.onObserverError ?? ((error: unknown): void => {
     console.warn('[provider-response-observer] 观测回调失败:', error)
   })
 
-  return (pi: ExtensionAPI): void => {
+  return (pi: ProviderResponseObserverApi): void => {
     let responseIndex = 0
     let previous: ProviderResponseSnapshot | undefined
 

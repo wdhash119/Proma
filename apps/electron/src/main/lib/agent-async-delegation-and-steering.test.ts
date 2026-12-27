@@ -46,10 +46,6 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
   }
 }
 
-const fakeSdk = {
-  defineTool: <T extends Record<string, unknown>>(def: T): T => def,
-} as unknown as typeof import('@earendil-works/pi-coding-agent')
-
 type ToolDef = {
   name: string
   execute: (toolCallId: string, params: unknown, signal?: AbortSignal) => Promise<{
@@ -60,9 +56,19 @@ type ToolDef = {
 }
 
 function getTool(tools: unknown[], name: string): ToolDef {
-  const found = (tools as ToolDef[]).find((t) => t.name === name)
+  const found = (tools as Array<{
+    name: string
+    execute: (params: unknown, context: { toolCallId: string; signal?: AbortSignal }) => Promise<{
+      content: Array<{ type: 'text'; text: string }>
+      details?: unknown
+      isError?: boolean
+    }>
+  }>).find((t) => t.name === name)
   if (!found) throw new Error(`Tool not found: ${name}`)
-  return found
+  return {
+    name: found.name,
+    execute: (toolCallId, params, signal) => found.execute(params, { toolCallId, ...(signal ? { signal } : {}) }),
+  }
 }
 
 function parseToolPayload(result: { content: Array<{ type: 'text'; text: string }> }): Record<string, unknown> {
@@ -162,7 +168,7 @@ describe('异步委派事件与即时 Steering', () => {
       })
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,
@@ -216,7 +222,7 @@ describe('异步委派事件与即时 Steering', () => {
       })
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,
@@ -271,7 +277,7 @@ describe('异步委派事件与即时 Steering', () => {
       })
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,
@@ -308,27 +314,30 @@ describe('异步委派事件与即时 Steering', () => {
     finishChild()
   })
 
-  test('Given 主进程与 PiAdapter 接线 When 检查契约 Then 具备用户消息让出等待、启动窗口重试与流/压缩即时中断', () => {
+  test('Given 主进程与 KernelAdapter 接线 When 检查契约 Then 具备用户消息让出等待、启动窗口重试与原生即时中断', () => {
     const serviceSource = readFileSync(join(import.meta.dir, 'agent-service.ts'), 'utf8')
-    const adapterSource = readFileSync(join(import.meta.dir, 'adapters', 'pi-agent-adapter.ts'), 'utf8')
+    const adapterSource = readFileSync(join(import.meta.dir, 'adapters', 'proma-kernel-adapter.ts'), 'utf8')
+    const loopSource = readFileSync(join(import.meta.dir, '../../../../../packages/agent-kernel/src/loop/agent-loop.ts'), 'utf8')
 
     expect(serviceSource).toContain('yieldDelegationWaitersForUser')
     expect(serviceSource).toContain('interrupt: opts?.interrupt ?? true')
 
-    expect(adapterSource).toContain('session.isStreaming || session.isCompacting')
-    expect(adapterSource).toContain('active.pendingInterruptPrompts.length > 0 && !currentInterrupt')
+    expect(adapterSource).toContain('if (options?.interrupt) {')
+    expect(adapterSource).toContain('session.interrupt(userMessage)')
+    expect(loopSource).toContain('interrupt(nextPrompt?: string | KernelUserMessage)')
+    expect(loopSource).toContain('this.interruptRequested = true')
   })
 
-  test('Given 抢占式 steering 与 headless 启动窗口 When 检查修复契约 Then 抢占指令进入下一轮 prompt 且 headless 运行占用启动槽位', () => {
+  test('Given 抢占式 steering 与 headless 启动窗口 When 检查修复契约 Then 抢占指令进入下一轮 input 且 headless 运行占用启动槽位', () => {
     const serviceSource = readFileSync(join(import.meta.dir, 'agent-service.ts'), 'utf8')
-    const adapterSource = readFileSync(join(import.meta.dir, 'adapters', 'pi-agent-adapter.ts'), 'utf8')
+    const adapterSource = readFileSync(join(import.meta.dir, 'adapters', 'proma-kernel-adapter.ts'), 'utf8')
+    const loopSource = readFileSync(join(import.meta.dir, '../../../../../packages/agent-kernel/src/loop/agent-loop.ts'), 'utf8')
 
-    // P0：抢占分支必须把挂起的 steering 指令装回 nextPrompt/nextInterrupt，
-    // 不能只置 interrupting 就 continue（此时 nextPrompt 已为空，while 循环会直接退出并丢单）。
-    const preemptStart = adapterSource.indexOf('active.pendingInterruptPrompts.length > 0 && !currentInterrupt')
-    const preemptBlock = adapterSource.slice(preemptStart, adapterSource.indexOf('await session.prompt(prompt', preemptStart))
-    expect(preemptBlock).toContain('nextInterrupt = preemptingInterrupt')
-    expect(preemptBlock).toContain('nextPrompt = { content: preemptingInterrupt.content, skipSkillExpansion: true }')
+    // P0：抢占指令由内核 interrupt() 进入下一轮 input 队列，不能只标记中断后丢单。
+    expect(adapterSource).toContain('if (options?.interrupt) {')
+    expect(adapterSource).toContain('active.interrupting = true')
+    expect(adapterSource).toContain('session.interrupt(userMessage)')
+    expect(loopSource).toContain('this.pendingInterrupts.push(this.normalizeUserMessage(nextPrompt))')
 
     // P1：headless（委派 / 外部 Bridge）运行在进入 orchestrator.activeSessions 之前必须占用启动槽位，
     // 使 setAgentSteerer 的启动窗口等待对委派子会话同样生效。
@@ -353,7 +362,7 @@ describe('异步委派事件与即时 Steering', () => {
       })
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,
@@ -421,7 +430,7 @@ describe('异步委派事件与即时 Steering', () => {
       })
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,
@@ -469,7 +478,7 @@ describe('异步委派事件与即时 Steering', () => {
       })
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,
@@ -527,7 +536,7 @@ describe('异步委派事件与即时 Steering', () => {
       callbacks.onComplete([])
     })
 
-    const tools = buildPiCollaborationTools(fakeSdk, {
+    const tools = buildPiCollaborationTools({
       sessionId: parent.id,
       channelId,
       modelId,

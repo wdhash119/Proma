@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { ProjectedSessionEntry } from '@earendil-works/pi-coding-agent'
+import type { ProjectedSessionEntry } from '@proma/agent-kernel'
 import { PenroFoldRuntime } from './live-compact-penro-fold'
 import { LiveCompactRecallStore } from './live-compact-recall-store'
 

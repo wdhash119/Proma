@@ -1,11 +1,10 @@
 /**
- * P4：会话级 Live Compact 开关的中途生效链行为测试。
+ * 会话级 Live Compact 开关的中途生效链行为测试。
  *
  * 覆盖三层真实行为：
- * 1. `applyLiveCompactEnabled` 的 ref 身份语义（工厂闭包必须继续读到新值）；
- * 2. `PiAgentAdapter.setLiveCompactEnabled` 改的是共享引用，而不是换对象；
- * 3. `PiUtilityAdapter.setLiveCompactEnabled` 走的是既有 query 控制 RPC 范式
- *    （fake client 记录 method 与 payload，模拟 MessagePort 边界）。
+ * 1. `PromaKernelAdapter.setLiveCompactEnabled` 就地改写活跃会话共享引用并联动 reserve 更新；
+ * 2. 本会话没有 Live Compact 引用时不创建也不报错；
+ * 3. `PiUtilityAdapter.setLiveCompactEnabled` 走 query 控制 RPC（模拟 MessagePort 边界）。
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -19,12 +18,8 @@ import {
   resetAgentRuntimeClientMock,
 } from '../test-support/agent-runtime-client-mock'
 import { reclaimEnvMocks, resetEnvMocks } from '../test-support/env-mocks'
-import type { PiAgentQueryOptions } from './pi-agent-adapter'
+import type { PromaKernelQueryOptions } from './proma-kernel-adapter'
 
-// 本文件经 pi-agent-adapter 间接触达 electron 单例（真实的 electron 测试包不导出 shell），
-// 所以和其余已迁移文件一样先抢 electron / node:os 的注册槽。主进程 ↔ utility 运行时客户端
-// 走 ../test-support/agent-runtime-client-mock 的单点假实现；本文件需要「查询保持运行中」
-// 的语义（默认行为），因此不声明 onQueryStart 剧本。两者都必须写在动态加载业务模块之前。
 reclaimEnvMocks()
 reclaimAgentRuntimeClientMock()
 
@@ -33,14 +28,13 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  // 本文件不依赖 electron 的具体行为，复位只是防止状态泄漏给同进程后续文件。
   resetEnvMocks()
 })
 
 const { PiUtilityAdapter } = await import('./pi-utility-adapter')
-const { PiAgentAdapter, applyLiveCompactEnabled } = await import('./pi-agent-adapter')
+const { PromaKernelAdapter } = await import('./proma-kernel-adapter')
 
-function createQueryInput(): PiAgentQueryOptions {
+function createQueryInput(): PromaKernelQueryOptions {
   return {
     sessionId: 'session-1',
     prompt: '你好',
@@ -61,58 +55,39 @@ function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-describe('Live Compact 开关引用（query 起点刷新）', () => {
-  test('Given 已有开关引用 When 两轮 query 传入不同生效态 Then 复用同一对象并就地刷新', () => {
-    const session: { liveCompact?: { enabled: boolean } } = {}
-
-    const first = applyLiveCompactEnabled(session, true)
-    expect(first.enabled).toBe(true)
-
-    // 第二轮：模拟下一轮 query 解析出关闭
-    const second = applyLiveCompactEnabled(session, false)
-
-    expect(second).toBe(first)
-    expect(session.liveCompact).toBe(first)
-    expect(first.enabled).toBe(false)
-  })
-
-  test('Given 开局关闭 When 第二轮解析出开启 Then 已有引用被打开而不是被替换', () => {
-    const session: { liveCompact?: { enabled: boolean } } = {}
-    const initial = applyLiveCompactEnabled(session, false)
-
-    const refreshed = applyLiveCompactEnabled(session, true)
-
-    expect(refreshed).toBe(initial)
-    expect(initial.enabled).toBe(true)
-  })
-})
-
-describe('PiAgentAdapter 运行中刷新开关', () => {
-  test('Given 运行中会话已加载工厂 When 推送关闭 Then 共享引用被就地改写', async () => {
-    const adapter = new PiAgentAdapter()
-    // 直接注入运行态：只验证 setter 对共享引用的语义，不启动真实 Pi 会话。
-    const liveCompact = { enabled: true }
+describe('PromaKernelAdapter 运行中刷新开关', () => {
+  test('Given 运行中会话已有 Live Compact 引用 When 推送关闭 Then 共享引用就地改写并联动 reserve', async () => {
+    const adapter = new PromaKernelAdapter()
+    const liveCompactEnabled = { enabled: true }
+    const appliedReserve: boolean[] = []
     const activeSessions = (adapter as unknown as {
-      activeSessions: Map<string, { liveCompact?: { enabled: boolean } }>
+      activeSessions: Map<string, {
+        liveCompactEnabled?: { enabled: boolean }
+        updateNativeCompactionReserve?: (enabled: boolean) => void
+      }>
     }).activeSessions
-    activeSessions.set('session-1', { liveCompact })
+    activeSessions.set('session-1', {
+      liveCompactEnabled,
+      updateNativeCompactionReserve: (enabled) => appliedReserve.push(enabled),
+    })
 
     await adapter.setLiveCompactEnabled('session-1', false)
 
-    expect(liveCompact.enabled).toBe(false)
-    expect(activeSessions.get('session-1')?.liveCompact).toBe(liveCompact)
+    expect(liveCompactEnabled.enabled).toBe(false)
+    expect(activeSessions.get('session-1')?.liveCompactEnabled).toBe(liveCompactEnabled)
+    expect(appliedReserve).toEqual([false])
   })
 
-  test('Given 本轮未加载工厂 When 推送开启 Then 不创建引用也不报错', async () => {
-    const adapter = new PiAgentAdapter()
+  test('Given 本轮未加载 Live Compact When 推送开启 Then 不创建引用也不报错', async () => {
+    const adapter = new PromaKernelAdapter()
     const activeSessions = (adapter as unknown as {
-      activeSessions: Map<string, { liveCompact?: { enabled: boolean } }>
+      activeSessions: Map<string, { liveCompactEnabled?: { enabled: boolean } }>
     }).activeSessions
     activeSessions.set('session-2', {})
 
     await adapter.setLiveCompactEnabled('session-2', true)
 
-    expect(activeSessions.get('session-2')?.liveCompact).toBeUndefined()
+    expect(activeSessions.get('session-2')?.liveCompactEnabled).toBeUndefined()
   })
 })
 
@@ -134,7 +109,6 @@ describe('PiUtilityAdapter 中途推送 RPC', () => {
       },
     ])
 
-    // 收尾：abort 让 fake 推 query.end，避免悬挂的迭代器留在事件循环里。
     await adapter.abort('session-1')
     await firstNext
   })

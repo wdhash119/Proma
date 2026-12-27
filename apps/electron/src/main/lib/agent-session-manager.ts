@@ -15,6 +15,7 @@ import { writeJsonFileAtomic, writeTextFileAtomic, readJsonFileSafe } from './sa
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { rmSyncWithRetry, renameWithRetry } from './fs-retry'
+import { SessionTreeStore, isLegacyPiSessionFile, readLegacyPiSession } from '@proma/agent-kernel'
 import { retirePiSessionArtifact } from './pi-artifact-retirement'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -1416,6 +1417,39 @@ export async function forkAgentSession(input: ForkSessionInput): Promise<AgentSe
   return forkPiAgentSession(sourceMeta, input)
 }
 
+/** 打开单源会话树；旧 Pi JSONL 先只读升级为同目录 .proma-v2.jsonl，绝不修改源文件。 */
+function openKernelSessionStore(filePath: string, cwd: string): SessionTreeStore {
+  if (!isLegacyPiSessionFile(filePath)) return SessionTreeStore.open(filePath)
+  const upgradedPath = filePath.replace(/\.jsonl$/i, '') + '.proma-v2.jsonl'
+  if (existsSync(upgradedPath)) return SessionTreeStore.open(upgradedPath)
+  return readLegacyPiSession(filePath).exportAsV2(upgradedPath, { cwd })
+}
+
+function resolveKernelBranchEntryId(
+  store: SessionTreeStore,
+  meta: AgentSessionMeta,
+  messageUuid: string,
+): string | undefined {
+  const mapped = meta.piEntryBindings?.[messageUuid]
+  if (mapped && store.getEntries().some((entry) => entry.id === mapped)) return mapped
+  return store.findEntryByMessageUuid(messageUuid)?.id
+}
+
+function createForkedSessionFilePath(sessionDir: string, suffix: string): string {
+  return join(sessionDir, `${Date.now()}_${suffix}_${randomUUID().slice(0, 8)}.jsonl`)
+}
+
+function collectKernelEntryBindings(store: SessionTreeStore): Record<string, string> {
+  const bindings: Record<string, string> = {}
+  for (const entry of store.getEntries()) {
+    if (entry.type !== 'message') continue
+    if (entry.message.role === 'assistant' || entry.message.role === 'toolResult') {
+      bindings[entry.uuid] = entry.id
+    }
+  }
+  return bindings
+}
+
 /**
  * Pi 的 session 是 append-only tree。分叉必须由 SessionManager 导出目标 branch，
  * 不能只复制 Proma 的展示 JSONL，否则下一轮 resume 仍会看到被截断的上下文。
@@ -1423,8 +1457,6 @@ export async function forkAgentSession(input: ForkSessionInput): Promise<AgentSe
 async function forkPiAgentSession(sourceMeta: AgentSessionMeta, input: ForkSessionInput): Promise<AgentSessionMeta> {
   const targetUuid = input.upToMessageUuid
   if (!targetUuid) throw new Error('Pi 分叉需要指定一条已完成的 assistant 消息')
-  const entryId = sourceMeta.piEntryBindings?.[targetUuid]
-  if (!entryId) throw new Error('该 Pi 历史消息尚无 entry ID 映射，无法安全分叉；请在新版 Proma 中继续一次对话后再试')
   if (!sourceMeta.piSessionFile || !existsSync(sourceMeta.piSessionFile)) {
     throw new Error('未找到 Pi session artifact，无法安全分叉')
   }
@@ -1452,21 +1484,24 @@ async function forkPiAgentSession(sourceMeta: AgentSessionMeta, input: ForkSessi
   const destWorkbenchDir = resolveAgentWorkbenchDir(workspace, newMeta.id)
 
   try {
-    const sdk = await import('@earendil-works/pi-coding-agent')
     const sessionDir = join(getSdkConfigDir(), 'sessions')
-    const sourceManager = sdk.SessionManager.open(sourceMeta.piSessionFile, sessionDir, sourceDir)
-    const branchFile = sourceManager.createBranchedSession(entryId)
-    if (!branchFile || !existsSync(branchFile)) {
-      throw new Error('Pi 未能生成分叉 session artifact')
+    const sourceStore = openKernelSessionStore(sourceMeta.piSessionFile, sourceDir ?? process.cwd())
+    const targetEntryId = resolveKernelBranchEntryId(sourceStore, sourceMeta, targetUuid)
+    if (!targetEntryId) {
+      throw new Error('该 Pi 历史消息尚无 entry ID 映射，无法安全分叉；请在新版 Proma 中继续一次对话后再试')
     }
-    const forkedManager = sdk.SessionManager.forkFrom(branchFile, destDir ?? sourceDir ?? process.cwd(), sessionDir)
-    const piSessionFile = forkedManager.getSessionFile()
-    if (!piSessionFile || !existsSync(piSessionFile)) throw new Error('Pi 分叉 artifact 校验失败')
+    const piSessionFile = createForkedSessionFilePath(sessionDir, newMeta.id)
+    const forkedStore = sourceStore.forkBranch(targetEntryId, piSessionFile, {
+      cwd: destDir ?? sourceDir ?? process.cwd(),
+    })
+    if (!existsSync(piSessionFile)) throw new Error('Pi 分叉 artifact 校验失败')
     // 新 branch 只包含分叉点之前的 entry；不能把源树后续 turn 的映射带入 metadata。
-    const branchBindings = Object.fromEntries(
-      Object.entries(sourceMeta.piEntryBindings ?? {})
-        .filter(([, mappedEntryId]) => Boolean(forkedManager.getEntry(mappedEntryId))),
-    )
+    const forkedEntryIds = new Set(forkedStore.getEntries().map((entry) => entry.id))
+    const sourceBindings = sourceMeta.piEntryBindings ?? {}
+    const branchBindings = Object.keys(sourceBindings).length > 0
+      ? Object.fromEntries(Object.entries(sourceBindings).filter(([, mappedEntryId]) => forkedEntryIds.has(mappedEntryId)))
+      : collectKernelEntryBindings(forkedStore)
+    const forkedSessionId = forkedStore.getHeader().sessionId
 
     const explorationMeta = input.explorationSourceLabel ? {
       explorationParentSessionId: sourceMeta.id,
@@ -1474,7 +1509,7 @@ async function forkPiAgentSession(sourceMeta: AgentSessionMeta, input: ForkSessi
       explorationSourceLabel: input.explorationSourceLabel,
     } : {}
     updateAgentSessionMeta(newMeta.id, {
-      sdkSessionId: forkedManager.getSessionId(),
+      sdkSessionId: forkedSessionId,
       piSessionFile,
       piEntryBindings: branchBindings,
       activeWorktree: sourceActiveWorktree,
@@ -1485,7 +1520,7 @@ async function forkPiAgentSession(sourceMeta: AgentSessionMeta, input: ForkSessi
       ...(sourceMeta.delegationPolicy ? { delegationPolicy: sourceMeta.delegationPolicy } : {}),
       ...explorationMeta,
     })
-    newMeta.sdkSessionId = forkedManager.getSessionId()
+    newMeta.sdkSessionId = forkedSessionId
     newMeta.piSessionFile = piSessionFile
     newMeta.piEntryBindings = branchBindings
     newMeta.activeWorktree = sourceActiveWorktree
@@ -1547,15 +1582,15 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
       }
       throw error
     }
-    // metadata 提交成功后才清理/登记旧 artifact；失败回滚时旧数据完全不受影响。
-    removeLiveCompactSidecar(previousPiSessionFile)
-    retirePiSessionArtifact(previousPiSessionFile)
+    // metadata 提交成功后才清理/登记旧 artifact；旧 Pi JSONL 只读保留，绝不删除或改写。
+    if (previousPiSessionFile && !isLegacyPiSessionFile(previousPiSessionFile)) {
+      removeLiveCompactSidecar(previousPiSessionFile)
+      retirePiSessionArtifact(previousPiSessionFile)
+    }
     console.log(`[Agent 会话] Pi 会话已回退至初始空状态: sessionId=${sessionId}`)
     return 0
   }
 
-  const entryId = meta.piEntryBindings?.[assistantMessageUuid]
-  if (!entryId) throw new Error('该 Pi 历史消息尚无 entry ID 映射，无法安全回退')
   if (!meta.piSessionFile || !existsSync(meta.piSessionFile)) throw new Error('未找到 Pi session artifact，无法安全回退')
 
   if (!existsSync(filePath)) throw new Error(`[Agent 会话] 截断失败: 会话消息文件不存在, sessionId=${sessionId}`)
@@ -1568,28 +1603,36 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
 
   const workspace = meta.workspaceId ? getAgentWorkspace(meta.workspaceId) : undefined
   const cwd = resolveAgentCwd(workspace, meta.id, meta.agentCwdMode, meta.activeWorktree) ?? process.cwd()
-  const sdk = await import('@earendil-works/pi-coding-agent')
-  const manager = sdk.SessionManager.open(meta.piSessionFile, join(getSdkConfigDir(), 'sessions'), cwd)
-  const branchFile = manager.createBranchedSession(entryId)
-  if (!branchFile || !existsSync(branchFile)) throw new Error('Pi 未能生成回退 session artifact')
-  const rewindManager = sdk.SessionManager.open(branchFile, join(getSdkConfigDir(), 'sessions'), cwd)
+  const sessionDir = join(getSdkConfigDir(), 'sessions')
+  const sourceStore = openKernelSessionStore(meta.piSessionFile, cwd)
+  const targetEntryId = resolveKernelBranchEntryId(sourceStore, meta, assistantMessageUuid)
+  if (!targetEntryId) throw new Error('该 Pi 历史消息尚无 entry ID 映射，无法安全回退')
+  const branchFile = createForkedSessionFilePath(sessionDir, sessionId)
+  const rewindStore = sourceStore.forkBranch(targetEntryId, branchFile, { cwd })
+  if (!existsSync(branchFile)) throw new Error('Pi 未能生成回退 session artifact')
   const retainedAssistantUuids = new Set(
     kept.flatMap((message) => {
       const candidate = message as { uuid?: unknown; type?: unknown }
       return candidate.type === 'assistant' && typeof candidate.uuid === 'string' ? [candidate.uuid] : []
     }),
   )
-  const retainedBindings = Object.fromEntries(
-    Object.entries(meta.piEntryBindings ?? {}).filter(([messageUuid, mappedEntryId]) =>
-      retainedAssistantUuids.has(messageUuid) && Boolean(rewindManager.getEntry(mappedEntryId))),
-  )
+  const branchEntryIds = new Set(rewindStore.getEntries().map((entry) => entry.id))
+  const sourceBindings = meta.piEntryBindings ?? {}
+  const retainedBindings = Object.keys(sourceBindings).length > 0
+    ? Object.fromEntries(
+        Object.entries(sourceBindings).filter(([messageUuid, mappedEntryId]) =>
+          retainedAssistantUuids.has(messageUuid) && branchEntryIds.has(mappedEntryId)),
+      )
+    : Object.fromEntries(
+        Object.entries(collectKernelEntryBindings(rewindStore)).filter(([messageUuid]) => retainedAssistantUuids.has(messageUuid)),
+      )
 
   const previousPiSessionFile = meta.piSessionFile
   writeTextFileAtomic(filePath, truncatedContent)
   invalidateSdkMessagesCache(filePath)
   try {
     updateAgentSessionMeta(sessionId, {
-      sdkSessionId: rewindManager.getSessionId(),
+      sdkSessionId: rewindStore.getHeader().sessionId,
       piSessionFile: branchFile,
       piEntryBindings: retainedBindings,
     })
@@ -1603,11 +1646,13 @@ export async function rewindPiAgentSession(sessionId: string, assistantMessageUu
 
   // 新 branch artifact 已被 metadata 引用；旧 artifact 先删 Proma sidecar，再登记延迟回收。
   if (previousPiSessionFile && previousPiSessionFile !== branchFile) {
-    removeLiveCompactSidecar(previousPiSessionFile)
-    retirePiSessionArtifact(previousPiSessionFile)
+    if (!isLegacyPiSessionFile(previousPiSessionFile)) {
+      removeLiveCompactSidecar(previousPiSessionFile)
+      retirePiSessionArtifact(previousPiSessionFile)
+    }
   }
 
-  console.log(`[Agent 会话] Pi 会话已回退: sessionId=${sessionId}, 保留 ${kept.length}/${originalMessages.length} 条`)
+  console.log(`[Agent 会话] 内核会话已回退: sessionId=${sessionId}, 保留 ${kept.length}/${originalMessages.length} 条`)
   return kept.length
 }
 

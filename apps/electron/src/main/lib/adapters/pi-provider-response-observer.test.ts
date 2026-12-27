@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test'
-import type { AfterProviderResponseEvent, ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import {
   createProviderResponseObserverExtension,
   createProviderResponseTracker,
@@ -9,6 +8,14 @@ import {
   type ProviderResponseObservation,
   withProviderResponseObservation,
 } from './pi-provider-response-observer'
+
+interface AfterProviderResponseEvent {
+  type?: string
+  status: number
+  headers?: Record<string, string>
+}
+
+type ExtensionAPI = Parameters<ReturnType<typeof createProviderResponseObserverExtension>>[0]
 
 const NOW = Date.parse('2026-11-28T14:10:00.000Z')
 

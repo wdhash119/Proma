@@ -6,7 +6,8 @@
  * 「管家已启用 + 项目在管辖范围内 + 会话不在执行中」校验，不能各自实现一遍。
  */
 
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import { defineKernelTool } from '@proma/agent-kernel'
+import type { KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
 import type { AgentSessionMeta, AgentWorkspace, StewardRelayDto } from '@proma/shared'
 import { Type } from 'typebox'
 import {
@@ -46,11 +47,6 @@ interface StewardToolsContext {
   modelId?: string
   /** 委派子会话继承父会话工作区，但不得继承跨项目管理权。 */
   triggeredBy?: 'user' | 'automation' | 'delegation' | 'external'
-}
-
-/** 只约束实际用到的 defineTool；与 Pi SDK 的泛型签名保持结构兼容。 */
-interface ToolSdk {
-  defineTool: (definition: never) => unknown
 }
 
 /** 工具结果正文上限；超过时返回明确的截断标记，而不是让完整 payload 灌爆上下文。 */
@@ -113,7 +109,7 @@ function compactRelayForList(dto: StewardRelayDto): StewardRelayDto {
   }
 }
 
-function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
+function jsonToolResult(payload: unknown): KernelToolResult {
   const serialized = serializePiToolResultPayload(payload)
   const text = serialized.text.length > MAX_TOOL_RESULT_CHARS
     ? JSON.stringify({
@@ -127,7 +123,7 @@ function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
     details: text === serialized.text
       ? serialized.details
       : { truncated: true, originalChars: serialized.text.length },
-  } as AgentToolResult<unknown>
+  } as KernelToolResult
 }
 
 /** 自动化与委派子会话都不得使用管家工具；注入层与执行层双重 fail-closed。 */
@@ -256,13 +252,11 @@ function assertSteward(ctx: StewardToolsContext): void {
   }
 }
 
-export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unknown[] {
+export function buildStewardTools(ctx: StewardToolsContext): KernelToolDefinition[] {
   if (!canUseStewardTools(ctx)) return []
 
-  const defineTool = sdk.defineTool as (definition: unknown) => unknown
-
   return [
-    defineTool({
+    defineKernelTool({
       name: 'steward_list_projects',
       label: '列出管辖项目',
       description: '列出智能会话管辖范围内的项目及其会话统计。默认只返回项目与会话元数据，不读取消息正文。需要查看某个项目的会话明细时用 steward_get_project。',
@@ -271,7 +265,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         sessionLimit: Type.Optional(Type.Number({ minimum: 1, maximum: 100, description: '每个项目最多返回的会话数，默认 20。' })),
         includeArchived: Type.Optional(Type.Boolean({ description: '是否包含已归档项目；默认 false。' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = (params ?? {}) as Record<string, unknown>
         const projects = await listStewardProjectSummaries({
@@ -286,7 +280,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_get_project',
       label: '读取项目详情',
       description: '读取管辖范围内单个项目的详情与会话列表。只有显式传入 sessionId 时才读取该会话的最近消息正文，正文会按长度截断。',
@@ -297,7 +291,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         sessionId: Type.Optional(Type.String({ minLength: 1, description: '可选：读取该会话的最近消息。会话必须属于该项目。' })),
         messageLimit: Type.Optional(Type.Number({ minimum: 1, maximum: 50, description: '读取的消息条数，默认 10。' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const workspaceId = typeof input.workspaceId === 'string' ? input.workspaceId.trim() : ''
@@ -313,14 +307,14 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_archive_project',
       label: '归档项目',
       description: '归档管辖范围内的项目：只从主列表隐藏，保留目录、会话、记忆与技能。归档前必须先向用户确认项目名称与影响。默认项目与智能会话不能归档。',
       parameters: Type.Object({
         workspaceId: Type.String({ minLength: 1, description: '要归档的项目 ID；先用 steward_list_projects 查询。' }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const archived = archiveManagedProject(String(input.workspaceId ?? ''))
@@ -332,14 +326,14 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_restore_project',
       label: '恢复项目',
       description: '恢复已归档的项目，使其重新出现在项目列表。',
       parameters: Type.Object({
         workspaceId: Type.String({ minLength: 1 }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const restored = restoreManagedProject(String(input.workspaceId ?? ''))
@@ -348,7 +342,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_move_session',
       label: '移动会话',
       description: '把会话移动到管辖范围内的另一个项目。源项目与目标项目都必须在管辖范围内；目标项目不能是已归档项目。',
@@ -356,7 +350,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         sessionId: Type.String({ minLength: 1 }),
         targetWorkspaceId: Type.String({ minLength: 1 }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const { session: moved, target } = moveManagedSession(input.sessionId, input.targetWorkspaceId)
@@ -365,7 +359,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_archive_session',
       label: '归档会话',
       description: '归档或恢复单个会话。归档会话是用户可逆操作，不会删除消息与工作目录。',
@@ -373,7 +367,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         sessionId: Type.String({ minLength: 1 }),
         archived: Type.Optional(Type.Boolean({ description: 'true=归档（默认）；false=恢复。' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const updated = setManagedSessionArchived(input.sessionId, input.archived !== false)
@@ -382,7 +376,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_list_channels',
       label: '列出渠道',
       description: '列出已启用的供应渠道及其启用模型目录（不含密钥）。用户明确指定渠道/模型时，先用它把名称解析为 channelId/modelId，并确认模型在目标渠道可用。',
@@ -404,7 +398,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_route',
       label: '转发消息',
       description: '把用户消息转发到目标项目的独立执行会话（Worker）；没有可用会话时新建并绑定 assignmentId。立即返回 relay 摘要，执行是异步的。显式续派同一任务时传 assignmentId；省略且 sessionMode="auto" 时按当前智能会话与目标项目的历史推断；需要在同一项目并行开展无关新任务或避免污染旧上下文时传 sessionMode="new"。普通项目会话不会被复用。用户明确指定渠道/模型时传 channelId/modelId（先用 steward_list_channels 解析名称并确认模型在目标渠道可用）；都省略时继承当前智能会话的渠道与模型。',
@@ -419,7 +413,8 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         channelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的渠道 ID；先用 steward_list_channels 查询。省略时沿用当前智能会话渠道。只有用户明确指定渠道时才传。' })),
         modelId: Type.Optional(Type.String({ minLength: 1, description: '可选：本次执行使用的模型 ID，必须在最终渠道的启用模型中；省略时继承当前智能会话模型，若不可用则取目标渠道首个启用模型。只有用户明确指定模型时才传。' })),
       }),
-      async execute(toolCallId: string, params: unknown) {
+      async execute(params, context) {
+        const toolCallId = context.toolCallId
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         if (typeof input.sessionId === 'string' && input.sessionId.trim()) {
@@ -476,7 +471,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_cancel_relay',
       label: '取消转发',
       description: '中止一条正在运行的转发任务并释放目标会话与并发名额。适用于用户要求停止、任务方向跑偏或 Worker 长时间停滞（stalled）时。',
@@ -484,7 +479,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         relayId: Type.String({ minLength: 1, description: '要取消的转发 ID；可从 steward_list_relays 或动态上下文获取。' }),
         reason: Type.Optional(Type.String({ description: '可选：取消原因，写入记录便于追踪。' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const { relay, alreadySettled } = cancelStewardRelay(
@@ -503,7 +498,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_list_relays',
       label: '列出转发',
       description: '查询最近的转发记录与紧凑结果摘要（单条摘要可能被截断）。用户问“刚才那个任务怎么样了”时使用；需要完整结果时再用 steward_get_relay。',
@@ -517,7 +512,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
         workspaceId: Type.Optional(Type.String({ minLength: 1 })),
         limit: Type.Optional(Type.Number({ minimum: 1, maximum: 50, description: '返回条数，默认 20。' })),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = (params ?? {}) as Record<string, unknown>
         const matched = listStewardRelayDtos({
@@ -561,14 +556,14 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_get_relay',
       label: '读取转发',
       description: '读取单条转发记录的状态与结果摘要；完整对话仍应回到目标会话查看。',
       parameters: Type.Object({
         relayId: Type.String({ minLength: 1 }),
       }),
-      async execute(_toolCallId: string, params: unknown) {
+      async execute(params) {
         assertSteward(ctx)
         const input = params as Record<string, unknown>
         const relay = getStewardRelayDto(String(input.relayId ?? ''), ctx.sessionId)
@@ -577,7 +572,7 @@ export function buildStewardTools(sdk: ToolSdk, ctx: StewardToolsContext): unkno
       },
     }),
 
-    defineTool({
+    defineKernelTool({
       name: 'steward_status',
       label: '读取智能会话状态',
       description: '读取智能会话当前配置：是否启用、管辖范围、验收策略与远程边界。用于确认自己能看什么、不能看什么。',

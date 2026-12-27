@@ -10,14 +10,14 @@ const ipcPath = join(mainLib, '../ipc.ts')
 
 describe('权限模式退役后的工具契约', () => {
   test('Given Pi 产品工具定义 When 检查 Then 不再注册 EnterPlanMode / ExitPlanMode', () => {
-    const source = readFileSync(join(adaptersDirectory, 'pi-agent-adapter.ts'), 'utf8')
+    const source = readFileSync(join(adaptersDirectory, 'proma-product-tools.ts'), 'utf8')
 
     expect(source).not.toContain("name: 'EnterPlanMode'")
     expect(source).not.toContain("name: 'ExitPlanMode'")
   })
 
   test('Given 问答能力仍然保留 When 检查 Then AskUserQuestion 工具仍注册', () => {
-    const source = readFileSync(join(adaptersDirectory, 'pi-agent-adapter.ts'), 'utf8')
+    const source = readFileSync(join(adaptersDirectory, 'proma-product-tools.ts'), 'utf8')
 
     expect(source).toContain("name: 'AskUserQuestion'")
   })

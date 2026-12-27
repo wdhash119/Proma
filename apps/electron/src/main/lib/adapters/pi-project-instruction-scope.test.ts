@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import type { ProjectInstructionSessionState } from '@proma/shared'
 import { ProjectInstructionScopeController } from './pi-project-instruction-scope'
+
+type ExtensionAPI = Parameters<ReturnType<ProjectInstructionScopeController['createExtension']>>[0]
 import { resolveProjectInstructions } from '../project-instruction-resolver'
 
 const temporaryRoots: string[] = []

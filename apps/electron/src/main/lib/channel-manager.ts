@@ -60,7 +60,7 @@ import { parseCodexPlanQuotaResponse } from './codex-plan-quota'
 import { queryGithubCopilotPlanQuota } from './github-copilot-plan-quota'
 import { queryQianwenPlanQuota, invalidateQianwenDerivedToken } from './qianwen-plan-quota'
 import { triggerQianwenAutoRenewIfNeeded } from './qianwen-quota-auto-renew'
-import { listCodexModels, listGithubCopilotModels, listXaiModels } from './adapters/pi-model-registry'
+import { listCodexModels, listGithubCopilotModels, listXaiModels } from './adapters/kernel-model-registry'
 import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import {

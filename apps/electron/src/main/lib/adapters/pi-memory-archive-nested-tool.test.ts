@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { KernelToolResult } from '@proma/agent-kernel'
 import {
   buildMemoryExtraTools,
   type MemoryExtraToolsContext,
@@ -40,12 +40,7 @@ interface FakeTool {
     signal?: AbortSignal,
     onUpdate?: unknown,
     toolCtx?: NestedToolCallContext,
-  ) => Promise<AgentToolResult<unknown>>
-}
-
-/** 只做定义收集的假 SDK：不依赖 Pi 运行时，直接调用工具 execute。 */
-const fakeSdk = {
-  defineTool: (definition: never): unknown => definition,
+  ) => Promise<KernelToolResult>
 }
 
 let root: string
@@ -60,16 +55,33 @@ function themePath(): string {
 }
 
 function buildArchiveTool(overrides: Partial<MemoryExtraToolsContext> = {}): FakeTool {
-  const tools = buildMemoryExtraTools(fakeSdk, {
-    workspaceSlug,
-    ...overrides,
-  }) as FakeTool[]
-  const tool = tools.find((item) => item.name === 'MemoryArchive')
+  const tool = buildMemoryExtraTools({ workspaceSlug, ...overrides }).find((item) => item.name === 'MemoryArchive')
   if (!tool) throw new Error('没有找到 MemoryArchive 工具')
-  return tool
+  return {
+    name: tool.name,
+    label: tool.label,
+    description: tool.description,
+    parameters: tool.parameters as unknown as Record<string, unknown>,
+    execute: async (toolCallId, params, _signal, _onUpdate, toolCtx) => tool.execute(params as never, {
+      toolCallId,
+      ...(toolCtx?.executeTool
+        ? {
+            executeTool: async (name, args, options) => {
+              const outcome = await toolCtx.executeTool!(name, args, options)
+              return {
+                isError: outcome.isError === true,
+                result: {
+                  content: (outcome.result?.content ?? []) as KernelToolResult['content'],
+                },
+              }
+            },
+          }
+        : {}),
+    }),
+  }
 }
 
-function payload(result: AgentToolResult<unknown>): Record<string, unknown> {
+function payload(result: KernelToolResult): Record<string, unknown> {
   const first = result.content[0]
   if (!first || typeof first !== 'object' || !('text' in first) || typeof first.text !== 'string') {
     throw new Error('工具结果缺少文本内容')

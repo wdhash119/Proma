@@ -10,7 +10,7 @@ import {
   reclaimAgentRuntimeClientMock,
   resetAgentRuntimeClientMock,
 } from '../test-support/agent-runtime-client-mock'
-import type { PiAgentQueryOptions } from './pi-agent-adapter'
+import type { PromaKernelQueryOptions } from './proma-kernel-adapter'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 
 reclaimAgentRuntimeClientMock()
@@ -24,7 +24,7 @@ beforeEach(() => {
 
 const { PiUtilityAdapter } = await import('./pi-utility-adapter')
 
-function createQueryInput(liveCompact?: LiveCompactQueryInput): PiAgentQueryOptions {
+function createQueryInput(liveCompact?: LiveCompactQueryInput): PromaKernelQueryOptions {
   return {
     sessionId: 'session-1',
     prompt: '你好',
@@ -81,7 +81,7 @@ describe('Live Compact 精简查询传递（无 SPINE_* fork env）', () => {
 
   test('Given query 输入含 onLiveCompactState 函数回调 When 跨进程序列化 Then 剥离函数且不抛 DataCloneError', async () => {
     const adapter = new PiUtilityAdapter()
-    const inputWithCallback: PiAgentQueryOptions = {
+    const inputWithCallback: PromaKernelQueryOptions = {
       ...createQueryInput(liveCompactInput),
       onLiveCompactState: () => undefined,
     }
@@ -96,15 +96,15 @@ describe('Live Compact 精简查询传递（无 SPINE_* fork env）', () => {
 describe('Live Compact 接线契约（源码级）', () => {
   const read = (file: string): string => readFileSync(join(import.meta.dir, file), 'utf8')
 
-  test('Given Pi adapter When Live Compact 开关变化 Then 原生 reserve 按 90% 兜底且无旧 bigGateTokens 依赖', () => {
-    const source = read('pi-agent-adapter.ts')
+  test('Given Kernel adapter When Live Compact 开关变化 Then 原生 reserve 按安全线兜底且无旧 thresholds 依赖', () => {
+    const source = read('proma-kernel-adapter.ts')
     expect(source).toContain('requested: input.liveCompact?.enabled === true,')
     expect(source).toContain('const liveCompactRun = resolveLiveCompactRun({')
-    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow)')
-    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(input.contextWindow)')
+    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(contextWindow)')
+    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(contextWindow)')
     expect(source).not.toContain('liveCompact.thresholds')
-    expect(source).toContain('createOutputRecoveryExtension({')
-    expect(source).toContain('createLiveCompactExtension({')
+    expect(source).toContain('outputRecovery: { enabled: true },')
+    expect(source).toContain('createLiveCompactExtension(liveCompactOptions)')
   })
 
   test('Given utility adapter When 启动子进程 Then 不再引用 thresholds.env 或 SPINE_* 注入', () => {

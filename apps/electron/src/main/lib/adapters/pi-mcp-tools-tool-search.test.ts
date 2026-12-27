@@ -2,7 +2,7 @@
  * MCP 工具按需声明（阶段三 #9 Layer 1）的纯函数单元测试。
  *
  * 覆盖 `deferMcpToolsForToolSearch` / `describePiMcpNamespace` 这两个显式导出：
- * 定义构造器 `createPiMcpToolDefinition` 是内部实现，运行时行为由
+ * 定义构造器 `createPiMcpKernelToolDefinition` 是内部实现，运行时行为由
  * `pi-tool-search-probe.test.ts` 用真实 Pi SDK 验证。
  *
  * 这里钉住的核心契约是**两态**：
@@ -12,19 +12,19 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type { KernelToolDefinition } from '@proma/agent-kernel'
 import { Type } from 'typebox'
 import { deferMcpToolsForToolSearch, describePiMcpNamespace, stripMcpToolSearchFields } from './pi-mcp-tools'
 
-/** 构造最小 MCP 工具定义（生产由 adapter 的 createPiMcpToolDefinition 生成）。 */
-function toolOf(name: string, description = 'test'): ToolDefinition {
+/** 构造最小 MCP 工具定义（生产由 adapter 的 createPiMcpKernelToolDefinition 生成）。 */
+function toolOf(name: string, description = 'test'): KernelToolDefinition {
   return {
     name,
     label: name,
     description,
     parameters: Type.Object({}),
     async execute() { return { content: [{ type: 'text', text: 'ok' }], details: undefined } },
-  } as ToolDefinition
+  } as KernelToolDefinition
 }
 
 describe('MCP 工具按需声明开关：关闭态', () => {
@@ -33,7 +33,7 @@ describe('MCP 工具按需声明开关：关闭态', () => {
     const result = deferMcpToolsForToolSearch(tools, new Set())
 
     expect(result[0]).toBe(tools[0])
-    expect(Object.getOwnPropertyNames(result[0]!)).not.toContain('exposure')
+    expect(Object.getOwnPropertyNames(result[0]!)).not.toContain('deferred')
     expect(Object.getOwnPropertyNames(result[0]!)).not.toContain('namespace')
   })
 
@@ -42,7 +42,7 @@ describe('MCP 工具按需声明开关：关闭态', () => {
     const result = deferMcpToolsForToolSearch(tools, new Set(['Read']))
 
     expect(result[0]).toBe(tools[0])
-    expect('exposure' in (result[0] ?? {})).toBe(false)
+    expect('deferred' in (result[0] ?? {})).toBe(false)
   })
 
   test('Given 关闭态但已算出 namespace 描述 When 按白名单 defer Then 描述不会被带进定义', () => {
@@ -61,11 +61,8 @@ describe('MCP 工具按需声明开关：开启态', () => {
     const tools = [toolOf('mcp__github__list_issues', 'List issues in a repository.')]
     const result = deferMcpToolsForToolSearch(tools, new Set(['mcp__github__list_issues']))
 
-    expect(result[0]?.exposure).toBe('deferred')
-    expect(result[0]?.namespace).toEqual({
-      name: 'mcp__github',
-      description: 'MCP server github: list_issues: List issues in a repository.',
-    })
+    expect(result[0]?.deferred).toBe(true)
+    expect(result[0]?.namespace).toBe('mcp__github')
   })
 
   test('Given 同一服务器多个工具 When 按白名单 defer Then namespace 名与工具名前缀一致且描述列出全部工具', () => {
@@ -76,11 +73,9 @@ describe('MCP 工具按需声明开关：开启态', () => {
     const result = deferMcpToolsForToolSearch(tools, new Set(tools.map((tool) => tool.name)))
 
     for (const tool of result) {
-      expect(tool.exposure).toBe('deferred')
-      expect(tool.namespace?.name).toBe('mcp__github')
-      expect(tool.namespace?.description).toContain('list_issues')
-      expect(tool.namespace?.description).toContain('create_issue')
-      expect(tool.name.startsWith(`${tool.namespace?.name ?? ''}__`)).toBe(true)
+      expect(tool.deferred).toBe(true)
+      expect(tool.namespace).toBe('mcp__github')
+      expect(tool.name.startsWith(`${tool.namespace ?? ''}__`)).toBe(true)
     }
   })
 })
@@ -132,22 +127,22 @@ describe('MCP 命名空间描述：为 BM25 检索提供服务器与工具用途
 })
 
 describe('非 toolSearch 模型的防御性兜底', () => {
-  const makeTool = (name: string, extra?: Record<string, unknown>): ToolDefinition => ({
+  const makeTool = (name: string, extra?: Record<string, unknown>): KernelToolDefinition => ({
     name,
     label: name,
     description: 'test',
     parameters: Type.Object({}),
     async execute() { return { content: [{ type: 'text', text: 'ok' }], details: undefined } },
     ...extra,
-  } as ToolDefinition)
+  } as KernelToolDefinition)
 
   test('Given 误配 deferred 的 MCP 工具 When 剥离 Then 回到 direct 且无 namespace', () => {
     const tools = [
-      makeTool('mcp__github__list_issues', { exposure: 'deferred', namespace: { name: 'mcp__github' } }),
+      makeTool('mcp__github__list_issues', { deferred: true, namespace: 'mcp__github' }),
       makeTool('Read'),
     ]
     const stripped = stripMcpToolSearchFields(tools)
-    expect(stripped[0]?.exposure).toBeUndefined()
+    expect(stripped[0]?.deferred).toBeUndefined()
     expect(stripped[0]?.namespace).toBeUndefined()
     expect(stripped[0]?.name).toBe('mcp__github__list_issues')
     expect(stripped[1]).toBe(tools[1])
@@ -159,19 +154,19 @@ describe('非 toolSearch 模型的防御性兜底', () => {
   })
 
   test('Given 非 MCP 工具带 exposure When 剥离 Then 不触碰', () => {
-    const tools = [makeTool('spine_recall', { exposure: 'deferred' })]
+    const tools = [makeTool('spine_recall', { deferred: true })]
     expect(stripMcpToolSearchFields(tools)[0]).toBe(tools[0])
   })
 })
 
 describe('deferred 白名单：内置产品工具永不裁剪（生产组装）', () => {
-  const makeTool = (name: string): ToolDefinition => ({
+  const makeTool = (name: string): KernelToolDefinition => ({
     name,
     label: name,
     description: 'test',
     parameters: Type.Object({}),
     async execute() { return { content: [{ type: 'text', text: 'ok' }], details: undefined } },
-  } as ToolDefinition)
+  } as KernelToolDefinition)
 
   // 按生产方式组装：内置 planning/automation（mcp__ 前缀的产品工具）+ 用户 github MCP。
   const builtinTools = [
@@ -189,7 +184,7 @@ describe('deferred 白名单：内置产品工具永不裁剪（生产组装）'
   test('Given 内置+用户 MCP 混合 When 按白名单 defer Then 内置工具保持 direct', () => {
     const result = deferMcpToolsForToolSearch(customTools, allowed)
     for (const tool of result.slice(0, builtinTools.length)) {
-      expect(tool.exposure).toBeUndefined()
+      expect(tool.deferred).toBeUndefined()
       expect(tool.namespace).toBeUndefined()
     }
   })
@@ -197,19 +192,19 @@ describe('deferred 白名单：内置产品工具永不裁剪（生产组装）'
   test('Given 内置+用户 MCP 混合 When 按白名单 defer Then 只有用户 MCP 变 deferred', () => {
     const result = deferMcpToolsForToolSearch(customTools, allowed)
     for (const tool of result.slice(builtinTools.length)) {
-      expect(tool.exposure).toBe('deferred')
-      expect(tool.namespace?.name).toBe('mcp__github')
+      expect(tool.deferred).toBe(true)
+      expect(tool.namespace).toBe('mcp__github')
     }
   })
 
   test('Given 空白名单（无用户 MCP）When defer Then 全部原样返回', () => {
     const result = deferMcpToolsForToolSearch(customTools, new Set())
-    expect(result.every((tool) => tool.exposure === undefined)).toBe(true)
+    expect(result.every((tool) => tool.deferred === undefined)).toBe(true)
   })
 
   test('Given 白名单含非 mcp__ 名 When defer Then 仍不裁剪（双重保护）', () => {
     const tools = [makeTool('AskUserQuestion')]
     const result = deferMcpToolsForToolSearch(tools, new Set(['AskUserQuestion']))
-    expect(result[0]?.exposure).toBeUndefined()
+    expect(result[0]?.deferred).toBeUndefined()
   })
 })

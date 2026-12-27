@@ -8,7 +8,8 @@
  */
 
 import { lstatSync } from 'node:fs'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import { defineKernelTool } from '@proma/agent-kernel'
+import type { KernelToolDefinition, KernelToolExecutionContext, KernelToolResult } from '@proma/agent-kernel'
 import { Type } from 'typebox'
 import { serializePiToolResultPayload } from './pi-tool-result-json'
 import {
@@ -38,17 +39,12 @@ export interface MemoryExtraToolsContext {
   allowProfileMigration?: boolean
 }
 
-/** 只约束真正用到的 defineTool；与 Pi SDK 的泛型签名保持结构兼容。 */
-interface ToolSdk {
-  defineTool: (definition: never) => unknown
-}
-
-function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
+function jsonToolResult(payload: unknown): KernelToolResult {
   const serialized = serializePiToolResultPayload(payload)
   return {
     content: [{ type: 'text', text: serialized.text }],
     details: serialized.details,
-  } as AgentToolResult<unknown>
+  } as KernelToolResult
 }
 
 function requireWorkspace(ctx: MemoryExtraToolsContext): string {
@@ -59,7 +55,7 @@ function requireWorkspace(ctx: MemoryExtraToolsContext): string {
 /**
  * 阶段三试点的嵌套调用契约：只约束真正用到的 `ctx.executeTool()`。
  *
- * 与 Pi SDK 的 `AgentToolCallOutcome`（`@earendil-works/pi-agent-core`）结构兼容：
+ * 与旧 Pi SDK 的 `AgentToolCallOutcome` 结构兼容：
  * 子工具结果在 `result` 上，失败不 reject，而是 `isError: true`。
  */
 export interface NestedToolCallOutcome {
@@ -171,14 +167,12 @@ function readProposal(value: unknown): ProfileMigrationProposal | undefined {
 const REVISION_SCHEMA = { minLength: 64, maxLength: 64 }
 const CONTENT_SCHEMA = { minLength: 1, maxLength: 512 * 1024 }
 
-export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext): unknown[] {
+export function buildMemoryExtraTools(ctx: MemoryExtraToolsContext): KernelToolDefinition[] {
   // 两个工具都作用在当前工作区的记忆目录上；没有工作区就没有可维护的目标。
   if (!ctx.workspaceSlug) return []
 
-  const defineTool = sdk.defineTool as (definition: unknown) => unknown
-
-  const tools: unknown[] = [
-    defineTool({
+  const tools: KernelToolDefinition[] = [
+    defineKernelTool({
       name: 'MemoryArchive',
       label: '归档过期记忆主题',
       promptSnippet: '可恢复地归档已过期项目记忆主题到 .archive 并从 MEMORY.md 移除路由',
@@ -189,20 +183,22 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
         indexRevision: Type.String({ description: '最近一次 MemoryInspect 返回的 MEMORY.md revision。', ...REVISION_SCHEMA }),
         indexContent: Type.String({ description: '移除该主题入口后的完整 MEMORY.md 正文；其他主题入口必须保留。', ...CONTENT_SCHEMA }),
       }),
-      async execute(
-        _toolCallId: string,
-        params: unknown,
-        signal?: AbortSignal,
-        _onUpdate?: unknown,
-        toolCtx?: NestedToolCallContext,
-      ): Promise<AgentToolResult<unknown>> {
+      async execute(params: unknown, context: KernelToolExecutionContext): Promise<KernelToolResult> {
+        const signal = context.signal
         const input = params as Record<string, unknown>
         const workspaceSlug = requireWorkspace(ctx)
         const target = readString(input.target)
         const revision = readString(input.revision)
         const indexContent = typeof input.indexContent === 'string' ? input.indexContent : ''
+        const nestedContext: NestedToolCallContext | undefined = context.executeTool
+          ? {
+              executeTool: async (name, args, options) => (
+                await context.executeTool!(name, args, options) as unknown as NestedToolCallOutcome
+              ),
+            }
+          : undefined
         if (!shouldSkipNestedArchiveCheck(target, indexContent)) {
-          await assertThemeRevisionCurrent(toolCtx, target, revision, signal)
+          await assertThemeRevisionCurrent(nestedContext, target, revision, signal)
         }
         const result: MemoryArchiveResult = archiveMemoryTheme(
           workspaceSlug,
@@ -217,7 +213,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
   ]
 
   if (ctx.allowProfileMigration !== false) {
-    tools.push(defineTool({
+    tools.push(defineKernelTool({
       name: 'MemoryMigrateProfile',
       label: '合并旧画像并更新原项目索引',
       promptSnippet: '按严格版本锁语义合并待迁移的旧画像并更新来源与当前项目索引',
@@ -239,7 +235,7 @@ export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext
           rationale: Type.String({ description: '逐项去重、项目范围与冲突处理依据。', minLength: 1, maxLength: 12_000 }),
         })),
       }),
-      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+      async execute(params: unknown): Promise<KernelToolResult> {
         const input = params as Record<string, unknown>
         const supplied = [input.resumeId, input.replanId, input.proposal].filter(Boolean).length
         if (supplied !== 1) throw new Error('请提供 proposal、resumeId 或 replanId 中的一个。')

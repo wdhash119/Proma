@@ -3,13 +3,14 @@ import { readAppFile } from '../../test-support/read-app-file'
 
 describe('记忆工具契约', () => {
   test('Given Agent 运行时 When 检查 Then 注册了五个记忆工具', () => {
-    const adapter = readAppFile('src/main/lib/adapters/pi-agent-adapter.ts')
+    const tools = readAppFile('src/main/lib/adapters/proma-product-tools.ts')
+    const adapter = readAppFile('src/main/lib/adapters/proma-kernel-adapter.ts')
 
     for (const toolName of ['MemorySearch', 'MemoryInspect', 'MemoryUpdate', 'MemoryHistory', 'MemoryAudit']) {
-      expect(adapter).toContain(`name: '${toolName}'`)
+      expect(tools).toContain(`name: '${toolName}'`)
     }
     // 记忆工具需要工作区上下文才能定位项目记忆，并透传 isDelegation 以落实 P2 单写者隔离。
-    expect(adapter).toContain('buildPromaProductToolDefinitions(sdk, input.canUseTool, input.skillWorkspaceSlug, input.sessionId, {')
+    expect(adapter).toContain('buildPromaProductToolDefinitions(input.skillWorkspaceSlug, input.sessionId, {')
     expect(adapter).toContain("isDelegation: input.triggeredBy === 'delegation'")
   })
 
@@ -21,7 +22,7 @@ describe('记忆工具契约', () => {
   })
 
   test('Given MemorySearch 工具 When 检查描述 Then 与词法检索实现一致且不承诺语义联想', () => {
-    const adapter = readAppFile('src/main/lib/adapters/pi-agent-adapter.ts')
+    const adapter = readAppFile('src/main/lib/adapters/proma-product-tools.ts')
     const block = adapter.slice(adapter.indexOf("name: 'MemorySearch'"))
 
     expect(block).toContain('2-gram')
@@ -33,7 +34,7 @@ describe('记忆工具契约', () => {
   })
 
   test('Given MemoryUpdate 工具 When 检查描述 Then 明确单条预算与重复写入契约', () => {
-    const adapter = readAppFile('src/main/lib/adapters/pi-agent-adapter.ts')
+    const adapter = readAppFile('src/main/lib/adapters/proma-product-tools.ts')
     const start = adapter.indexOf("name: 'MemoryUpdate'")
     const block = adapter.slice(start, adapter.indexOf("name: 'MemoryHistory'", start))
 
@@ -52,7 +53,7 @@ describe('记忆工具契约', () => {
   })
 
   test('Given MemoryAudit 工具 When 检查描述 Then 声明只读启发式候选而非语义结论', () => {
-    const adapter = readAppFile('src/main/lib/adapters/pi-agent-adapter.ts')
+    const adapter = readAppFile('src/main/lib/adapters/proma-product-tools.ts')
     const start = adapter.indexOf("name: 'MemoryAudit'")
     expect(start).toBeGreaterThan(-1)
     const block = adapter.slice(start, adapter.indexOf("name: 'Present'", start))

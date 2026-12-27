@@ -8,7 +8,7 @@
  *   加最终结果校验补齐兼容行为。
  */
 
-import type { AgentMessage, AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { KernelMessage, KernelToolResult } from '@proma/agent-kernel'
 import type { JsonSchemaOutputFormat, SDKResultMessage } from '@proma/shared'
 
 type RuntimeGuardStopReason = 'max_turns' | 'max_budget_usd' | 'output_validation_failed'
@@ -20,11 +20,11 @@ export interface RuntimeGuardResultOverride {
 }
 
 export interface AgentRuntimeGuard {
-  recordMessage(message: AgentMessage): void
+  recordMessage(message: KernelMessage): void
   shouldStopBeforeNextTurn(): boolean
-  applyToolResult<TDetails>(result: AgentToolResult<TDetails>): AgentToolResult<TDetails>
+  applyToolResult(result: KernelToolResult): KernelToolResult
   getLimitResultOverride(): RuntimeGuardResultOverride | undefined
-  getResultOverride(messages: AgentMessage[]): RuntimeGuardResultOverride | undefined
+  getResultOverride(messages: KernelMessage[]): RuntimeGuardResultOverride | undefined
 }
 
 interface AgentRuntimeGuardOptions {
@@ -172,17 +172,17 @@ function formatUsd(value: number | undefined): string {
   return value == null ? '0' : value.toFixed(value >= 1 ? 2 : 4)
 }
 
-function isAssistantLikeMessage(message: unknown): message is AgentMessage & { role: 'assistant' } {
+function isAssistantLikeMessage(message: unknown): message is KernelMessage & { role: 'assistant' } {
   return Boolean(message && typeof message === 'object' && 'role' in message && message.role === 'assistant')
 }
 
-function extractMessageCostUsd(message: AgentMessage): number | undefined {
+function extractMessageCostUsd(message: KernelMessage): number | undefined {
   if (!isRecord(message) || !isRecord(message.usage) || !isRecord(message.usage.cost)) return undefined
   const total = message.usage.cost.total
   return typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : undefined
 }
 
-function validateFinalOutput(messages: AgentMessage[], outputFormat: JsonSchemaOutputFormat): ValidationFailure[] {
+function validateFinalOutput(messages: KernelMessage[], outputFormat: JsonSchemaOutputFormat): ValidationFailure[] {
   const text = extractLastAssistantText(messages).trim()
   if (!text) {
     return [{ path: '$', message: '未找到可校验的最终文本输出' }]
@@ -196,9 +196,9 @@ function validateFinalOutput(messages: AgentMessage[], outputFormat: JsonSchemaO
   return validateSchemaValue(parsed.value, outputFormat.schema, '$')
 }
 
-function extractLastAssistantText(messages: AgentMessage[]): string {
+function extractLastAssistantText(messages: KernelMessage[]): string {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    // Pi 0.86 的 AgentMessage 支持自定义消息；先以 unknown 做运行时判别，
+    // KernelMessage 支持自定义消息；先以 unknown 做运行时判别，
     // 避免 TypeScript 将联合类型提前收窄为 toolResult。
     const message: unknown = messages[index]
     if (!isRecord(message) || message.role !== 'assistant' || !Array.isArray(message.content)) continue

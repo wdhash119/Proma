@@ -15,7 +15,7 @@ import {
   type LiveCompactSessionState,
   type ProjectInstructionSessionState,
 } from '@proma/shared'
-import { PiAgentAdapter, type PiAgentQueryOptions } from '../main/lib/adapters/pi-agent-adapter'
+import { PromaKernelAdapter, type PromaKernelQueryOptions } from '../main/lib/adapters/proma-kernel-adapter'
 import { getParentRequestTimeoutMs } from './agent-runtime-request-timeout'
 
 type MessagePortLike = {
@@ -50,7 +50,8 @@ let runtimePort: MessagePortLike | undefined
 let status: AgentRuntimeState['status'] = 'starting'
 let activeQuery: ActiveQuery | undefined
 const parentRequests = new Map<string, PendingParentRequest>()
-const piAdapter = new PiAgentAdapter()
+// Utility 进程默认且唯一使用 PromaKernelAdapter（@proma/agent-kernel）。
+const piAdapter = new PromaKernelAdapter()
 const parentPort = (process as typeof process & { parentPort?: ParentPortLike }).parentPort
 
 if (!parentPort) {
@@ -208,7 +209,7 @@ function handleQueryStart(request: RuntimeRequest): void {
     ),
   }
   ;(utilityInput as Record<string, unknown>).customTools = createProxyCustomTools(active, queryInput.customTools)
-  void pumpQuery(active, utilityInput as unknown as PiAgentQueryOptions)
+  void pumpQuery(active, utilityInput as unknown as PromaKernelQueryOptions)
 }
 
 function serializeCanUseToolOptions(options: Record<string, unknown>): Record<string, unknown> {
@@ -223,11 +224,17 @@ function createProxyCustomTools(active: ActiveQuery, rawTools: unknown): unknown
     const toolName = typeof descriptor.name === 'string' ? descriptor.name : ''
     return {
       ...descriptor,
-      async execute(toolCallId: string, input: Record<string, unknown>, signal: AbortSignal) {
+      async execute(params: unknown, context: { toolCallId: string; signal?: AbortSignal }) {
         return requestParent(
           AGENT_RUNTIME_METHODS.CAPABILITY_CUSTOM_TOOL,
-          { queryId: active.queryId, sessionId: active.sessionId, toolName, toolCallId, input },
-          signal,
+          {
+            queryId: active.queryId,
+            sessionId: active.sessionId,
+            toolName,
+            toolCallId: context.toolCallId,
+            input: params,
+          },
+          context.signal,
         )
       },
     }
@@ -239,7 +246,7 @@ function sendCallback(active: ActiveQuery, callback: string, payload: unknown): 
   sendQueryEvent(AGENT_RUNTIME_METHODS.EVENT_QUERY_CALLBACK, { callback, payload })
 }
 
-async function pumpQuery(active: ActiveQuery, input: PiAgentQueryOptions): Promise<void> {
+async function pumpQuery(active: ActiveQuery, input: PromaKernelQueryOptions): Promise<void> {
   try {
     for await (const message of piAdapter.query(input)) {
       if (activeQuery !== active) break

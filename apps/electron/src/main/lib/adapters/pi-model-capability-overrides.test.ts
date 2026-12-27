@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { PROMA_DEFAULT_PERMISSION_MODE } from '@proma/shared'
+import type { PiAiGateway } from '@proma/agent-kernel'
+import { buildKernelModel, type KernelModelBuildInput } from './kernel-model-registry'
 import {
-  buildModel,
   resolveModelCapabilitySummariesBatch,
   resolveModelCapabilitySummary,
   resolvePiImageInputCapability,
@@ -12,33 +12,38 @@ import {
 /** 目录与名称推断都无法识别的模型 ID。 */
 const UNKNOWN_MODEL_ID = 'totally-unknown-model-xyz'
 
-/**
- * Pi SDK 的纯类型别名：只参与类型检查，编译后擦除，因此不受其他测试文件
- * 用 mock.module 覆盖 `@earendil-works/pi-coding-agent` 的全局影响。
- */
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
-
-/**
- * 构造最小 fake SDK，隔离其他测试文件对 Pi SDK 的 mock.module 全局泄漏。
- * buildModel 本来就是依赖注入设计（sdk 作为入参），fake 只需覆盖 custom 路径
- * 实际用到的 ModelRuntime 表面：create / registerProvider / getModel。
- */
-function createFakeSdk(): PiSdk {
-  // 按 provider 名记录注册配置，getModel 直接取回注册时写入的 model 对象，
-  // 因此 buildModel 写入的 contextWindow/maxTokens/input/reasoning 等字段会被原样带回。
-  const registered = new Map<string, { models: Array<{ id: string }> }>()
-
+/** 构造最小 fake PiAiGateway：仅覆盖自定义渠道注册实际用到的目录与注册表面。 */
+function createFakeGateway(): PiAiGateway {
   return {
-    ModelRuntime: {
-      create: async () => ({
-        registerProvider: (name: string, config: { models: Array<{ id: string }> }) => {
-          registered.set(name, config)
-        },
-        getModel: (provider: string, id: string) =>
-          registered.get(provider)?.models.find((model) => model.id === id),
-      }),
+    async getBuiltinProviders() {
+      return []
     },
-  } as unknown as PiSdk
+    async getBuiltinModels() {
+      return []
+    },
+    async registerApiKeyProvider(config: { id: string; api: string; baseUrl: string; models: Array<Record<string, unknown>> }) {
+      const models = config.models.map((model) => ({
+        ...model,
+        api: model.api ?? config.api,
+        baseUrl: config.baseUrl,
+        provider: config.id,
+        headers: {},
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }))
+      return { getModels: () => models }
+    },
+  } as unknown as PiAiGateway
+}
+
+function baseBuildInput(overrides: Partial<KernelModelBuildInput>): KernelModelBuildInput {
+  return {
+    provider: 'custom',
+    apiKey: 'test-key',
+    baseUrl: 'https://api.example.com/v1',
+    model: UNKNOWN_MODEL_ID,
+    sessionId: 'capability-overrides-test',
+    ...overrides,
+  }
 }
 
 describe('模型能力摘要缓存与批量解析', () => {
@@ -146,24 +151,15 @@ describe('模型能力手动覆盖：自动检测摘要', () => {
 
 describe('模型能力手动覆盖：Pi 模型注册', () => {
   test('Given 未识别模型配置手动覆盖 When 注册 Then 上下文/输出/模态/推理全部生效', async () => {
-    const { model } = await buildModel(createFakeSdk(), {
+    const model = await buildKernelModel(createFakeGateway(), baseBuildInput({
       sessionId: 'capability-overrides-test',
-      prompt: 'hi',
-      model: UNKNOWN_MODEL_ID,
-      apiKey: 'test-key',
-      baseUrl: 'https://api.example.com/v1',
-      provider: 'custom',
-      permissionMode: PROMA_DEFAULT_PERMISSION_MODE,
-      systemPrompt: '',
-      piAgentDir: '/tmp/proma-test-agent',
-      piSessionDir: '/tmp/proma-test-session',
       modelCapabilities: {
         contextWindow: 123_456,
         maxOutputTokens: 4_321,
         imageInput: false,
         reasoning: false,
       },
-    })
+    }))
     expect(model.contextWindow).toBe(123_456)
     expect(model.maxTokens).toBe(4_321)
     expect(model.input).toEqual(['text'])
@@ -171,37 +167,17 @@ describe('模型能力手动覆盖：Pi 模型注册', () => {
   })
 
   test('Given 未识别模型无覆盖 When 注册 Then 保持保守默认值', async () => {
-    const { model } = await buildModel(createFakeSdk(), {
-      sessionId: 'capability-overrides-test-default',
-      prompt: 'hi',
-      model: UNKNOWN_MODEL_ID,
-      apiKey: 'test-key',
-      baseUrl: 'https://api.example.com/v1',
-      provider: 'custom',
-      permissionMode: PROMA_DEFAULT_PERMISSION_MODE,
-      systemPrompt: '',
-      piAgentDir: '/tmp/proma-test-agent',
-      piSessionDir: '/tmp/proma-test-session',
-    })
+    const model = await buildKernelModel(createFakeGateway(), baseBuildInput({ sessionId: 'capability-overrides-test-default' }))
     expect(model.contextWindow).toBe(200_000)
     expect(model.maxTokens).toBe(64_000)
     expect(model.input).toContain('image')
   })
 
   test('Given 非法覆盖字段 When 注册 Then 丢弃非法值不影响其余字段', async () => {
-    const { model } = await buildModel(createFakeSdk(), {
+    const model = await buildKernelModel(createFakeGateway(), baseBuildInput({
       sessionId: 'capability-overrides-test-invalid',
-      prompt: 'hi',
-      model: UNKNOWN_MODEL_ID,
-      apiKey: 'test-key',
-      baseUrl: 'https://api.example.com/v1',
-      provider: 'custom',
-      permissionMode: PROMA_DEFAULT_PERMISSION_MODE,
-      systemPrompt: '',
-      piAgentDir: '/tmp/proma-test-agent',
-      piSessionDir: '/tmp/proma-test-session',
       modelCapabilities: { contextWindow: -1, maxOutputTokens: 8_192 },
-    })
+    }))
     expect(model.contextWindow).toBe(200_000)
     expect(model.maxTokens).toBe(8_192)
   })

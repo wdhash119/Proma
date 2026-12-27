@@ -14,12 +14,12 @@ import {
 } from '@proma/shared'
 import type { PermissionResult, CanUseToolOptions } from '../agent-permission-service'
 import { AgentRuntimeClient } from '../agent-runtime-client'
-import type { PiAgentQueryOptions } from './pi-agent-adapter'
+import type { PromaKernelQueryOptions } from './proma-kernel-adapter'
 
 type PendingQuery = {
   queryId: string
   sessionId: string
-  input: PiAgentQueryOptions
+  input: PromaKernelQueryOptions
   client: AgentRuntimeClient
   queue: AsyncEventQueue<SDKMessage>
   accepted: boolean
@@ -53,7 +53,7 @@ export class PiUtilityAdapter {
   private readonly pendingQueries = new Map<string, PendingQuery>()
   private readonly capabilityAbortControllers = new Map<string, CapabilityRequest>()
 
-  async *query(input: PiAgentQueryOptions): AsyncIterable<SDKMessage> {
+  async *query(input: PromaKernelQueryOptions): AsyncIterable<SDKMessage> {
     const queryId = randomUUID()
     const client = new AgentRuntimeClient({
       sessionId: input.sessionId,
@@ -238,12 +238,10 @@ export class PiUtilityAdapter {
       const controller = new AbortController()
       this.capabilityAbortControllers.set(request.requestId, { controller, queryId: pending.queryId })
       try {
-        const execute = tool.execute as unknown as (
-          toolCallId: string,
-          input: Record<string, unknown>,
-          signal: AbortSignal,
-        ) => Promise<unknown>
-        return await execute(String(payload?.toolCallId ?? ''), asRecord(payload?.input), controller.signal)
+        return await tool.execute(asRecord(payload?.input), {
+          toolCallId: String(payload?.toolCallId ?? ''),
+          signal: controller.signal,
+        })
       } finally {
         this.capabilityAbortControllers.delete(request.requestId)
       }
@@ -343,7 +341,7 @@ export class PiUtilityAdapter {
   }
 }
 
-function serializeQueryInput(input: PiAgentQueryOptions): Record<string, unknown> {
+function serializeQueryInput(input: PromaKernelQueryOptions): Record<string, unknown> {
   const {
     abortSignal: _abortSignal,
     canUseTool: _canUseTool,

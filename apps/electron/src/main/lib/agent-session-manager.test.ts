@@ -2,12 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
+import { SessionTreeStore } from '@proma/agent-kernel'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
-import {
-  piCodingAgentMockState,
-  reclaimPiCodingAgentMock,
-  resetPiCodingAgentMock,
-} from './test-support/pi-coding-agent-mock'
 
 type AgentSessionManager = typeof import('./agent-session-manager')
 type AgentSessionContextPrompt = typeof import('./agent-session-context-prompt')
@@ -20,16 +16,11 @@ const originalHome = process.env.HOME
 const originalUserProfile = process.env.USERPROFILE
 const originalPromaDev = process.env.PROMA_DEV
 
-// agent-session-manager 只在 fork / rewind 时懒加载 Pi：仓库里唯一一处
-// `@earendil-works/pi-coding-agent` 的假 SessionManager 收口在
-// ./test-support/pi-coding-agent-mock，本文件不再自己注册模块 mock；分叉产物要落到本文件的
-// tempHome，所以在 beforeAll 里设 piCodingAgentMockState.artifactDir。
 // electron / node:os 的 mock 统一由 ./test-support/env-mocks 注册：
 // - homedir() 跟随 process.env.HOME/USERPROFILE，每个用例/文件改 env 就能换数据根；
 // - app.getPath('userData' | 'appData') 取 electronMockState.app.appDataDir。
-// 先把两个注册槽都抢回来，再在 beforeAll 里动态加载业务模块。
+// 先把注册槽抢回来，再在 beforeAll 里动态加载业务模块。
 reclaimEnvMocks()
-reclaimPiCodingAgentMock()
 
 function jsonl(rows: string[]): string {
   return rows.join('\n') + '\n'
@@ -39,6 +30,48 @@ function writeAgentSessionJsonl(sessionId: string, rows: string[]): void {
   const dir = join(tempHome, '.proma', 'agent-sessions')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, `${sessionId}.jsonl`), jsonl(rows), 'utf-8')
+}
+
+type KernelSessionEntryFixture = {
+  /** 树 entry ID（可省略，由 store 生成）。 */
+  id?: string
+  uuid?: string
+  role: 'user' | 'assistant'
+  text: string
+}
+
+/** 写入真实的 Proma v2 单源 SessionTreeStore 夹具，供 fork/rewind 验证树语义。 */
+function writeKernelSessionArtifact(filePath: string, entries: KernelSessionEntryFixture[]): void {
+  const store = SessionTreeStore.create({
+    filePath,
+    sessionId: 'pi-source-session',
+    cwd: tempHome,
+  })
+  let timestamp = 1
+  for (const entry of entries) {
+    const uuid = entry.uuid ?? entry.id ?? `entry-${timestamp}`
+    const message = entry.role === 'assistant'
+      ? {
+          role: 'assistant' as const,
+          content: [{ type: 'text' as const, text: entry.text }],
+          api: 'openai-completions',
+          provider: 'faux',
+          model: 'test-model',
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'stop' as const,
+          timestamp,
+        }
+      : { role: 'user' as const, content: entry.text, timestamp }
+    store.appendMessage(message, { ...(entry.id ? { id: entry.id } : {}), uuid, timestamp })
+    timestamp += 1
+  }
 }
 
 function writeAgentSessionsIndex(sessions: Array<{
@@ -98,8 +131,6 @@ function createIndexedSessions(count: number) {
 
 beforeAll(async () => {
   tempHome = mkdtempSync(join(os.tmpdir(), 'proma-agent-session-manager-'))
-  // 假 SessionManager 的分叉 / 回退产物落到本文件夹具目录，不要写进 os.tmpdir()。
-  piCodingAgentMockState.artifactDir = tempHome
   process.env.HOME = tempHome
   process.env.USERPROFILE = tempHome
   process.env.PROMA_DEV = '0'
@@ -139,7 +170,6 @@ afterAll(async () => {
   rmSync(tempHome, { recursive: true, force: true })
   // 复位共享行为句柄，避免 appDataDir / 分叉产物目录指向已删除的临时目录泄漏给同进程后续文件。
   resetEnvMocks()
-  resetPiCodingAgentMock()
 })
 
 describe('Agent 会话 JSONL 读取', () => {
@@ -1268,7 +1298,11 @@ describe('Agent 会话引用搜索', () => {
 describe('Pi entry binding recovery', () => {
   test('Given Pi branch excludes later entries When fork Then keeps only bindings in the fork artifact', async () => {
     const piSessionFile = join(tempHome, '.pi-source-fork.jsonl')
-    writeFileSync(piSessionFile, '', 'utf-8')
+    writeKernelSessionArtifact(piSessionFile, [
+      { id: 'user-1', uuid: 'user-1', role: 'user', text: '开始' },
+      { id: 'entry-keep', uuid: 'assistant-keep', role: 'assistant', text: '保留' },
+      { id: 'entry-stale', uuid: 'assistant-stale', role: 'assistant', text: '丢弃' },
+    ])
     writeAgentSessionsIndex([{
       id: 'pi-fork-source', title: 'Pi source', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
       agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
@@ -1293,7 +1327,11 @@ describe('Pi entry binding recovery', () => {
 
   test('Given forkKind=retry When fork Then 标题带 (重新问) 且不写探索元数据', async () => {
     const piSessionFile = join(tempHome, '.pi-source-retry.jsonl')
-    writeFileSync(piSessionFile, '', 'utf-8')
+    writeKernelSessionArtifact(piSessionFile, [
+      { id: 'user-1', uuid: 'user-1', role: 'user', text: '开始' },
+      { id: 'entry-keep', uuid: 'assistant-keep', role: 'assistant', text: '保留' },
+      { id: 'user-2', uuid: 'user-2', role: 'user', text: '原问题' },
+    ])
     writeAgentSessionsIndex([{
       id: 'pi-retry-source', title: 'Pi retry', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
       agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
@@ -1318,7 +1356,10 @@ describe('Pi entry binding recovery', () => {
 
   test('Given forkKind=explore When fork Then 标题保持 (fork) 并写入探索元数据', async () => {
     const piSessionFile = join(tempHome, '.pi-source-explore.jsonl')
-    writeFileSync(piSessionFile, '', 'utf-8')
+    writeKernelSessionArtifact(piSessionFile, [
+      { id: 'user-1', uuid: 'user-1', role: 'user', text: '开始' },
+      { id: 'entry-keep', uuid: 'assistant-keep', role: 'assistant', text: '保留' },
+    ])
     writeAgentSessionsIndex([{
       id: 'pi-explore-source', title: 'Pi explore', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
       agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
@@ -1343,7 +1384,10 @@ describe('Pi entry binding recovery', () => {
 
   test('Given 未传 forkKind When fork Then 标题保持 (fork)', async () => {
     const piSessionFile = join(tempHome, '.pi-source-default.jsonl')
-    writeFileSync(piSessionFile, '', 'utf-8')
+    writeKernelSessionArtifact(piSessionFile, [
+      { id: 'user-1', uuid: 'user-1', role: 'user', text: '开始' },
+      { id: 'entry-keep', uuid: 'assistant-keep', role: 'assistant', text: '保留' },
+    ])
     writeAgentSessionsIndex([{
       id: 'pi-default-source', title: 'Pi default', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
       agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,
@@ -1406,7 +1450,12 @@ describe('Pi entry binding recovery', () => {
 
   test('Given rewind excludes transcript and artifact entries When rewinding Then keeps only valid retained assistant bindings', async () => {
     const piSessionFile = join(tempHome, '.pi-source-rewind.jsonl')
-    writeFileSync(piSessionFile, '', 'utf-8')
+    writeKernelSessionArtifact(piSessionFile, [
+      { id: 'user-entry-start', uuid: 'user-1', role: 'user', text: '开始' },
+      { id: 'entry-keep', uuid: 'assistant-keep', role: 'assistant', text: '保留' },
+      { id: 'user-entry-after', uuid: 'user-after', role: 'user', text: '后续' },
+      { id: 'entry-stale', uuid: 'assistant-stale', role: 'assistant', text: '丢弃' },
+    ])
     writeAgentSessionsIndex([{
       id: 'pi-rewind-source', title: 'Pi rewind', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1,
       agentRuntime: 'pi', sdkSessionId: 'pi-source-session', piSessionFile,

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { KernelToolExecutionContext, KernelToolResult } from '@proma/agent-kernel'
 import { buildMemoryExtraTools, type MemoryExtraToolsContext } from './pi-memory-extra-tools'
 import { resetMemoryWriteLocksForTesting } from '../project-memory-scaffold'
 import {
@@ -20,12 +20,7 @@ interface FakeTool {
   label: string
   description: string
   parameters: Record<string, unknown>
-  execute: (toolCallId: string, params: unknown) => Promise<AgentToolResult<unknown>>
-}
-
-/** 只做定义收集的假 SDK：验证工具契约与真实执行结果，不依赖 Pi 运行时。 */
-const fakeSdk = {
-  defineTool: (definition: never): unknown => definition,
+  execute: (toolCallId: string, params: unknown) => Promise<KernelToolResult>
 }
 
 let root: string
@@ -40,10 +35,16 @@ function globalProfilePath(): string {
 }
 
 function buildTools(overrides: Partial<MemoryExtraToolsContext> = {}): FakeTool[] {
-  return buildMemoryExtraTools(fakeSdk, {
-    workspaceSlug,
-    ...overrides,
-  }) as FakeTool[]
+  const definitions = buildMemoryExtraTools({ workspaceSlug, ...overrides })
+  return definitions.map((definition) => ({
+    name: definition.name,
+    label: definition.label,
+    description: definition.description,
+    parameters: definition.parameters as unknown as Record<string, unknown>,
+    execute: async (toolCallId: string, params: unknown) => (
+      definition.execute(params as never, { toolCallId } satisfies KernelToolExecutionContext)
+    ),
+  }))
 }
 
 function findTool(tools: FakeTool[], name: string): FakeTool {
@@ -52,7 +53,7 @@ function findTool(tools: FakeTool[], name: string): FakeTool {
   return tool
 }
 
-function payload(result: AgentToolResult<unknown>): Record<string, unknown> {
+function payload(result: KernelToolResult): Record<string, unknown> {
   const first = result.content[0]
   if (!first || typeof first !== 'object' || !('text' in first) || typeof first.text !== 'string') {
     throw new Error('工具结果缺少文本内容')

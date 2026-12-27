@@ -11,11 +11,13 @@
 
 import { lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
-import type { ResourceLoader } from '@earendil-works/pi-coding-agent'
 import { getBundledDefaultSkillsDir, getUserAgentsSkillsDir } from './config-paths'
 import { isDisabledRootSkill, isDisabledUserGlobalSkill } from './user-global-skill-filter'
 
-export type SkillLoadResult = ReturnType<ResourceLoader['getSkills']>
+export interface SkillLoadResult {
+  skills: Array<{ name: string; filePath: string; baseDir: string; description?: string }>
+  diagnostics: Array<{ type: 'error' | 'warn'; path?: string; message: string }>
+}
 
 export interface SkillOverrideOptions {
   additionalSkillPaths?: string[]

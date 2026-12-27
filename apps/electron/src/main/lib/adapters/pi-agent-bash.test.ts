@@ -1,72 +1,93 @@
+/**
+ * 内核本地 Shell 适配回归（迁移自旧 Pi Bash/WSL 测试）。
+ *
+ * 旧 Pi SDK 的 WSL 参数拼装与默认超时 helper 已移除；对应行为现由
+ * @proma/agent-kernel 的 LocalWorkspaceBackend 统一提供，这里验证等价契约。
+ */
 import { describe, expect, test } from 'bun:test'
-import type { BashOperations } from '@earendil-works/pi-coding-agent'
-import {
-  PROMA_DEFAULT_BASH_TIMEOUT_SECONDS,
-  buildWslBashArgs,
-  windowsPathToWslPath,
-  withDefaultBashTimeout,
-} from './pi-agent-adapter'
+import { EventEmitter } from 'node:events'
+import { DEFAULT_SHELL_TIMEOUT_MS, LocalWorkspaceBackend } from '@proma/agent-kernel'
+import type { LocalWorkspaceBackendOptions } from '@proma/agent-kernel'
 
-describe('Pi WSL Bash', () => {
-  test('Given a Windows workspace path When building WSL Bash arguments Then uses its mounted Linux path', () => {
-    expect(buildWslBashArgs(
-      { wslDistro: 'Ubuntu-24.04' },
-      'C:\\Users\\alice\\Workspace\\project',
-      'pwd',
-      undefined,
-    )).toEqual([
-      '--distribution',
-      'Ubuntu-24.04',
-      '--cd',
-      '/mnt/c/Users/alice/Workspace/project',
-      '--exec',
-      'bash',
-      '-lc',
-      'pwd',
+class FakeChild extends EventEmitter {
+  stdout = new EventEmitter()
+  stderr = new EventEmitter()
+  killed = false
+  kill(): boolean {
+    this.killed = true
+    return true
+  }
+}
+
+function createBackend(options: LocalWorkspaceBackendOptions): {
+  backend: LocalWorkspaceBackend
+  calls: Array<{ command: string; args: string[] }>
+  finish: (stdout?: string, code?: number) => void
+} {
+  const calls: Array<{ command: string; args: string[] }> = []
+  let current: FakeChild | undefined
+  const backend = new LocalWorkspaceBackend({
+    cwd: process.platform === 'win32' ? 'C:\\workspace' : '/workspace',
+    ...options,
+    spawn: (command, args) => {
+      calls.push({ command, args: [...args] })
+      current = new FakeChild()
+      return current
+    },
+    spawnSync: () => ({ status: 1 }),
+  })
+  return {
+    backend,
+    calls,
+    finish(stdout = 'ok\n', code = 0) {
+      current?.stdout.emit('data', Buffer.from(stdout))
+      current?.emit('close', code)
+    },
+  }
+}
+
+describe('内核 WSL Bash 参数', () => {
+  test('Given WSL shell 配置 When execShell Then 注入发行版与 Linux 工作目录', async () => {
+    const handle = createBackend({
+      shell: {
+        kind: 'wsl',
+        executable: 'wsl.exe',
+        args: ['--distribution', 'Ubuntu-24.04', '--cd', '/mnt/c/Users/alice/Workspace/project', '--exec', 'bash', '-lc'],
+      },
+    })
+    const pending = handle.backend.execShell({ command: 'pwd', flavor: 'bash' })
+    handle.finish('/mnt/c/Users/alice/Workspace/project\n')
+    const result = await pending
+    expect(result.exitCode).toBe(0)
+    expect(handle.calls[0]?.command).toBe('wsl.exe')
+    expect(handle.calls[0]?.args).toEqual([
+      '--distribution', 'Ubuntu-24.04',
+      '--cd', '/mnt/c/Users/alice/Workspace/project',
+      '--exec', 'bash', '-lc', 'pwd',
     ])
   })
 
-  test('Given a Linux path When converting for WSL Then leaves it unchanged', () => {
-    expect(windowsPathToWslPath('/home/alice/project')).toBe('/home/alice/project')
+  test('Given 非 WSL shell When execShell Then 保持各自可执行文件与参数', async () => {
+    const handle = createBackend({ shell: { kind: 'posix', executable: '/bin/sh', args: ['-c'] } })
+    const pending = handle.backend.execShell({ command: 'echo hi' })
+    handle.finish('hi\n')
+    await pending
+    expect(handle.calls[0]?.command).toBe('/bin/sh')
+    expect(handle.calls[0]?.args).toEqual(['-c', 'echo hi'])
   })
-
 })
 
-describe('Pi Bash 默认超时', () => {
-  const createRecorder = (): { operations: BashOperations; timeouts: Array<number | undefined> } => {
-    const timeouts: Array<number | undefined> = []
-    return {
-      timeouts,
-      operations: {
-        exec(_command, _cwd, options) {
-          timeouts.push(options.timeout)
-          return Promise.resolve({ exitCode: 0 })
-        },
-      },
-    }
-  }
-
-  test('Given 模型未传 timeout When 执行 Then 默认使用 300 秒', async () => {
-    const recorder = createRecorder()
-    await withDefaultBashTimeout(recorder.operations).exec('ls', '/', { onData: () => {} })
-
-    expect(PROMA_DEFAULT_BASH_TIMEOUT_SECONDS).toBe(300)
-    expect(recorder.timeouts).toEqual([300])
+describe('内核 Bash 默认超时', () => {
+  test('Given 未显式传 timeoutMs When 读取常量 Then 默认上限为 300 秒', () => {
+    expect(DEFAULT_SHELL_TIMEOUT_MS).toBe(300_000)
   })
 
-  test('Given 模型显式传入 timeout When 执行 Then 保留原值', async () => {
-    const recorder = createRecorder()
-    await withDefaultBashTimeout(recorder.operations).exec('sleep 10', '/', { onData: () => {}, timeout: 10 })
-
-    expect(recorder.timeouts).toEqual([10])
-  })
-
-  test('Given timeout 为非正数 When 执行 Then 回退到默认上限', async () => {
-    const recorder = createRecorder()
-    const operations = withDefaultBashTimeout(recorder.operations)
-    await operations.exec('ls', '/', { onData: () => {}, timeout: 0 })
-    await operations.exec('ls', '/', { onData: () => {}, timeout: -1 })
-
-    expect(recorder.timeouts).toEqual([300, 300])
+  test('Given 显式 timeoutMs When execShell Then 超时映射为 timedOut 且退出码 124', async () => {
+    const handle = createBackend({ shell: { kind: 'posix', executable: '/bin/sh', args: ['-c'] } })
+    const pending = handle.backend.execShell({ command: 'sleep 10', timeoutMs: 10 })
+    const result = await pending
+    expect(result.timedOut).toBe(true)
+    expect(result.exitCode).toBe(124)
+    expect(result.aborted).toBe(false)
   })
 })

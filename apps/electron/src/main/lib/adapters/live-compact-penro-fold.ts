@@ -11,7 +11,13 @@
  */
 
 import { basename } from 'node:path'
-import type { ContextEditEntryDraft, ProjectedSessionEntry } from '@earendil-works/pi-coding-agent'
+import type { ProjectedSessionEntry } from '@proma/agent-kernel'
+
+export interface ContextEditEntryDraft {
+  type?: 'context_edit'
+  targetId: string
+  replacement: { content: unknown } | null
+}
 import type {
   LiveCompactFoldGrantState,
   LiveCompactFoldPlanState,
@@ -818,7 +824,7 @@ export class PenroSessionRuntime {
         for (const id of plan.ids) {
           if (protectedIds?.has(id)) throw Error('Protected fold range')
           const entry = projected.find((p) => p.sourceEntry.id === id)
-          if (entry?.messages[0]?.role === 'system') throw Error('Protected fold range')
+          if ((entry?.messages[0] as { role?: string } | undefined)?.role === 'system') throw Error('Protected fold range')
         }
       }
       const archiveItems = plans.flatMap((plan) => {
@@ -878,7 +884,7 @@ export class PenroSessionRuntime {
           break
         }
         previousIndex = index
-        if (protectedEntryIds?.has(id) || entry.messages.some((m) => m.role === 'system')) {
+        if (protectedEntryIds?.has(id) || entry.messages.some((m) => (m as { role?: string }).role === 'system')) {
           contiguous = false
           break
         }

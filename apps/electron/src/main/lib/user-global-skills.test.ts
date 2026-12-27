@@ -144,7 +144,7 @@ describe('全局禁用名单设置默认值与 IPC 契约', () => {
   })
 
   test('Given 运行时装配 When 传入禁用名单 Then 资源加载器过滤用户全局与内置 Skill', () => {
-    const adapterSource = readFileSync(join(libRoot, 'adapters/pi-agent-adapter.ts'), 'utf8')
+    const adapterSource = readFileSync(join(libRoot, 'adapters/proma-kernel-adapter.ts'), 'utf8')
     const overrideSource = readFileSync(join(libRoot, 'skill-runtime-override.ts'), 'utf8')
     const orchestratorSource = readFileSync(join(libRoot, 'agent-orchestrator.ts'), 'utf8')
 
@@ -154,9 +154,9 @@ describe('全局禁用名单设置默认值与 IPC 契约', () => {
     expect(overrideSource).toContain('isDisabledUserGlobalSkill')
     expect(overrideSource).toContain('isDisabledRootSkill')
     expect(overrideSource).toContain('disabledWorkspaceSlugs')
-    expect(adapterSource).toContain('createPromaSkillsOverride({')
-    expect(adapterSource).toContain('disabledDefaultSkillSlugs: input.disabledDefaultSkillSlugs')
-    expect(adapterSource).toContain('disabledWorkspaceSkillSlugs: input.disabledWorkspaceSkillSlugs')
+    expect(overrideSource).toContain('createPromaSkillsOverride(')
+    expect(overrideSource).toContain('disabledDefaultSkillSlugs')
+    expect(overrideSource).toContain('disabledWorkspaceSkillSlugs')
     expect(orchestratorSource).toContain('disabledUserSkillSlugs: appSettings.disabledUserSkillSlugs ?? []')
     expect(orchestratorSource).toContain('disabledDefaultSkillSlugs: [...getDisabledDefaultSkillSlugs(workspaceSlug)]')
     expect(orchestratorSource).toContain('disabledWorkspaceSkillSlugs: getInactiveWorkspaceSkillSlugs(workspaceSlug)')

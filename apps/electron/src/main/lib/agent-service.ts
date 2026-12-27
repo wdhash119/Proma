@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { mkdir as mkdirAsync, writeFile as writeFileAsync } from 'node:fs/promises'
 import { BrowserWindow } from 'electron'
 import type { WebContents } from 'electron'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type { KernelToolDefinition } from '@proma/agent-kernel'
 import { AGENT_IPC_CHANNELS, MAX_ATTACHMENT_SIZE } from '@proma/shared'
 import type {
   AgentSendInput,
@@ -35,8 +35,8 @@ import type {
   AgentQueuedMessageSnapshot,
   AgentMessage,
 } from '@proma/shared'
-import { PiAgentAdapter } from './adapters/pi-agent-adapter'
 import { PiUtilityAdapter } from './adapters/pi-utility-adapter'
+import { PromaKernelAdapter } from './adapters/proma-kernel-adapter'
 import { AgentEventBus } from './agent-event-bus'
 import { AgentOrchestrator } from './agent-orchestrator'
 import { getAgentSessionWorkspacePath } from './config-paths'
@@ -67,7 +67,8 @@ import { shouldStopBeforeAgentRun } from './agent-stop-policy'
 const eventBus = new AgentEventBus()
 const useUtilityAgentRuntime = process.env.PROMA_AGENT_RUNTIME !== 'in-process'
   && process.env.PROMA_AGENT_RUNTIME !== 'off'
-const adapter = useUtilityAgentRuntime ? new PiUtilityAdapter() : new PiAgentAdapter()
+// 默认唯一内核：Utility 进程经 PiUtilityAdapter 协议转发，进程内路径直接使用 PromaKernelAdapter。
+const adapter = useUtilityAgentRuntime ? new PiUtilityAdapter() : new PromaKernelAdapter()
 const orchestrator = new AgentOrchestrator(adapter, eventBus)
 orchestrator.setLiveCompactStateListener((sessionId, liveCompactState) => {
   const target = streamRoutes.get(sessionId)?.target ?? getMainRendererWebContents()
@@ -344,7 +345,7 @@ export function setVisibleEmbeddedAgentSessions(webContents: WebContents, sessio
 type AgentRunInput = AgentSendInput & { runGeneration?: number }
 
 interface AgentRunExtensions {
-  piCustomTools?: ToolDefinition[]
+  piCustomTools?: KernelToolDefinition[]
 }
 
 /**

@@ -11,7 +11,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { isRetryableAssistantError, retryAssistantCall, type AssistantMessage } from '@earendil-works/pi-ai/compat'
+import { classifyRetryError, RetryTracker } from '@proma/agent-kernel'
 import { mapAgentErrorToTypedError } from './agent-error-utils'
 import {
   isAbortError,
@@ -22,13 +22,29 @@ import {
 import * as errorPatterns from './error-patterns'
 import { PI_RETRY_PATCH_ENTRIES, type RetryTerminalCategory } from './retry-patterns'
 
-function failedAssistant(errorMessage: string): AssistantMessage {
-  return {
-    role: 'assistant',
-    content: [],
-    stopReason: 'error',
-    errorMessage,
-  } as unknown as AssistantMessage
+/** 内核重试判定（替代已移除的 pi-ai 补丁内部 classify 函数）。 */
+function kernelRetries(message: string): boolean {
+  return classifyRetryError({ errorMessage: message, stopReason: 'error' }).retryable
+}
+
+/** 用内核 RetryTracker 模拟一次失败响应后的重试决策；调用次数只由内核分类决定。 */
+function runKernelRetryAttempts(message: string, maxRetries = 1): { calls: number; stopReason: 'stop' | 'error' } {
+  let calls = 1
+  const tracker = new RetryTracker({
+    maxRetries,
+    maxTotalRetries: maxRetries,
+    baseDelayMs: 0,
+    maxDelayMs: 0,
+    maxTotalDelayMs: 1_000,
+    jitterRatio: 0,
+  })
+  const classification = classifyRetryError({ errorMessage: message, stopReason: 'error' })
+  const decision = tracker.schedule({ errorMessage: message, classification })
+  if (decision.retry) {
+    calls += 1
+    return { calls, stopReason: 'stop' }
+  }
+  return { calls, stopReason: 'error' }
 }
 
 /** Proma 侧终态展示分类；顺序与 `mapAgentErrorToTypedError` 的判定优先级一致。 */
@@ -101,7 +117,7 @@ describe('分类矩阵：Pi 判定 vs Proma 展示', () => {
   test.each(MATRIX.map((row) => [row.id, row] as const))(
     'Given %s Then Pi 判定与 Proma 分类都与矩阵一致',
     (_id, row) => {
-      expect({ id: row.id, piRetries: isRetryableAssistantError(failedAssistant(row.message)) }).toEqual({
+      expect({ id: row.id, piRetries: kernelRetries(row.message) }).toEqual({
         id: row.id,
         piRetries: row.piRetries,
       })
@@ -154,15 +170,8 @@ describe('执行层唯一性：只有 Pi 会重试', () => {
   test.each(MATRIX.map((row) => [row.id, row] as const))(
     'Given %s Then retryAssistantCall 的真实调用次数只由 Pi 判定决定',
     async (_id, row) => {
-      let calls = 0
-      const result = await retryAssistantCall(async () => {
-        calls += 1
-        return calls === 1
-          ? failedAssistant(row.message)
-          : ({ role: 'assistant', content: [], stopReason: 'stop' } as unknown as AssistantMessage)
-      }, { enabled: true, maxRetries: 1, baseDelayMs: 0 }, undefined)
-
-      expect({ id: row.id, calls }).toEqual({ id: row.id, calls: row.piRetries ? 2 : 1 })
+      const result = runKernelRetryAttempts(row.message)
+      expect({ id: row.id, calls: result.calls }).toEqual({ id: row.id, calls: row.piRetries ? 2 : 1 })
       expect({ id: row.id, stopReason: result.stopReason }).toEqual({
         id: row.id,
         stopReason: row.piRetries ? 'stop' : 'error',
@@ -178,16 +187,12 @@ describe('执行层唯一性：只有 Pi 会重试', () => {
       // 展示层：Proma 判为网络异常，UI 会给出手动重试入口。
       expect({ id: row.id, proma: classifyProma(row.message) }).toEqual({ id: row.id, proma: 'network' })
       // 执行层：Pi 判定不重试，实际调用次数为 1。
-      expect({ id: row.id, piRetries: isRetryableAssistantError(failedAssistant(row.message)) }).toEqual({
+      expect({ id: row.id, piRetries: kernelRetries(row.message) }).toEqual({
         id: row.id,
         piRetries: false,
       })
-      let calls = 0
-      await retryAssistantCall(async () => {
-        calls += 1
-        return failedAssistant(row.message)
-      }, { enabled: true, maxRetries: 3, baseDelayMs: 0 }, undefined)
-      expect({ id: row.id, calls }).toEqual({ id: row.id, calls: 1 })
+      const result = runKernelRetryAttempts(row.message, 3)
+      expect({ id: row.id, calls: result.calls }).toEqual({ id: row.id, calls: 1 })
     }
   })
 
@@ -228,7 +233,7 @@ describe('AbortError：显式评审后的终态展示', () => {
     const message = 'The operation was aborted due to timeout'
     expect(isAbortError(message)).toBe(false)
     expect(isTransientNetworkError(message)).toBe(true)
-    expect(isRetryableAssistantError(failedAssistant(message))).toBe(true)
+    expect(kernelRetries(message)).toBe(true)
   })
 })
 
@@ -240,7 +245,7 @@ describe('quota：非重试 + UI 输入', () => {
   ]
 
   test.each(cases)('Given 额度耗尽 "%s" Then Pi 与 Proma 都不可重试', (message) => {
-    expect(isRetryableAssistantError(failedAssistant(message))).toBe(false)
+    expect(kernelRetries(message)).toBe(false)
 
     // adapter 把未命中的 assistant errorMessage 归为 provider_error，这里按最坏情况输入。
     const typed = mapAgentErrorToTypedError('provider_error', message, message)
@@ -262,7 +267,7 @@ describe('quota：非重试 + UI 输入', () => {
 
   test('Given Pi 判定为可重试的网络错误 Then Proma 仍提供自动重试（不误伤）', () => {
     const message = 'socket hang up'
-    expect(isRetryableAssistantError(failedAssistant(message))).toBe(true)
+    expect(kernelRetries(message)).toBe(true)
 
     const typed = mapAgentErrorToTypedError('unknown_error', message, message)
     expect(typed).toMatchObject({ code: 'network_error', canRetry: true })

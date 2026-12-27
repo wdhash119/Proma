@@ -6,8 +6,12 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import type { AgentMessage } from '@earendil-works/pi-agent-core'
-import type { AssistantMessage, ToolResultMessage, UserMessage } from '@earendil-works/pi-ai/compat'
+import type {
+  KernelAssistantMessage,
+  KernelMessage,
+  KernelToolResultMessage,
+  KernelUserMessage,
+} from '@proma/agent-kernel'
 import type { SDKAssistantMessage, SDKMessage } from '@proma/shared'
 import type { RuntimeGuardResultOverride } from '../agent-runtime-guards'
 import { isMalformedResponseError, isTransientNetworkError } from '../error-patterns'
@@ -157,7 +161,7 @@ function contentToText(content: unknown): string {
   return ''
 }
 
-export function isAssistantPiMessage(message: AgentMessage): message is AssistantMessage {
+export function isAssistantPiMessage(message: KernelMessage): message is KernelAssistantMessage {
   return !!message && typeof message === 'object' && 'role' in message && message.role === 'assistant'
 }
 
@@ -184,16 +188,16 @@ export function stripPiAssistantError(message: SDKAssistantMessage): SDKAssistan
   return contentMessage
 }
 
-export function isAbortedAssistantMessage(message: AgentMessage): message is AssistantMessage {
+export function isAbortedAssistantMessage(message: KernelMessage): message is KernelAssistantMessage {
   return isAssistantPiMessage(message) && message.stopReason === 'aborted'
 }
 
-export function dropTrailingAbortedAssistant(messages: AgentMessage[]): AgentMessage[] {
+export function dropTrailingAbortedAssistant(messages: KernelMessage[]): KernelMessage[] {
   const lastMessage = messages[messages.length - 1]
   return lastMessage && isAbortedAssistantMessage(lastMessage) ? messages.slice(0, -1) : messages
 }
 
-function usageFromAssistant(message: AssistantMessage): {
+function usageFromAssistant(message: KernelAssistantMessage): {
   input_tokens: number
   output_tokens: number
   cache_read_input_tokens?: number
@@ -208,12 +212,12 @@ function usageFromAssistant(message: AssistantMessage): {
 }
 
 // 说明：本函数产出的消息 parent_tool_use_id 恒为 null。Pi 的事件模型（AgentEvent）不存在
-// 子代理/sidechain 概念，AgentMessage 也无父子关联字段，故 pi 会话的所有消息都是主线。
+// 子代理/sidechain 概念，KernelMessage 也无父子关联字段，故 pi 会话的所有消息都是主线。
 // 渲染层（SDKMessageRenderer 的 childBlocksMap/agentToolIds 分组）不是死代码：迁移前用旧
 // claude-sdk 持久化的历史会话 JSONL 里子代理消息带非空 parent_tool_use_id，打开老会话时仍
 // 依赖该逻辑正确嵌套显示，不可删除。
 export function convertPiMessage(
-  message: AgentMessage,
+  message: KernelMessage,
   sessionId: string,
   channelModelId?: string,
   options: { uuid?: string } = {},
@@ -221,7 +225,7 @@ export function convertPiMessage(
   if (!message || typeof message !== 'object' || !('role' in message)) return null
 
   if (message.role === 'user') {
-    const user = message as UserMessage
+    const user = message as KernelUserMessage
     return {
       type: 'user',
       message: {
@@ -234,7 +238,7 @@ export function convertPiMessage(
   }
 
   if (message.role === 'assistant') {
-    const assistant = message as AssistantMessage
+    const assistant = message as KernelAssistantMessage
     // 只有 stopReason === 'error' 才把 errorMessage 提升为终态 error 字段；
     // 其它终态即使带 errorMessage 也只记录日志，避免误报失败。
     const isTerminalError = assistant.stopReason === 'error'
@@ -279,7 +283,7 @@ export function convertPiMessage(
   }
 
   if (message.role === 'toolResult') {
-    const toolResult = message as ToolResultMessage
+    const toolResult = message as KernelToolResultMessage
     return {
       type: 'user',
       message: {
@@ -310,7 +314,7 @@ export function hasToolResult(message: SDKMessage): boolean {
  * 助手消息是否含可展示内容：非空白正文、非空白 thinking 或任一工具调用。
  * 口径与 orchestrator 的“零可见消息”保护一致，空数组、空白 text/thinking 都视为空。
  */
-function hasVisibleAssistantContent(message: AssistantMessage): boolean {
+function hasVisibleAssistantContent(message: KernelAssistantMessage): boolean {
   return message.content.some((block) => {
     if (block.type === 'text') return block.text.trim().length > 0
     if (block.type === 'thinking') return block.thinking.trim().length > 0
@@ -319,11 +323,11 @@ function hasVisibleAssistantContent(message: AssistantMessage): boolean {
 }
 
 export function convertResultMessage(
-  messages: AgentMessage[],
+  messages: KernelMessage[],
   sessionId: string,
   override?: RuntimeGuardResultOverride,
 ): SDKMessage {
-  const assistants = messages.filter((m): m is AssistantMessage =>
+  const assistants = messages.filter((m): m is KernelAssistantMessage =>
     !!m && typeof m === 'object' && 'role' in m && m.role === 'assistant')
   const costValues = assistants
     .map((msg) => msg.usage?.cost?.total)

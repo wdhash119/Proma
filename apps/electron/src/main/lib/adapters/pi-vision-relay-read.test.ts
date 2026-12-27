@@ -1,12 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
+import { Type } from 'typebox'
 import { createVisionRelayReadToolDefinition } from './pi-vision-relay-read'
 import type { InspectImageInput, VisionRelayResult } from '../vision-relay-service'
 
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 type ReadToolInput = { path: string; offset?: number; limit?: number }
 
 const PROCESS_CWD = resolve(process.cwd())
@@ -37,19 +36,21 @@ interface FakeSdkOptions {
   received?: ReadToolInput[]
 }
 
-function createFakeSdk(options: FakeSdkOptions): PiSdk {
+function createFakeSdk(options: FakeSdkOptions): KernelToolDefinition {
   return {
-    createReadToolDefinition: (): ToolDefinition => ({
-      name: 'read',
-      label: 'read',
-      description: `Read the contents of a file. Supports text files and images. Images are sent as attachments. For text files, output is truncated.`,
-      parameters: {},
-      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
-        options.received?.push(params as ReadToolInput)
-        return options.result as AgentToolResult<unknown>
-      },
+    name: 'read',
+    label: 'read',
+    description: `Read the contents of a file. Supports text files and images. Images are sent as attachments. For text files, output is truncated.`,
+    parameters: Type.Object({
+      path: Type.String(),
+      offset: Type.Optional(Type.Number()),
+      limit: Type.Optional(Type.Number()),
     }),
-  } as unknown as PiSdk
+    async execute(params): Promise<KernelToolResult> {
+      options.received?.push(params as unknown as ReadToolInput)
+      return options.result as KernelToolResult
+    },
+  }
 }
 
 interface InspectCall {
@@ -68,17 +69,14 @@ function createInspect(result: VisionRelayResult): { calls: InspectCall[]; inspe
 }
 
 function executeRead(
-  definition: ToolDefinition,
+  definition: KernelToolDefinition,
   input: ReadToolInput,
   ctxCwd?: string,
-): Promise<AgentToolResult<unknown>> {
-  return definition.execute(
-    'tool-call-1',
-    input,
-    undefined,
-    undefined,
-    { cwd: ctxCwd } as Parameters<ToolDefinition['execute']>[4],
-  )
+): Promise<KernelToolResult> {
+  return definition.execute(input as never, {
+    toolCallId: 'tool-call-1',
+    ...(ctxCwd ? { cwd: ctxCwd } : {}),
+  }) as Promise<KernelToolResult>
 }
 
 const ALLOWED_ROOTS = ['/workspace/session', '/workspace/attached']
@@ -95,7 +93,7 @@ describe('强制档的 Read 包装：文本结果', () => {
 
     const result = await executeRead(definition, { path: 'notes.txt' }, '/workspace/session')
 
-    expect(result).toEqual(createTextResult('hello') as AgentToolResult<unknown>)
+    expect(result).toEqual(createTextResult('hello') as KernelToolResult)
     expect(inspect.calls).toHaveLength(0)
     expect(received).toEqual([{ path: 'notes.txt' }])
   })
@@ -138,7 +136,7 @@ describe('强制档的 Read 包装：图片结果', () => {
     expect(inspect.calls[0]?.input.allowedRoots).toEqual(ALLOWED_ROOTS)
     expect(result.content).toHaveLength(1)
     expect(result.content[0]?.type).toBe('text')
-    expect(result.structuredContent).toBeUndefined()
+    expect((result as unknown as Record<string, unknown>).structuredContent).toBeUndefined()
     expect(JSON.stringify(result)).not.toContain('iVBORw0KGgo')
     expect(result.isError).toBeUndefined()
 

@@ -9,9 +9,19 @@
 
 import { spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import type { BashOperations } from '@earendil-works/pi-coding-agent'
 import { onAbort as attachAbort } from '../abort-utils'
 import { mergeRuntimeEnv } from '../agent-runtime-env'
+
+interface FlashShBashExecOptions {
+  timeout?: number
+  env?: Record<string, string | undefined>
+  signal?: AbortSignal
+  onData: (data: Buffer) => void
+}
+
+interface BashOperations {
+  exec(command: string, cwd: string, options: FlashShBashExecOptions): Promise<{ exitCode: number | null }>
+}
 
 /**
  * 内联命令的最大字节数。

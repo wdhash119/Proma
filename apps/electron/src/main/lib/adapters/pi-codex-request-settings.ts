@@ -1,7 +1,10 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { isCodexFastModeSupportedModel } from '@proma/shared'
 
 type ProviderPayload = Record<string, unknown>
+
+interface ProviderRequestExtensionApi {
+  on(event: 'before_provider_request', handler: (event: { payload: unknown }) => unknown): unknown
+}
 
 export const CODEX_FAST_MODE_SERVICE_TIER = 'priority'
 
@@ -27,7 +30,7 @@ export function withCodexFastModeServiceTier<T extends object | undefined>(optio
 }
 
 /** Pi inline extension for Codex priority service tier. */
-export function createCodexFastModeExtension(settings: CodexFastModeSettings): (pi: ExtensionAPI) => void {
+export function createCodexFastModeExtension(settings: CodexFastModeSettings): (pi: ProviderRequestExtensionApi) => void {
   return (pi) => {
     pi.on('before_provider_request', (event) => {
       if (!settings.fastMode) return undefined

@@ -1,4 +1,3 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import {
   normalizeReasoningLevel,
   resolveReasoningProfile,
@@ -54,9 +53,13 @@ function injectDeepSeekReasoningLevel(
 }
 
 /** Pi inline extension for DeepSeek V4 Anthropic-compatible reasoning requests. */
+interface ProviderRequestExtensionApi {
+  on(event: 'before_provider_request', handler: (event: { payload: unknown }) => unknown): unknown
+}
+
 export function createDeepSeekReasoningRequestExtension(
   settings: DeepSeekReasoningRequestSettings,
-): (pi: ExtensionAPI) => void {
+): (pi: ProviderRequestExtensionApi) => void {
   return (pi) => {
     pi.on('before_provider_request', (event) => {
       const updatedPayload = injectDeepSeekReasoningLevel(event.payload, settings)

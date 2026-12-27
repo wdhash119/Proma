@@ -3,6 +3,22 @@ import { clearCollaborationBoard, createCollaborationBoardTasks, postCollaborati
 import { buildCollaborationBoardFeedback, buildCompactDelegationView, buildDelegationBoardTaskPatch, buildPiCollaborationBoardTools, resetCoordinatorBoardMessageCursor } from './agent-collaboration-tools'
 import { buildDelegationPrompt } from './agent-collaboration-utils'
 
+interface LegacyToolStub {
+  name: string
+  execute: (toolCallId: string, params: unknown) => Promise<{ content: Array<{ text: string }> }>
+}
+
+import type { KernelToolDefinition } from '@proma/agent-kernel'
+
+function asLegacyTools(tools: readonly KernelToolDefinition[]): LegacyToolStub[] {
+  return tools.map((tool) => ({
+    name: tool.name,
+    execute: async (toolCallId, params) => (
+      await tool.execute(params as never, { toolCallId }) as { content: Array<{ text: string }> }
+    ),
+  }))
+}
+
 const TEST_SESSION = 'test-collab-context-budget-session'
 
 afterEach(() => {
@@ -62,10 +78,9 @@ describe('协同模式上下文负载优化', () => {
   })
 
   test('Given 看板 MCP 工具 When 写操作与分页读取 Then 不回传全量 board 且默认省略 done 任务描述', async () => {
-    const mockSdk = { defineTool: <T,>(def: T) => def } as unknown as Parameters<typeof buildPiCollaborationBoardTools>[0]
-    const tools = buildPiCollaborationBoardTools(mockSdk, {
+    const tools = asLegacyTools(buildPiCollaborationBoardTools({
       boardSessionId: TEST_SESSION, actorName: 'coordinator', allowCreate: true,
-    }) as Array<{ name: string; execute: (id: string, params: unknown) => Promise<{ content: Array<{ text: string }> }> }>
+    }))
     const byName = new Map(tools.map((t) => [t.name, t]))
 
     const createdRes = JSON.parse((await byName.get('mcp__collaboration__board_create_tasks')!.execute('c1', {
@@ -96,16 +111,14 @@ describe('协同模式上下文负载优化', () => {
   })
 
   test('Given 协同看板工具 When 非协调器更新任务 Then 强制执行归属与角色状态迁移约束', async () => {
-    const mockSdk = { defineTool: <T,>(def: T) => def } as unknown as Parameters<typeof buildPiCollaborationBoardTools>[0]
-    type ToolStub = { name: string; execute: (id: string, params: unknown) => Promise<{ content: Array<{ text: string }> }> }
     createCollaborationBoardTasks(TEST_SESSION, [
       { title: '任务A', assignee: 'worker-1' },
       { title: '任务B', assignee: 'worker-2' },
     ])
 
-    const workerTools = buildPiCollaborationBoardTools(mockSdk, {
+    const workerTools = asLegacyTools(buildPiCollaborationBoardTools({
       boardSessionId: TEST_SESSION, actorName: 'worker-1', actorRole: 'worker', allowCreate: false,
-    }) as ToolStub[]
+    }))
     expect(workerTools.some((t) => t.name === 'mcp__collaboration__board_create_tasks')).toBe(false)
     const workerUpdate = workerTools.find((t) => t.name === 'mcp__collaboration__board_update_task')!
     await expect(workerUpdate.execute('w1', { taskId: 'T-2', status: 'in_review' })).rejects.toThrow('无权更新')
@@ -115,9 +128,9 @@ describe('协同模式上下文负载优化', () => {
     expect(reviewed.task.status).toBe('in_review')
     expect(reviewed.task.assignee).toBe('worker-1')
 
-    const verifierTools = buildPiCollaborationBoardTools(mockSdk, {
+    const verifierTools = asLegacyTools(buildPiCollaborationBoardTools({
       boardSessionId: TEST_SESSION, actorName: 'verifier', actorRole: 'verifier', allowCreate: false,
-    }) as ToolStub[]
+    }))
     const verifierUpdate = verifierTools.find((t) => t.name === 'mcp__collaboration__board_update_task')!
     await expect(verifierUpdate.execute('v1', { taskId: 'T-2', status: 'done' })).rejects.toThrow('仅 in_review')
     await expect(verifierUpdate.execute('v2', { taskId: 'T-1', status: 'done', assignee: 'verifier' })).rejects.toThrow('无权修改')

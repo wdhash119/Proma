@@ -9,7 +9,7 @@ describe('联网工具契约', () => {
     expect(tools).toContain("name: 'WebFetch'")
     expect(tools).toContain('buildWebResearchTools')
     // 工具必须真正注入到统一入口，否则模型看不到。
-    expect(tools).toContain('tools.push(...buildWebResearchTools(sdk, ctx))')
+    expect(tools).toContain('tools.push(...buildWebResearchTools(ctx))')
   })
 
   test('Given 联网实现 When 检查 Then 不依赖 Proma Cloud 或用户密钥', () => {

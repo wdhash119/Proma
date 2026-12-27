@@ -22,12 +22,8 @@ describe('resolveRemoteToolPath', () => {
 })
 
 describe('buildSshWorkspaceTools', () => {
-  const fakeSdk = {
-    defineTool: <T>(def: T) => def,
-  } as unknown as typeof import('@earendil-works/pi-coding-agent')
-
   it('非 SSH 工作区不应注入任何远端工具', () => {
-    const tools = buildSshWorkspaceTools(fakeSdk, {})
+    const tools = buildSshWorkspaceTools({})
     expect(tools).toEqual([])
   })
 
@@ -37,7 +33,7 @@ describe('buildSshWorkspaceTools', () => {
       username: 'ubuntu',
       remotePath: '/srv/demo',
     }
-    const tools = buildSshWorkspaceTools(fakeSdk, { targetOverride: target })
+    const tools = buildSshWorkspaceTools({ targetOverride: target })
     expect(tools.map((t) => t.name)).toEqual([
       'ssh_exec',
       'ssh_list_dir',

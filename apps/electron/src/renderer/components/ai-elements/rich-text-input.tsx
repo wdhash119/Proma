@@ -965,7 +965,7 @@ export const RichTextInput = forwardRef<RichTextInputHandle, RichTextInputProps>
   // 同步真正的外部 value 变化。用户编辑生成的受控 value 回写可能延迟且乱序到达；
   // 这些本地 echo 必须直接忽略，不能整篇 setContent 后让 ProseMirror 重映射光标。
   useEffect(() => {
-    if (!editor) return
+    if (!editor || editor.isDestroyed) return
 
     const controllerValue = value
     const isEditorRecreated = editor !== editorInstanceRef.current
@@ -1022,14 +1022,14 @@ export const RichTextInput = forwardRef<RichTextInputHandle, RichTextInputProps>
 
   // 同步 disabled 状态
   useEffect(() => {
-    if (editor) {
+    if (editor && !editor.isDestroyed) {
       editor.setEditable(!disabled)
     }
   }, [editor, disabled])
 
   // 动态更新 placeholder 文本
   useEffect(() => {
-    if (!editor) return
+    if (!editor || editor.isDestroyed || !editor.extensionManager) return
     const placeholderExt = editor.extensionManager.extensions.find(
       (ext) => ext.name === 'placeholder'
     )
@@ -1044,7 +1044,7 @@ export const RichTextInput = forwardRef<RichTextInputHandle, RichTextInputProps>
   // 时，不应在 100ms 后把用户刚移走的焦点抢回来。
   const lastAutoFocusTriggerRef = useRef<string | null | undefined>(undefined)
   useEffect(() => {
-    if (!editor || disabled) return
+    if (!editor || editor.isDestroyed || disabled) return
 
     const triggerChanged = lastAutoFocusTriggerRef.current !== autoFocusTrigger
     lastAutoFocusTriggerRef.current = autoFocusTrigger
@@ -1054,7 +1054,7 @@ export const RichTextInput = forwardRef<RichTextInputHandle, RichTextInputProps>
       // 延迟期间用户可能已点击另一个控件；只在页面尚未有可编辑目标时自动聚焦。
       const activeElement = document.activeElement as HTMLElement | null
       const activeEditable = activeElement?.matches('input, textarea, [contenteditable="true"]')
-      if (!activeEditable) editor.commands.focus()
+      if (!activeEditable && !editor.isDestroyed) editor.commands.focus()
     }, 100)
     return () => clearTimeout(timer)
   }, [editor, disabled, autoFocusTrigger])

@@ -7,18 +7,17 @@
  * 每次请求重新插入，静态前缀对 KV cache 友好。
  */
 
-import type { AgentMessage } from '@earendil-works/pi-agent-core'
-import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai'
+import type { KernelAssistantMessage, KernelMessage, KernelUserMessage } from '@proma/agent-kernel'
 import type { PersonaPrimerTurn } from '@proma/shared'
 
 /** 构造示范轮所需的模型标识（取自当前会话注册的 Pi model） */
 export interface PersonaPrimerModelRef {
-  api: AssistantMessage['api']
-  provider: AssistantMessage['provider']
+  api: KernelAssistantMessage['api']
+  provider: KernelAssistantMessage['provider']
   modelId: string
 }
 
-const ZERO_USAGE: AssistantMessage['usage'] = {
+const ZERO_USAGE: KernelAssistantMessage['usage'] = {
   input: 0,
   output: 0,
   cacheRead: 0,
@@ -35,18 +34,18 @@ const ZERO_USAGE: AssistantMessage['usage'] = {
  * - 合成 assistant 轮使用当前模型标识与零用量，stopReason 为 stop
  */
 export function injectPersonaPrimerTurns(
-  messages: AgentMessage[],
+  messages: KernelMessage[],
   primerTurns: PersonaPrimerTurn[] | undefined,
   model: PersonaPrimerModelRef,
-): AgentMessage[] {
+): KernelMessage[] {
   if (!primerTurns || primerTurns.length === 0) return messages
 
-  const primerMessages: AgentMessage[] = primerTurns.map((turn): AgentMessage => {
+  const primerMessages: KernelMessage[] = primerTurns.map((turn): KernelMessage => {
     if (turn.role === 'user') {
-      const message: UserMessage = { role: 'user', content: turn.content, timestamp: 0 }
+      const message: KernelUserMessage = { role: 'user', content: turn.content, timestamp: 0 }
       return message
     }
-    const message: AssistantMessage = {
+    const message: KernelAssistantMessage = {
       role: 'assistant',
       content: [{ type: 'text', text: turn.content }],
       api: model.api,
@@ -59,7 +58,7 @@ export function injectPersonaPrimerTurns(
     return message
   })
 
-  const systemIndex = messages.findIndex((message) => message.role === 'system')
+  const systemIndex = messages.findIndex((message) => (message as { role?: string }).role === 'system')
   const insertAt = systemIndex === -1 ? 0 : systemIndex + 1
   return [
     ...messages.slice(0, insertAt),

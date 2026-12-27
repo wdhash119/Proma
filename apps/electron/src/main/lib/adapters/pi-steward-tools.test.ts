@@ -116,11 +116,14 @@ afterEach(() => {
 
 /** 构造工具表；fake SDK 只保留定义对象，便于直接调用 execute。 */
 function buildToolMap(ctx: ToolContextInput): Map<string, FakeTool> {
-  const definitions = tools.buildStewardTools(
-    { defineTool: (definition: unknown) => definition },
-    ctx,
-  ) as FakeTool[]
-  return new Map(definitions.map((definition) => [definition.name, definition]))
+  const definitions = tools.buildStewardTools(ctx)
+  return new Map(definitions.map((definition) => {
+    const stub: FakeTool = {
+      name: definition.name,
+      execute: (toolCallId, params) => definition.execute((params ?? {}) as never, { toolCallId }),
+    }
+    return [definition.name, stub]
+  }))
 }
 
 function requireTool(map: Map<string, FakeTool>, name: string): FakeTool {
@@ -399,16 +402,16 @@ describe('steward_route assignment 续派', () => {
 describe('管家工具入口', () => {
   test('非管家工作区、委派子会话与自动任务都拿不到工具', async () => {
     const { projectA, stewardWorkspace } = await setupSteward()
-    expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
+    expect(tools.buildStewardTools({
       workspaceId: projectA.id,
       channelId: 'test-channel',
     })).toEqual([])
-    expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
+    expect(tools.buildStewardTools({
       workspaceId: stewardWorkspace.id,
       channelId: 'test-channel',
       triggeredBy: 'delegation',
     })).toEqual([])
-    expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
+    expect(tools.buildStewardTools({
       workspaceId: stewardWorkspace.id,
       channelId: 'test-channel',
       triggeredBy: 'automation',
@@ -426,7 +429,7 @@ describe('管家工具入口', () => {
 
   test('缺少来源会话时工具不注入，执行层同样拒绝', async () => {
     const { stewardWorkspace, ctx } = await setupSteward()
-    expect(tools.buildStewardTools({ defineTool: (definition: unknown) => definition }, {
+    expect(tools.buildStewardTools({
       workspaceId: stewardWorkspace.id,
       channelId: ctx.channelId,
       triggeredBy: 'user',

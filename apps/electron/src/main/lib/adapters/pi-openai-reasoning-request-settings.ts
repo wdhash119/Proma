@@ -1,4 +1,3 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import {
   normalizeReasoningLevel,
   resolveReasoningProfile,
@@ -28,6 +27,10 @@ function isReasoningPayload(value: unknown): value is ProviderPayload {
  * none；这里统一用 profile 的 encoding 明确写入目标 effort。Codex Fast Mode 的
  * 自定义 stream function 同样会经过此 hook，因此无需为 Fast Mode 维护另一份映射。
  */
+interface ProviderRequestExtensionApi {
+  on(event: 'before_provider_request', handler: (event: { payload: unknown }) => unknown): unknown
+}
+
 export function injectOpenAIReasoningLevel(
   payload: unknown,
   settings: OpenAIReasoningRequestSettings,
@@ -65,7 +68,7 @@ export function injectOpenAIReasoningLevel(
 /** Pi inline extension for OpenAI Responses reasoning requests. */
 export function createOpenAIReasoningRequestExtension(
   settings: OpenAIReasoningRequestSettings,
-): (pi: ExtensionAPI) => void {
+): (pi: ProviderRequestExtensionApi) => void {
   return (pi) => {
     pi.on('before_provider_request', (event) => {
       const updatedPayload = injectOpenAIReasoningLevel(event.payload, settings)

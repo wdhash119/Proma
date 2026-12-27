@@ -5,7 +5,7 @@
  * 仅保留 `output-recovery` 与 `output-recovery-final` 两种自家注入的精确识别。
  */
 
-import type { ProjectedSessionEntry } from '@earendil-works/pi-coding-agent'
+import type { ProjectedSessionEntry } from '@proma/agent-kernel'
 
 /** 自家注入消息的 `details.producer` 标记。 */
 export const SELF_INJECTED_PRODUCER = 'proma-live-compact'

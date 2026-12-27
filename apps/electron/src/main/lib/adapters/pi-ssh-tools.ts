@@ -6,14 +6,12 @@
  */
 
 import { Type } from 'typebox'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import type { AgentToolResult } from '@earendil-works/pi-agent-core'
+import { defineKernelTool } from '@proma/agent-kernel'
+import type { KernelToolDefinition, KernelToolResult } from '@proma/agent-kernel'
 import type { SshProjectTarget } from '@proma/shared'
 import { getAgentWorkspace } from '../agent-workspace-manager'
 import { sshPortForwardManager } from '../ssh-port-forward-manager'
 import { sshSessionManager } from '../ssh-session-manager'
-
-type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 
 interface SshWorkspaceToolsContext {
   workspaceId?: string
@@ -44,20 +42,19 @@ export function resolveRemoteToolPath(remoteRoot: string, inputPath?: string): s
   return `${normalizedRoot}/${cleanRel}`
 }
 
-function buildTextResult(text: string, details: unknown): AgentToolResult<unknown> {
+function buildTextResult(text: string, details: unknown): KernelToolResult {
   return {
     content: [{ type: 'text', text }],
     details,
-  } as AgentToolResult<unknown>
+  } as KernelToolResult
 }
 
 /**
  * 为绑定了 SSH 远端目标的工作区构建 Pi 原生远端工具集；本地项目返回空数组。
  */
 export function buildSshWorkspaceTools(
-  sdk: PiSdk,
   ctx: SshWorkspaceToolsContext,
-): ToolDefinition[] {
+): KernelToolDefinition[] {
   const sshTarget = ctx.targetOverride
     ?? (ctx.workspaceId ? getAgentWorkspace(ctx.workspaceId)?.sshTarget : undefined)
   if (!sshTarget) return []
@@ -66,7 +63,7 @@ export function buildSshWorkspaceTools(
   const remoteRoot = sshTarget.remotePath
 
   return [
-    sdk.defineTool({
+    defineKernelTool({
       name: 'ssh_exec',
       label: `SSH 远端执行 (${hostLabel})`,
       description: `在 SSH 远端项目主机 ${hostLabel} 上执行 Shell 命令（默认工作目录：${remoteRoot}）。用于运行远端构建、测试、git 命令、搜索或环境检查。`,
@@ -75,7 +72,7 @@ export function buildSshWorkspaceTools(
         cwd: Type.Optional(Type.String({ description: `可选的远端工作目录（相对 ${remoteRoot} 或绝对路径）` })),
         timeoutMs: Type.Optional(Type.Number({ description: '可选超时时间（毫秒，默认 30000，上限 180000）' })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { command?: string; cwd?: string; timeoutMs?: number }
         const command = typeof input.command === 'string' ? input.command.trim() : ''
         if (!command) throw new Error('command 不能为空')
@@ -100,14 +97,14 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'ssh_list_dir',
       label: `SSH 远端列目录 (${hostLabel})`,
       description: `列出 SSH 远端主机 ${hostLabel} 上指定目录的文件与子文件夹（默认列出项目根目录 ${remoteRoot}）。`,
       parameters: Type.Object({
         dirPath: Type.Optional(Type.String({ description: `远端目录路径（相对 ${remoteRoot} 或绝对路径，省略则列出项目根）` })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { dirPath?: string }
         const targetDir = resolveRemoteToolPath(remoteRoot, input.dirPath)
         const result = await sshSessionManager.listDirectory(sshTarget, targetDir)
@@ -120,7 +117,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'ssh_read_file',
       label: `SSH 远端读文件 (${hostLabel})`,
       description: `读取 SSH 远端主机 ${hostLabel} 上的文本文件内容（支持相对 ${remoteRoot} 的路径或绝对路径）。`,
@@ -128,7 +125,7 @@ export function buildSshWorkspaceTools(
         filePath: Type.String({ description: `远端文件路径（相对 ${remoteRoot} 或绝对路径）` }),
         maxBytes: Type.Optional(Type.Number({ description: '可选最大读取字节数（默认 2MB）' })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { filePath?: string; maxBytes?: number }
         if (typeof input.filePath !== 'string' || !input.filePath.trim()) {
           throw new Error('filePath 不能为空')
@@ -139,7 +136,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'ssh_write_file',
       label: `SSH 远端写文件 (${hostLabel})`,
       description: `在 SSH 远端主机 ${hostLabel} 上创建或覆写文本文件（自动创建父目录，支持相对 ${remoteRoot} 的路径或绝对路径）。`,
@@ -147,7 +144,7 @@ export function buildSshWorkspaceTools(
         filePath: Type.String({ description: `远端文件路径（相对 ${remoteRoot} 或绝对路径）` }),
         content: Type.String({ description: '要写入的完整 UTF-8 文本内容' }),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { filePath?: string; content?: string }
         if (typeof input.filePath !== 'string' || !input.filePath.trim()) {
           throw new Error('filePath 不能为空')
@@ -166,7 +163,7 @@ export function buildSshWorkspaceTools(
     }),
 
     // ---- 远端托管后台任务工具（脱离 SSH 会话持久化运行，断线重连后可继续查日志与停止） ----
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemoteBgStart',
       label: `启动远端后台任务 (${hostLabel})`,
       description: `在 SSH 远端主机 ${hostLabel} 上启动脱离会话的持久化后台任务（如开发服务器、模型训练、长构建）。任务在 SSH 断线后继续运行，日志自动持久化到 ~/.proma/logs/<jobId>.log。`,
@@ -176,7 +173,7 @@ export function buildSshWorkspaceTools(
         jobId: Type.Optional(Type.String({ description: '可选自定义任务 ID（仅允许字母/数字/短横线/下划线）' })),
         env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: '可选注入到该后台任务的环境变量' })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { cmd?: string; cwd?: string; jobId?: string; env?: Record<string, string> }
         const cmd = typeof input.cmd === 'string' ? input.cmd.trim() : ''
         if (!cmd) throw new Error('cmd 不能为空')
@@ -194,7 +191,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemoteBgList',
       label: `列出远端后台任务 (${hostLabel})`,
       description: `列出 SSH 远端主机 ${hostLabel} 上所有托管后台任务及其存活状态、PID 与日志大小。`,
@@ -214,14 +211,14 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemoteBgStatus',
       label: `查看远端后台任务状态 (${hostLabel})`,
       description: `查询 SSH 远端主机 ${hostLabel} 上指定后台任务 ID 的实时存活状态与日志大小。`,
       parameters: Type.Object({
         jobId: Type.String({ description: '后台任务 ID' }),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { jobId?: string }
         const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : ''
         if (!jobId) throw new Error('jobId 不能为空')
@@ -233,7 +230,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemoteBgLogs',
       label: `读取远端后台任务日志 (${hostLabel})`,
       description: `增量或按尾部行数读取 SSH 远端主机 ${hostLabel} 上指定后台任务的日志输出。`,
@@ -243,7 +240,7 @@ export function buildSshWorkspaceTools(
         tailLines: Type.Optional(Type.Number({ description: '可选读取最后 N 行（默认 100）' })),
         maxBytes: Type.Optional(Type.Number({ description: '可选单次最大读取字节数（默认 65536）' })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { jobId?: string; offset?: number; tailLines?: number; maxBytes?: number }
         const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : ''
         if (!jobId) throw new Error('jobId 不能为空')
@@ -257,7 +254,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemoteBgStop',
       label: `停止远端后台任务 (${hostLabel})`,
       description: `向 SSH 远端主机 ${hostLabel} 上指定后台任务的整个进程组发送终止信号（默认 SIGTERM，force=true 发送 SIGKILL）。`,
@@ -265,7 +262,7 @@ export function buildSshWorkspaceTools(
         jobId: Type.String({ description: '后台任务 ID' }),
         force: Type.Optional(Type.Boolean({ description: '是否强制 SIGKILL（默认 false）' })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { jobId?: string; force?: boolean }
         const jobId = typeof input.jobId === 'string' ? input.jobId.trim() : ''
         if (!jobId) throw new Error('jobId 不能为空')
@@ -277,7 +274,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemotePortForwardStart',
       label: `启动 SSH 端口转发 (${hostLabel})`,
       description: `将 SSH 远端主机 ${hostLabel} 上的服务端口转发到本机端口（等价于 ssh -N -L），便于在本地浏览器或客户端访问远端开发服务（如 Vite、FastAPI、vLLM、TensorBoard）。`,
@@ -288,7 +285,7 @@ export function buildSshWorkspaceTools(
         localHost: Type.Optional(Type.String({ description: '本机监听地址（默认 127.0.0.1）' })),
         label: Type.Optional(Type.String({ description: '可选备注名称（如 Vite / TensorBoard）' })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as {
           localPort?: number
           remotePort?: number
@@ -314,7 +311,7 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemotePortForwardList',
       label: `列出 SSH 端口转发 (${hostLabel})`,
       description: `列出当前针对 SSH 远端主机 ${hostLabel} 处于托管状态的本地端口转发列表。`,
@@ -334,14 +331,14 @@ export function buildSshWorkspaceTools(
       },
     }),
 
-    sdk.defineTool({
+    defineKernelTool({
       name: 'RemotePortForwardStop',
       label: `停止 SSH 端口转发 (${hostLabel})`,
       description: `按转发 ID 停止一条由 Proma 托管的 SSH 本地端口转发隧道。`,
       parameters: Type.Object({
         id: Type.String({ description: '端口转发 ID（可通过 RemotePortForwardList 获取）' }),
       }),
-      async execute(_toolCallId, params) {
+      async execute(params) {
         const input = params as { id?: string }
         const id = typeof input.id === 'string' ? input.id.trim() : ''
         if (!id) throw new Error('id 不能为空')

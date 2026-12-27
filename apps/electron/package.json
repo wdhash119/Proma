@@ -1,6 +1,6 @@
 {
   "name": "@proma/electron",
-  "version": "0.19.328",
+  "version": "0.19.331",
   "description": "Proma，为专业用户设计的 Agent",
   "main": "dist/main.cjs",
   "author": {
@@ -15,12 +15,12 @@
     "dev:vite": "vite dev",
     "dev:kill": "bun run scripts/dev-kill.ts",
     "dev:electron": "bun run dev:kill && bun run sync:runtime-deps:dev && bun run rebuild:node-pty && bun run build:native-helpers && bun run prepare:officecli && bun run prepare:flash-sh && bun run build:resources && bun run scripts/dev-bundle-readiness.ts --prepare && concurrently -k -n main,agent-runtime,terminal-runtime,preload,app -c yellow,red,blue,magenta,cyan \"bun run watch:main\" \"bun run watch:agent-runtime\" \"bun run watch:terminal-runtime\" \"bun run watch:preload\" \"bun run scripts/dev-bundle-readiness.ts --wait && bunx electronmon .\"",
-    "build:main": "esbuild src/main/index.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/main.cjs --external:electron --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-agent-core --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist",
-    "build:agent-runtime": "esbuild src/utility/agent-runtime.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/agent-runtime.cjs --external:electron --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-agent-core --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist",
+    "build:main": "esbuild src/main/index.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/main.cjs --external:electron --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist",
+    "build:agent-runtime": "esbuild src/utility/agent-runtime.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/agent-runtime.cjs --external:electron --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist",
     "build:terminal-runtime": "esbuild src/utility/terminal-runtime.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/terminal-runtime.cjs --external:electron --external:node-pty",
     "build:preload": "esbuild src/preload/index.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/preload.cjs --external:electron",
-    "watch:main": "esbuild src/main/index.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/main.cjs --external:electron --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-agent-core --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist --watch=forever",
-    "watch:agent-runtime": "esbuild src/utility/agent-runtime.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/agent-runtime.cjs --external:electron --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-agent-core --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist --watch=forever",
+    "watch:main": "esbuild src/main/index.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/main.cjs --external:electron --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist --watch=forever",
+    "watch:agent-runtime": "esbuild src/utility/agent-runtime.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/agent-runtime.cjs --external:electron --external:@earendil-works/pi-ai --external:sharp --external:pdfjs-dist --watch=forever",
     "watch:terminal-runtime": "esbuild src/utility/terminal-runtime.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/terminal-runtime.cjs --external:electron --external:node-pty --watch=forever",
     "watch:preload": "esbuild src/preload/index.ts --bundle --platform=node --format=cjs --minify --keep-names --outfile=dist/preload.cjs --external:electron --watch=forever",
     "build:renderer": "vite build",
@@ -48,9 +48,7 @@
     "dist:debug": "bun run scripts/dist.ts --current-arch --verbose"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.10.0",
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-ai": "1.12.0",
     "node-pty": "^1.1.0",
     "pdfjs-dist": "6.5.438",
     "sharp": "^0.35.6",
@@ -150,7 +148,8 @@
     "unified": "^11.0.0",
     "use-stick-to-bottom": "^1.1.2",
     "vite": "^6.4.6",
-    "ws": "8.23.1"
+    "ws": "8.23.1",
+    "@proma/agent-kernel": "workspace:*"
   },
   "electronmon": {
     "patterns": [

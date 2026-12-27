@@ -17,7 +17,7 @@
 import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type { KernelToolDefinition } from '@proma/agent-kernel'
 import type { AgentSendInput, AgentMessage, AgentGenerateTitleInput, AgentProviderAdapter, AgentSessionMeta, AgentActiveSessionSnapshot, CodexOAuthCredentials, GithubCopilotOAuthCredentials, XaiOAuthCredentials, TypedError, SDKMessage, SDKAssistantMessage, AgentAssistantDeltaPayload, RewindSessionResult, SkillActivation } from '@proma/shared'
 import {
   PROMA_DEFAULT_PERMISSION_MODE,
@@ -35,7 +35,7 @@ import {
   resolveSessionPersona,
 } from '@proma/shared'
 import type { PromaPermissionMode, AskUserRequest, SDKSystemMessage } from '@proma/shared'
-import type { PiAgentQueryOptions } from './adapters/pi-agent-adapter'
+import type { PromaKernelQueryOptions } from './adapters/proma-kernel-adapter'
 import { getMainRepoRoot } from './git-diff-service'
 import { getPiAssistantErrorDetails, hasPiAssistantTextContent, stripPiAssistantError } from './adapters/pi-message-adapter'
 import { friendlyErrorMessage, isPromptTooLongError, isThinkingSignatureError, mapAgentErrorToTypedError } from './agent-error-utils'
@@ -706,7 +706,7 @@ export class AgentOrchestrator {
   async sendMessage(
     input: AgentRunInput,
     callbacks: SessionCallbacks,
-    extensions: { piCustomTools?: ToolDefinition[] } = {},
+    extensions: { piCustomTools?: KernelToolDefinition[] } = {},
   ): Promise<void> {
     const { sessionId, userMessage, rawUserMessage, userMessageUuid, channelId, modelId, workspaceId: requestedWorkspaceId, additionalDirectories, mentionedSkills, mentionedMcpServers, mentionedSessionIds, mentionedTodoIds, mentionedCalendarEventIds, automationContext, retryOfErrorUuid, internalTurn } = input
     // Capture the focus once per turn. Later UI focus changes must not rewrite this reply's attribution.
@@ -1110,7 +1110,6 @@ export class AgentOrchestrator {
       const mcpServers = await this.buildMcpServers(workspaceSlug, proxyUrl)
       let piBuiltinTools: unknown[] = []
       let piMcpTools: unknown[] = []
-      const piSdk = await import('@earendil-works/pi-coding-agent')
       // Proma 自操作的高副作用动作（当前仅创建项目）必须由用户明确同意。
       // 复用 AskUserQuestion 卡片，让用户在不离开对话的前提下批准或拒绝。
       const requestPromaSelfApproval: PromaSelfApprovalRequester = async (_kind, signal) => {
@@ -1139,7 +1138,7 @@ export class AgentOrchestrator {
       // 委派策略快照：本轮工具 schema、工具文案与系统提示词共用同一对象，保证同轮一致。
       const delegationPolicySnapshot = buildDelegationPolicySnapshot(sessionMeta?.delegationPolicy, listChannels())
 
-      const builtinMcpResult = await buildPiBuiltinTools(piSdk, {
+      const builtinMcpResult = await buildPiBuiltinTools({
         sessionId,
         channelId,
         modelId: selectedModelId,
@@ -1484,7 +1483,7 @@ export class AgentOrchestrator {
       })
         ? { allowedRoots: browserAllowedRoots }
         : undefined
-      const queryOptions: PiAgentQueryOptions = {
+      const queryOptions: PromaKernelQueryOptions = {
         sessionId,
         prompt: finalPrompt,
         // 旧持久化模型 ID 可能带 `[1m]` 上下文后缀；Pi runtime 不支持该变体：
@@ -1584,10 +1583,10 @@ export class AgentOrchestrator {
         ...(appSettings.agentMaxBudgetUsd != null && appSettings.agentMaxBudgetUsd > 0 && {
           maxBudgetUsd: appSettings.agentMaxBudgetUsd,
         }),
-        ...(piCustomTools.length > 0 && { customTools: piCustomTools as PiAgentQueryOptions['customTools'] }),
+        ...(piCustomTools.length > 0 && { customTools: piCustomTools as KernelToolDefinition[] }),
         // 只把真正的用户 MCP 工具名传给 adapter 做 deferred 白名单；
         // 内置 planning/automation 产品工具（piBuiltinTools）虽用 mcp__ 前缀但不裁剪。
-        ...(piMcpTools.length > 0 && { mcpToolNames: (piMcpTools as ToolDefinition[]).map((tool) => tool.name) }),
+        ...(piMcpTools.length > 0 && { mcpToolNames: (piMcpTools as KernelToolDefinition[]).map((tool) => tool.name) }),
         onSessionId: handleSessionId,
         onPiEntryBindings: (bindings) => {
           const latest = getAgentSessionMeta(sessionId)

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { CustomMessageEntry, ProjectedSessionEntry, SessionMessageEntry } from '@earendil-works/pi-coding-agent'
+import type { ProjectedSessionEntry } from '@proma/agent-kernel'
 import {
   buildSelfInjectedDetails,
   classifyCustomMessage,
@@ -10,7 +10,7 @@ import {
   OUTPUT_RECOVERY_INSTRUCTION,
 } from './live-compact-boundary'
 
-const TIMESTAMP = '2026-12-27T00:00:00.000Z'
+const TIMESTAMP = Date.parse('2026-12-27T00:00:00.000Z')
 
 interface CustomMessageFixture {
   role: 'custom'
@@ -52,18 +52,18 @@ function customEntry(options: {
     display,
     ...(options.details === undefined ? {} : { details: options.details }),
     ...(options.entryOverrides ?? {}),
-  } as unknown as CustomMessageEntry
-  return { sourceEntry, messages: [message] }
+  } as unknown as ProjectedSessionEntry['sourceEntry']
+  return { sourceEntry, messages: [message as never] }
 }
 
 function plainMessageEntry(): ProjectedSessionEntry {
-  const sourceEntry: SessionMessageEntry = {
+  const sourceEntry = {
     type: 'message',
     id: 'm1',
     parentId: null,
     timestamp: TIMESTAMP,
     message: { role: 'user', content: 'hi', timestamp: 0 },
-  }
+  } as unknown as ProjectedSessionEntry['sourceEntry']
   return { sourceEntry, messages: [{ role: 'user', content: 'hi', timestamp: 0 }] }
 }
 

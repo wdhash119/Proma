@@ -1,0 +1,29 @@
+{
+  "name": "@proma/agent-kernel",
+  "version": "0.1.6",
+  "license": "AGPL-3.0-only",
+  "description": "Proma 轻量 Agent 内核：内核类型、AgentLoop 控制面、Tree 会话存储、确定性上下文管线、ToolRuntime/内置工具与 PiAiGateway",
+  "type": "module",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  }
+}

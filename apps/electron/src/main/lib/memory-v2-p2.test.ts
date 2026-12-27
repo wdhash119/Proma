@@ -285,7 +285,7 @@ describe('Memory v2 P2: 块级操作 + Wiki 审计 + 混合检索 + 单写者候
 
   test('§6.3 契约：委派子会话屏蔽 MemoryUpdate 与 buildMemoryExtraTools，改为注入 MemoryPropose', () => {
     const adapterSource = readFileSync(
-      join(process.cwd(), 'apps/electron/src/main/lib/adapters/pi-agent-adapter.ts'),
+      join(process.cwd(), 'apps/electron/src/main/lib/adapters/proma-product-tools.ts'),
       'utf-8',
     )
     const builtinSource = readFileSync(
@@ -293,7 +293,7 @@ describe('Memory v2 P2: 块级操作 + Wiki 审计 + 混合检索 + 单写者候
       'utf-8',
     )
 
-    expect(adapterSource).toContain("...(isDelegation ? [] : [sdk.defineTool({")
+    expect(adapterSource).toContain("...(isDelegation ? [] : [defineKernelTool({")
     expect(adapterSource).toContain("name: 'MemoryPropose'")
     expect(adapterSource).toContain("name: 'ConsumeMemoryCandidates'")
     expect(builtinSource).toContain("if (ctx.triggeredBy !== 'delegation')")

@@ -11,7 +11,7 @@ import {
   reclaimAgentRuntimeClientMock,
   resetAgentRuntimeClientMock,
 } from '../test-support/agent-runtime-client-mock'
-import type { PiAgentQueryOptions } from './pi-agent-adapter'
+import type { PromaKernelQueryOptions } from './proma-kernel-adapter'
 
 const PROJECT_INSTRUCTION_STATE: ProjectInstructionSessionState = {
   deliveredKeys: ['D:\\project\\AGENTS.md\u0000hash-1'],
@@ -42,7 +42,7 @@ const { PiUtilityAdapter } = await import('./pi-utility-adapter')
 
 function createQueryInput(
   onProjectInstructionState: (state: ProjectInstructionSessionState) => void,
-): PiAgentQueryOptions {
+): PromaKernelQueryOptions {
   return {
     sessionId: 'session-1',
     prompt: '你好',

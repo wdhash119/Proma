@@ -13,7 +13,7 @@ import { AgentStreamRouteRegistry } from './agent-stream-route-registry'
 const appRoot = join(import.meta.dir, '../../..')
 
 function readApp(relativePath: string): string {
-  return readFileSync(join(appRoot, relativePath), 'utf8')
+  return readFileSync(join(appRoot, relativePath), 'utf8').replace(/\r\n/g, '\n')
 }
 
 interface FakeWebContents {

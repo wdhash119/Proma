@@ -81,6 +81,30 @@ test("latest estimators bound tau and separate mixed from pure folds", () => {
   assert.ok(Number.isFinite(x.carrySteps) && x.carrySteps <= POLICY_PRIORS.MAX_CARRY_STEPS);
 });
 
+test("latest quiet work turn decays tau feedback and archiveMisses by 0.9", () => {
+  const p = new PolicyController({ usableWindow: 200000, rates, preset: "latest" });
+  p.decide(history, 40000);
+  p.observeReread(20, true);
+  const before = p.getStats();
+  assert.ok(before.archiveMisses === 1);
+  assert.ok(before.tau > before.baseTau);
+
+  // Turn with the miss itself does NOT decay.
+  p.onUserTurn();
+  assert.equal(p.getStats().archiveMisses, 1);
+
+  // Next work turn has stageCalls > 0 and zero misses → decays by 0.9 on user turn end.
+  p.decide(history, 41000);
+  p.onQuietTurnDecay();
+  const after = p.getStats();
+  assert.ok(Math.abs(after.archiveMisses - 0.9) < 1e-9);
+  assert.ok(Math.abs(after.tau - (before.baseTau + (before.tau - before.baseTau) * 0.9)) < 1e-9);
+
+  // Calling again without stageCalls does NOT decay further.
+  p.onQuietTurnDecay();
+  assert.ok(Math.abs(p.getStats().archiveMisses - 0.9) < 1e-9);
+});
+
 test("cliff and urgent decisions keep the active user out of authorized work", () => {
   const p = new PolicyController({ usableWindow: 1000000, rates, cliff: 272000, preset: "latest" });
   const decision = p.decide(history, 271000);

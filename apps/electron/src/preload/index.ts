@@ -590,6 +590,12 @@ export interface ElectronAPI {
    */
   updateSessionLiveCompact: (sessionId: string, enabled: boolean) => Promise<AgentSessionMeta>
 
+  /** 更新当前会话的 Live Compact 控制态（enabled / frozen / preset）。 */
+  updateSessionLiveCompactControl: (input: import('@proma/shared').UpdateSessionLiveCompactControlInput) => Promise<AgentSessionMeta>
+
+  /** 监听会话 Live Compact 运行态与遥测更新。 */
+  onLiveCompactStateUpdated: (callback: (payload: { sessionId: string; liveCompactState: import('@proma/shared').LiveCompactSessionState }) => void) => () => void
+
   /** 查询 Pi catalog 或专属 profile 支持的会话级推理档位 */
   getPiReasoningCapability: (channelId: string, modelId: string) => Promise<import('@proma/shared').ReasoningCapability | undefined>
 
@@ -1825,6 +1831,10 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.UPDATE_SESSION_LIVE_COMPACT, sessionId, enabled)
   },
 
+  updateSessionLiveCompactControl: (input: import('@proma/shared').UpdateSessionLiveCompactControlInput) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.UPDATE_SESSION_LIVE_COMPACT_CONTROL, input)
+  },
+
   getPiReasoningCapability: (channelId: string, modelId: string) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.GET_PI_REASONING_CAPABILITY, channelId, modelId)
   },
@@ -2234,6 +2244,11 @@ const electronAPI: ElectronAPI = {
     const listener = (_: unknown, data: { sessionId: string; title: string }): void => callback(data)
     ipcRenderer.on(AGENT_IPC_CHANNELS.TITLE_UPDATED, listener)
     return () => { ipcRenderer.removeListener(AGENT_IPC_CHANNELS.TITLE_UPDATED, listener) }
+  },
+  onLiveCompactStateUpdated: (callback: (payload: { sessionId: string; liveCompactState: import('@proma/shared').LiveCompactSessionState }) => void) => {
+    const listener = (_: unknown, payload: { sessionId: string; liveCompactState: import('@proma/shared').LiveCompactSessionState }): void => callback(payload)
+    ipcRenderer.on(AGENT_IPC_CHANNELS.LIVE_COMPACT_STATE_UPDATED, listener)
+    return () => { ipcRenderer.removeListener(AGENT_IPC_CHANNELS.LIVE_COMPACT_STATE_UPDATED, listener) }
   },
   onAgentActiveWorktreeUpdated: (callback: (session: AgentSessionMeta) => void) => {
     const listener = (_: unknown, session: AgentSessionMeta): void => callback(session)

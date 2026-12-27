@@ -260,3 +260,26 @@ test("disjoint summary merge links earlier fold catalogs from the retained summa
   assert.match(plans[1]?.cardText ?? "", /Merged stage → fold:[^:]+:catalog/);
   assert.match(plans[1]?.catalog ?? "", /Merged stage → fold:[^:]+:catalog/);
 });
+
+test("planFold accepts start_id A..B shorthand when end_id is omitted", () => {
+  const groups = groupsOf(fixture());
+  const work = groups.filter((g) => g.kind === "work").slice(0, 2);
+  const grant = makeGrant(groups, {
+    authorizedIds: work.map((g) => g.id),
+    authorizedWorkIds: work.map((g) => g.id),
+    authorizedSummaryIds: [],
+    mode: "done",
+  }, tier);
+  assert.ok(grant);
+  const plans = planFold(groups, grant, [{ start_id: `${work[0]!.id}..${work[1]!.id}`, text: "combined state" }], { foldId: "range" });
+  assert.equal(plans.length, 1);
+  assert.deepEqual(plans[0]?.ids, [...work[0]!.ids, ...work[1]!.ids]);
+  assert.throws(
+    () => planFold(groups, grant, [{ start_id: `${work[0]!.id}..${work[1]!.id}`, end_id: work[1]!.id, text: "x" }]),
+    /Use a single start_id/,
+  );
+  assert.throws(
+    () => planFold(groups, grant, [{ start_id: "r1..r2..r3", text: "x" }]),
+    /Invalid start_id range/,
+  );
+});

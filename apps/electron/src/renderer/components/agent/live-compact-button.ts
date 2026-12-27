@@ -1,64 +1,185 @@
 /**
- * Live Compact 会话工具栏按钮的状态机（纯函数，便于单测）。
+ * Live Compact 会话工具栏胶囊与控制状态机（纯函数，便于单测）。
  *
  * 生效语义必须与主进程 `resolveLiveCompactEnabled` 完全一致：
- *   effective = globalEnabled && (meta.liveCompact ?? true)
- * 全局主闸只做硬停（按钮禁用），会话 meta 只能单向关闭本会话；
- * 点击一律写显式 true/false，不写 undefined——全局开启时 true 与继承等价，
- * 而显式值能让用户在下一次切换时看到确定的方向。
+ *   effective = globalEnabled && (meta.liveCompact !== false) && (meta.liveCompactFrozen !== true)
  */
 
-/** 三种提示文案与状态一一对应，避免按钮与 tooltip 各写一份措辞。 */
+import type { LiveCompactMode, LiveCompactPenroPreset, LiveCompactTelemetryState } from '@proma/shared'
+
 export const LIVE_COMPACT_BUTTON_TOOLTIPS = {
-  /** 会话生效中 */
-  on: 'Live Compact 已开启（点击关闭）',
-  /** 会话已关闭 */
-  off: 'Live Compact 已关闭（点击开启）',
-  /** 全局主闸未启用，点击无意义 */
+  on: 'Live Compact 运行中（点击查看统计与控制）',
+  frozen: 'Live Compact 已暂停（Freeze，仍可回读原文）',
+  off: 'Live Compact 已禁用（点击查看与重新开启）',
   globalOff: '先在设置 → Live Compact 中启用全局开关',
 } as const
 
-interface LiveCompactButtonInput {
-  /** 全局主闸：settings.liveCompact.enabled */
+export interface LiveCompactButtonInput {
   globalEnabled: boolean
-  /** 会话 meta.liveCompact；undefined = 继承全局（默认启用） */
   sessionLiveCompact: boolean | undefined
-  /** 正在提交：禁用点击，避免连点写出竞争状态 */
+  sessionFrozen?: boolean
+  telemetry?: LiveCompactTelemetryState
   pending?: boolean
 }
 
-interface LiveCompactButtonState {
-  /** 当前会话是否实际生效 */
+export type LiveCompactStatusKind = 'active' | 'frozen' | 'disabled' | 'globalOff'
+
+export interface LiveCompactButtonState {
+  status: LiveCompactStatusKind
+  /** 当前会话是否实际执行新增压缩。 */
   effective: boolean
-  /** 按钮是否禁用（全局关闭或提交中） */
+  /** 控件是否处于全局关闭禁用态。 */
   disabled: boolean
-  /** 点击后应写入会话 meta 的显式值 */
+  /** 是否处于冻结（Freeze）态。 */
+  frozen: boolean
+  /** 切换启用/禁用时应写入会话 meta 的显式布尔值。 */
   nextSessionValue: boolean
+  /** 工具栏胶囊右侧紧凑文案。 */
+  pillLabel: string
+  /** 命中率（0..100 整数）或 null。 */
+  cacheHitRate: number | null
+  /** 累计预计净省 token（L1 + L2 + L3）。 */
+  totalSavedTokens: number
   tooltip: string
   ariaLabel: string
 }
 
-/** 解析按钮的显示与点击语义。 */
+/** 紧凑格式化 token 数（如 850 / 12.4K / 1.2M；无数据返回 '—'）。 */
+export function formatCompactTokenCount(value: number | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
+  if (value < 1000) return String(Math.round(value))
+  if (value < 1_000_000) return `${Number((value / 1000).toFixed(1))}K`
+  return `${Number((value / 1_000_000).toFixed(1))}M`
+}
+
+/** 计算累计 KV 缓存命中率（0..100 整数百分比）；无统计输入返回 null。 */
+export function calculateCacheHitRate(telemetry: LiveCompactTelemetryState | undefined): number | null {
+  if (!telemetry) return null
+  const measured = telemetry.totalMeasuredInputTokens
+  const cacheRead = telemetry.cacheReadTokens
+  if (!Number.isFinite(measured) || measured <= 0 || !Number.isFinite(cacheRead) || cacheRead < 0) {
+    return null
+  }
+  return Math.min(100, Math.round((cacheRead / measured) * 100))
+}
+
+/** 将 append-only 保护原因映射为中文标签。 */
+export function resolveAppendOnlyLabel(reason: LiveCompactTelemetryState['appendOnlyReason']): string | null {
+  switch (reason) {
+    case 'forced':
+      return '强制只追加保护'
+    case 'protected-replay':
+      return '签名推理只追加保护'
+    case 'responses':
+      return 'Responses 只追加保护'
+    default:
+      return null
+  }
+}
+
+export function resolveModeLabel(mode: LiveCompactMode | undefined): string {
+  switch (mode) {
+    case 'pure_penro':
+      return '原生 Penro Loop'
+    case 'local_only':
+      return '仅本地裁剪'
+    case 'fusion':
+    default:
+      return '三层融合'
+  }
+}
+
+export function resolvePresetLabel(preset: LiveCompactPenroPreset | undefined): string {
+  switch (preset) {
+    case 'paper-v1':
+      return 'paper-v1'
+    case 'experimental':
+      return 'experimental'
+    case 'latest':
+    default:
+      return 'latest'
+  }
+}
+
+/** 解析会话工具栏胶囊的显示与操作语义。 */
 export function resolveLiveCompactButtonState(
   input: LiveCompactButtonInput,
 ): LiveCompactButtonState {
-  // 主闸关闭：无论会话 meta 是什么都不生效，按钮只做提示。
+  const telemetry = input.telemetry
+  const cacheHitRate = calculateCacheHitRate(telemetry)
+  const totalSavedTokens = telemetry
+    ? Math.max(0, (telemetry.ingressSaved || 0) + (telemetry.localCutSaved || 0) + (telemetry.stageFoldSaved || 0))
+    : 0
+
   if (!input.globalEnabled) {
     return {
+      status: 'globalOff',
       effective: false,
       disabled: true,
+      frozen: false,
       nextSessionValue: false,
+      pillLabel: '已关闭',
+      cacheHitRate,
+      totalSavedTokens,
       tooltip: LIVE_COMPACT_BUTTON_TOOLTIPS.globalOff,
       ariaLabel: 'Live Compact（全局开关未启用）',
     }
   }
 
-  const effective = input.sessionLiveCompact !== false
+  if (input.sessionLiveCompact === false) {
+    return {
+      status: 'disabled',
+      effective: false,
+      disabled: input.pending === true,
+      frozen: false,
+      nextSessionValue: true,
+      pillLabel: '已禁用',
+      cacheHitRate,
+      totalSavedTokens,
+      tooltip: LIVE_COMPACT_BUTTON_TOOLTIPS.off,
+      ariaLabel: 'Live Compact 已禁用（点击展开控制面板）',
+    }
+  }
+
+  if (input.sessionFrozen === true) {
+    return {
+      status: 'frozen',
+      effective: false,
+      disabled: input.pending === true,
+      frozen: true,
+      nextSessionValue: false,
+      pillLabel: '已暂停',
+      cacheHitRate,
+      totalSavedTokens,
+      tooltip: LIVE_COMPACT_BUTTON_TOOLTIPS.frozen,
+      ariaLabel: 'Live Compact 已暂停（点击展开控制面板）',
+    }
+  }
+
+  const guardLabel = resolveAppendOnlyLabel(telemetry?.appendOnlyReason)
+  let pillLabel = '运行中'
+  if (guardLabel) {
+    pillLabel = '只追加'
+  } else if (telemetry?.activeTokens && telemetry.contextWindow && telemetry.contextWindow > 0) {
+    pillLabel = `${Math.min(100, Math.round((telemetry.activeTokens / telemetry.contextWindow) * 100))}%`
+  } else if (totalSavedTokens > 0) {
+    pillLabel = `-${formatCompactTokenCount(totalSavedTokens)}`
+  }
+
   return {
-    effective,
+    status: 'active',
+    effective: true,
     disabled: input.pending === true,
-    nextSessionValue: !effective,
-    tooltip: effective ? LIVE_COMPACT_BUTTON_TOOLTIPS.on : LIVE_COMPACT_BUTTON_TOOLTIPS.off,
-    ariaLabel: effective ? '关闭 Live Compact' : '开启 Live Compact',
+    frozen: false,
+    nextSessionValue: false,
+    pillLabel,
+    cacheHitRate,
+    totalSavedTokens,
+    tooltip: guardLabel
+      ? `Live Compact 运行中（${guardLabel}）`
+      : LIVE_COMPACT_BUTTON_TOOLTIPS.on,
+    ariaLabel: guardLabel
+      ? `Live Compact 运行中（${guardLabel}，点击展开面板）`
+      : 'Live Compact 运行中（点击展开统计与控制面板）',
   }
 }

@@ -114,7 +114,7 @@ export function normalizeModelId(model: string | undefined | null): string {
 
 export function resolvePricingCliff(model: string | undefined | null): number | undefined {
   const key = normalizeModelId(model);
-  return Object.hasOwn(MODEL_CATALOG, key) ? MODEL_CATALOG[key].pricingCliffTokens : undefined;
+  return Object.hasOwn(MODEL_CATALOG, key) ? MODEL_CATALOG[key]?.pricingCliffTokens : undefined;
 }
 
 export interface HostCost {
@@ -129,7 +129,11 @@ export function resolvePriceRates(
   explicit?: number[] | null,
   cost?: HostCost | null,
 ): [number, number, number] {
-  const valid = (p: number[]) => p.length === 3 && p.every((n) => Number.isFinite(n) && n >= 0) && p[1] > 0 && p[0] >= p[1];
+  const valid = (p: number[]) =>
+    p.length === 3
+    && p.every((n) => Number.isFinite(n) && n >= 0)
+    && (p[1] ?? 0) > 0
+    && (p[0] ?? -1) >= (p[1] ?? 0);
   if (explicit) {
     if (!valid(explicit)) throw Error("Invalid priceRates");
     return [...explicit] as [number, number, number];
@@ -367,12 +371,15 @@ export class SessionEstimators {
   }
 
   onUserTurn(): void {
-    this.stageCalls = 0;
-    if (this.experimental) {
-      if (!this.missedThisTurn)
-        this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
-      this.decayFeedback();
+    // latest 预设：仅在发生过工作调用且本轮未再出现归档回读时，对反馈 tau 与 archiveMisses 做 0.9 衰减。
+    const quietWork = !this.paper && !this.experimental && this.stageCalls > 0 &&
+      !this.missedThisTurn && this.archiveMisses > 0;
+    if (quietWork || (this.experimental && !this.missedThisTurn)) {
+      this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
     }
+    if (quietWork) this.archiveMisses *= POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+    if (this.experimental) this.decayFeedback();
+    this.stageCalls = 0;
     this.missedThisTurn = false;
   }
 
@@ -405,9 +412,9 @@ export class SessionEstimators {
   }
 
   /** Online adaptation of reuse horizon tau with Winsorization, rate damping, and [TAU_MIN, TAU_MAX] clamp. */
-  observeReuse(distanceSteps: number, isArchiveMiss = false): void {
+  observeReuse(distanceSteps: number, isArchiveMiss = false): boolean | void {
     if (isArchiveMiss) {
-      if (this.experimental && this.missedThisTurn) return;
+      if (this.experimental && this.missedThisTurn) return false;
       this.missedThisTurn = true;
       this.archiveMisses++;
     }
@@ -507,8 +514,8 @@ export class SessionEstimators {
     const n = sorted.length;
     return {
       gMean: sorted.reduce((s, v) => s + v, 0) / n,
-      gP90: sorted[Math.min(n - 1, Math.floor(0.9 * n))],
-      gMax: sorted[n - 1],
+      gP90: sorted[Math.min(n - 1, Math.floor(0.9 * n))] ?? 0,
+      gMax: sorted[n - 1] ?? 0,
     };
   }
 
@@ -547,7 +554,9 @@ export function computeFixedCompactionCost(
   compactOutputTokens: number,
   suffixRewriteTokens: number,
 ): number {
-  const [rIn, rCached, rOut] = rates;
+  const rIn = rates[0] ?? 0;
+  const rCached = rates[1] ?? 0;
+  const rOut = rates[2] ?? 0;
   const rC = Math.max(1e-9, rCached);
   const kOut = rOut / rC;
   const kRewrite = Math.max(0, (rIn * cacheWriteMultiplier - rCached) / rC);
@@ -564,7 +573,9 @@ export function computeReworkCost(
   latestTokens: number,
   itemTokens = 0,
 ): number {
-  const [rIn, rCached, rOut] = rates;
+  const rIn = rates[0] ?? 0;
+  const rCached = rates[1] ?? 0;
+  const rOut = rates[2] ?? 0;
   const rC = Math.max(1e-9, rCached);
   const kOut = rOut / rC;
   const kIn = (rIn * cacheWriteMultiplier) / rC;
@@ -603,8 +614,8 @@ export function shouldOffloadMeasuredIngress(
   const floorBase = measuredPreviewFloorBase(actualPreviewTokens, contentPreviewTokens);
   if (totalTokens < 2 * floorBase) return false;
   const kRt = computeReworkCost(rates, cacheWriteMultiplier, latestTokens, Math.min(totalTokens, readHardCap));
-  const rC = Math.max(1e-9, rates[1]);
-  const carryFactor = (rates[0] * cacheWriteMultiplier) / rC + Math.max(0, carryCalls);
+  const rC = Math.max(1e-9, rates[1] ?? 0);
+  const carryFactor = ((rates[0] ?? 0) * cacheWriteMultiplier) / rC + Math.max(0, carryCalls);
   return D * carryFactor > Math.max(0, Math.min(1, qOffload)) * kRt;
 }
 
@@ -618,7 +629,8 @@ export function computeBashIngressThreshold(
     (POLICY_PRIORS.INIT_OFFLOAD_ALPHA + POLICY_PRIORS.INIT_OFFLOAD_BETA),
   readHardCap: number = POLICY_PRIORS.DEFAULT_READ_HARD_CAP,
 ): number {
-  const [rIn, rCached] = rates;
+  const rIn = rates[0] ?? 0;
+  const rCached = rates[1] ?? 0;
   const rC = Math.max(1e-9, rCached);
   const kRt = computeReworkCost(
     rates,
@@ -657,7 +669,7 @@ export interface Inventory {
 export function inventoryContext(nodes: PenroNode[]): Inventory {
   let activeUserIdx = -1;
   for (let i = nodes.length - 1; i >= 0; i--) {
-    if (nodes[i].kind === "user") {
+    if (nodes[i]?.kind === "user") {
       activeUserIdx = i;
       break;
     }
@@ -671,7 +683,7 @@ export function inventoryContext(nodes: PenroNode[]): Inventory {
 
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    if (!n.complete) continue;
+    if (!n || !n.complete) continue;
     if (n.kind === "summary") {
       summaryNodes.push(n);
       if (firstSummaryIdx < 0) firstSummaryIdx = i;
@@ -688,7 +700,8 @@ export function inventoryContext(nodes: PenroNode[]): Inventory {
   let postSummarySuffixTokens = 0;
   if (firstSummaryIdx >= 0) {
     for (let i = firstSummaryIdx + 1; i < nodes.length; i++) {
-      if (nodes[i].kind !== "summary") postSummarySuffixTokens += nodes[i].tokens;
+      const n = nodes[i];
+      if (n && n.kind !== "summary") postSummarySuffixTokens += n.tokens;
     }
   }
 
@@ -696,7 +709,8 @@ export function inventoryContext(nodes: PenroNode[]): Inventory {
   let postDoneNonWorkTokens = 0;
   const startNonWork = firstCompletedIdx >= 0 ? firstCompletedIdx + 1 : Math.max(0, activeUserIdx);
   for (let i = startNonWork; i < nodes.length; i++) {
-    if (nodes[i].kind !== "work") postDoneNonWorkTokens += nodes[i].tokens;
+    const n = nodes[i];
+    if (n && n.kind !== "work") postDoneNonWorkTokens += n.tokens;
   }
 
   return {
@@ -828,8 +842,18 @@ export class PolicyController {
     this.lastCliffHeadroom = undefined;
   }
 
-  onReuseObserved(distanceSteps: number, isArchiveMiss = false): void {
+  onReuseObserved(distanceSteps: number, isArchiveMiss = false): boolean | void {
     return this.est.observeReuse(distanceSteps, isArchiveMiss);
+  }
+
+  /** 统一回读观测入口（供 L1/L2/L3 复用）。 */
+  observeReread(distanceSteps: number = this.getReuseTau(), isArchiveMiss = true): boolean | void {
+    return this.est.observeReuse(distanceSteps, isArchiveMiss);
+  }
+
+  /** 显式触发一次安静工作轮反馈衰减（等价于 onUserTurn 中的 0.9 衰减分支）。 */
+  onQuietTurnDecay(): void {
+    this.est.onUserTurn();
   }
 
   onOffloadOutcome(reread: boolean): void {
@@ -850,6 +874,56 @@ export class PolicyController {
     const fraction = Math.min(1, Math.max(0, remainingTokens / Math.max(1, priorTokens)));
     if (pool === "done") this.rentDone *= fraction;
     else this.rentActive *= fraction;
+  }
+
+  /** 统一局部裁剪回灌入口：同步调整表面基线并按剩余比例退还对应池租金。 */
+  onLocalPrune(
+    pool: "done" | "active",
+    remainingTokens: number,
+    removedTokens: number,
+    surfaceDeltaTokens?: number,
+  ): void {
+    if (surfaceDeltaTokens !== undefined) {
+      this.est.onSurfaceDelta(surfaceDeltaTokens);
+    } else if (removedTokens > 0) {
+      this.est.onSurfaceDelta(-removedTokens);
+    }
+    this.onLocalWorkPruned(pool, remainingTokens, removedTokens);
+  }
+
+  /** 返回当前策略核的精简数值快照，供遥测与诊断复用。 */
+  getStats(): {
+    tau: number;
+    baseTau: number;
+    qOffload: number;
+    compactOut: number;
+    summaryRatio: number;
+    foldRatio: number;
+    rentDone: number;
+    rentActive: number;
+    rentSummary: number;
+    rentMixed: number;
+    archiveMisses: number;
+    doneCompactions: number;
+    stageCalls: number;
+    missedThisTurn: boolean;
+  } {
+    return {
+      tau: this.est.getTau(),
+      baseTau: this.est.getDonePaybackTau(),
+      qOffload: this.est.getOffloadPrior(),
+      compactOut: this.est.getCompactOut(),
+      summaryRatio: this.est.getSummaryRatio(),
+      foldRatio: this.est.getFoldRatio(),
+      rentDone: this.rentDone,
+      rentActive: this.rentActive,
+      rentSummary: this.rentSummary,
+      rentMixed: this.rentMixed,
+      archiveMisses: this.est.archiveMisses,
+      doneCompactions: this.est.doneCompactions,
+      stageCalls: this.est.stageCalls,
+      missedThisTurn: this.est.missedThisTurn,
+    };
   }
 
   onCompacted(ev: CompactedEvent): void {
@@ -890,7 +964,9 @@ export class PolicyController {
     const brakingMargin = this.est.getBrakingMargin(this.cfg.usableWindow, readHardCap);
 
     // --- 1. Emergent Protection via Global Prefix Optimum k* = argmax(tau*D(k) - E_rework(k)) ---
-    const [rInRate, rCachedRate, rOutRate] = this.cfg.rates;
+    const rInRate = this.cfg.rates[0] ?? 0;
+    const rCachedRate = this.cfg.rates[1] ?? 0;
+    const rOutRate = this.cfg.rates[2] ?? 0;
     const rCEff = Math.max(1e-9, rCachedRate);
     const kInReload = (rInRate * cw) / rCEff;
     const kRewriteRate = Math.max(0, kInReload - 1);
@@ -904,6 +980,7 @@ export class PolicyController {
     let cumReload = 0;
     for (let k = 1; k <= nAct - 1; k++) {
       const node = inv.activeWorkNodes[k - 1];
+      if (!node) continue;
       const stepsAgo = nAct - k; // 1 for immediately preceding step
       const q = Math.exp(-stepsAgo / tau);
       const reloadTok = Math.min(node.tokens, readHardCap);
@@ -1094,8 +1171,11 @@ export class PolicyController {
           let gross = doneAndOlderTokens;
           let peel = 0;
           while (peel < protectedNodes.length - 1 && gross - this.est.expectedSummaryOut(gross) < neededRelief) {
-            pool.push(protectedNodes[peel]);
-            gross += protectedNodes[peel].tokens;
+            const nextNode = protectedNodes[peel];
+            if (nextNode) {
+              pool.push(nextNode);
+              gross += nextNode.tokens;
+            }
             peel++;
           }
           const net = Math.max(0, gross - this.est.expectedSummaryOut(gross));

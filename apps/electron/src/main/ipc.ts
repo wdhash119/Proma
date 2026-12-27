@@ -373,7 +373,7 @@ import {
   resolveAgentCwd,
   buildWorktreeClearUpdates,
 } from './lib/agent-session-manager'
-import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, resyncLiveCompactForActiveSessions } from './lib/agent-service'
+import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, updateAgentSessionLiveCompactControl, resyncLiveCompactForActiveSessions } from './lib/agent-service'
 import { normalizeVisibleEmbeddedSessionIds } from './lib/agent-stream-forwarder'
 import { deleteAgentSessionCompletely, releaseAttachedFileWatchers, releaseDirectoryWatcherIfUnreferenced } from './lib/agent-session-delete'
 import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
@@ -2506,6 +2506,32 @@ export function registerIpcHandlers(): void {
         throw new Error(`无效的 Live Compact 状态: ${String(enabled)}`)
       }
       return setAgentSessionLiveCompactEnabled(sessionId, enabled)
+    },
+  )
+
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.UPDATE_SESSION_LIVE_COMPACT_CONTROL,
+    async (event, input: import('@proma/shared').UpdateSessionLiveCompactControlInput): Promise<AgentSessionMeta> => {
+      await assertLiveCompactSessionToggle(event.sender.id)
+      if (!input || typeof input.sessionId !== 'string' || input.sessionId.length === 0) {
+        throw new Error('会话 ID 无效')
+      }
+      if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+        throw new Error(`无效的 Live Compact 状态: ${String(input.enabled)}`)
+      }
+      if (input.frozen !== undefined && typeof input.frozen !== 'boolean') {
+        throw new Error(`无效的 Live Compact 冻结状态: ${String(input.frozen)}`)
+      }
+      if (
+        input.preset !== undefined
+        && input.preset !== null
+        && input.preset !== 'latest'
+        && input.preset !== 'paper-v1'
+        && input.preset !== 'experimental'
+      ) {
+        throw new Error(`无效的 Live Compact 预设: ${String(input.preset)}`)
+      }
+      return updateAgentSessionLiveCompactControl(input)
     },
   )
 

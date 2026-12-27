@@ -3,7 +3,7 @@
 // penro-directory.js (MIT + Apache-2.0 portions; see NOTICE/LICENSE-PENRO),
 // adapted to Proma's [原文存档: ...] pointer grammar and single spine_recall tool.
 import { randomUUID } from "node:crypto";
-import { estimateTokens, safeSliceStart } from "./plan.ts";
+import { estimateTokens, safeSliceStart } from "./text-utils.ts";
 
 export const FOLD_HEADER = "[Live Compact · 阶段折叠]";
 export const FOLD_REF_PREFIX = "fold:";
@@ -117,12 +117,6 @@ export function textOf(content: unknown): string {
   return parts.join("\n");
 }
 
-function messageText(message: FoldMessage): string {
-  const text = textOf(message.content);
-  if (!message.toolCallId && !message.role) return text;
-  return [message.role ?? "", message.toolCallId ?? "", text].filter(Boolean).join(" ");
-}
-
 function messageTokens(message: FoldMessage): number {
   return estimateTokens(textOf(message.content));
 }
@@ -157,7 +151,9 @@ export function fingerprint(group: FoldGroup): string {
 export function groupsOf(items: FoldItem[]): FoldGroup[] {
   const groups: FoldGroup[] = [];
   for (let i = 0; i < items.length; i += 1) {
-    const { message, sourceId } = items[i];
+    const item = items[i];
+    if (!item) continue;
+    const { message, sourceId } = item;
     const ids = [sourceId];
     const messages = [message];
     const pending = new Map<string, string | undefined>(calls(message).map((call) => [call.id ?? "", call.name]));
@@ -166,6 +162,7 @@ export function groupsOf(items: FoldItem[]): FoldGroup[] {
     if (message.role === "assistant") {
       while (items[i + 1]?.message.role === "toolResult") {
         const result = items[++i];
+        if (!result) break;
         const { toolCallId, toolName } = result.message;
         if (!toolCallId || pending.get(toolCallId) !== toolName || !pending.delete(toolCallId)) complete = false;
         ids.push(result.sourceId);
@@ -173,7 +170,7 @@ export function groupsOf(items: FoldItem[]): FoldGroup[] {
       }
     }
     complete = complete && pending.size === 0 && ids.every(Boolean)
-      && messages.every((m) => Array.isArray(m.content) && !m.content.some((b) => asRecord(b)?.type === "image"));
+      && messages.every((m) => Array.isArray(m.content) && !m.content.some((b: unknown) => asRecord(b)?.type === "image"));
     const kind: FoldGroupKind = message.role === "user" ? "user" : checkpointId(message) ? "summary" : "work";
     const tokens = messages.reduce((sum, m) => sum + messageTokens(m), 0);
     groups.push({ id: (kind === "summary" ? "x" : "r") + sourceId, kind, ids, messages, complete, tokens });
@@ -183,7 +180,8 @@ export function groupsOf(items: FoldItem[]): FoldGroup[] {
 
 export function activeUser(groups: FoldGroup[]): string | undefined {
   for (let i = groups.length - 1; i >= 0; i -= 1) {
-    if (groups[i].kind === "user") return groups[i].id;
+    const group = groups[i];
+    if (group?.kind === "user") return group.id;
   }
   return undefined;
 }
@@ -195,9 +193,10 @@ export function groupsToNodes(groups: FoldGroup[]): Array<{ id: string; kind: "u
 export function soloCall(groups: FoldGroup[], callId: string, completed = false, toolName = "spine_recall"): void {
   const group = groups.at(-1);
   const outer = calls(group?.messages[0]);
-  if (!callId || outer.length !== 1 || outer[0].id !== callId || outer[0].name !== toolName
-    || group?.messages.length !== (completed ? 2 : 1)
-    || (completed && (!group.complete || group.messages[1].isError))
+  const firstOuter = outer[0];
+  if (!callId || outer.length !== 1 || !firstOuter || firstOuter.id !== callId || firstOuter.name !== toolName
+    || !group || group.messages.length !== (completed ? 2 : 1)
+    || (completed && (!group.complete || group.messages[1]?.isError))
     || groups.slice(0, -1).some((g) => !g.complete && calls(g.messages[0]).length > 0)) {
     throw Error("Fold must be called alone");
   }
@@ -226,7 +225,7 @@ export function makeGrant(
       tokens = 0;
       continue;
     }
-    if (run.length > 0 && g.kind !== run[0].kind) {
+    if (run.length > 0 && g.kind !== run[0]?.kind) {
       run = [];
       tokens = 0;
     }
@@ -256,7 +255,7 @@ export function makeGrant(
       "Check original evidence before correcting a fact.",
     ] : ["Keep constraints, decisions, evidence, failures and next actions."]),
     ...(decision.revisionOnly ? ["Listed summaries allow only correction or override."] : []),
-    ...shown.map((g) => `${g.id} (${g.tokens} tokens, ${g.kind}) ${cue(calls(g.messages[0])[0]?.name ?? textOf(g.messages[0].content))}`),
+    ...shown.map((g) => `${g.id} (${g.tokens} tokens, ${g.kind}) ${cue(calls(g.messages[0])[0]?.name ?? textOf(g.messages[0]?.content))}`),
     "</live_compact_notice>",
   ].join("\n");
   while (shown.length > 0 && estimateTokens(render()) > 800) shown.pop();
@@ -309,6 +308,21 @@ export function grantBoundaryError(grant: FoldGrant, requestedIds: string[]): st
   return seqError(summaries, reqSum, "summary") ?? seqError(work, reqWork, "work");
 }
 
+// groupsOf prefixes Pi entry IDs (eight hex digits, UUID, or synthetic alphanumeric test IDs) with r or x.
+const RANGE_ENDPOINT = /^[rx](?:[A-Za-z0-9_-]+)$/;
+
+function normalizeFoldRange(change: FoldChange): FoldChange {
+  if (typeof change?.start_id !== "string" || !change.start_id.includes("..")) return change;
+  if (Object.hasOwn(change, "end_id") && change.end_id !== undefined) {
+    throw Error('Use a single start_id when end_id is provided. For A..B use {start_id: "A", end_id: "B"}.');
+  }
+  const ids = change.start_id.split("..");
+  if (ids.length !== 2 || !ids.every((id) => RANGE_ENDPOINT.test(id))) {
+    throw Error("Invalid start_id range. Use two listed IDs as start_id and end_id, or omit end_id for one group.");
+  }
+  return { ...change, start_id: ids[0]!, end_id: ids[1]! };
+}
+
 export function planFold(
   groups: FoldGroup[],
   grant: FoldGrant | undefined,
@@ -317,11 +331,12 @@ export function planFold(
 ): FoldPlan[] {
   if (!grant || grant.user !== activeUser(groups)) throw Error("No current fold notice");
   if (!Array.isArray(changes) || changes.length === 0 || changes.length > 8) throw Error("Expected 1–8 changes");
+  const normalizedChanges = changes.map(normalizeFoldRange);
   const work: string[] = [];
   const summaries: string[] = [];
   let previous = -1;
   const experimental = grant.preset === "experimental";
-  const plans = changes.map((change) => {
+  const plans = normalizedChanges.map((change) => {
     if (!change || Object.keys(change).some((k) => !["start_id", "end_id", "text", "correction", "override"].includes(k))) {
       throw Error("Invalid change");
     }
@@ -340,15 +355,17 @@ export function planFold(
     }
     previous = end;
     const span = groups.slice(start, end + 1);
+    const firstSpan = span[0];
+    if (!firstSpan) throw Error("Protected or stale range");
     for (const g of span) {
-      if (!g.complete || g.kind !== span[0].kind || new Map(grant.spans).get(g.id) !== fingerprint(g)) {
+      if (!g.complete || g.kind !== firstSpan.kind || new Map(grant.spans).get(g.id) !== fingerprint(g)) {
         throw Error("Protected or stale range");
       }
     }
     // An intervening unselected summary is not part of either deletion boundary.
     const error = grantBoundaryError(grant, span.map((g) => g.id));
     if (error) throw Error(error);
-    const fold = span[0].kind === "summary";
+    const fold = firstSpan.kind === "summary";
     (fold ? summaries : work).push(...span.map((g) => g.id));
     if (grant.revisionOnly && fold && !correction && !override) throw Error("Revision only");
     if ((correction || override) && (!fold || span.length !== 1 || text === null || (correction && override))) {
@@ -356,6 +373,13 @@ export function planFold(
     }
     if (correction && changes.length !== 1) throw Error("Append one correction at a time");
     const removedTokens = span.reduce((sum, g) => sum + g.tokens, 0);
+    let lastUser = -1;
+    for (let i = groups.length - 1; i >= 0; i -= 1) {
+      if (groups[i]?.kind === "user") {
+        lastUser = i;
+        break;
+      }
+    }
     return {
       target: FOLD_REF_PREFIX + (options.foldId ?? randomUUID()),
       ids: span.flatMap((g) => g.ids),
@@ -371,7 +395,7 @@ export function planFold(
         summaryTokens: 0,
         removedSummaryCount: fold ? span.length : 0,
         removedSummaryTokens: fold ? removedTokens : 0,
-        pool: fold ? "fold" : start > groups.findLastIndex((g) => g.kind === "user") ? "active" : "done",
+        pool: fold ? "fold" : start > lastUser ? "active" : "done",
       } as FoldObservation,
     };
   });
@@ -387,7 +411,7 @@ export function planFold(
     if (plan.summary === null) continue;
     const dir = directory(plan.messages, plan.target);
     const links = plan === primary ? deleted.map((p) => `- Merged stage → ${p.target}:catalog`) : [];
-    const prefix = plan.correction && changes[0]?.start_id ? `Factual correction to ${changes[0].start_id}: ` : "";
+    const prefix = plan.correction && normalizedChanges[0]?.start_id ? `Factual correction to ${normalizedChanges[0].start_id}: ` : "";
     plan.cardText = `${FOLD_HEADER}\n${prefix}${plan.summary.trim()}\n[原文存档: ${plan.target}]\n${links.length > 0 ? dir.text.replace(FOLD_DIRECTORY_CLOSE, [...links, FOLD_DIRECTORY_CLOSE].join("\n")) : dir.text}`;
     plan.catalog = links.length > 0 ? [dir.catalog, ...links].filter(Boolean).join("\n") : dir.catalog;
     plan.observation.summaryTokens = estimateTokens(plan.cardText);

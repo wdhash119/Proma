@@ -237,6 +237,12 @@ export class AgentOrchestrator {
   /** 运行中会话的当前权限模式（支持运行时动态切换） */
   private sessionPermissionModes = new Map<string, PromaPermissionMode>()
 
+  private liveCompactStateListener?: (sessionId: string, state: import('@proma/shared').LiveCompactSessionState) => void
+
+  setLiveCompactStateListener(listener: (sessionId: string, state: import('@proma/shared').LiveCompactSessionState) => void): void {
+    this.liveCompactStateListener = listener
+  }
+
   constructor(adapter: AgentProviderAdapter, eventBus: AgentEventBus) {
     this.adapter = adapter
     this.eventBus = eventBus
@@ -1599,7 +1605,10 @@ export class AgentOrchestrator {
         onLiveCompactState: (state) => {
           const latest = getAgentSessionMeta(sessionId)
           if (!latest || latest.legacyTranscript?.continuationRequired) return
-          updateAgentSessionMeta(sessionId, { liveCompactState: state })
+          const updated = updateAgentSessionMeta(sessionId, { liveCompactState: state })
+          if (updated.liveCompactState) {
+            this.liveCompactStateListener?.(sessionId, updated.liveCompactState)
+          }
         },
         onModelResolved: handleModelResolved,
         onContextWindow: handleContextWindow,

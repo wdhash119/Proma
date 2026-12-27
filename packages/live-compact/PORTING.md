@@ -1,5 +1,7 @@
 # PORTING.md — 与 DSH 原版的逐项差异
 
+> **v0.23.0 统一三层架构收敛**：已废除旧四条线阈值（`live-compact-thresholds.ts` / `live-compact-line-model.ts`）与 `origin` 兼容档，改由单一 `PolicyController` + 三种模式（`fusion` / `pure_penro` / `local_only`）驱动；新增 `src/structure-view.ts`（移植自 `penro-structure-view.js`）与原生压缩前 `official:<id>` 备份回读。
+
 原版：dsh-live-compact 1.1.20–1.1.23（MerkyorLynn，MIT）；Pi 端口基线：carrotciallo/pi-live-compact 0.21.0（commit `dfbfe70`，此前为 0.20.0 / `9ce266b`，上一基线为 0.17.0 / `12ae5c2`）。本表只记「被迫不同」处；没列的即与原版一致（阈值、卡片算法、安全门、保留轮规则、双模式选段、文案结构）。
 
 本包自 2026-11-29 起是 **Proma 第一方维护的 vendored 算法包**：运行时不再检查/同步上游，`UPSTREAM.json` 与漂移脚本已删除。台账编号只服务于本表与代码注释；算法改动仍须在本表登记、重跑包测试并执行 `types:generate`。来源说明见包 README 与设置页「算法来源」。

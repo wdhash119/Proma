@@ -69,6 +69,12 @@ const useUtilityAgentRuntime = process.env.PROMA_AGENT_RUNTIME !== 'in-process'
   && process.env.PROMA_AGENT_RUNTIME !== 'off'
 const adapter = useUtilityAgentRuntime ? new PiUtilityAdapter() : new PiAgentAdapter()
 const orchestrator = new AgentOrchestrator(adapter, eventBus)
+orchestrator.setLiveCompactStateListener((sessionId, liveCompactState) => {
+  const target = streamRoutes.get(sessionId)?.target ?? getMainRendererWebContents()
+  if (target && !target.isDestroyed()) {
+    target.send(AGENT_IPC_CHANNELS.LIVE_COMPACT_STATE_UPDATED, { sessionId, liveCompactState })
+  }
+})
 
 /** 导出 EventBus 供飞书 Bridge 等外部服务订阅事件 */
 export { eventBus as agentEventBus }
@@ -779,6 +785,24 @@ export function stopAllAgents(): void {
  * 之所以推 effective 而不是原始 meta 值：utility 侧的闭包只认布尔开关，
  * 全局主闸语义必须留在主进程单源（live-compact-settings）。
  */
+export async function updateAgentSessionLiveCompactControl(
+  input: import('@proma/shared').UpdateSessionLiveCompactControlInput,
+): Promise<import('@proma/shared').AgentSessionMeta> {
+  if (!getAgentSessionMeta(input.sessionId)) {
+    throw new Error(`Agent 会话不存在: ${input.sessionId}`)
+  }
+  const updates: Partial<Pick<import('@proma/shared').AgentSessionMeta, 'liveCompact' | 'liveCompactFrozen' | 'liveCompactPreset'>> = {}
+  if (typeof input.enabled === 'boolean') updates.liveCompact = input.enabled
+  if (typeof input.frozen === 'boolean') updates.liveCompactFrozen = input.frozen
+  if (input.preset === null) updates.liveCompactPreset = undefined
+  else if (input.preset === 'latest' || input.preset === 'paper-v1' || input.preset === 'experimental') {
+    updates.liveCompactPreset = input.preset
+  }
+  const updated = updateAgentSessionMeta(input.sessionId, updates)
+  await orchestrator.updateSessionLiveCompact(input.sessionId, resolveLiveCompactEnabled(updated, getSettings()))
+  return updated
+}
+
 export async function setAgentSessionLiveCompactEnabled(
   sessionId: string,
   enabled: boolean,

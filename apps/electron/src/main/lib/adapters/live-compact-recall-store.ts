@@ -45,7 +45,7 @@
 import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { RECALL_INLINE_LIMIT, safeSliceStart } from '@proma/live-compact'
+import { isCompactJsonText, readableView, RECALL_INLINE_LIMIT, safeSliceStart } from '@proma/live-compact'
 import type { RecallItem } from '@proma/live-compact'
 import { writeTextFileAtomic } from '../safe-file'
 import { estimateLiveCompactTokens } from './live-compact-token-estimator'
@@ -82,6 +82,8 @@ export interface RecallReadOptions {
   query?: string
   /** 1-based 起始列（默认 1），仅作用于本页第一行；用于超长行被截断后的续读。 */
   column?: number
+  /** 是否强制启用 structure-view 可读排版；缺省时仅对紧凑长 JSON 自动启用。 */
+  structureView?: boolean
 }
 
 /** 一次取回的结果；`found` 保留上游契约，`reason` 是新增的机器可判原因。 */
@@ -770,7 +772,7 @@ function estimateRecallPageTokens(text: string): number {
  */
 export function formatRecallPage(
   text: string,
-  options: { offset?: number; limit?: number; query?: string; column?: number },
+  options: { offset?: number; limit?: number; query?: string; column?: number; structureView?: boolean },
 ): {
   body: string
   totalLines: number
@@ -781,7 +783,12 @@ export function formatRecallPage(
   nextOffset?: number
   nextColumn?: number
 } {
-  const allLines = text.length === 0 ? [''] : text.split(/\r?\n/)
+  const useStructureView = options.column === undefined && (
+    options.structureView === true
+    || (options.structureView !== false && isCompactJsonText(text))
+  )
+  const sourceText = useStructureView ? readableView(text) : text
+  const allLines = sourceText.length === 0 ? [''] : sourceText.split(/\r?\n/)
   const totalLines = allLines.length
   const query = typeof options.query === 'string' && options.query.length > 0
     ? options.query

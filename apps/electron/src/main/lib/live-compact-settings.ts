@@ -1,39 +1,38 @@
 /**
  * Live Compact 的开关解析与查询侧组装（主进程唯一入口）。
  *
- * 数据流：
- *   settings.liveCompact.enabled（全局主闸）+ AgentSessionMeta.liveCompact（会话级单向关闭）
- *     → resolveLiveCompactEnabled（本文件，truth table 可测）
- *     → buildLiveCompactQueryInput（本文件，唯一一处 computeLiveCompactThresholds 求值）
+ * v0.23.0 统一三层架构收敛：
+ *   settings.liveCompact（主闸 + mode / penroPreset / foldConservatism / activeWorkHysteresis / appendOnlyGuard）
+ *   + AgentSessionMeta（liveCompact / liveCompactFrozen / liveCompactPreset / liveCompactState）
+ *     → resolveLiveCompactEnabled / resolveLiveCompactModeLayers
+ *     → buildLiveCompactQueryInput（不再计算旧四条线阈值，也不再注入 SPINE_* fork env）
  *     → PiAgentQueryOptions.liveCompact
- *         ├─ pi-utility-adapter fork env 注入（thresholds.env，即同一次求值的 env 记录）
- *         └─ utility 进程的 Pi extension factory（thresholds 的数值部分）
- *
- * 为什么阈值在**主进程**求值而不是 utility 进程：
- * 1. fork env 必须在子进程启动前确定，utility 进程自己算已经来不及；
- * 2. env 记录与胶层参数必须来自同一次求值（P2a 的 thresholds 单源契约），
- *    跨进程各算一次就必然出现两份来源。
- * 因此这里一次求值后整体随查询输入跨进程传递，utility 侧只消费、不再计算。
  */
 
 import { DEFAULT_CONTEXT_WINDOW, inferContextWindow } from '@proma/shared'
-import type { AgentSessionMeta, LiveCompactSessionState, ModelCapabilityOverrides } from '@proma/shared'
-import type { LiveCompactLineMode, LiveCompactSettings, LiveCompactStrategy } from '../../types'
-import {
-  computeLiveCompactThresholds,
-  DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE,
-  DEFAULT_LIVE_COMPACT_LINE_RATIOS,
-  type LiveCompactThresholdOverrides,
-  type LiveCompactThresholds,
-} from './adapters/live-compact-thresholds'
+import type {
+  AgentSessionMeta,
+  LiveCompactAppendOnlyGuard,
+  LiveCompactMode,
+  LiveCompactPenroPreset,
+  LiveCompactSessionState,
+  ModelCapabilityOverrides,
+} from '@proma/shared'
+import type { LiveCompactSettings } from '../../types'
+
+export type { LiveCompactAppendOnlyGuard, LiveCompactMode, LiveCompactPenroPreset }
+export type LiveCompactFoldConservatism = 'auto' | 'light' | number
+
+export const DEFAULT_ACTIVE_WORK_HYSTERESIS = 2
 
 /** 参与开关解析的最小元数据形状（便于 truth table 测试直接构造）。 */
 interface LiveCompactMetaCarrier {
-  /**
-   * 会话级开关：只在全局启用（主闸打开）时参与解析。
-   * undefined = 继承全局（默认启用）；false = 本会话单独关闭；true = 与继承等价。
-   */
+  /** 会话级开关：undefined = 继承全局（默认启用）；false = 本会话单独关闭；true = 与继承等价。 */
   liveCompact?: boolean
+  /** 会话级冻结（Freeze）：true 时暂停 L1/L2/L3 新增压缩，但保留 spine_recall 回读。 */
+  liveCompactFrozen?: boolean
+  /** 会话级 Penro 预设覆盖；缺失表示跟随全局设置。 */
+  liveCompactPreset?: LiveCompactPenroPreset
   /** 跨进程持久化的 Live Compact 会话状态。 */
   liveCompactState?: LiveCompactSessionState
 }
@@ -43,108 +42,106 @@ interface LiveCompactSettingsCarrier {
   liveCompact?: LiveCompactSettings
 }
 
+/** 三层架构模式对应的运行开关。 */
+export interface LiveCompactLayerFlags {
+  ingressOffload: boolean
+  localCut: boolean
+  stageFold: boolean
+}
+
 /**
- * 解析本轮生效的 Live Compact 开关。
+ * 解析本轮生效的 Live Compact 压缩活跃态。
  *
- * **全局开关是主闸（master gate），会话级只做单向关闭**：
- * - 全局未启用（false / 缺省 / 非布尔）→ 一律 false，无论会话 meta 写了什么；
- *   全局关闭必须硬停所有会话，否则用户关掉全局开关后仍有会话在静默改写上下文。
- * - 全局启用 + 会话未设置（undefined）→ true（继承 = 开）。
- * - 全局启用 + 会话 true → true。
- * - 全局启用 + 会话 false → false（会话单独关闭）。
- *
- * 即 effective = globalEnabled && (meta.liveCompact ?? true)，缺少任一条件都不生效。
- * 默认关闭（全局缺省 false）因此仍然保证“未启用时运行链路零变化”。
+ * effective = globalEnabled && (meta.liveCompact !== false) && (meta.liveCompactFrozen !== true)
  */
 export function resolveLiveCompactEnabled(
   meta: LiveCompactMetaCarrier | undefined | null,
   settings: LiveCompactSettingsCarrier | undefined | null,
 ): boolean {
-  // 主闸：只有显式 true 才算全局启用，与设置读取侧的容错归一保持一致。
   if (settings?.liveCompact?.enabled !== true) return false
-  // 主闸打开后，会话只能显式关闭；undefined 视为继承（开）。
-  return meta?.liveCompact !== false
+  if (meta?.liveCompact === false) return false
+  if (meta?.liveCompactFrozen === true) return false
+  return true
 }
 
-/** 跨进程随查询输入下发的 Live Compact 参数（必须是结构化可克隆的纯数据）。 */
-export interface LiveCompactQueryInput {
-  /** 已解析的生效开关；只有 true 时才会加入 extension factory。 */
-  enabled: boolean
-  /** 按模型窗口换算好的阈值（含 fork env 记录，见 live-compact-thresholds）。 */
-  thresholds: LiveCompactThresholds
-  /**
-   * 当前轮保护开关（设置项 protectCurrentTurn 的生效值）。
-   * true = 刚结束的当前轮与投影尾部不可切；false = 恢复上游行为（当前轮也可被切）。
-   */
-  protectCurrentTurn: boolean
-  /** 轮中小切开关（设置项 midTurn 的生效值，缺省 true）。 */
-  midTurn: boolean
-  /** 入站大工具结果预归档开关（L0 层；origin 档位强制 false）。 */
-  ingressOffload: boolean
-  /** 费率感知 Cache ROI 与定价悬崖门控开关（L1 层；缺省 true，origin 档位强制 false）。 */
-  economicsGate: boolean
-  /**
-   * Live Compact 的事件日志与 recall sidecar 所在配置目录。
-   * utility 进程自己去猜配置目录会踩 PROMA_DEV 与打包态的差异，
-   * 所以由已知确切路径的主进程显式传入。
-   */
-  configDir: string
-  /** 压缩策略：origin 档位强制走 spine_cards，其余按设置选择（默认 observation_masking）。 */
-  strategy?: LiveCompactStrategy
-  /** Penro 策略预设（origin 档位强制 paper-v1 保持旧基线）。 */
-  penroPreset?: LiveCompactPenroPreset
-  /** 折叠/压缩保守度覆盖（origin 档位强制 auto，由 paper-v1 固定 lambda=1）。 */
-  foldConservatism?: LiveCompactFoldConservatism
-  /** 阶段折叠（缺省 false；origin 强制 false）。 */
-  stageFold?: boolean
-  /** 追加只读路由保护（缺省 auto）。 */
-  appendOnlyGuard?: 'auto' | 'on' | 'off'
-  /** 模型上下文窗口大小（用于自适应门控与事件口径）。 */
-  contextWindow?: number
-  /** 从会话元数据恢复的跨进程状态。 */
-  resumeState?: LiveCompactSessionState
-  /** 仅当会话历史上产生过 spine_recall 存档时，即使关闭 Live Compact 也保活 spine_recall 工具注册，稳定工具列表缓存。 */
-  keepRecallTool?: boolean
+/** 压缩模式归一；脏值落回默认 `'fusion'`。 */
+export function normalizeLiveCompactMode(raw: unknown): LiveCompactMode {
+  if (raw === 'pure_penro' || raw === 'local_only' || raw === 'fusion') return raw
+  return 'fusion'
 }
 
-export type LiveCompactPenroPreset = 'latest' | 'paper-v1' | 'experimental'
-export type LiveCompactFoldConservatism = 'auto' | 'light' | number
+/** 按压缩模式精确映射三层开关。 */
+export function resolveLiveCompactModeLayers(mode: LiveCompactMode): LiveCompactLayerFlags {
+  switch (mode) {
+    case 'pure_penro':
+      return { ingressOffload: true, localCut: false, stageFold: true }
+    case 'local_only':
+      return { ingressOffload: true, localCut: true, stageFold: false }
+    case 'fusion':
+    default:
+      return { ingressOffload: true, localCut: true, stageFold: true }
+  }
+}
 
-/** Penro 预设（PORTING #69），手写脏值安全回落到 latest。 */
+/** Penro 预设归一；脏值回落 `'latest'`。 */
 export function normalizePenroPreset(raw: unknown): LiveCompactPenroPreset {
   if (raw === 'vnext' || raw === 'latest') return 'latest'
   if (raw === 'paper-v1' || raw === 'experimental') return raw
   return 'latest'
 }
 
-/** 折叠/压缩保守度覆盖；只接受 auto、light 或正有限数，其余回落 auto。 */
+/** 折叠/压缩保守度覆盖；只接受 `'auto'`、`'light'` 或正有限数，其余回落 `'auto'`。 */
 export function normalizeFoldConservatism(raw: unknown): LiveCompactFoldConservatism {
   if (raw === 'auto' || raw === 'light') return raw
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
   return 'auto'
 }
 
-/** 解析生效的压缩策略。origin 档位（完全复现上游）强制使用 spine_cards；其余默认 observation_masking。 */
-function resolveLiveCompactStrategy(
-  settings: LiveCompactSettings | undefined,
-): LiveCompactStrategy {
-  if (settings?.lineMode === 'origin') return 'spine_cards'
-  return settings?.strategy === 'spine_cards' ? 'spine_cards' : 'observation_masking'
+/** 活跃工作迟滞倍率；只接受正有限数，其余回落默认值 `2`。 */
+export function normalizeActiveWorkHysteresis(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+  return DEFAULT_ACTIVE_WORK_HYSTERESIS
 }
 
-/**
- * 解析换算阈值用的模型上下文窗口。
- *
- * 来源优先级：
- * 1. 渠道模型能力的手动覆盖（用户按供应商文档修正过的窗口）；
- * 2. shared 的 inferContextWindow（已验证模型家族；未知模型回落 200K 默认值）。
- *
- * 为什么不在这里查 Pi 模型目录：目录查询只在 utility 进程构建模型时才拿到最终值，
- * 主进程另查一次会多一次目录加载且可能因订阅渠道的补丁路径而得到不同结果。
- * 用不到精确值时按 200K 保守估计——窗口估小只会让 spine 更早触发（仍高于 0.5 倍
- * 真实窗口的触发线），不会让上下文真的溢出；原生接管线随后直接使用同一份 bigGateTokens，
- * 不再另按真实窗口推算一个可能分叉的 90% 阈值。
- */
+/** 追加只读保护模式归一；脏值回落 `'auto'`。 */
+export function normalizeAppendOnlyGuard(raw: unknown): LiveCompactAppendOnlyGuard {
+  if (raw === 'on' || raw === 'off' || raw === 'auto') return raw
+  return 'auto'
+}
+
+/** 跨进程随查询输入下发的精简 Live Compact 参数（结构化可克隆）。 */
+export interface LiveCompactQueryInput {
+  /** 全局主闸且本会话未显式禁用（不包含 frozen；frozen 单独透传以便保活 spine_recall）。 */
+  enabled: boolean
+  /** 本会话是否处于 Freeze 暂停态；true 时暂停新增压缩但保持 spine_recall 可用。 */
+  frozen?: boolean
+  /** 生效压缩模式。 */
+  mode: LiveCompactMode
+  /** L1 入站预归档开关。 */
+  ingressOffload: boolean
+  /** L2 自适应局部裁剪开关。 */
+  localCut: boolean
+  /** L3 阶段折叠开关。 */
+  stageFold: boolean
+  /** 生效 Penro 预设（会话覆盖优先于全局设置）。 */
+  penroPreset: LiveCompactPenroPreset
+  /** 折叠保守度覆盖。 */
+  foldConservatism: LiveCompactFoldConservatism
+  /** 活跃工作迟滞倍率（paper-v1 固定 2）。 */
+  activeWorkHysteresis: number
+  /** 追加只读推理前缀保护模式。 */
+  appendOnlyGuard: LiveCompactAppendOnlyGuard
+  /** 模型上下文窗口大小（用于自适应 L2/L3 策略与遥测）。 */
+  contextWindow: number
+  /** Live Compact 事件日志与 recall sidecar 所在配置目录。 */
+  configDir: string
+  /** 从会话元数据恢复的跨进程状态。 */
+  resumeState?: LiveCompactSessionState
+  /** 会话被禁用但存在历史 recall 存档时，仅保活 spine_recall 工具注册。 */
+  keepRecallTool?: boolean
+}
+
+/** 解析用于策略计算的模型上下文窗口：渠道能力覆盖优先 → 模型名推断 → 200K 兜底。 */
 export function resolveLiveCompactContextWindow(input: {
   modelId?: string
   modelCapabilities?: ModelCapabilityOverrides
@@ -157,116 +154,54 @@ export function resolveLiveCompactContextWindow(input: {
 }
 
 /**
- * 把设置里的四条线换算成阈值 overrides。
- *
- * - 比例模式：用 `窗口 × 比例` 作为覆盖值，取整与夹取留给 computeLiveCompactThresholds
- *   的同一个 toThresholdValue（不在这里重复一份取整逻辑，避免两条路径出现差异）；
- * - 绝对值模式：直接给 token 数，不乘窗口；
- * - `origin` 模式：不走 ratio/absolute 的求值分支，直接把上游 Origin 四值当绝对值下发，
- *   忽略设置里的 ratios/absolute（那一档的定义就是“完全复现上游”，没有用户可调项）。
- * 设置组缺失时用缺省值（与设置归一化边界同一份常量）。
- */
-export function resolveLiveCompactLineOverrides(
-  settings: LiveCompactSettings | undefined,
-  contextWindow: number,
-): { lineMode: LiveCompactLineMode; overrides: LiveCompactThresholdOverrides } {
-  const configuredMode = settings?.lineMode
-  // origin 档对外仍是“绝对值语义”：computeLiveCompactThresholds 只认 ratio/absolute，
-  // 这里显式降成 'absolute'，同时放开“收尾目标 ≤ 触发线”（上游 Origin 就是 32000 > 20000）。
-  if (configuredMode === 'origin') {
-    return {
-      lineMode: 'absolute',
-      overrides: {
-        minPressureTokens: DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE.triggerTokens,
-        keepRoundTokens: DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE.keepRoundTokens,
-        urgentTokens: DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE.urgentTokens,
-        bigGateTokens: DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE.bigGateTokens,
-      },
-    }
-  }
-  const lineMode: LiveCompactLineMode = configuredMode === 'absolute' ? 'absolute' : 'ratio'
-  if (lineMode === 'absolute') {
-    const absolute = settings?.absolute ?? DEFAULT_LIVE_COMPACT_LINE_ABSOLUTE
-    return {
-      lineMode,
-      overrides: {
-        minPressureTokens: absolute.triggerTokens,
-        keepRoundTokens: absolute.keepRoundTokens,
-        urgentTokens: absolute.urgentTokens,
-        bigGateTokens: absolute.bigGateTokens,
-      },
-    }
-  }
-  const ratios = settings?.ratios ?? DEFAULT_LIVE_COMPACT_LINE_RATIOS
-  return {
-    lineMode,
-    overrides: {
-      minPressureTokens: contextWindow * ratios.trigger,
-      keepRoundTokens: contextWindow * ratios.keepRound,
-      urgentTokens: contextWindow * ratios.urgent,
-      bigGateTokens: contextWindow * ratios.bigGate,
-    },
-  }
-}
-
-/**
- * 组装本轮查询用的 Live Compact 参数；关闭或求值失败时返回 undefined。
- *
- * 返回 undefined 是"零行为变化"的唯一保证：查询输入不带字段、fork env 不注入、
- * extensionFactories 不加入第五个工厂。
+ * 组装本轮查询用的精简 Live Compact 参数；全局关闭（或会话禁用且无历史存档）时返回 undefined。
  */
 export function buildLiveCompactQueryInput(input: {
-  meta: Pick<AgentSessionMeta, 'liveCompact' | 'liveCompactState'> | undefined | null
+  meta: Pick<AgentSessionMeta, 'liveCompact' | 'liveCompactFrozen' | 'liveCompactPreset' | 'liveCompactState'> | undefined | null
   settings: LiveCompactSettingsCarrier | undefined | null
   modelId?: string
   modelCapabilities?: ModelCapabilityOverrides
   configDir: string
 }): LiveCompactQueryInput | undefined {
-  const enabled = resolveLiveCompactEnabled(input.meta, input.settings)
-  const keepRecallTool = !enabled && input.meta?.liveCompactState?.hasActiveRecallHistory === true
-  if (!enabled && !keepRecallTool) return undefined
+  const globalEnabled = input.settings?.liveCompact?.enabled === true
+  const sessionEnabled = globalEnabled && input.meta?.liveCompact !== false
+  const frozen = input.meta?.liveCompactFrozen === true
+  const hasRecallHistory = input.meta?.liveCompactState?.hasActiveRecallHistory === true
+  const keepRecallTool = !sessionEnabled && hasRecallHistory
 
+  // 全局关闭且无历史召回存档：零行为变化。
+  // 会话被冻结时若全局开启仍下发，以保活 spine_recall 并暂停新增压缩。
+  if (!sessionEnabled && !keepRecallTool) return undefined
+
+  const mode = normalizeLiveCompactMode(input.settings?.liveCompact?.mode)
+  const layers = resolveLiveCompactModeLayers(mode)
+  const penroPreset = normalizePenroPreset(
+    input.meta?.liveCompactPreset ?? input.settings?.liveCompact?.penroPreset,
+  )
+  const foldConservatism = normalizeFoldConservatism(input.settings?.liveCompact?.foldConservatism)
+  const activeWorkHysteresis = penroPreset === 'paper-v1'
+    ? DEFAULT_ACTIVE_WORK_HYSTERESIS
+    : normalizeActiveWorkHysteresis(input.settings?.liveCompact?.activeWorkHysteresis)
+  const appendOnlyGuard = normalizeAppendOnlyGuard(input.settings?.liveCompact?.appendOnlyGuard)
   const contextWindow = resolveLiveCompactContextWindow({
     modelId: input.modelId,
     modelCapabilities: input.modelCapabilities,
   })
-  const strategy = resolveLiveCompactStrategy(input.settings?.liveCompact)
-  try {
-    const { lineMode, overrides } = resolveLiveCompactLineOverrides(input.settings?.liveCompact, contextWindow)
-    const thresholds = computeLiveCompactThresholds(contextWindow, overrides, { lineMode })
-    return {
-      enabled,
-      thresholds,
-      // 缺省保护：只有设置里显式 false 才关。
-      protectCurrentTurn: input.settings?.liveCompact?.protectCurrentTurn !== false,
-      midTurn: input.settings?.liveCompact?.midTurn !== false,
-      // origin 强制关必须看设置里的原始 lineMode：resolveLiveCompactLineOverrides 会把
-      // origin 降级成 'absolute' 返回，用降级后的 lineMode 判断永远为真（死代码）。
-      ingressOffload: input.settings?.liveCompact?.ingressOffload === true
-        && input.settings?.liveCompact?.lineMode !== 'origin',
-      economicsGate: input.settings?.liveCompact?.economicsGate !== false
-        && input.settings?.liveCompact?.lineMode !== 'origin',
-      configDir: input.configDir,
-      strategy,
-      penroPreset: input.settings?.liveCompact?.lineMode === 'origin'
-        ? 'paper-v1'
-        : normalizePenroPreset(input.settings?.liveCompact?.penroPreset),
-      foldConservatism: input.settings?.liveCompact?.lineMode === 'origin'
-        ? 'auto'
-        : normalizeFoldConservatism(input.settings?.liveCompact?.foldConservatism),
-      stageFold: input.settings?.liveCompact?.stageFold === true
-        && input.settings?.liveCompact?.lineMode !== 'origin',
-      appendOnlyGuard: input.settings?.liveCompact?.appendOnlyGuard === 'on' || input.settings?.liveCompact?.appendOnlyGuard === 'off'
-        ? input.settings.liveCompact.appendOnlyGuard
-        : 'auto',
-      contextWindow,
-      ...(input.meta?.liveCompactState ? { resumeState: input.meta.liveCompactState } : {}),
-      ...(keepRecallTool ? { keepRecallTool: true } : {}),
-    }
-  } catch (error) {
-    // 阈值不变式失败（例如窗口估算异常、手写比例顺序非法）时宁可本轮不启用，
-    // 也不要把错误 env 下发到子进程。
-    console.warn('[Live Compact] 阈值求值失败，本轮不启用:', error)
-    return undefined
+
+  return {
+    enabled: sessionEnabled,
+    ...(frozen ? { frozen: true } : {}),
+    mode,
+    ingressOffload: layers.ingressOffload,
+    localCut: layers.localCut,
+    stageFold: layers.stageFold,
+    penroPreset,
+    foldConservatism,
+    activeWorkHysteresis,
+    appendOnlyGuard,
+    contextWindow,
+    configDir: input.configDir,
+    ...(input.meta?.liveCompactState ? { resumeState: input.meta.liveCompactState } : {}),
+    ...(keepRecallTool ? { keepRecallTool: true } : {}),
   }
 }

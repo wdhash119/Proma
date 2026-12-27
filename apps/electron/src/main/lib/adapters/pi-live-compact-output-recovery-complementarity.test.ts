@@ -22,9 +22,7 @@ import type {
   ExtensionContext,
   TurnEndEvent,
 } from '@earendil-works/pi-coding-agent'
-import { createLiveCompactExtension } from './pi-live-compact-extension'
-import { computeLiveCompactThresholds } from './live-compact-thresholds'
-import * as algorithm from '@proma/live-compact'
+import { createOutputRecoveryExtension } from './pi-output-recovery-extension'
 
 const MAX_TOKENS = 100
 const CONTEXT_WINDOW = 200000
@@ -77,16 +75,8 @@ function decide(message: AssistantMessage): Decision {
       return undefined
     },
   } as unknown as ExtensionAPI
-  createLiveCompactExtension({
-    isEnabled: () => true,
+  createOutputRecoveryExtension({
     sessionId: 'complementarity',
-    algorithm,
-    thresholds: computeLiveCompactThresholds(CONTEXT_WINDOW, {
-      minPressureTokens: 1000,
-      keepRoundTokens: 500,
-      urgentTokens: 2000,
-      bigGateTokens: 1000000,
-    }),
   })(api)
 
   const ctx = {

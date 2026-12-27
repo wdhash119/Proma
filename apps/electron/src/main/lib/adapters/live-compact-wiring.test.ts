@@ -11,12 +11,8 @@ import {
   resetAgentRuntimeClientMock,
 } from '../test-support/agent-runtime-client-mock'
 import type { PiAgentQueryOptions } from './pi-agent-adapter'
-import { computeLiveCompactThresholds } from './live-compact-thresholds'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 
-// 主进程 ↔ utility 运行时客户端走 ../test-support/agent-runtime-client-mock 的单点假实现。
-// 本文件的用例只需要「跑完一轮 query 拿 fork 参数与 input」，所以剧本是
-// QUERY_START 之后用 queueMicrotask 推一条 query.end 收尾（迁移前文件内假实现的行为）。
 reclaimAgentRuntimeClientMock()
 
 beforeEach(() => {
@@ -47,46 +43,29 @@ function createQueryInput(liveCompact?: LiveCompactQueryInput): PiAgentQueryOpti
 
 const liveCompactInput: LiveCompactQueryInput = {
   enabled: true,
-  thresholds: computeLiveCompactThresholds(200_000),
-  protectCurrentTurn: true,
-  midTurn: true,
-  ingressOffload: false,
-  economicsGate: true,
+  mode: 'fusion',
+  ingressOffload: true,
+  localCut: true,
+  stageFold: true,
+  penroPreset: 'latest',
+  foldConservatism: 'auto',
+  activeWorkHysteresis: 2,
+  appendOnlyGuard: 'auto',
+  contextWindow: 200_000,
   configDir: 'D:\\proma-test',
 }
 
-describe('Live Compact fork env 注入', () => {
-  test('Given 会话已启用 When 启动 utility 进程 Then 注入同源 SPINE_* env', async () => {
+describe('Live Compact 精简查询传递（无 SPINE_* fork env）', () => {
+  test('Given 会话已启用 When 启动 utility 进程 Then 不再注入 SPINE_* env 且查询参数原样到达', async () => {
     const adapter = new PiUtilityAdapter()
 
     for await (const message of adapter.query(createQueryInput(liveCompactInput))) {
       void message
     }
 
-    const env = agentRuntimeClientMockState.lastOptions?.env
-    expect(env).toBeDefined()
-    // 200K 窗口的触发线 / 保留轮预算按阈值单源换算后的值，不允许在这里重新计算。
-    expect(env?.SPINE_MIN_TOKENS).toBe('100000')
-    expect(env?.SPINE_KEEP_ROUND_TOKENS).toBe('70000')
-    expect(env?.SPINE_CHUNK_MIN).toBe('1000')
-    expect(env?.SPINE_CHUNK_MAX).toBe('32000')
-    expect(env?.SPINE_POINTER_TOKENS).toBe('32000')
-    expect(env?.SPINE_KEEP_ROUNDS).toBe('3')
-    // 只注入算法层读取的键，不夹带胶层自用阈值。
-    expect(Object.keys(env ?? {}).every((key) => key.startsWith('SPINE_'))).toBe(true)
-  })
-
-  test('Given 会话已启用 When 跨 MessagePort 下发查询 Then 阈值随输入原样到达 utility 侧', async () => {
-    const adapter = new PiUtilityAdapter()
-
-    for await (const message of adapter.query(createQueryInput(liveCompactInput))) {
-      void message
-    }
-
-    const queryInput = agentRuntimeClientMockState.queryInput
-    expect(queryInput).toBeDefined()
-    expect(queryInput?.liveCompact).toEqual(liveCompactInput)
-    expect(() => structuredClone(queryInput)).not.toThrow()
+    expect(agentRuntimeClientMockState.lastOptions?.env).toBeUndefined()
+    expect(agentRuntimeClientMockState.queryInput?.liveCompact).toEqual(liveCompactInput)
+    expect(() => structuredClone(agentRuntimeClientMockState.queryInput)).not.toThrow()
   })
 
   test('Given 默认关闭 When 启动 utility 进程 Then 不注入 env 且查询输入无该字段', async () => {
@@ -99,99 +78,8 @@ describe('Live Compact fork env 注入', () => {
     expect(agentRuntimeClientMockState.lastOptions?.env).toBeUndefined()
     expect(agentRuntimeClientMockState.queryInput?.liveCompact).toBeUndefined()
   })
-})
 
-describe('Live Compact 接线契约（源码级）', () => {
-  const read = (file: string): string => readFileSync(join(import.meta.dir, file), 'utf8')
-
-  test('Given Pi adapter When Live Compact effective 开关变化 Then 原生 reserve 按会话分支且关闭时不变', () => {
-    const source = read('pi-agent-adapter.ts')
-    // 请求开关只决定“要不要尝试加载”，不直接决定保留线。
-    expect(source).toContain('requested: input.liveCompact?.enabled === true,')
-    expect(source).toContain('const liveCompactRun = await resolveLiveCompactRun({')
-    expect(source).toContain('const autoCompactionReserveTokens = liveCompactRun.reserveTokens')
-    // 单点决策：算法已加载 + 开关打开才拿停手线，否则回原生 80% 线。
-    expect(source).toContain('return input.algorithmLoaded && input.enabled')
-    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow, input.bigGateTokens)')
-    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(input.contextWindow)')
-    expect(source).toContain('algorithmLoaded: liveCompactRun.algorithm !== undefined')
-    // 加载失败时不能留着“已启用”的开关引用，否则对外状态与真实运行态不符。
-    expect(source).toContain('if (!liveCompactRun.algorithm) applyLiveCompactEnabled(active, false)')
-    expect(source).toContain('settingsManager.applyOverrides({')
-    expect(source).toContain('active.updateNativeCompactionReserve?.(enabled)')
-  })
-
-  test('Given utility adapter When 注入 fork env Then 只读阈值单源记录，不二次计算', () => {
-    const source = read('pi-utility-adapter.ts')
-    expect(source).toContain('input.liveCompact?.enabled ? input.liveCompact.thresholds.env : undefined')
-    // 单源护栏：阈值求值只允许出现在 live-compact-settings（主进程组装侧）。
-    expect(source).not.toContain('computeLiveCompactThresholds')
-  })
-
-  test('Given Pi adapter When 组装 extensions Then 条件加入第五个工厂且 isEnabled 读可变 ref', () => {
-    const source = read('pi-agent-adapter.ts')
-    expect(source).toContain('...(liveCompactRun.algorithm')
-    expect(source).toContain('? buildLiveCompactExtensionFactories(liveCompactRun.algorithm, input.liveCompact, active, input.sessionId, (record) => {')
-    expect(source).toContain('createLiveCompactExtension({')
-    expect(source).toContain('isEnabled: () => enabledRef.enabled')
-    // 保护开关随查询输入白名单显式透传（Live Compact 字段逐项传入，不整体展开）。
-    expect(source).toContain('protectCurrentTurn: liveCompact.protectCurrentTurn')
-    expect(source).toContain('midTurn: liveCompact.midTurn')
-    // 算法只经 bundled 加载器取得，且加载后还要过形状闸。
-    expect(source).toContain('= loadLiveCompactAlgorithm')
-    expect(source).toContain('validateAlgorithmShape(await loadModule())')
-    // cut 事件的结构化日志出口（保留）。
-    expect(source).toContain("console.log('[live-compact] ' + JSON.stringify(record))")
-    // 切割事件另推成会话流 system 消息（spine_cut），发射不受渲染层开关影响。
-    expect(source).toContain("subtype: 'spine_cut'")
-    expect(source).toContain('spineCutCount: record.spans.length')
-    expect(source).toContain('spineSavedTokens: record.savedTokens')
-    expect(source).toContain('spineDrain: record.drain')
-    expect(source).toContain('emitCutNotice?.(record)')
-    // 默认关闭时不加载算法，也不创建 factory；开关引用每轮按解析值刷新（保留对象身份）。
-    expect(source).toContain("applyLiveCompactEnabled(active, input.liveCompact?.enabled === true)")
-  })
-
-  test('Given 编排层 When 组装查询输入 Then 用单源 helper 组装并按需下发字段', () => {
-    const source = readFileSync(join(import.meta.dir, '../agent-orchestrator.ts'), 'utf8')
-    expect(source).toContain('buildLiveCompactQueryInput({')
-    expect(source).toContain('...(liveCompact ? { liveCompact } : {})')
-    expect(source).not.toContain('computeLiveCompactThresholds')
-  })
-
-  test('Given 共享类型 When 定义会话覆盖与全局开关 Then 两处字段都存在', () => {
-    const agentTypes = readFileSync(
-      join(import.meta.dir, '../../../../../../packages/shared/src/types/agent.ts'),
-      'utf8',
-    )
-    expect(agentTypes).toContain('liveCompact?: boolean')
-    const settingsTypes = readFileSync(join(import.meta.dir, '../../../types/settings.ts'), 'utf8')
-    expect(settingsTypes).toContain('liveCompact?: LiveCompactSettings')
-    expect(settingsTypes).toContain('export interface LiveCompactSettings')
-    expect(settingsTypes).toContain('showEvents?: boolean')
-  })
-
-  test('Given 设置服务 When 读取旧配置 Then 归一化是唯一入口', () => {
-    const source = readFileSync(join(import.meta.dir, '../settings-service.ts'), 'utf8')
-    // 归一化是读取侧唯一入口：各字段的缺省与回退行为由 settings-normalization.test.ts 行为覆盖。
-    expect(source).toContain('liveCompact: normalizeLiveCompactSettings(data.liveCompact)')
-  })
-
-  test('Given 组装层 When 换算四条线 Then 绝对值模式直传 token、比例模式乘窗口，lineMode 随阈值一起求值', () => {
-    const source = readFileSync(join(import.meta.dir, '../live-compact-settings.ts'), 'utf8')
-    expect(source).toContain('resolveLiveCompactLineOverrides(')
-    expect(source).toContain('computeLiveCompactThresholds(contextWindow, overrides, { lineMode })')
-    expect(source).toContain('protectCurrentTurn: input.settings?.liveCompact?.protectCurrentTurn !== false')
-    expect(source).toContain('midTurn: input.settings?.liveCompact?.midTurn !== false')
-  })
-
-  test('Given 胶层 When 门控当前轮护栏 Then 开关关闭时整段跳过（含 skip_protected_span 日志）', () => {
-    const source = read('pi-live-compact-extension.ts')
-    expect(source).toContain("const protectCurrentTurn = options.protectCurrentTurn !== false")
-    expect(source).toContain('if (protectedEntryIds) {')
-  })
-
-  test('Given query 输入含 onLiveCompactState 函数回调 When 跨进程序列化 Then serializeQueryInput 剥离函数且不抛 DataCloneError', async () => {
+  test('Given query 输入含 onLiveCompactState 函数回调 When 跨进程序列化 Then 剥离函数且不抛 DataCloneError', async () => {
     const adapter = new PiUtilityAdapter()
     const inputWithCallback: PiAgentQueryOptions = {
       ...createQueryInput(liveCompactInput),
@@ -202,5 +90,41 @@ describe('Live Compact 接线契约（源码级）', () => {
     }
     expect(agentRuntimeClientMockState.queryInput).toBeDefined()
     expect('onLiveCompactState' in (agentRuntimeClientMockState.queryInput ?? {})).toBe(false)
+  })
+})
+
+describe('Live Compact 接线契约（源码级）', () => {
+  const read = (file: string): string => readFileSync(join(import.meta.dir, file), 'utf8')
+
+  test('Given Pi adapter When Live Compact 开关变化 Then 原生 reserve 按 90% 兜底且无旧 bigGateTokens 依赖', () => {
+    const source = read('pi-agent-adapter.ts')
+    expect(source).toContain('requested: input.liveCompact?.enabled === true,')
+    expect(source).toContain('const liveCompactRun = resolveLiveCompactRun({')
+    expect(source).toContain('calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow)')
+    expect(source).toContain(': calculatePiAutoCompactionReserveTokens(input.contextWindow)')
+    expect(source).not.toContain('liveCompact.thresholds')
+    expect(source).toContain('createOutputRecoveryExtension({')
+    expect(source).toContain('createLiveCompactExtension({')
+  })
+
+  test('Given utility adapter When 启动子进程 Then 不再引用 thresholds.env 或 SPINE_* 注入', () => {
+    const source = read('pi-utility-adapter.ts')
+    expect(source).not.toContain('thresholds.env')
+    expect(source).not.toContain('SPINE_')
+  })
+
+  test('Given 编排层与共享类型 When 检查 Then 已接入 liveCompactFrozen / liveCompactPreset 与状态推送', () => {
+    const orchestrator = readFileSync(join(import.meta.dir, '../agent-orchestrator.ts'), 'utf8')
+    expect(orchestrator).toContain('buildLiveCompactQueryInput({')
+    expect(orchestrator).toContain('this.liveCompactStateListener?.(sessionId, updated.liveCompactState)')
+
+    const agentTypes = readFileSync(
+      join(import.meta.dir, '../../../../../../packages/shared/src/types/agent.ts'),
+      'utf8',
+    )
+    expect(agentTypes).toContain('liveCompactFrozen?: boolean')
+    expect(agentTypes).toContain('liveCompactPreset?: LiveCompactPenroPreset')
+    expect(agentTypes).toContain("UPDATE_SESSION_LIVE_COMPACT_CONTROL: 'agent:update-session-live-compact-control'")
+    expect(agentTypes).toContain("LIVE_COMPACT_STATE_UPDATED: 'agent:live-compact-state-updated'")
   })
 })

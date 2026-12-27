@@ -17,8 +17,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import type * as PiSdk from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessage, AssistantMessageEventStream, Usage } from '@earendil-works/pi-ai'
-import { createLiveCompactExtension } from './pi-live-compact-extension'
-import { computeLiveCompactThresholds } from './live-compact-thresholds'
+import { createOutputRecoveryExtension } from './pi-output-recovery-extension'
 import {
   OUTPUT_RECOVERY_CUSTOM_TYPE,
   OUTPUT_RECOVERY_FINAL_CUSTOM_TYPE,
@@ -117,16 +116,8 @@ async function runWithScript(script: Step[]): Promise<Probe> {
     noContextFiles: true,
     disabledBuiltinExtensions: ['mcp'],
     extensionFactories: [
-      createLiveCompactExtension({
-        isEnabled: () => true,
+      createOutputRecoveryExtension({
         sessionId: 'probe-session',
-        algorithm: await import('@proma/live-compact'),
-        thresholds: computeLiveCompactThresholds(200000, {
-          minPressureTokens: 1000,
-          keepRoundTokens: 500,
-          urgentTokens: 2000,
-          bigGateTokens: 1000000,
-        }),
       }),
     ],
   })

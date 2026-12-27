@@ -849,4 +849,13 @@ describe('原文存档适配器：超长行续读闭环与 CJK 预算（P1-5 修
     expect(huge.slice(firstBody.length).startsWith(secondBody)).toBe(true)
     expect(secondBody.length).toBeGreaterThan(0)
   })
+
+  test('Given 紧凑长 JSON When 分页读取 Then 默认启用 structure-view 输出 @@json-layout 且可还原', () => {
+    const compact = JSON.stringify({
+      table: Array.from({ length: 12 }, (_, idx) => ({ key: `k${idx}`, value: idx * 10, label: `项-${idx}` })),
+    })
+    const page = formatRecallPage(compact, { offset: 1, limit: 20 })
+    expect(page.body.startsWith('@@json-layout ')).toBe(true)
+    expect(page.totalLines).toBeGreaterThan(10)
+  })
 })

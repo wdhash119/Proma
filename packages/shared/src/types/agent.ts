@@ -972,16 +972,59 @@ export interface ProjectInstructionSessionState {
   pendingLegacyReminders: { sourcePath: string; text: string }[]
 }
 
+/** Live Compact 压缩模式。 */
+export type LiveCompactMode = 'fusion' | 'pure_penro' | 'local_only'
+
+/** Live Compact Penro 策略预设。 */
+export type LiveCompactPenroPreset = 'latest' | 'paper-v1' | 'experimental'
+
+/** Live Compact 追加只读推理前缀保护模式。 */
+export type LiveCompactAppendOnlyGuard = 'auto' | 'on' | 'off'
+
 /**
- * Live Compact 共享经济核的跨进程持久化状态。
- * 仅保存有界、可校验的数值统计，用于 utility 进程重启后保持费率与回读闭环连续。
+ * Live Compact 累计遥测统计（持久化于 AgentSessionMeta，供会话遥测胶囊展示）。
  */
-export interface LiveCompactEconomicsState {
-  offloadAlpha: number
-  offloadBeta: number
-  tau: number
-  stepDeltas: number[]
-  rentMask: number
+export interface LiveCompactTelemetryState {
+  ingressCount: number
+  ingressSaved: number
+  localCutCount: number
+  localCutSaved: number
+  stageFoldCount: number
+  stageFoldSaved: number
+  nativeCompactionCount: number
+  peakTokens: number
+  cacheReadTokens: number
+  totalMeasuredInputTokens: number
+  offloadCount?: number
+  rereadCount?: number
+  archiveMissCount?: number
+  contextWindow?: number
+  activeTokens?: number
+  appendOnlyReason?: 'forced' | 'protected-replay' | 'responses' | null
+  tau?: number
+  offloadQ?: number
+  mode?: LiveCompactMode
+  preset?: LiveCompactPenroPreset
+}
+
+/** 更新会话级 Live Compact 控制态入参（enabled / frozen / preset）。 */
+export interface UpdateSessionLiveCompactControlInput {
+  sessionId: string
+  enabled?: boolean
+  frozen?: boolean
+  /** 传入 null 表示清除会话级预设覆盖、恢复跟随全局设置。 */
+  preset?: LiveCompactPenroPreset | null
+}
+
+/**
+ * 待投影确认的 L2 局部裁剪条目（turn_end 返回草案后登记，下次投影确认生效才扣减租金与计数）。
+ */
+export interface LiveCompactPendingLocalPruneState {
+  targetId: string
+  cardText: string
+  originalTokens: number
+  cardTokens: number
+  pool: 'done' | 'active'
 }
 
 /**
@@ -1030,6 +1073,12 @@ export interface LiveCompactPenroState {
   grant?: LiveCompactFoldGrantState
   pendingFold?: LiveCompactFoldPlanState[]
   foldCards?: Record<string, string>
+  /** 已确认提交到投影的阶段折叠工具调用 id（最多 16 条，供跨重启 deferStaleThreshold）。 */
+  committedFoldCallIds?: string[]
+  /** 待下次投影确认生效的 L2 局部裁剪（最多 64 条）。 */
+  pendingLocalPrunes?: LiveCompactPendingLocalPruneState[]
+  /** 会话级累计遥测计数。 */
+  telemetry?: LiveCompactTelemetryState
 }
 
 export interface LiveCompactSessionState {
@@ -1042,12 +1091,11 @@ export interface LiveCompactSessionState {
   lastCompactedFrontierEntryId?: string
   lastCompactedFrontierToolCallId?: string
   hasActiveRecallHistory?: boolean
-  economics?: LiveCompactEconomicsState
   /** 待回读结算的入站预归档项（ref → 归档时步数）；随 recallStep 跨进程延续闭环。 */
   pendingIngress?: Record<string, number>
   /** 回读步数累计（每次 turn_end 观测 +1）；跨进程恢复保证复用距离口径连续。 */
   recallStep?: number
-  /** Penro 阶段折叠跨进程状态（PORTING #70；仅 stageFold 开启时写入）。 */
+  /** Penro 统一策略核与阶段折叠跨进程状态（PORTING #70）。 */
   penro?: LiveCompactPenroState
 }
 
@@ -1087,6 +1135,10 @@ export interface AgentSessionMeta {
    * 每一轮组装查询时解析为 effective 值，未启用时运行链路零变化。
    */
   liveCompact?: boolean
+  /** 会话级暂停动态压缩（Freeze）：暂停 L1/L2/L3 新增压缩，但保留 spine_recall 原文回读与原生压缩。 */
+  liveCompactFrozen?: boolean
+  /** 会话级 Penro 策略预设覆盖；缺失表示跟随全局设置。 */
+  liveCompactPreset?: LiveCompactPenroPreset
   /** 本会话的推理深度；未设置时兼容旧版全局思考设置。 */
   reasoningLevel?: AgentThinkingLevel
   /** 本会话选择的人设 ID；未设置时使用人设配置的默认人设。 */
@@ -2523,6 +2575,10 @@ export const AGENT_IPC_CHANNELS = {
    * 写会话 meta 后立即把生效态推给运行中的会话；全局主闸关闭时仅落 meta。
    */
   UPDATE_SESSION_LIVE_COMPACT: 'agent:update-session-live-compact',
+  /** 更新指定会话的 Live Compact 控制态（enabled / frozen / preset）。 */
+  UPDATE_SESSION_LIVE_COMPACT_CONTROL: 'agent:update-session-live-compact-control',
+  /** 会话 Live Compact 运行态与遥测轻量推送（主进程 → 渲染进程）。 */
+  LIVE_COMPACT_STATE_UPDATED: 'agent:live-compact-state-updated',
   /** 查询 Pi catalog 或专属 profile 支持的会话级推理档位 */
   GET_PI_REASONING_CAPABILITY: 'agent:get-pi-reasoning-capability',
   /** 更新指定会话的推理深度（下一轮 Pi 请求生效） */

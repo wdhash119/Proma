@@ -1,6 +1,8 @@
 # @proma/live-compact
 
-Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**（plan / select / cooldown / recall），不是 npm 发布包：`private: true`，只被 `apps/electron` 消费，运行时由 esbuild 打包进 `agent-runtime.cjs`。
+> **v0.23.0 统一三层架构收敛**：本包已收敛为严格 TypeScript 单核，废除旧“四条线 + `origin` 兼容档”配置与 `SPINE_*` fork env 注入，统一由 `fusion`（L1 入站 + L2 自适应裁剪 + L3 阶段折叠）、`pure_penro`（L1 + L3）、`local_only`（L1 + L2）三种模式驱动，并新增 `structure-view.ts`（`@@json-layout` / `@@continued`）无损可读排版视图。
+
+Proma 第一方维护的 Live Compact 算法层。本包是 **vendored 算法**（`text-utils` / `local-cut` / `read-targets` / `cooldown` / `penro` / `penro-fold` / `structure-view`），不是 npm 发布包：`private: true`，只被 `apps/electron` 消费，运行时由 esbuild 打包进 `agent-runtime.cjs`。
 
 自 2026-11-29 起，Proma **不再在运行时检查或同步上游**：没有 `active.json` 覆盖层、没有 jiti 现场编译、没有在线下载与激活。算法只有这里一份，随 App 发版。
 

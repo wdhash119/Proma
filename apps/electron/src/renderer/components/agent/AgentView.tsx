@@ -17,7 +17,7 @@ import * as React from 'react'
 import { unstable_batchedUpdates } from 'react-dom'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { CornerDownLeft, Square, Settings, X, Sparkles, ListTodo, Paperclip, Layers } from 'lucide-react'
+import { CornerDownLeft, Square, Settings, X, Sparkles, ListTodo, Paperclip } from 'lucide-react'
 import { AgentMessages, type AgentHistoryQuoteNavigationRequest } from './AgentMessages'
 import { AgentHeader } from './AgentHeader'
 import { AgentMessageQueue } from './AgentMessageQueue'
@@ -42,7 +42,6 @@ import { SpeechButton } from '@/components/ai-elements/speech-button'
 import { InputToolbarOverflow, type ToolbarItem } from '@/components/ai-elements/InputToolbarOverflow'
 import { AgentPersonaPopover } from './AgentPersonaPopover'
 import {
-  inputToolbarActiveButtonClass,
   inputToolbarButtonClass,
   inputToolbarDangerButtonClass,
   inputToolbarDisabledButtonClass,
@@ -155,6 +154,7 @@ import {
 } from '@/lib/agent-message-queue'
 import type { AgentQueuedAttachment, AgentQueuedMessage, QueueDropPlacement } from '@/lib/agent-message-queue'
 import { resolveLiveCompactButtonState } from './live-compact-button'
+import { LiveCompactDockPopover } from './LiveCompactDockPopover'
 import type { RetryInBranchSource } from './SDKMessageRenderer'
 
 function buildRewindPrefillCarriedNote(carriedFileCount: number, hasQuotedSelection: boolean): string | undefined {
@@ -673,15 +673,23 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     && agentChannelProvider === 'openai-codex'
     && isCodexFastModeSupportedModel(agentModelId ?? undefined)
   const codexFastModeEnabled = isCodexFastModeAvailable && sessionMeta?.codexFastMode === true
-  // 会话工具栏的 Live Compact 按钮状态：只在 Agent 会话存在时渲染，
-  // 显式值与继承态统一在纯函数里解析（与主进程 resolveLiveCompactEnabled 同语义）。
+  // 会话工具栏的 Live Compact 胶囊与控制面板状态：
+  // 生效语义与主进程 resolveLiveCompactEnabled 保持一致（global && !disabled && !frozen）。
   const liveCompactButtonState = React.useMemo(
     () => resolveLiveCompactButtonState({
       globalEnabled: liveCompactGlobalEnabled,
       sessionLiveCompact: sessionMeta?.liveCompact,
+      sessionFrozen: sessionMeta?.liveCompactFrozen === true,
+      telemetry: sessionMeta?.liveCompactState?.penro?.telemetry,
       pending: liveCompactSaving,
     }),
-    [liveCompactGlobalEnabled, sessionMeta?.liveCompact, liveCompactSaving],
+    [
+      liveCompactGlobalEnabled,
+      sessionMeta?.liveCompact,
+      sessionMeta?.liveCompactFrozen,
+      sessionMeta?.liveCompactState?.penro?.telemetry,
+      liveCompactSaving,
+    ],
   )
   const reasoningProfile = hasSessionMeta
     ? resolveReasoningProfile({
@@ -1987,35 +1995,53 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   }, [backgroundWaiting, codexFastModeEnabled, isCodexFastModeAvailable, sessionId, sessionMeta, setAgentSessions, streaming])
 
   /**
-   * 切换本会话的 Live Compact 开关。
-   *
-   * 写的是显式 true/false（全局开启时 true 与继承等价），不做继承态回退。
-   * 乐观更新后如果失败就回滚，与设置页开关一致；按钮状态机负责三态与禁用态。
+   * 更新本会话的 Live Compact 控制态（enabled / frozen / preset）。
+   * 乐观更新后若 IPC 失败则回滚并弹错误提示。
    */
-  const handleLiveCompactToggle = React.useCallback(async (): Promise<void> => {
-    if (!sessionMeta || liveCompactButtonState.disabled) return
+  const handleLiveCompactControl = React.useCallback(async (patch: {
+    enabled?: boolean
+    frozen?: boolean
+    preset?: 'latest' | 'paper-v1' | 'experimental' | null
+  }): Promise<void> => {
+    if (!sessionMeta || liveCompactButtonState.status === 'globalOff') return
     const previousSessionMeta = sessionMeta
-    const nextEnabled = liveCompactButtonState.nextSessionValue
     setLiveCompactSaving(true)
     setAgentSessions((prev) => prev.map((item) => (
-      item.id === sessionId ? { ...item, liveCompact: nextEnabled, updatedAt: Date.now() } : item
+      item.id === sessionId
+        ? {
+            ...item,
+            ...(patch.enabled !== undefined ? { liveCompact: patch.enabled } : {}),
+            ...(patch.frozen !== undefined ? { liveCompactFrozen: patch.frozen } : {}),
+            ...(patch.preset === null
+              ? { liveCompactPreset: undefined }
+              : patch.preset !== undefined
+                ? { liveCompactPreset: patch.preset }
+                : {}),
+            updatedAt: Date.now(),
+          }
+        : item
     )))
     try {
-      const updated = await window.electronAPI.updateSessionLiveCompact(sessionId, nextEnabled)
+      const updated = await window.electronAPI.updateSessionLiveCompactControl({
+        sessionId,
+        ...patch,
+      })
       setAgentSessions((prev) => prev.map((item) => item.id === sessionId ? updated : item))
-      if (nextEnabled && (streaming || backgroundWaiting)) {
-        // 本轮 query 起点开关为关时没有加载压缩 factory，无法在当轮插入；
-        // 关闭方向则相反——主进程会立即推送生效态，本轮剩余决策点就停手。
+      if (patch.enabled === true && (streaming || backgroundWaiting)) {
         toast.info('Live Compact 已开启，下一轮消息起生效', { id: `agent-live-compact-deferred-${sessionId}` })
+      } else if (patch.frozen === true) {
+        toast.success('已暂停本会话动态压缩（仍可回读原文）')
+      } else if (patch.frozen === false) {
+        toast.success('已恢复本会话动态压缩')
       }
     } catch (error) {
-      console.error('[AgentView] 切换 Live Compact 失败:', error)
+      console.error('[AgentView] 更新 Live Compact 控制态失败:', error)
       setAgentSessions((prev) => prev.map((item) => item.id === sessionId ? previousSessionMeta : item))
-      toast.error('Live Compact 切换失败', { description: getErrorMessage(error) })
+      toast.error('Live Compact 更新失败', { description: getErrorMessage(error) })
     } finally {
       setLiveCompactSaving(false)
     }
-  }, [backgroundWaiting, liveCompactButtonState.disabled, liveCompactButtonState.nextSessionValue, sessionId, sessionMeta, setAgentSessions, streaming])
+  }, [backgroundWaiting, liveCompactButtonState.status, sessionId, sessionMeta, setAgentSessions, streaming])
 
   const updateReasoningLevel = React.useCallback(async (thinkingLevel: AgentThinkingLevel): Promise<void> => {
     if (!isSessionThinkingAvailable || !sessionMeta) return
@@ -2886,28 +2912,15 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     {
       key: 'live-compact',
       node: (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className={cn(
-                inputToolbarButtonClass,
-                liveCompactButtonState.effective && inputToolbarActiveButtonClass,
-              )}
-              onClick={() => void handleLiveCompactToggle()}
-              disabled={liveCompactButtonState.disabled}
-              aria-pressed={liveCompactButtonState.effective}
-              aria-label={liveCompactButtonState.ariaLabel}
-            >
-              <Layers className="size-[17px]" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="top">
-            <p>{liveCompactButtonState.tooltip}</p>
-          </TooltipContent>
-        </Tooltip>
+        <LiveCompactDockPopover
+          buttonState={liveCompactButtonState}
+          sessionLiveCompact={sessionMeta?.liveCompact}
+          sessionFrozen={sessionMeta?.liveCompactFrozen === true}
+          sessionPreset={sessionMeta?.liveCompactPreset}
+          telemetry={sessionMeta?.liveCompactState?.penro?.telemetry}
+          saving={liveCompactSaving}
+          onControlChange={handleLiveCompactControl}
+        />
       ),
     },
     {
@@ -2968,7 +2981,12 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     handleCompact,
     agentVoiceInputId,
     liveCompactButtonState,
-    handleLiveCompactToggle,
+    sessionMeta?.liveCompact,
+    sessionMeta?.liveCompactFrozen,
+    sessionMeta?.liveCompactPreset,
+    sessionMeta?.liveCompactState?.penro?.telemetry,
+    liveCompactSaving,
+    handleLiveCompactControl,
   ])
 
   const stopControl = (

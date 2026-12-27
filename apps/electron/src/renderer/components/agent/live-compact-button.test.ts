@@ -1,103 +1,118 @@
-/**
- * P4：会话工具栏 Live Compact 按钮的状态机与渲染接线测试。
- *
- * 状态机语义必须与主进程 resolveLiveCompactEnabled 一致：
- *   effective = globalEnabled && (meta.liveCompact ?? true)
- * 三态（开启 / 显式关闭 / 继承全局）+ 全局关闭禁用态都在纯函数里断言；
- * AgentView 只负责把 state 映射到 className / tooltip / 点击处理，用源码契约锁住。
- */
-
 import { describe, expect, test } from 'bun:test'
 import { readAppFile } from '../../../test-support/read-app-file'
 import {
+  calculateCacheHitRate,
+  formatCompactTokenCount,
   LIVE_COMPACT_BUTTON_TOOLTIPS,
   resolveLiveCompactButtonState,
 } from './live-compact-button'
 
-describe('Live Compact 按钮状态机', () => {
-  test('Given 全局开启且会话继承 When 解析 Then 生效并提示可关闭', () => {
-    const state = resolveLiveCompactButtonState({ globalEnabled: true, sessionLiveCompact: undefined })
-
-    expect(state.effective).toBe(true)
-    expect(state.disabled).toBe(false)
-    expect(state.nextSessionValue).toBe(false)
-    expect(state.tooltip).toBe(LIVE_COMPACT_BUTTON_TOOLTIPS.on)
-  })
-
-  test('Given 全局开启且会话显式 true When 解析 Then 与继承等价，同样生效', () => {
-    const state = resolveLiveCompactButtonState({ globalEnabled: true, sessionLiveCompact: true })
-
-    expect(state.effective).toBe(true)
-    expect(state.nextSessionValue).toBe(false)
-  })
-
-  test('Given 全局开启且会话显式 false When 解析 Then 不生效且点击写 true', () => {
-    const state = resolveLiveCompactButtonState({ globalEnabled: true, sessionLiveCompact: false })
-
-    expect(state.effective).toBe(false)
-    expect(state.disabled).toBe(false)
-    expect(state.nextSessionValue).toBe(true)
-    expect(state.tooltip).toBe(LIVE_COMPACT_BUTTON_TOOLTIPS.off)
-  })
-
-  test('Given 全局关闭 When 任一会话取值 Then 禁用并提示先去设置启用', () => {
+describe('Live Compact 胶囊状态机与格式化', () => {
+  test('Given 全局关闭 When 任意会话取值 Then 禁用并提示先去设置启用', () => {
     for (const sessionLiveCompact of [undefined, true, false]) {
       const state = resolveLiveCompactButtonState({ globalEnabled: false, sessionLiveCompact })
-
+      expect(state.status).toBe('globalOff')
       expect(state.effective).toBe(false)
       expect(state.disabled).toBe(true)
       expect(state.tooltip).toBe(LIVE_COMPACT_BUTTON_TOOLTIPS.globalOff)
     }
   })
 
-  test('Given 提交中 When 解析 Then 点击被禁用但不改变生效态', () => {
-    const state = resolveLiveCompactButtonState({
+  test('Given 全局开启且会话未禁用未冻结 When 解析 Then active 并展示紧凑水位或净省', () => {
+    const idle = resolveLiveCompactButtonState({ globalEnabled: true, sessionLiveCompact: undefined })
+    expect(idle.status).toBe('active')
+    expect(idle.effective).toBe(true)
+    expect(idle.pillLabel).toBe('运行中')
+
+    const withTelemetry = resolveLiveCompactButtonState({
       globalEnabled: true,
       sessionLiveCompact: true,
-      pending: true,
+      telemetry: {
+        ingressCount: 1,
+        ingressSaved: 1000,
+        localCutCount: 2,
+        localCutSaved: 3500,
+        stageFoldCount: 0,
+        stageFoldSaved: 0,
+        nativeCompactionCount: 0,
+        peakTokens: 120_000,
+        cacheReadTokens: 80_000,
+        totalMeasuredInputTokens: 100_000,
+        activeTokens: 90_000,
+        contextWindow: 200_000,
+      },
     })
+    expect(withTelemetry.pillLabel).toBe('45%')
+    expect(withTelemetry.cacheHitRate).toBe(80)
+    expect(withTelemetry.totalSavedTokens).toBe(4500)
+  })
 
-    expect(state.effective).toBe(true)
-    expect(state.disabled).toBe(true)
+  test('Given 会话处于 Freeze 或 append-only 保护 When 解析 Then 准确映射状态标签', () => {
+    const frozen = resolveLiveCompactButtonState({
+      globalEnabled: true,
+      sessionLiveCompact: true,
+      sessionFrozen: true,
+    })
+    expect(frozen.status).toBe('frozen')
+    expect(frozen.effective).toBe(false)
+    expect(frozen.frozen).toBe(true)
+    expect(frozen.pillLabel).toBe('已暂停')
+
+    const guarded = resolveLiveCompactButtonState({
+      globalEnabled: true,
+      sessionLiveCompact: true,
+      telemetry: {
+        ingressCount: 0,
+        ingressSaved: 0,
+        localCutCount: 0,
+        localCutSaved: 0,
+        stageFoldCount: 0,
+        stageFoldSaved: 0,
+        nativeCompactionCount: 0,
+        peakTokens: 0,
+        cacheReadTokens: 0,
+        totalMeasuredInputTokens: 0,
+        appendOnlyReason: 'protected-replay',
+      },
+    })
+    expect(guarded.status).toBe('active')
+    expect(guarded.pillLabel).toBe('只追加')
+  })
+
+  test('Given 会话显式禁用 When 解析 Then disabled 状态且可点击面板重新开启', () => {
+    const state = resolveLiveCompactButtonState({ globalEnabled: true, sessionLiveCompact: false })
+    expect(state.status).toBe('disabled')
+    expect(state.effective).toBe(false)
+    expect(state.disabled).toBe(false)
+    expect(state.nextSessionValue).toBe(true)
+    expect(state.pillLabel).toBe('已禁用')
+  })
+
+  test('Given 格式化辅助函数 When 传入边界值 Then 输出稳定紧凑格式', () => {
+    expect(formatCompactTokenCount(undefined)).toBe('—')
+    expect(formatCompactTokenCount(420)).toBe('420')
+    expect(formatCompactTokenCount(12_340)).toBe('12.3K')
+    expect(formatCompactTokenCount(1_250_000)).toBe('1.3M')
+    expect(calculateCacheHitRate(undefined)).toBeNull()
   })
 })
 
-describe('AgentView 工具栏接线', () => {
-  test('Given AgentView When 检查工具栏项 Then 有 Live Compact 按钮且用 Layers 图标与 active 样式', () => {
+describe('AgentView 工具栏胶囊接线', () => {
+  test('Given AgentView When 检查工具栏项 Then 挂载 LiveCompactDockPopover 并走控制 IPC', () => {
     const view = readAppFile('src/renderer/components/agent/AgentView.tsx')
-
     expect(view).toContain("key: 'live-compact'")
-    expect(view).toContain('<Layers className="size-[17px]" />')
-    expect(view).toContain('liveCompactButtonState.effective && inputToolbarActiveButtonClass')
-    expect(view).toContain('disabled={liveCompactButtonState.disabled}')
-    expect(view).toContain('aria-pressed={liveCompactButtonState.effective}')
-    expect(view).toContain('{liveCompactButtonState.tooltip}')
-  })
-
-  test('Given AgentView When 点击按钮 Then 经专用 IPC 写显式布尔并允许运行中切换', () => {
-    const view = readAppFile('src/renderer/components/agent/AgentView.tsx')
-    const start = view.indexOf('const handleLiveCompactToggle')
-    expect(start).toBeGreaterThan(-1)
-    const body = view.slice(start, start + 1600)
-
-    // 写的是显式 true/false，不做继承态回退。
-    expect(body).toContain('window.electronAPI.updateSessionLiveCompact(sessionId, nextEnabled)')
-    expect(body).toContain('const nextEnabled = liveCompactButtonState.nextSessionValue')
-    // 失败回滚 + toast，与设置页开关一致。
-    expect(body).toContain('setAgentSessions((prev) => prev.map((item) => item.id === sessionId ? previousSessionMeta : item))')
-    expect(body).toContain("toast.error('Live Compact 切换失败'")
-    // 运行中开启需要在下一轮生效，提示里写明边界。
-    expect(body).toContain('Live Compact 已开启，下一轮消息起生效')
+    expect(view).toContain('<LiveCompactDockPopover')
+    expect(view).toContain('window.electronAPI.updateSessionLiveCompactControl({')
+    expect(view).toContain('sessionFrozen: sessionMeta?.liveCompactFrozen === true')
+    expect(view).toContain('sessionMeta?.liveCompactState?.penro?.telemetry')
   })
 
   test('Given 全局主闸 atom When 检查 Then 启动与设置页保存都同步它', () => {
     const atoms = readAppFile('src/renderer/atoms/agent-atoms.ts')
     expect(atoms).toContain('export const liveCompactGlobalEnabledAtom = atom<boolean>(false)')
-
     const main = readAppFile('src/renderer/main.tsx')
     expect(main).toContain('setLiveCompactGlobalEnabled(settings.liveCompact?.enabled === true)')
-
     const settings = readAppFile('src/renderer/components/settings/LiveCompactSettings.tsx')
-    expect(settings).toContain('setGlobalEnabledAtom(enabled)')
+    expect(settings).toContain('setGlobalEnabledAtom')
   })
 })

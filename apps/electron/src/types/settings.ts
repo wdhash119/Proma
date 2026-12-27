@@ -4,7 +4,9 @@
  * 主题模式、IPC 通道等设置相关定义。
  */
 
-import type { EnvironmentCheckResult, ThinkingConfig, AgentEffort, AgentThinkingLevel, FeishuSessionMirrorSettings, TerminalProfile, WindowsShellPreference } from '@proma/shared'
+import type { EnvironmentCheckResult, ThinkingConfig, AgentEffort, AgentThinkingLevel, FeishuSessionMirrorSettings, TerminalProfile, WindowsShellPreference, LiveCompactMode, LiveCompactPenroPreset, LiveCompactAppendOnlyGuard } from '@proma/shared'
+
+export type { LiveCompactMode, LiveCompactPenroPreset, LiveCompactAppendOnlyGuard }
 
 /** 通知音场景类型 */
 export type NotificationSoundType = 'taskComplete' | 'permissionRequest' | 'exitPlanMode' | 'planningReminder'
@@ -294,140 +296,43 @@ export interface ProductivityToolsSettings {
 }
 
 /**
- * Live Compact 四条线的取值模式。
+ * Live Compact 全局设置（v0.23.0 统一三层架构精简版）。
  *
- * - `ratio`（缺省）：四条线按模型上下文窗口的比例换算，跟随窗口大小；
- * - `absolute`：四条线直接使用 token 数，与上游 dsh-live-compact 的默认值语义一致（不随窗口变化）；
- * - `origin`：上游 Origin 绝对值只读档，四条线固定为上游原值（20000 / 32000 / 48000 / 650000），
- *   设置页不提供编辑入口，只用于“完全复现上游行为”。
- */
-export type LiveCompactLineMode = 'ratio' | 'absolute' | 'origin'
-
-/**
- * Live Compact 压缩策略：
- * - `observation_masking`：L1 大工具结果定向瘦身（默认，保留全部对话骨架、最大化缓存命中率与保真度）
- * - `spine_cards`：按多轮段落提取 Spine 卡片（兼容上游行为，`lineMode: 'origin'` 强制使用）
- */
-export type LiveCompactStrategy = 'observation_masking' | 'spine_cards'
-
-/**
- * 比例模式下四条线的窗口占比（0..1）。
- *
- * - `trigger`：起切线（上游 MIN_TOKENS 的 Proma 化），上下文低于它整个 turn 直接返回，缺省 0.5；
- * - `keepRound`：收尾线（上游 KEEP_ROUND_TOKENS 的 Proma 化），只是 drain 的收尾停止水位
- *   （压到这个量就停）；最新三轮由 `KEEP_ROUNDS` 恒定保留，不受这条线限制，缺省 0.35；
- * - `urgent`：紧急线（上游硬编码 URGENT_TOKENS 的 Proma 化），本地与云端转入主动收尾
- *   （强制 drain）的门槛，缺省 0.75；
- * - `bigGate`：停手线（上游 BIG_GATE 的 Proma 化），总量到这里即完全让位给官方压缩，缺省 0.9。
- *
- * 组内必须满足 `keepRound ≤ trigger < urgent < bigGate`，否则整组回落缺省。
- */
-export interface LiveCompactLineRatios {
-  trigger: number
-  keepRound: number
-  urgent: number
-  bigGate: number
-}
-
-/**
- * 绝对值模式下四条线的 token 数。
- *
- * 语义与比例模式逐项对应，只是不再乘窗口。缺省等于上游 Origin 值
- * （20000 / 32000 / 48000 / 650000），其中收尾线 32000 高于起切线 20000
- * 是上游既定顺序（drain 只在达到起切线后才可能发生），绝对值模式不把这种情况当非法。
- */
-export interface LiveCompactLineAbsolute {
-  triggerTokens: number
-  keepRoundTokens: number
-  urgentTokens: number
-  bigGateTokens: number
-}
-
-/**
- * Live Compact 全局设置。
- *
- * 缺省关闭：只有显式打开后 Agent 会话才把长工具输出就地压成卡片（可经 spine_recall 取回原文）。
+ * 缺省关闭：只有显式打开后 Agent 会话才启用动态上下文压缩（可经 spine_recall 取回原文）。
  * 本字段是**主闸**：关闭时硬停全部会话（即使会话 meta 上写了 liveCompact=true）；
- * 开启后每个会话默认启用，可经会话级 liveCompact=false 单独关闭。
+ * 开启后每个会话默认启用，可经会话级 liveCompact=false 单独关闭或 liveCompactFrozen=true 暂停新增压缩。
  */
 export interface LiveCompactSettings {
   /** 全局主闸；缺省 false。false 时无论会话设置如何都不生效，运行链路零变化。 */
   enabled: boolean
   /**
-   * 当前轮保护开关；缺省 true。
-   *
-   * true 时刚结束的这一轮（末条消息与工具结果）与投影尾部永不被切；
-   * 只有显式 false 才恢复上游“当前轮也可被切”的行为。
+   * 压缩模式；缺省 'fusion'：
+   * - 'fusion'：三层融合（L1 入站预归档 + L2 自适应局部裁剪 + L3 阶段折叠）
+   * - 'pure_penro'：原生 Penro Loop（L1 + L3，关闭 L2 局部裁剪）
+   * - 'local_only'：仅本地裁剪（L1 + L2，不触发模型阶段折叠）
    */
-  protectCurrentTurn?: boolean
+  mode?: LiveCompactMode
   /**
-   * 轮中小切开关；缺省 true。
-   *
-   * Spine 段落卡片模式下，完整工具步骤结束（带 toolResults 的 turn_end）时走受限单刀：
-   * 保留最新三轮（含长读轮）、受步间隔/重写预算/缓存前缀门约束；轮末 turn_end 仍跑完整
-   * 维护并重置预算。大结果瘦身模式沿用既有步骤级瘦身行为，不受本开关影响。
+   * Penro Loop 预设；缺省 'latest'：
+   * - 'latest'：自动调节（轻量模型自动 lambda=2）
+   * - 'paper-v1'：论文基准（lambda 固定 1，activeWorkHysteresis 固定 2）
+   * - 'experimental'：实验特性（允许纠正/覆盖折叠结果）
    */
-  midTurn?: boolean
-  /**
-   * 入站大工具结果预归档开关（L0 层，灰度默认 false）。
-   *
-   * 仅在非 Origin 档位下生效；命中经济核门控时在 tool_result 钩子先把原文原子落盘到
-   * recall sidecar，再把模型可见文本替换为结构化/诊断预览与分页回读提示。
-   * 环境变量 SPINE_INGRESS_OFFLOAD=0 可作为急停开关强制关闭。
-   */
-  ingressOffload?: boolean
-  /**
-   * 费率感知 Cache ROI 与定价悬崖门控开关（L1 层）；缺省 true。
-   *
-   * 开启时 observation_masking 的批量掩码按模型缓存价差精算（热缓存 Ski-Rental 租金、
-   * 物理刹车边际与定价悬崖动态紧急线）；关闭时回落固定后缀比例门控。
-   * origin 档位强制视作 false；环境变量 SPINE_ECONOMICS_GATE=0 可作为急停开关。
-   */
-  economicsGate?: boolean
-  /**
-   * Penro Loop 预设（PORTING #69）；缺省 'latest'。
-   *
-   * - 'latest'：跟随最新默认策略（轻量模型自动 lambda=2）；
-   * - 'paper-v1'：论文 v1 口径（lambda 固定 1）；
-   * - 'experimental'：实验特性（暂只影响后续阶段折叠）。
-   */
-  penroPreset?: 'latest' | 'paper-v1' | 'experimental'
-  /**
-   * 折叠/压缩保守度覆盖；缺省 'auto'（按模型自动识别轻量模型 lambda=2）。
-   * 'light' 或正数可强制保守度；仅影响经济学门控的 lambda，不改变四线阈值。
-   */
+  penroPreset?: LiveCompactPenroPreset
+  /** 折叠保守度覆盖；缺省 'auto'，可选 'light' 或正有限数。 */
   foldConservatism?: 'auto' | 'light' | number
+  /** 活跃工作迟滞倍率；正有限数，缺省 2；paper-v1 固定 2。 */
+  activeWorkHysteresis?: number
   /**
-   * 阶段折叠开关（P2，PORTING #70）；缺省 false（实验/灰度）。
-   * 仅在 Penro 策略核可用且非 origin 档位生效；开启后请求前可注入临时 notice，
-   * 模型单独调用 spine_recall(action=fold) 后于 turn_end 落 context_edit 摘要。
+   * 追加只读推理前缀保护；缺省 'auto'：
+   * auto 对签名 thinking / 加密 reasoning 或 Responses 新模型暂停动态改写；on 强制；off 关闭。
    */
-  stageFold?: boolean
-  /**
-   * 追加只读路由保护（appendOnlyReasoningGuard）；缺省 'auto'。
-   * auto 对签名 thinking / 加密 reasoning 或 Responses 新模型暂停阶段折叠；on 强制；off 关闭。
-   */
-  appendOnlyGuard?: 'auto' | 'on' | 'off'
+  appendOnlyGuard?: LiveCompactAppendOnlyGuard
   /**
    * 显示压缩事件开关；缺省 true。
-   *
-   * 纯渲染层开关，不影响切割行为本身：切割事件始终以 system 消息（spine_cut）发射并持久化，
-   * 本开关只决定会话界面是否显示它们——true 时切割通知与原文召回（spine_recall）工具行都显示，
-   * false 时两者都隐藏（含历史记录）。切换即时生效，无需重启会话。
+   * 纯渲染层开关：控制会话流里是否显示切割通知与 spine_recall 工具行（含历史记录）。
    */
   showEvents?: boolean
-  /**
-   * 四条线的取值模式；缺省 'ratio'（按窗口比例）。
-   *
-   * `origin` 时设置里的 ratios/absolute 仍原样保留（切回自定义时不丢），但阈值一律取上游 Origin。
-   */
-  lineMode?: LiveCompactLineMode
-  /** 压缩策略；缺省 'observation_masking'（'origin' 阈值档位下运行时强制走 'spine_cards'）。 */
-  strategy?: LiveCompactStrategy
-  /** 比例模式的四条线占比；缺失或组内顺序非法时整组回落 0.5 / 0.35 / 0.75 / 0.9。 */
-  ratios?: LiveCompactLineRatios
-  /** 绝对值模式的四条线 token 数；缺失或三段顺序非法时整组回落 20000 / 32000 / 48000 / 650000。 */
-  absolute?: LiveCompactLineAbsolute
 }
 
 /**

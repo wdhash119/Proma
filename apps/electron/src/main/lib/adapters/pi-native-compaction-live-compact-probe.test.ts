@@ -30,7 +30,6 @@ import {
   calculatePiAutoCompactionReserveTokens,
   calculatePiAutoCompactionReserveTokensWithLiveCompact,
 } from '@proma/shared'
-import { computeLiveCompactThresholds } from './live-compact-thresholds'
 import { createLiveCompactExtension, type LiveCompactCutRecord } from './pi-live-compact-extension'
 import {
   createProbeRootTracker,
@@ -92,8 +91,8 @@ const LONG_READ_TEXT = 'x'.repeat(120_000)
  * 不带种子时 `prepareCompaction` 会因“会话太小”返回 null，`_runAutoCompaction` 直接 false，
  * 探针就分不清“阈值没到”和“阈值到了但没什么可压”。
  */
-function seedReadRounds(sessionManager: PiSdk.SessionManager): void {
-  for (let round = 0; round < 3; round += 1) {
+function seedReadRounds(sessionManager: PiSdk.SessionManager, roundCount = 3): void {
+  for (let round = 0; round < roundCount; round += 1) {
     const callId = `call-${round}`
     sessionManager.appendMessage({
       role: 'user',
@@ -131,6 +130,8 @@ interface ProbeOptions {
    * 不再走 `calculatePiAutoCompactionReserveTokensWithLiveCompact`。
    */
   forcedReserveTokens?: number
+  /** 种子 read 轮数，缺省 3；高压测试（keepRounds=3）传 4 产生可裁剪旧轮。 */
+  seedRounds?: number
 }
 
 interface ProbeResult {
@@ -148,10 +149,9 @@ async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
   const agentDir = createRoot()
   const realSdk = await loadRealPiSdk()
   const model = probeModel({ baseUrl: options.baseUrl, maxTokens: MAX_OUTPUT, contextWindow: WINDOW })
-  const liveCompactThresholds = computeLiveCompactThresholds(WINDOW)
   const reserveTokens = options.forcedReserveTokens
     ?? (options.liveCompact
-      ? calculatePiAutoCompactionReserveTokensWithLiveCompact(WINDOW, liveCompactThresholds.bigGateTokens)
+      ? calculatePiAutoCompactionReserveTokensWithLiveCompact(WINDOW)
       : calculatePiAutoCompactionReserveTokens(WINDOW))
   const settingsManager = realSdk.SettingsManager.inMemory({
     compaction: { enabled: true, reserveTokens },
@@ -159,7 +159,7 @@ async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
     cacheWarming: 'off',
   })
   const sessionManager = realSdk.SessionManager.inMemory(cwd)
-  seedReadRounds(sessionManager)
+  seedReadRounds(sessionManager, options.seedRounds ?? 3)
 
   const cuts: LiveCompactCutRecord[] = []
   const extensionFactories = options.liveCompact
@@ -167,8 +167,7 @@ async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
       createLiveCompactExtension({
         isEnabled: () => true,
         sessionId: 'native-probe',
-        algorithm: await import('@proma/live-compact'),
-        thresholds: liveCompactThresholds,
+        contextWindow: WINDOW,
         onCut: (record) => cuts.push(record),
       }),
     ]
@@ -325,15 +324,16 @@ describe('Live Compact × Pi 原生自动压缩：阈值分界（真实 AgentSes
 })
 
 describe('Live Compact × Pi 原生自动压缩：真实 read 结果上的一次切割', () => {
-  test('Given 云端窗口 85000 占用与真实 read 结果 When turn_end Then 记录到一次真实切割且该轮无 compaction 条目', async () => {
-    const probe = await runProbe({ script: { kind: 'context', contextTokens: 85_000 }, liveCompact: true, baseUrl: 'https://api.probe.invalid' })
-    // 只钉“真实 read 结果真的被切了一次”：云端 drain 把 30K token 的长读轮换成指针卡。
+  test('Given 云端窗口 70000 占用与真实 read 结果 When turn_end Then 记录到一次真实切割且该轮无 compaction 条目', async () => {
+    const probe = await runProbe({
+      script: { kind: 'context', contextTokens: 70_000 },
+      liveCompact: true,
+      baseUrl: 'https://api.probe.invalid',
+    })
+    // 自适应任务护栏在低于压力线（75K）时清空已完结任务的长读结果（30K × 3），且不触发原生压缩。
     expect(probe.cuts.length).toBeGreaterThan(0)
     const saved = probe.cuts.reduce((total, record) => total + record.savedTokens, 0)
     expect(saved).toBeGreaterThan(0)
-    // 事实层面补一句：这轮没有 compaction 条目。不把它归因为“抬线”：此处 Pi 因为存在
-    // context_edit 会改用估算口径，真正证明抬线的，是上面本地引擎的 85000 不压 / 负对照 /
-    // 95000 压三条用例。
     expect(probe.compactionEntries).toBe(0)
     probe.close()
   })

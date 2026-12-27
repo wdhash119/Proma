@@ -2000,6 +2000,12 @@ export function useGlobalAgentListeners(): void {
         .catch(console.error)
     })
 
+    const cleanupLiveCompactStateUpdated = window.electronAPI.onLiveCompactStateUpdated(({ sessionId, liveCompactState }) => {
+      store.set(agentSessionsAtom, (prev) => prev.map((session) => (
+        session.id === sessionId ? { ...session, liveCompactState } : session
+      )))
+    })
+
     const cleanupActiveWorktreeUpdated = window.electronAPI.onAgentActiveWorktreeUpdated((session) => {
       store.set(agentSessionsAtom, (previous) => upsertAgentSession(previous, session))
       store.set(agentSelectedWorktreeAtom, (previous) => {
@@ -2144,6 +2150,7 @@ export function useGlobalAgentListeners(): void {
       cleanupComplete()
       cleanupError()
       cleanupTitleUpdated()
+      cleanupLiveCompactStateUpdated()
       cleanupActiveWorktreeUpdated()
       cleanupStewardProjects()
       cleanupStewardRelaySettled?.()

@@ -131,8 +131,7 @@ import {
 } from './pi-provider-response-observer'
 import { createLiveCompactExtension } from './pi-live-compact-extension'
 import type { LiveCompactCutRecord, LiveCompactRuntimeController } from './pi-live-compact-extension'
-import { loadLiveCompactAlgorithm, validateAlgorithmShape } from './live-compact-algorithm-loader'
-import type { LiveCompactAlgorithm } from './live-compact-algorithm-loader'
+import { createOutputRecoveryExtension } from './pi-output-recovery-extension'
 import type { LiveCompactQueryInput } from '../live-compact-settings'
 import {
   closePiRequestProxyDispatcher,
@@ -1708,108 +1707,52 @@ function installRuntimeGuardHooks(session: AgentSession, guard: AgentRuntimeGuar
   }
 }
 
-/** Live Compact 算法模块加载入口；测试注入以模拟打包失败或导出缺件。 */
-type LiveCompactAlgorithmModuleLoader = () => Promise<unknown>
-
-/** 本轮 Live Compact 的实际运行态（请求开关 ≠ 算法就绪）。 */
+/** 本轮 Live Compact 的实际运行态（已改为静态引入 @proma/live-compact 单核）。 */
 interface LiveCompactRun {
-  /** 算法确实导入成功且通过形状闸时才有值；undefined 表示本会话不启用 Live Compact。 */
-  algorithm?: LiveCompactAlgorithm
-  /** 本轮初始的原生压缩保留线：只有算法可用时才取 Live Compact 停手线。 */
+  ready: boolean
   reserveTokens: number
 }
 
-/**
- * 原生压缩保留线的单点决策。
- *
- * 只有「算法已加载」且「会话开关打开」两个条件同时成立，才把原生线推迟到 Live Compact
- * 停手线（bigGate，约 90%）；否则一律走 `calculatePiAutoCompactionReserveTokens`（约 80%）。
- * 首轮初始化与运行中 toggle 共用这里，避免把请求开关误当成算法已加载。
- */
 function resolveLiveCompactReserveTokens(input: {
-  algorithmLoaded: boolean
   enabled: boolean
   contextWindow: number
-  bigGateTokens?: number
 }): number {
-  return input.algorithmLoaded && input.enabled
-    ? calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow, input.bigGateTokens)
+  return input.enabled
+    ? calculatePiAutoCompactionReserveTokensWithLiveCompact(input.contextWindow)
     : calculatePiAutoCompactionReserveTokens(input.contextWindow)
 }
 
-/**
- * 构造会话开关切换时的原生压缩保留线写入口。
- *
- * 运行中 disable / re-enable 只改“开关”这一维，算法是否就绪沿用本轮加载结果；
- * 加载失败时这里永远写回 80% 线，不会因为用户重新打开开关而误接 90% 停手线。
- */
 export function createNativeCompactionReserveUpdater(input: {
   algorithmLoaded: boolean
   contextWindow: number
-  bigGateTokens?: number
   apply: (reserveTokens: number) => void
 }): (enabled: boolean) => void {
   return (enabled) => {
     input.apply(resolveLiveCompactReserveTokens({
-      algorithmLoaded: input.algorithmLoaded,
-      enabled,
+      enabled: input.algorithmLoaded && enabled,
       contextWindow: input.contextWindow,
-      bigGateTokens: input.bigGateTokens,
     }))
   }
 }
 
-/**
- * 按需加载 bundled 算法，失败一律降级为 undefined（本会话不启用）。
- *
- * 形状闸在这里再跑一遍：注入的加载器可能绕过 `loadLiveCompactAlgorithm` 自己的校验，
- * 只有真正过了闸的算法才允许接管上下文改写。
- */
-async function loadLiveCompactAlgorithmForQuery(
-  loadModule: LiveCompactAlgorithmModuleLoader,
-): Promise<LiveCompactAlgorithm | undefined> {
-  try {
-    const validation = validateAlgorithmShape(await loadModule())
-    if ('missing' in validation) {
-      console.warn(`[Live Compact] 内置算法缺少必需导出，本会话不启用: ${validation.missing.join(', ')}`)
-      return undefined
-    }
-    return validation.algorithm
-  } catch (error) {
-    console.warn('[Live Compact] 算法加载失败，本会话不启用:', error)
-    return undefined
-  }
-}
-
-/**
- * 解析本轮 Live Compact 的加载状态与初始保留线。
- *
- * - 请求开关只决定“要不要尝试加载”，绝不等于“算法已就绪”；
- * - 加载 reject、导出缺件都收敛成 algorithm=undefined，原生线保持 80%；
- * - 未请求时不加载模块，与从前“默认关闭零开销”一致。
- */
-export async function resolveLiveCompactRun(
-  request: { requested: boolean; keepRecallTool?: boolean; contextWindow: number; bigGateTokens?: number },
-  loadModule: LiveCompactAlgorithmModuleLoader = loadLiveCompactAlgorithm,
-): Promise<LiveCompactRun> {
-  const shouldLoad = request.requested || request.keepRecallTool === true
-  const algorithm = shouldLoad ? await loadLiveCompactAlgorithmForQuery(loadModule) : undefined
+export function resolveLiveCompactRun(
+  request: { requested: boolean; frozen?: boolean; keepRecallTool?: boolean; contextWindow: number },
+): LiveCompactRun {
+  const active = request.requested && request.frozen !== true
+  const ready = request.requested || request.keepRecallTool === true
   return {
-    algorithm,
+    ready,
     reserveTokens: resolveLiveCompactReserveTokens({
-      algorithmLoaded: algorithm !== undefined,
-      enabled: request.requested,
+      enabled: active,
       contextWindow: request.contextWindow,
-      bigGateTokens: request.bigGateTokens,
     }),
   }
 }
 
 /**
- * 组装 Live Compact 的第五个 extension factory。
+ * 组装 Live Compact 扩展工厂（静态单核，无需动态加载器）。
  */
 export function buildLiveCompactExtensionFactories(
-  algorithm: LiveCompactAlgorithm | undefined,
   liveCompact: LiveCompactQueryInput | undefined,
   session: { liveCompact?: LiveCompactEnabledRef; updateNativeCompactionReserve?: (enabled: boolean) => void },
   sessionId: string,
@@ -1819,25 +1762,24 @@ export function buildLiveCompactExtensionFactories(
     onControllerReady?: (controller: LiveCompactRuntimeController) => void
   },
 ): Array<(pi: ExtensionAPI) => void> {
-  if (!algorithm || !liveCompact) return []
-  const enabledRef = applyLiveCompactEnabled(session, liveCompact.enabled)
+  if (!liveCompact) return []
+  const effectiveActive = liveCompact.enabled && liveCompact.frozen !== true
+  const enabledRef = applyLiveCompactEnabled(session, effectiveActive)
   try {
     return [
       createLiveCompactExtension({
         isEnabled: () => enabledRef.enabled,
+        frozen: liveCompact.frozen,
         sessionId,
-        algorithm,
-        thresholds: liveCompact.thresholds,
-        protectCurrentTurn: liveCompact.protectCurrentTurn,
-        midTurn: liveCompact.midTurn,
+        mode: liveCompact.mode,
         ingressOffload: liveCompact.ingressOffload,
-        economicsGate: liveCompact.economicsGate,
-        strategy: liveCompact.strategy ?? 'observation_masking',
+        localCut: liveCompact.localCut,
+        stageFold: liveCompact.stageFold,
         penroPreset: liveCompact.penroPreset,
         foldConservatism: liveCompact.foldConservatism,
-        stageFold: liveCompact.stageFold === true,
-        appendOnlyGuard: liveCompact.appendOnlyGuard ?? 'auto',
-        ...(liveCompact.contextWindow !== undefined ? { contextWindow: liveCompact.contextWindow } : {}),
+        activeWorkHysteresis: liveCompact.activeWorkHysteresis,
+        appendOnlyGuard: liveCompact.appendOnlyGuard,
+        contextWindow: liveCompact.contextWindow,
         ...(liveCompact.resumeState ? { resumeState: liveCompact.resumeState } : {}),
         ...(runtimeHooks?.onStateChange ? { onStateChange: runtimeHooks.onStateChange } : {}),
         ...(runtimeHooks?.onControllerReady ? { onReady: runtimeHooks.onControllerReady } : {}),
@@ -1849,7 +1791,6 @@ export function buildLiveCompactExtensionFactories(
       }),
     ]
   } catch (error) {
-    // 工厂组装失败与加载失败同等对待：关掉开关引用，并把原生线退回 80%。
     console.warn('[Live Compact] extension 组装失败，本会话不启用:', error)
     enabledRef.enabled = false
     session.updateNativeCompactionReserve?.(false)
@@ -1865,7 +1806,7 @@ export class PiAgentAdapter implements AgentProviderAdapter {
     this.activeSessions.set(input.sessionId, active)
     // Live Compact 开关引用：每轮都按本次解析的生效态刷新（不跨轮残留旧值），
     // 且沿用已有 ref 对象身份，工厂的 isEnabled 闭包仍然读同一个对象。
-    applyLiveCompactEnabled(active, input.liveCompact?.enabled === true)
+    applyLiveCompactEnabled(active, input.liveCompact?.enabled === true && input.liveCompact?.frozen !== true)
     const queue = createAsyncQueue<SDKMessage>()
     const runtimeGuard = createAgentRuntimeGuard(input)
     // 同一 session 的新请求可能在旧 IPC 事件之后开始；所有 retry 生命周期均携带这一轮标识。
@@ -1953,16 +1894,14 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       const isRestrictedMaintenanceMode = isDreamMode || isProjectMapProposalMode
       const useToolSearch = !isRestrictedMaintenanceMode && deferrableMcpNames.size > 0
       const piContextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW
-      const liveCompactBigGateTokens = input.liveCompact?.thresholds.bigGateTokens
-      // 先拿真实加载结果，再决定原生压缩保留线：请求开关本身不构成“算法就绪”。
-      const liveCompactRun = await resolveLiveCompactRun({
+      // 静态引入 @proma/live-compact 单核后无需异步加载器与旧四条线阈值。
+      const liveCompactRun = resolveLiveCompactRun({
         requested: input.liveCompact?.enabled === true,
+        frozen: input.liveCompact?.frozen === true,
         keepRecallTool: input.liveCompact?.keepRecallTool === true,
         contextWindow: piContextWindow,
-        bigGateTokens: liveCompactBigGateTokens,
       })
-      // 加载失败时把共享开关引用归零：本会话没有可用的 Live Compact，不能对外表现为“已启用”。
-      if (!liveCompactRun.algorithm) applyLiveCompactEnabled(active, false)
+      if (!liveCompactRun.ready) applyLiveCompactEnabled(active, false)
       const autoCompactionReserveTokens = liveCompactRun.reserveTokens
       let compactContextRequested = false
       let pendingCompactionContinuation: string | undefined
@@ -2040,9 +1979,8 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       // 只有本轮算法真的加载成功，会话开关才允许推迟原生线；
       // 加载失败（或本轮未请求）时 disable / re-enable 都留在原生 80% 线。
       active.updateNativeCompactionReserve = createNativeCompactionReserveUpdater({
-        algorithmLoaded: liveCompactRun.algorithm !== undefined,
+        algorithmLoaded: liveCompactRun.ready,
         contextWindow: piContextWindow,
-        bigGateTokens: liveCompactBigGateTokens,
         apply: (reserveTokens) => settingsManager.applyOverrides({ compaction: { reserveTokens } }),
       })
       const openAIReasoningProfile = (input.provider === 'openai-codex' || input.provider === 'xai' || input.provider === 'openai-responses')
@@ -2085,10 +2023,16 @@ export class PiAgentAdapter implements AgentProviderAdapter {
         ...(input.provider === 'openai-codex' && input.codexFastMode
           ? [createCodexFastModeExtension({ fastMode: true })]
           : []),
-        // 第五个工厂：Live Compact。默认关闭或算法加载失败时 algorithm 为 undefined，
-        // 这里不注册 spine_recall、不注入任何提示，行为与从前默认关闭时完全一致。
-        ...(liveCompactRun.algorithm
-          ? buildLiveCompactExtensionFactories(liveCompactRun.algorithm, input.liveCompact, active, input.sessionId, (record) => {
+        // 独立挂载输出触顶恢复扩展（PORTING #47）：不依赖 Live Compact 开关或冻结状态。
+        createOutputRecoveryExtension({
+          sessionId: input.sessionId,
+          ...(input.liveCompact?.configDir
+            ? { eventsPath: join(input.liveCompact.configDir, 'live-compact', 'events.jsonl') }
+            : {}),
+        }),
+        // 第五个工厂：Live Compact。默认关闭时 ready 为 false，不注册 spine_recall、不注入提示。
+        ...(liveCompactRun.ready
+          ? buildLiveCompactExtensionFactories(input.liveCompact, active, input.sessionId, (record) => {
               // 切割事件始终发射并持久化；渲染层按「显示压缩事件」开关决定是否展示。
               queue.push({
                 type: 'system',

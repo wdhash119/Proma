@@ -142,4 +142,92 @@ describe('Penro 阶段折叠控制器（P2）', () => {
     expect(runtime.prepareNotice(history(), 30_000, model, model.id)).toBeUndefined()
     expect(() => runtime.queueFold('call-fold', [{ start_id: 'ra1', text: 'x' }], history())).toThrow(/Stage fold disabled/)
   })
+
+  test('Given L2 局部裁剪 pending When 下次投影确认生效 Then 才扣减租金与累加遥测', () => {
+    const { runtime, events } = makeRuntime()
+    const policy = runtime.getPolicy(model, model.id)
+    policy.rentDone = 5000
+
+    runtime.registerPendingLocalPrunes([{
+      targetId: 't1',
+      toolCallId: 'c1',
+      toolName: 'bash',
+      text: 'orig',
+      images: [],
+      tokens: 3000,
+      isError: false,
+      pointer: false,
+      index: 2,
+      pool: 'done',
+      cardText: '[Live Compact · 局部裁剪]\nconfirmed card',
+      cardTokens: 200,
+      savedTokens: 2800,
+      replacementContent: [{ type: 'text', text: '[Live Compact · 局部裁剪]\nconfirmed card' }],
+    }])
+
+    // 投影未生效（正文不匹配）→ 不扣减租金、不计入 telemetry。
+    const unconfirmed = runtime.reconcile([
+      project('u1', { role: 'user', content: [{ type: 'text', text: 'task one' }] }),
+      project('t1', { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: 'still raw' }] }),
+    ], model, model.id)
+    expect(unconfirmed).toBe(0)
+    expect(runtime.getTelemetry().localCutCount).toBe(0)
+    expect(policy.rentDone).toBe(5000)
+
+    // 重新登记并在投影中确认 → 扣减租金、更新 localCutCount/localCutSaved。
+    runtime.registerPendingLocalPrunes([{
+      targetId: 't1',
+      toolCallId: 'c1',
+      toolName: 'bash',
+      text: 'orig',
+      images: [],
+      tokens: 3000,
+      isError: false,
+      pointer: false,
+      index: 2,
+      pool: 'done',
+      cardText: '[Live Compact · 局部裁剪]\nconfirmed card',
+      cardTokens: 200,
+      savedTokens: 2800,
+      replacementContent: [{ type: 'text', text: '[Live Compact · 局部裁剪]\nconfirmed card' }],
+    }])
+    const confirmed = runtime.reconcile([
+      project('u1', { role: 'user', content: [{ type: 'text', text: 'task one' }] }),
+      project('t1', { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: '[Live Compact · 局部裁剪]\nconfirmed card' }] }),
+    ], model, model.id)
+    expect(confirmed).toBe(2800)
+    expect(runtime.getTelemetry().localCutCount).toBe(1)
+    expect(runtime.getTelemetry().localCutSaved).toBe(2800)
+    expect(policy.rentDone).toBeLessThan(5000)
+    expect(events.some((e) => e.event === 'local_prune_confirmed')).toBe(true)
+  })
+
+  test('Given 同轮连续 2 次拒绝 When queueFold Then 触发本轮熔断并拒绝后续调用', () => {
+    const { runtime } = makeRuntime()
+    for (let i = 0; i < 80; i += 1) {
+      if (runtime.prepareNotice(history(), 30_000, model, model.id)) break
+    }
+    expect(() => runtime.queueFold('bad-1', [{ start_id: 'r-missing', text: 'x' }], history())).toThrow()
+    expect(runtime.foldPaused()).toBe(false)
+    expect(() => runtime.queueFold('bad-2', [{ start_id: 'r-missing', text: 'x' }], history())).toThrow()
+    expect(runtime.foldPaused()).toBe(true)
+    expect(() => runtime.queueFold('bad-3', [{ start_id: 'r-missing', text: 'x' }], history())).toThrow(/paused/)
+    // 新用户回合重置本回合 strikes。
+    runtime.onUserTurn()
+    expect(runtime.foldPaused()).toBe(false)
+  })
+
+  test('Given committedFoldCallIds 与 telemetry When snapshot Then 持久化且最多保留 16 条 callId', () => {
+    const { runtime } = makeRuntime()
+    for (let i = 0; i < 20; i += 1) runtime.addCommittedFoldCallId(`fold-call-${i}`)
+    runtime.recordUsage({ stopReason: 'stop', usage: { input: 1000, cacheRead: 4000, cacheWrite: 200 } })
+    runtime.recordIngressOffload('ingress:c1', 1500, 'src/foo.ts')
+    const snap = runtime.snapshot()
+    expect(snap?.committedFoldCallIds).toHaveLength(16)
+    expect(snap?.committedFoldCallIds?.[0]).toBe('fold-call-4')
+    expect(snap?.telemetry?.totalMeasuredInputTokens).toBe(5200)
+    expect(snap?.telemetry?.cacheReadTokens).toBe(4000)
+    expect(snap?.telemetry?.ingressCount).toBe(1)
+    expect(snap?.telemetry?.ingressSaved).toBe(1500)
+  })
 })

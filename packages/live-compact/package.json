@@ -1,15 +1,15 @@
 {
   "name": "@proma/live-compact",
-  "version": "0.22.2",
+  "version": "0.23.0",
   "license": "MIT AND Apache-2.0",
-  "description": "Proma 第一方 Live Compact 算法层：源自 pi-live-compact / dsh-live-compact（MIT 主许可；Penro Loop v1.2.0 策略核为 Apache-2.0，见 NOTICE/LICENSE-PENRO）",
+  "description": "Proma 第一方 Live Compact 算法层：严格 TypeScript 单核（local-cut / read-targets / cooldown / Penro Loop v1.2.0）",
   "type": "module",
   "private": true,
   "main": "./src/index.ts",
-  "types": "./types/index.d.ts",
+  "types": "./src/index.ts",
   "exports": {
     ".": {
-      "types": "./types/index.d.ts",
+      "types": "./src/index.ts",
       "import": "./src/index.ts",
       "default": "./src/index.ts"
     },
@@ -17,8 +17,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
-    "types:generate": "tsc --declaration --emitDeclarationOnly --noCheck --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --types node --skipLibCheck --rootDir src --outDir types src/index.ts && bun scripts/add-dts-banner.ts"
+    "test": "bun test"
   },
   "devDependencies": {
     "typescript": "^5.0.0"

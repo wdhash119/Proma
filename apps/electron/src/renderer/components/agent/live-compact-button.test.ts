@@ -45,6 +45,8 @@ describe('Live Compact 胶囊状态机与格式化', () => {
     expect(withTelemetry.pillLabel).toBe('45%')
     expect(withTelemetry.cacheHitRate).toBe(80)
     expect(withTelemetry.totalSavedTokens).toBe(4500)
+    expect(withTelemetry.tooltip).toContain('上下文水位 45%')
+    expect(withTelemetry.tooltip).toContain('预计净省 4.5K')
   })
 
   test('Given 会话处于 Freeze 或 append-only 保护 When 解析 Then 准确映射状态标签', () => {
@@ -77,6 +79,7 @@ describe('Live Compact 胶囊状态机与格式化', () => {
     })
     expect(guarded.status).toBe('active')
     expect(guarded.pillLabel).toBe('只追加')
+    expect(guarded.tooltip).toContain('签名推理只追加保护')
   })
 
   test('Given 会话显式禁用 When 解析 Then disabled 状态且可点击面板重新开启', () => {
@@ -97,14 +100,32 @@ describe('Live Compact 胶囊状态机与格式化', () => {
   })
 })
 
-describe('AgentView 工具栏胶囊接线', () => {
-  test('Given AgentView When 检查工具栏项 Then 挂载 LiveCompactDockPopover 并走控制 IPC', () => {
+describe('AgentView 工具栏合并接线', () => {
+  test('Given AgentView When 检查工具栏项 Then 不再有独立胶囊且 Live Compact 并入 ContextUsageBadge', () => {
     const view = readAppFile('src/renderer/components/agent/AgentView.tsx')
-    expect(view).toContain("key: 'live-compact'")
-    expect(view).toContain('<LiveCompactDockPopover')
+    expect(view).not.toContain("key: 'live-compact'")
+    expect(view).not.toContain('<LiveCompactDockPopover')
+    expect(view).toContain('<ContextUsageBadge')
+    expect(view).toContain('liveCompact={{')
+    expect(view).toContain('buttonState: liveCompactButtonState')
     expect(view).toContain('window.electronAPI.updateSessionLiveCompactControl({')
     expect(view).toContain('sessionFrozen: sessionMeta?.liveCompactFrozen === true')
     expect(view).toContain('sessionMeta?.liveCompactState?.penro?.telemetry')
+  })
+
+  test('Given 合并后的上下文圆环与面板 When 检查状态展示 Then 圆环着色且头部状态只保留图标', () => {
+    const badge = readAppFile('src/renderer/components/agent/ContextUsageBadge.tsx')
+    expect(badge).toContain('<LiveCompactPanel {...liveCompact} />')
+    expect(badge).toContain('ringToneClass')
+    expect(badge).toContain('resolveAppendOnlyLabel')
+    expect(badge).not.toContain('onMouseEnter')
+
+    const panel = readAppFile('src/renderer/components/agent/LiveCompactPanel.tsx')
+    expect(panel).not.toContain('<Popover')
+    expect(panel).not.toContain('<Badge')
+    expect(panel).toContain('aria-label={appendOnlyLabel}')
+    expect(panel).toContain('aria-label={statusBadgeText}')
+    expect(panel).toContain('全局开关未启用')
   })
 
   test('Given 全局主闸 atom When 检查 Then 启动与设置页保存都同步它', () => {

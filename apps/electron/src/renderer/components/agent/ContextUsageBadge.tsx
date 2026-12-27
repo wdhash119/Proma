@@ -1,12 +1,13 @@
 /**
- * ContextUsageBadge — 上下文使用量指示器
+ * ContextUsageBadge — 上下文使用量 + Live Compact 合并入口
  *
- * 输入框工具栏上的一个 36×36 按钮：
- * - 内部为 16px 圆环，按 displayTokens / displayWindow 比例渲染
- * - hover 弹出 Popover，内含 token 明细 + 手动压缩按钮（点击两次确认触发，避免误触）
- * - 压缩中时按钮位置显示 Loader2 旋转图标
- * - 占用接近当前 Agent runtime 的自动压缩阈值时圆环变琥珀色
- * - 无数据时不显示
+ * 输入框工具栏上的一个 32×32 圆环按钮：
+ * - 圆环按 displayTokens / displayWindow 比例渲染，并按 Live Compact 状态着色
+ *   （正常主色 / 只追加保护琥珀色 / 冻结天蓝色 / 禁用弱化色；高水位警告优先变琥珀色）；
+ * - 点击弹出 Popover：上下文 token 明细 + 手动压缩按钮（点击两次确认触发）
+ *   + Live Compact 遥测与冻结/启用/预设控制；
+ * - 压缩中时按钮位置显示 Loader2 旋转图标；
+ * - 既无上下文数据且 Live Compact 全局关闭时不显示。
  */
 
 import * as React from 'react'
@@ -15,17 +16,16 @@ import { Loader2, Minimize2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { inputToolbarButtonClass } from '@/components/ai-elements/input-toolbar-styles'
-import { preventHoverPopoverFocusRestore } from '@/components/ai-elements/input-toolbar-popover-focus'
 import { agentSessionViewStreamStateAtomFamily } from '@/atoms/agent-atoms'
 import { cn } from '@/lib/utils'
 import {
   calculatePiAutoCompactionThresholdTokens,
 } from '@proma/shared'
+import { LiveCompactPanel, type LiveCompactPanelProps } from './LiveCompactPanel'
+import { resolveAppendOnlyLabel } from './live-compact-button'
 
 /** 显示警告的阈值（压缩阈值的 80%） */
 const WARNING_RATIO = 0.80
-/** Popover hover 关闭延迟（ms），与 AgentThinkingPopover 一致 */
-const HOVER_CLOSE_DELAY = 150
 /** 手动压缩二次确认后自动重置确认态的超时（ms），与归档按钮一致 */
 const CONFIRM_RESET_DELAY = 3000
 
@@ -46,6 +46,8 @@ interface ContextUsageBadgeProps {
    * 避免新会话尚未发消息时仍显示上一个会话的 token 数。
    */
   sessionId?: string
+  /** Live Compact 遥测与控制；传入后与上下文明细合并进同一个浮层。 */
+  liveCompact?: LiveCompactPanelProps
 }
 
 /** 格式化 token 数为可读字符串（如 1234 → "1.2k"） */
@@ -62,9 +64,9 @@ function formatTokens(tokens: number): string {
 /** 圆环进度指示器 — 16×16 SVG，描边 2px */
 interface UsageRingProps {
   ratio: number
-  isWarning: boolean
+  toneClass: string
 }
-function UsageRing({ ratio, isWarning }: UsageRingProps): React.ReactElement {
+function UsageRing({ ratio, toneClass }: UsageRingProps): React.ReactElement {
   const radius = 8
   const circumference = 2 * Math.PI * radius
   const clamped = Math.max(0, Math.min(1, ratio))
@@ -75,10 +77,7 @@ function UsageRing({ ratio, isWarning }: UsageRingProps): React.ReactElement {
       width="16"
       height="16"
       viewBox="0 0 20 20"
-      className={cn(
-        'shrink-0 transition-colors',
-        isWarning ? 'text-amber-500 dark:text-amber-400' : 'text-foreground/70',
-      )}
+      className={cn('shrink-0 transition-colors', toneClass)}
       aria-hidden="true"
     >
       <circle
@@ -135,6 +134,7 @@ export function ContextUsageBadge({
   isProcessing,
   onCompact,
   sessionId,
+  liveCompact,
 }: ContextUsageBadgeProps): React.ReactElement | null {
   // usage 高频更新只唤醒这个小组件，不再让 AgentView 和输入框参与 reconciliation。
   const sessionStreamState = useAtomValue(agentSessionViewStreamStateAtomFamily(sessionId ?? ''))
@@ -177,22 +177,6 @@ export function ContextUsageBadge({
   }
 
   const [open, setOpen] = React.useState(false)
-  const closeTimerRef = React.useRef<number | null>(null)
-  const popoverReceivedFocusRef = React.useRef(false)
-
-  const cancelClose = React.useCallback(() => {
-    if (closeTimerRef.current != null) {
-      window.clearTimeout(closeTimerRef.current)
-      closeTimerRef.current = null
-    }
-  }, [])
-
-  const scheduleClose = React.useCallback(() => {
-    cancelClose()
-    closeTimerRef.current = window.setTimeout(() => setOpen(false), HOVER_CLOSE_DELAY)
-  }, [cancelClose])
-
-  React.useEffect(() => cancelClose, [cancelClose])
 
   // 二次确认压缩状态：第一次点击进入确认态，再次点击才触发压缩
   const [confirming, setConfirming] = React.useState(false)
@@ -234,22 +218,46 @@ export function ContextUsageBadge({
   const displayCacheRead = hasCurrent ? displayCacheReadTokens : stable?.cacheReadTokens
   const displayCacheCreation = hasCurrent ? displayCacheCreationTokens : stable?.cacheCreationTokens
 
-  // 从未有过 usage 数据 → 不显示
-  if (!displayTokens || displayTokens <= 0) return null
+  const hasUsage = typeof displayTokens === 'number' && displayTokens > 0
+  const liveStatus = liveCompact?.buttonState.status
+  const hasLiveCompactEntry = liveStatus !== undefined && liveStatus !== 'globalOff'
+  // 既无上下文数据、Live Compact 全局也关闭时保持隐藏
+  if (!hasUsage && !hasLiveCompactEntry) return null
 
   // 警告阈值：Pi 在自动压缩阈值的 80% 时预警。
-  const compactThreshold = displayWindow
+  const compactThreshold = hasUsage && displayWindow
     ? calculatePiAutoCompactionThresholdTokens(displayWindow)
     : undefined
-  const isWarning = compactThreshold
+  const isWarning = compactThreshold && displayTokens
     ? displayTokens / compactThreshold >= WARNING_RATIO
     : false
 
-  const ratio = displayWindow ? displayTokens / displayWindow : 0
+  const ratio = hasUsage && displayWindow ? displayTokens / displayWindow : 0
 
-  const percent = displayWindow
+  const percent = hasUsage && displayWindow
     ? Math.round((displayTokens / displayWindow) * 100)
     : undefined
+
+  // Live Compact 状态并入圆环配色：只追加保护琥珀色、冻结天蓝色、禁用弱化色；
+  // 上下文高水位警告优先（同样为琥珀色）。
+  const liveGuardActive = liveStatus === 'active'
+    && resolveAppendOnlyLabel(liveCompact?.telemetry?.appendOnlyReason) !== null
+  const ringToneClass = isWarning || liveGuardActive
+    ? 'text-amber-500 dark:text-amber-400'
+    : liveStatus === 'active'
+      ? 'text-primary'
+      : liveStatus === 'frozen'
+        ? 'text-sky-600 dark:text-sky-400'
+        : liveStatus === 'disabled'
+          ? 'text-muted-foreground'
+          : 'text-foreground/70'
+
+  const contextAriaLabel = hasUsage
+    ? `上下文已用 ${percent ?? 0}%`
+    : '上下文使用量'
+  const triggerAriaLabel = liveCompact
+    ? `${contextAriaLabel} · ${liveCompact.buttonState.ariaLabel}`
+    : contextAriaLabel
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
@@ -258,92 +266,86 @@ export function ContextUsageBadge({
           type="button"
           variant="ghost"
           size="icon"
-          className={cn(
-            inputToolbarButtonClass,
-            isWarning ? 'text-amber-600 dark:text-amber-400' : 'text-foreground/60 hover:text-foreground',
-          )}
-          onMouseEnter={() => {
-            cancelClose()
-            setOpen(true)
-          }}
-          onMouseLeave={scheduleClose}
+          aria-label={triggerAriaLabel}
+          className={cn(inputToolbarButtonClass)}
         >
-          <UsageRing ratio={ratio} isWarning={isWarning} />
+          <UsageRing ratio={ratio} toneClass={ringToneClass} />
         </Button>
       </PopoverTrigger>
       <PopoverContent
         side="top"
         align="center"
         sideOffset={8}
-        className="w-auto min-w-[220px] p-2.5"
-        onMouseEnter={cancelClose}
-        onMouseLeave={scheduleClose}
-        onFocusCapture={() => {
-          popoverReceivedFocusRef.current = true
-        }}
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        onCloseAutoFocus={(event) => {
-          preventHoverPopoverFocusRestore(event, popoverReceivedFocusRef.current)
-          popoverReceivedFocusRef.current = false
-        }}
+        className="max-h-[min(70vh,640px)] w-80 space-y-3 overflow-y-auto p-3.5 text-xs"
       >
-        <div className="flex flex-col gap-1.5">
-          {displayIsEstimated ? (
-            <DetailRow
-              label="压缩后"
-              value={`预估 ${formatTokens(displayTokens)} tokens${percent != null ? `（${percent}%）` : ''}`}
-              emphasized
-            />
-          ) : (
-            <>
-              {displayOutput ? <DetailRow label="输出" value={displayOutput.toLocaleString()} /> : null}
-              {displayCacheCreation ? <DetailRow label="缓存写入" value={displayCacheCreation.toLocaleString()} /> : null}
-              {displayCacheRead ? <DetailRow label="缓存读取" value={displayCacheRead.toLocaleString()} /> : null}
-
-              {displayWindow ? (
+        {hasUsage && (
+          <>
+            <div className="flex flex-col gap-1.5">
+              {displayIsEstimated ? (
+                <DetailRow
+                  label="压缩后"
+                  value={`预估 ${formatTokens(displayTokens!)} tokens${percent != null ? `（${percent}%）` : ''}`}
+                  emphasized
+                />
+              ) : (
                 <>
-                  <DetailRow
-                    label="上下文"
-                    value={`${formatTokens(displayTokens)} / ${formatTokens(displayWindow)}`}
-                    emphasized
-                  />
-                  {percent != null && (
-                    <DetailRow
-                      label="占用"
-                      value={`${percent}%`}
-                      emphasized={isWarning}
-                    />
-                  )}
-                </>
-              ) : null}
-            </>
-          )}
+                  {displayOutput ? <DetailRow label="输出" value={displayOutput.toLocaleString()} /> : null}
+                  {displayCacheCreation ? <DetailRow label="缓存写入" value={displayCacheCreation.toLocaleString()} /> : null}
+                  {displayCacheRead ? <DetailRow label="缓存读取" value={displayCacheRead.toLocaleString()} /> : null}
 
-          <div className="h-px bg-border my-0.5" />
-          <Button
-            type="button"
-            variant={confirming ? 'destructive' : isWarning ? 'default' : 'outline'}
-            size="sm"
-            className={cn(
-              'h-7 text-xs gap-1.5 select-none',
-              isWarning && !confirming && 'bg-amber-500 hover:bg-amber-600 text-white',
-            )}
-            onClick={() => {
-              if (isProcessing) return
-              if (confirming) {
-                setConfirming(false)
-                onCompact()
-                setOpen(false)
-                return
-              }
-              setConfirming(true)
-            }}
-            disabled={isProcessing}
-          >
-            <Minimize2 className="size-3.5" />
-            {isProcessing ? '对话进行中' : confirming ? '再次点击确认压缩' : '手动压缩'}
-          </Button>
-        </div>
+                  {displayWindow ? (
+                    <>
+                      <DetailRow
+                        label="上下文"
+                        value={`${formatTokens(displayTokens!)} / ${formatTokens(displayWindow)}`}
+                        emphasized
+                      />
+                      {percent != null && (
+                        <DetailRow
+                          label="占用"
+                          value={`${percent}%`}
+                          emphasized={isWarning}
+                        />
+                      )}
+                    </>
+                  ) : null}
+                </>
+              )}
+            </div>
+
+            <div className="h-px bg-border my-0.5" />
+            <Button
+              type="button"
+              variant={confirming ? 'destructive' : isWarning ? 'default' : 'outline'}
+              size="sm"
+              className={cn(
+                'h-7 w-full text-xs gap-1.5 select-none',
+                isWarning && !confirming && 'bg-amber-500 hover:bg-amber-600 text-white',
+              )}
+              onClick={() => {
+                if (isProcessing) return
+                if (confirming) {
+                  setConfirming(false)
+                  onCompact()
+                  setOpen(false)
+                  return
+                }
+                setConfirming(true)
+              }}
+              disabled={isProcessing}
+            >
+              <Minimize2 className="size-3.5" />
+              {isProcessing ? '对话进行中' : confirming ? '再次点击确认压缩' : '手动压缩'}
+            </Button>
+          </>
+        )}
+
+        {liveCompact && (
+          <>
+            <div className="h-px bg-border my-0.5" />
+            <LiveCompactPanel {...liveCompact} />
+          </>
+        )}
       </PopoverContent>
     </Popover>
   )

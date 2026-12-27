@@ -154,7 +154,6 @@ import {
 } from '@/lib/agent-message-queue'
 import type { AgentQueuedAttachment, AgentQueuedMessage, QueueDropPlacement } from '@/lib/agent-message-queue'
 import { resolveLiveCompactButtonState } from './live-compact-button'
-import { LiveCompactDockPopover } from './LiveCompactDockPopover'
 import type { RetryInBranchSource } from './SDKMessageRenderer'
 
 function buildRewindPrefillCarriedNote(carriedFileCount: number, hasQuotedSelection: boolean): string | undefined {
@@ -2910,20 +2909,6 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       ),
     }] : []),
     {
-      key: 'live-compact',
-      node: (
-        <LiveCompactDockPopover
-          buttonState={liveCompactButtonState}
-          sessionLiveCompact={sessionMeta?.liveCompact}
-          sessionFrozen={sessionMeta?.liveCompactFrozen === true}
-          sessionPreset={sessionMeta?.liveCompactPreset}
-          telemetry={sessionMeta?.liveCompactState?.penro?.telemetry}
-          saving={liveCompactSaving}
-          onControlChange={handleLiveCompactControl}
-        />
-      ),
-    },
-    {
       key: 'persona',
       node: (
         <AgentPersonaPopover
@@ -2960,6 +2945,15 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           isProcessing={streaming}
           sessionId={sessionId}
           onCompact={handleCompact}
+          liveCompact={{
+            buttonState: liveCompactButtonState,
+            sessionLiveCompact: sessionMeta?.liveCompact,
+            sessionFrozen: sessionMeta?.liveCompactFrozen === true,
+            sessionPreset: sessionMeta?.liveCompactPreset,
+            telemetry: sessionMeta?.liveCompactState?.penro?.telemetry,
+            saving: liveCompactSaving,
+            onControlChange: handleLiveCompactControl,
+          }}
         />
       ),
     },

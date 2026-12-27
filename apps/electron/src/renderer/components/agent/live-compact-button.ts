@@ -157,14 +157,24 @@ export function resolveLiveCompactButtonState(
   }
 
   const guardLabel = resolveAppendOnlyLabel(telemetry?.appendOnlyReason)
+  const usagePercent = telemetry?.activeTokens && telemetry.contextWindow && telemetry.contextWindow > 0
+    ? Math.min(100, Math.round((telemetry.activeTokens / telemetry.contextWindow) * 100))
+    : null
   let pillLabel = '运行中'
   if (guardLabel) {
     pillLabel = '只追加'
-  } else if (telemetry?.activeTokens && telemetry.contextWindow && telemetry.contextWindow > 0) {
-    pillLabel = `${Math.min(100, Math.round((telemetry.activeTokens / telemetry.contextWindow) * 100))}%`
+  } else if (usagePercent !== null) {
+    pillLabel = `${usagePercent}%`
   } else if (totalSavedTokens > 0) {
     pillLabel = `-${formatCompactTokenCount(totalSavedTokens)}`
   }
+
+  // 胶囊本身只显示着色图标，把水位/净省等明细收进 tooltip，避免信息丢失。
+  const activeDetails: string[] = []
+  if (guardLabel) activeDetails.push(guardLabel)
+  if (usagePercent !== null) activeDetails.push(`上下文水位 ${usagePercent}%`)
+  if (totalSavedTokens > 0) activeDetails.push(`预计净省 ${formatCompactTokenCount(totalSavedTokens)}`)
+  const detailsSuffix = activeDetails.length > 0 ? ` · ${activeDetails.join(' · ')}` : ''
 
   return {
     status: 'active',
@@ -175,9 +185,7 @@ export function resolveLiveCompactButtonState(
     pillLabel,
     cacheHitRate,
     totalSavedTokens,
-    tooltip: guardLabel
-      ? `Live Compact 运行中（${guardLabel}）`
-      : LIVE_COMPACT_BUTTON_TOOLTIPS.on,
+    tooltip: `Live Compact 运行中${detailsSuffix}（点击查看统计与控制）`,
     ariaLabel: guardLabel
       ? `Live Compact 运行中（${guardLabel}，点击展开面板）`
       : 'Live Compact 运行中（点击展开统计与控制面板）',

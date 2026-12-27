@@ -115,16 +115,22 @@ describe('AgentView 工具栏合并接线', () => {
 
   test('Given 合并后的上下文圆环与面板 When 检查状态展示 Then 圆环着色且头部状态只保留图标', () => {
     const badge = readAppFile('src/renderer/components/agent/ContextUsageBadge.tsx')
-    expect(badge).toContain('<LiveCompactPanel {...liveCompact} />')
+    expect(badge).toContain('<LiveCompactPanel {...liveCompact} contextUsage={contextUsage} />')
     expect(badge).toContain('ringToneClass')
     expect(badge).toContain('resolveAppendOnlyLabel')
     expect(badge).not.toContain('onMouseEnter')
+    // 手动压缩按钮位于 Live Compact 面板（含暂停/恢复按钮）之后
+    expect(badge.indexOf('<LiveCompactPanel')).toBeLessThan(badge.indexOf("'手动压缩'"))
 
     const panel = readAppFile('src/renderer/components/agent/LiveCompactPanel.tsx')
     expect(panel).not.toContain('<Popover')
     expect(panel).not.toContain('<Badge')
     expect(panel).toContain('aria-label={appendOnlyLabel}')
     expect(panel).toContain('aria-label={statusBadgeText}')
+    expect(panel).toContain('上下文水位')
+    expect(panel).toContain('contextMetrics')
+    expect(panel).toContain('在本会话启用')
+    expect(panel).not.toContain('>启用本会话<')
     expect(panel).toContain('全局开关未启用')
   })
 

@@ -4,8 +4,9 @@
  * 输入框工具栏上的一个 32×32 圆环按钮：
  * - 圆环按 displayTokens / displayWindow 比例渲染，并按 Live Compact 状态着色
  *   （正常主色 / 只追加保护琥珀色 / 冻结天蓝色 / 禁用弱化色；高水位警告优先变琥珀色）；
- * - 点击弹出 Popover：上下文 token 明细 + 手动压缩按钮（点击两次确认触发）
- *   + Live Compact 遥测与冻结/启用/预设控制；
+ * - 点击弹出 Popover：Live Compact 遥测与冻结/启用/预设控制
+ *   + 合并后的上下文水位窗格（包含水位、峰值、KV 命中率、输出与缓存读写）
+ *   + 最下方的手动压缩按钮（点击两次确认触发）；
  * - 压缩中时按钮位置显示 Loader2 旋转图标；
  * - 既无上下文数据且 Live Compact 全局关闭时不显示。
  */
@@ -50,17 +51,6 @@ interface ContextUsageBadgeProps {
   liveCompact?: LiveCompactPanelProps
 }
 
-/** 格式化 token 数为可读字符串（如 1234 → "1.2k"） */
-function formatTokens(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    return `${(tokens / 1_000_000).toFixed(1)}M`
-  }
-  if (tokens >= 1_000) {
-    return `${(tokens / 1_000).toFixed(1)}k`
-  }
-  return `${tokens}`
-}
-
 /** 圆环进度指示器 — 16×16 SVG，描边 2px */
 interface UsageRingProps {
   ratio: number
@@ -103,23 +93,6 @@ function UsageRing({ ratio, toneClass }: UsageRingProps): React.ReactElement {
         style={{ transition: 'stroke-dashoffset 300ms ease-out' }}
       />
     </svg>
-  )
-}
-
-/** Popover 里的一行 key/value */
-interface DetailRowProps {
-  label: string
-  value: string
-  emphasized?: boolean
-}
-function DetailRow({ label, value, emphasized }: DetailRowProps): React.ReactElement {
-  return (
-    <div className="flex items-center justify-between gap-4 text-xs">
-      <span className="text-foreground/70">{label}</span>
-      <span className={cn('tabular-nums', emphasized ? 'font-medium text-foreground' : 'text-foreground/90')}>
-        {value}
-      </span>
-    </div>
   )
 }
 
@@ -259,6 +232,19 @@ export function ContextUsageBadge({
     ? `${contextAriaLabel} · ${liveCompact.buttonState.ariaLabel}`
     : contextAriaLabel
 
+  const contextUsage = hasUsage
+    ? {
+        tokens: displayTokens,
+        contextWindow: displayWindow,
+        percent,
+        isWarning,
+        isEstimated: displayIsEstimated,
+        outputTokens: displayOutput,
+        cacheReadTokens: displayCacheRead,
+        cacheCreationTokens: displayCacheCreation,
+      }
+    : undefined
+
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
@@ -278,41 +264,12 @@ export function ContextUsageBadge({
         sideOffset={8}
         className="max-h-[min(70vh,640px)] w-80 space-y-3 overflow-y-auto p-3.5 text-xs"
       >
+        {liveCompact && (
+          <LiveCompactPanel {...liveCompact} contextUsage={contextUsage} />
+        )}
+
         {hasUsage && (
           <>
-            <div className="flex flex-col gap-1.5">
-              {displayIsEstimated ? (
-                <DetailRow
-                  label="压缩后"
-                  value={`预估 ${formatTokens(displayTokens!)} tokens${percent != null ? `（${percent}%）` : ''}`}
-                  emphasized
-                />
-              ) : (
-                <>
-                  {displayOutput ? <DetailRow label="输出" value={displayOutput.toLocaleString()} /> : null}
-                  {displayCacheCreation ? <DetailRow label="缓存写入" value={displayCacheCreation.toLocaleString()} /> : null}
-                  {displayCacheRead ? <DetailRow label="缓存读取" value={displayCacheRead.toLocaleString()} /> : null}
-
-                  {displayWindow ? (
-                    <>
-                      <DetailRow
-                        label="上下文"
-                        value={`${formatTokens(displayTokens!)} / ${formatTokens(displayWindow)}`}
-                        emphasized
-                      />
-                      {percent != null && (
-                        <DetailRow
-                          label="占用"
-                          value={`${percent}%`}
-                          emphasized={isWarning}
-                        />
-                      )}
-                    </>
-                  ) : null}
-                </>
-              )}
-            </div>
-
             <div className="h-px bg-border my-0.5" />
             <Button
               type="button"
@@ -337,13 +294,6 @@ export function ContextUsageBadge({
               <Minimize2 className="size-3.5" />
               {isProcessing ? '对话进行中' : confirming ? '再次点击确认压缩' : '手动压缩'}
             </Button>
-          </>
-        )}
-
-        {liveCompact && (
-          <>
-            <div className="h-px bg-border my-0.5" />
-            <LiveCompactPanel {...liveCompact} />
           </>
         )}
       </PopoverContent>

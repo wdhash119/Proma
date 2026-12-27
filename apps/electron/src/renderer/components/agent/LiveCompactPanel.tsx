@@ -32,12 +32,25 @@ import {
   type LiveCompactButtonState,
 } from './live-compact-button'
 
+/** 上下文用量摘要（来自真实模型 usage，合并展示在 Live Compact 水位窗格内）。 */
+export interface LiveCompactContextUsageSnapshot {
+  tokens?: number
+  contextWindow?: number
+  percent?: number
+  isWarning?: boolean
+  isEstimated?: boolean
+  outputTokens?: number
+  cacheReadTokens?: number
+  cacheCreationTokens?: number
+}
+
 export interface LiveCompactPanelProps {
   buttonState: LiveCompactButtonState
   sessionLiveCompact: boolean | undefined
   sessionFrozen: boolean
   sessionPreset: LiveCompactPenroPreset | undefined
   telemetry: LiveCompactTelemetryState | undefined
+  contextUsage?: LiveCompactContextUsageSnapshot
   saving: boolean
   onControlChange: (patch: {
     enabled?: boolean
@@ -62,6 +75,7 @@ export function LiveCompactPanel({
   sessionFrozen,
   sessionPreset,
   telemetry,
+  contextUsage,
   saving,
   onControlChange,
 }: LiveCompactPanelProps): React.ReactElement {
@@ -73,15 +87,31 @@ export function LiveCompactPanel({
 
   const appendOnlyLabel = resolveAppendOnlyLabel(telemetry?.appendOnlyReason)
   const hasTelemetry = telemetry !== undefined
-  const contextWindow = telemetry?.contextWindow && telemetry.contextWindow > 0 ? telemetry.contextWindow : undefined
-  const activeTokens = telemetry?.activeTokens
+  const telemetryWindow = telemetry?.contextWindow && telemetry.contextWindow > 0 ? telemetry.contextWindow : undefined
+  const contextWindow = contextUsage?.contextWindow && contextUsage.contextWindow > 0
+    ? contextUsage.contextWindow
+    : telemetryWindow
+  const activeTokens = contextUsage?.tokens ?? telemetry?.activeTokens
   const peakTokens = telemetry?.peakTokens && telemetry.peakTokens > 0 ? telemetry.peakTokens : undefined
-  const usageRatio = contextWindow && typeof activeTokens === 'number'
-    ? Math.min(100, Math.max(0, Math.round((activeTokens / contextWindow) * 100)))
-    : null
+  const usageRatio = contextUsage?.percent != null
+    ? Math.min(100, Math.max(0, contextUsage.percent))
+    : contextWindow && typeof activeTokens === 'number'
+      ? Math.min(100, Math.max(0, Math.round((activeTokens / contextWindow) * 100)))
+      : null
   const peakRatio = contextWindow && peakTokens
     ? Math.min(100, Math.max(0, Math.round((peakTokens / contextWindow) * 100)))
     : null
+  const contextMetrics = [
+    ...(typeof contextUsage?.outputTokens === 'number' && contextUsage.outputTokens > 0
+      ? [{ label: '输出', value: contextUsage.outputTokens.toLocaleString() }]
+      : []),
+    ...(typeof contextUsage?.cacheReadTokens === 'number' && contextUsage.cacheReadTokens > 0
+      ? [{ label: '缓存读取', value: contextUsage.cacheReadTokens.toLocaleString() }]
+      : []),
+    ...(typeof contextUsage?.cacheCreationTokens === 'number' && contextUsage.cacheCreationTokens > 0
+      ? [{ label: '缓存写入', value: contextUsage.cacheCreationTokens.toLocaleString() }]
+      : []),
+  ]
 
   const statusBadgeText = buttonState.status === 'active'
     ? '运行中'
@@ -166,11 +196,16 @@ export function LiveCompactPanel({
         </div>
       </div>
 
-      {/* 上下文水位条 + 缓存命中率 */}
+      {/* 上下文水位窗格：合并真实上下文用量与 Live Compact 遥测 */}
       <div className="space-y-2 rounded-md border border-border/50 bg-muted/30 p-2.5">
         <div className="flex items-center justify-between text-[11px]">
-          <span className="text-muted-foreground">上下文水位</span>
-          <span className="font-medium tabular-nums text-foreground">
+          <span className="text-muted-foreground">
+            上下文水位{contextUsage?.isEstimated ? '（压缩后预估）' : ''}
+          </span>
+          <span className={cn(
+            'font-medium tabular-nums',
+            contextUsage?.isWarning ? 'text-amber-600 dark:text-amber-400' : 'text-foreground',
+          )}>
             {formatCompactTokenCount(activeTokens)} / {formatCompactTokenCount(contextWindow)}
             {usageRatio !== null ? ` (${usageRatio}%)` : ''}
           </span>
@@ -192,7 +227,7 @@ export function LiveCompactPanel({
             />
           )}
         </div>
-        <div className="grid grid-cols-2 gap-2 pt-0.5 text-[11px]">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-0.5 text-[11px]">
           <div className="flex items-center justify-between">
             <span className="text-muted-foreground">峰值</span>
             <span className="tabular-nums text-foreground">{formatCompactTokenCount(peakTokens)}</span>
@@ -203,6 +238,12 @@ export function LiveCompactPanel({
               {buttonState.cacheHitRate !== null ? `${buttonState.cacheHitRate}%` : '—'}
             </span>
           </div>
+          {contextMetrics.map((metric) => (
+            <div key={metric.label} className="flex items-center justify-between">
+              <span className="text-muted-foreground">{metric.label}</span>
+              <span className="tabular-nums text-foreground">{metric.value}</span>
+            </div>
+          ))}
         </div>
       </div>
 
@@ -283,13 +324,13 @@ export function LiveCompactPanel({
 
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="text-foreground">启用本会话</div>
+                <div className="text-foreground">在本会话启用</div>
                 <div className="text-[10px] text-muted-foreground">关闭后仍可回读历史原文</div>
               </div>
               <Switch
                 checked={sessionEnabled}
                 disabled={controlsDisabled}
-                aria-label="启用本会话 Live Compact"
+                aria-label="在本会话启用 Live Compact"
                 onCheckedChange={(checked) => void onControlChange({ enabled: checked })}
               />
             </div>

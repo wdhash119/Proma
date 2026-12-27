@@ -65,7 +65,6 @@ import {
   createReadTool,
   isLegacyPiSessionFile,
   readLegacyPiSession,
-  estimateMessagesTokens,
 } from '@proma/agent-kernel'
 import type { ContextPipelineHooks } from '@proma/agent-kernel'
 import { buildKernelModel, createKernelGateway, type KernelModel, type KernelModelBuildInput } from './kernel-model-registry'
@@ -85,6 +84,7 @@ import { sanitizePiMessageImageContent } from '../image-content-validation'
 import { injectPersonaPrimerTurns } from './pi-persona-primer'
 import { ProjectInstructionScopeController } from './pi-project-instruction-scope'
 import { createLiveCompactExtension } from './kernel-live-compact'
+import { estimateKernelContextUsageTokens } from './kernel-context-usage'
 import type { LiveCompactCutRecord, LiveCompactRuntimeController, KernelExtensionAPI, KernelLiveCompactOptions } from './kernel-live-compact'
 import { appendSshWorkspaceInstruction } from './ssh-workspace-backend'
 import { injectCodexFastMode } from './pi-codex-request-settings'
@@ -640,7 +640,7 @@ function createLiveCompactShim(options: {
       isProjectTrusted: () => true,
       signal: undefined,
       getContextUsage: () => ({
-        tokens: estimateMessagesTokens(state.store.buildProjection().messages),
+        tokens: estimateKernelContextUsageTokens(state.store),
         contextWindow: model.contextWindow,
       }),
       ui: {},

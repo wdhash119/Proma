@@ -1,0 +1,51 @@
+{
+  "name": "@proma/daemon",
+  "version": "0.1.1",
+  "license": "AGPL-3.0-only",
+  "description": "Proma 无头后台守护进程（零 Electron 依赖）：提供 daemon.lock 单实例互斥锁、daemon-control.json 发现文件、LocalControlServer 控制面、proma-daemon 入口与 M5 迁入的后端业务库（lib/）。",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "bin": {
+    "proma-daemon": "./src/bin/proma-daemon.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./lib/*": "./src/lib/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "start": "bun src/bin/proma-daemon.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@larksuiteoapi/node-sdk": "^1.77.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@proma/agent-kernel": "workspace:*",
+    "@proma/core": "workspace:*",
+    "@proma/host-platform": "workspace:*",
+    "@proma/live-compact": "workspace:*",
+    "@proma/session-core": "workspace:*",
+    "@proma/shared": "workspace:*",
+    "@slack/bolt": "^5.1.0",
+    "@slack/web-api": "^8.5.0",
+    "@xmldom/xmldom": "^0.9.12",
+    "adm-zip": "^0.6.1",
+    "dingtalk-stream-sdk-nodejs": "^2.0.4",
+    "iconv-lite": "^0.6.3",
+    "mammoth": "^1.12.0",
+    "officeparser": "8.9.0",
+    "qrcode": "^1.5.4",
+    "semver": "^7.7.4",
+    "sharp": "^0.35.6",
+    "typebox": "1.3.27",
+    "undici": "^8.14.0",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/qrcode": "^1.5.6",
+    "@types/semver": "^7.7.1",
+    "typescript": "^5.0.0"
+  }
+}

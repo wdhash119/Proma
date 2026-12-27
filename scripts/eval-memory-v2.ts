@@ -27,17 +27,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentSessionMeta, AgentWorkspace } from '@proma/shared'
-import { auditMemory } from '../apps/electron/src/main/lib/memory-audit'
-import { applyMemoryOperations } from '../apps/electron/src/main/lib/memory-entry-metadata'
-import { clearMemoryIndex, searchMemoryHybrid } from '../apps/electron/src/main/lib/memory-index-service'
+import { auditMemory } from '@proma/daemon/lib/memory-audit'
+import { applyMemoryOperations } from '@proma/daemon/lib/memory-entry-metadata'
+import { clearMemoryIndex, searchMemoryHybrid } from '@proma/daemon/lib/memory-index-service'
 import {
   buildInjectedMemorySnapshot,
   getGlobalMemoryFilePath,
   peekWorkspaceMemoryDirectory,
   searchMemory,
   setMemoryRootsForTesting,
-} from '../apps/electron/src/main/lib/memory-service'
-import { searchWorkspaceTranscriptIndex } from '../apps/electron/src/main/lib/transcript-index-service'
+} from '@proma/daemon/lib/memory-service'
+import { searchWorkspaceTranscriptIndex } from '@proma/daemon/lib/transcript-index-service'
 
 export interface EvalConfigMetrics {
   config: 'Baseline' | 'P0' | 'P0+P1+P2'

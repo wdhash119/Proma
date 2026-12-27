@@ -24,7 +24,7 @@ describe('旧版 Scratch Pad 数据迁移退役', () => {
   })
 
   test('Given 主进程配置路径 When 检查 Then 旧文件迁移入口已移除', () => {
-    const source = readFileSync(join(appRoot, 'src/main/lib/config-paths.ts'), 'utf8')
+    const source = readFileSync(join(appRoot, '../../packages/daemon/src/lib/config-paths.ts'), 'utf8')
 
     expect(source).not.toContain('getScratchPadPath')
     // 迁移机制整体下线，状态文件与内容指纹相关符号一并退役。

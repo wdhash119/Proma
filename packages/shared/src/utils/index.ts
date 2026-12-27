@@ -103,3 +103,5 @@ export {
 export { truncate } from './truncate-utils'
 export { withTimeout } from './with-timeout'
 export { sleep } from './sleep'
+
+export { shouldAppendOptimisticQueuedUserMessage } from './agent-queue'

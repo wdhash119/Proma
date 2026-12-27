@@ -1,6 +1,6 @@
 {
   "name": "@proma/shared",
-  "version": "0.1.141",
+  "version": "0.1.142",
   "license": "AGPL-3.0-only",
   "description": "Shared types, configs and utilities for proma",
   "type": "module",
@@ -10,7 +10,10 @@
     ".": "./src/index.ts",
     "./types": "./src/types/index.ts",
     "./config": "./src/config/index.ts",
-    "./utils": "./src/utils/index.ts"
+    "./utils": "./src/utils/index.ts",
+    "./control-protocol": "./src/control-protocol/index.ts",
+    "./types/settings": "./src/types/settings.ts",
+    "./types/user-profile": "./src/types/user-profile.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

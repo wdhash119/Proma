@@ -1,6 +1,6 @@
 {
   "name": "@proma/electron",
-  "version": "0.19.333",
+  "version": "0.19.335",
   "description": "Proma，为专业用户设计的 Agent",
   "main": "dist/main.cjs",
   "author": {
@@ -66,6 +66,8 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@pierre/diffs": "^1.7.2",
     "@proma/core": "workspace:*",
+    "@proma/daemon": "workspace:*",
+    "@proma/host-platform": "workspace:*",
     "@proma/live-compact": "workspace:*",
     "@proma/session-core": "workspace:*",
     "@proma/shared": "workspace:*",

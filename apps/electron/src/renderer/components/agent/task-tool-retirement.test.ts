@@ -11,7 +11,7 @@ function readAgentFile(name: string): string {
 
 describe('任务工具族下线', () => {
   test('Given Pi 工具定义 When 检查 Then 只保留询问用户，任务工具不再注入', () => {
-    const source = readFileSync(join(repoRoot, 'apps/electron/src/main/lib/adapters/proma-product-tools.ts'), 'utf8')
+    const source = readFileSync(join(repoRoot, 'packages/daemon/src/lib/adapters/proma-product-tools.ts'), 'utf8')
 
     expect(source).toContain("name: 'AskUserQuestion'")
     for (const toolName of ['TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TodoRead']) {
@@ -20,7 +20,7 @@ describe('任务工具族下线', () => {
   })
 
   test('Given 系统提示词 When 检查 Then 不再要求调用任务工具维护进度', () => {
-    const source = readFileSync(join(repoRoot, 'apps/electron/src/main/lib/agent-prompt-builder.ts'), 'utf8')
+    const source = readFileSync(join(repoRoot, 'packages/daemon/src/lib/agent-prompt-builder.ts'), 'utf8')
 
     expect(source).not.toContain('TaskCreate')
     expect(source).not.toContain('TaskUpdate')

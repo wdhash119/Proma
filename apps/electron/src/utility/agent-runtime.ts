@@ -1,5 +1,5 @@
 // 必须最先执行：Agent 工具读写用户工作区 .asar 时不应触发 Electron asar 归档缓存句柄
-import '../main/lib/install-asar-fs-guard'
+import '@proma/daemon/lib/install-asar-fs-guard'
 import { randomUUID } from 'node:crypto'
 import {
   AGENT_RUNTIME_METHODS,
@@ -15,8 +15,9 @@ import {
   type LiveCompactSessionState,
   type ProjectInstructionSessionState,
 } from '@proma/shared'
-import { PromaKernelAdapter, type PromaKernelQueryOptions } from '../main/lib/adapters/proma-kernel-adapter'
+import { PromaKernelAdapter, type PromaKernelQueryOptions } from '@proma/daemon/lib/adapters/proma-kernel-adapter'
 import { getParentRequestTimeoutMs } from './agent-runtime-request-timeout'
+import { bootstrapRuntimeEndpoint, createNodeIpcMessagePort } from './runtime-endpoint-bootstrap'
 
 type MessagePortLike = {
   on(event: 'message', listener: (event: { data: unknown }) => void): void
@@ -53,24 +54,33 @@ const parentRequests = new Map<string, PendingParentRequest>()
 // Utility 进程默认且唯一使用 PromaKernelAdapter（@proma/agent-kernel）。
 const piAdapter = new PromaKernelAdapter()
 const parentPort = (process as typeof process & { parentPort?: ParentPortLike }).parentPort
+const bootstrap = bootstrapRuntimeEndpoint()
 
-if (!parentPort) {
-  console.error('[AgentRuntime] Electron parentPort is unavailable')
-  process.exit(1)
-}
-
-parentPort.on('message', (event) => {
-  const value = event?.data as Record<string, unknown> | undefined
-  const transfer = value?.data && typeof value.data === 'object' ? value.data as Record<string, unknown> : value
-  if (!transfer || transfer.type !== 'proma-agent-runtime-port') return
-  const port = event.ports?.[0] ?? value?.port as MessagePortLike | undefined
-  if (transfer.protocolVersion !== AGENT_RUNTIME_PROTOCOL_VERSION || !port) {
-    console.error('[AgentRuntime] invalid MessagePort bootstrap message')
+if (bootstrap?.transport === 'electron-utility-process') {
+  if (!parentPort) {
+    console.error('[AgentRuntime] Electron parentPort is unavailable')
     process.exit(1)
   }
-  attachRuntimePort(port)
-})
-parentPort.start?.()
+  parentPort.on('message', (event) => {
+    const value = event?.data as Record<string, unknown> | undefined
+    const transfer = value?.data && typeof value.data === 'object' ? value.data as Record<string, unknown> : value
+    if (!transfer || transfer.type !== 'proma-agent-runtime-port') return
+    const port = event.ports?.[0] ?? value?.port as MessagePortLike | undefined
+    if (transfer.protocolVersion !== AGENT_RUNTIME_PROTOCOL_VERSION || !port) {
+      console.error('[AgentRuntime] invalid MessagePort bootstrap message')
+      process.exit(1)
+    }
+    attachRuntimePort(port)
+  })
+  parentPort.start?.()
+} else if (bootstrap?.transport === 'node-ipc') {
+  // Node/Bun IPC：直接用 process.send/process.on('message') 合成 MessagePortLike，
+  // 父进程 launcher 预先发送的 bootstrap 握手消息会被 handleMessage 按非信封消息忽略。
+  attachRuntimePort(createNodeIpcMessagePort(bootstrap))
+} else {
+  console.error('[AgentRuntime] runtime transport is unavailable')
+  process.exit(1)
+}
 
 function attachRuntimePort(port: MessagePortLike): void {
   runtimePort?.close()

@@ -7,7 +7,7 @@ const electronRoot = join(rendererRoot, '..')
 
 describe('按住说话契约', () => {
   test('Given 语音输入设置类型 When 检查 Then 含 pressToTalkEnabled', () => {
-    const settingsSource = readFileSync(join(electronRoot, 'types/settings.ts'), 'utf8')
+    const settingsSource = readFileSync(join(electronRoot, '../../../packages/shared/src/types/settings.ts'), 'utf8')
     expect(settingsSource).toContain('pressToTalkEnabled?: boolean')
     // 长按事件必须带 token，主进程才能判定会话归属。
     expect(settingsSource).toContain("action: 'start' | 'stop'")

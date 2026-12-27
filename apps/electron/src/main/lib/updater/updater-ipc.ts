@@ -5,8 +5,8 @@
  */
 
 import { ipcMain } from 'electron'
-import { UPDATER_IPC_CHANNELS } from './updater-types'
-import type { UpdateStatus } from './updater-types'
+import { UPDATER_IPC_CHANNELS } from '@proma/daemon/lib/updater/updater-types'
+import type { UpdateStatus } from '@proma/daemon/lib/updater/updater-types'
 import {
   cancelIdleInstall,
   checkForUpdates,

@@ -32,7 +32,7 @@
 // mock 形状。在 preload 里 import 它，能让整个测试进程从第一条测试文件起就拿同一份形状，
 // 而不是「谁先跑谁注册」。它仍是幂等的：测试文件里的 `reclaimEnvMocks()` 抢槽照旧有效，
 // preload 只是把最初的注册提前，不让任何文件落到「没有 electron mock」的原生 require 分支。
-import '../apps/electron/src/main/lib/test-support/env-mocks'
+import '@proma/daemon/lib/test-support/env-mocks'
 
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('SPINE_')) delete process.env[key]

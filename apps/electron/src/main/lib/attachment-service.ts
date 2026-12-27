@@ -11,7 +11,7 @@
 import { readFileSync, existsSync, statSync } from 'node:fs'
 import { extname, basename, join, isAbsolute, normalize, relative } from 'node:path'
 import { dialog, BrowserWindow } from 'electron'
-import { getConfigDir } from './config-paths'
+import { getConfigDir } from '@proma/daemon/lib/config-paths'
 import type {
   FileDialogResult,
   FileDialogFile,

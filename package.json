@@ -1,6 +1,6 @@
 {
   "name": "proma",
-  "version": "0.1.3",
+  "version": "0.1.6",
   "description": "Proma，为专业用户设计的 Agent",
   "type": "module",
   "private": true,
@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "dev": "bun run --filter='@proma/electron' dev",
+    "daemon": "bun apps/electron/src/headless/proma-daemon.ts",
     "electron:dev": "bun run --filter='@proma/electron' dev",
     "electron:build": "bun run --filter='@proma/electron' build",
     "electron:start": "bun run --filter='@proma/electron' start",
@@ -17,9 +18,11 @@
     "dist:win": "bun run --filter='@proma/electron' dist:win",
     "dist:linux": "bun run --filter='@proma/electron' dist:linux",
     "build": "bun run --filter='*' build",
-    "typecheck": "bun run --filter='*' typecheck",
+    "typecheck": "bun run check:electron-boundary && bun run --filter='*' typecheck",
     "test": "bun test",
-    "test:mock-conflicts": "bun scripts/check-mock-module-conflicts.ts"
+    "test:mock-conflicts": "bun scripts/check-mock-module-conflicts.ts",
+    "check:electron-boundary": "bun scripts/check-daemon-electron-boundary.ts",
+    "eval:daemon-e2e": "bun scripts/eval-daemon-e2e.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

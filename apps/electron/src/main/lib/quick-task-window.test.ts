@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { readAppFile } from '../../test-support/read-app-file'
-import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
+import { electronMockState, reclaimEnvMocks, resetEnvMocks } from '@proma/daemon/lib/test-support/env-mocks'
 
 /**
  * 快速任务窗口契约：

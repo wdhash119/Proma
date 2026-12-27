@@ -6,7 +6,7 @@
  */
 
 import type { SshProjectTarget } from '@proma/shared'
-import { buildSshBaseArgs, quoteRemotePathForShell } from '../main/lib/ssh-config-parser'
+import { buildSshBaseArgs, quoteRemotePathForShell } from '@proma/daemon/lib/ssh-config-parser'
 
 interface ResolvedSshTerminalLaunch {
   /** 受控的系统 ssh 可执行文件名（Windows 为 ssh.exe，POSIX 为 ssh）。 */

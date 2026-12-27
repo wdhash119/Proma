@@ -196,6 +196,8 @@ const repoRoot = join(appRoot, '../..')
 const backendSources = [
   ...collectTypeScriptSources(join(appRoot, 'src/main')),
   ...collectTypeScriptSources(join(appRoot, 'src/preload')),
+  // M5：主进程后端业务模块已迁入 packages/daemon/src/lib。
+  ...collectTypeScriptSources(join(repoRoot, 'packages/daemon/src/lib')),
 ]
 const sharedSources = [
   ...collectTypeScriptSources(join(repoRoot, 'packages/shared/src')),
@@ -283,8 +285,8 @@ describe('Chat 后端专属代码已全部删除', () => {
 
   test('Given 附件与存储服务 When 检查 Then Chat 保存/删除附件与 chat-tools 路径已移除', () => {
     const attachmentService = readFileSync(join(appRoot, 'src/main/lib/attachment-service.ts'), 'utf8')
-    const configPaths = readFileSync(join(appRoot, 'src/main/lib/config-paths.ts'), 'utf8')
-    const storageService = readFileSync(join(appRoot, 'src/main/lib/storage-service.ts'), 'utf8')
+    const configPaths = readFileSync(join(appRoot, '../../packages/daemon/src/lib/config-paths.ts'), 'utf8')
+    const storageService = readFileSync(join(appRoot, '../../packages/daemon/src/lib/storage-service.ts'), 'utf8')
 
     expect(attachmentService).not.toContain('saveAttachment')
     expect(attachmentService).not.toContain('deleteAttachment')
@@ -380,7 +382,7 @@ describe('问答工具 Skill 退役与默认 Skill 防回流', () => {
   })
 
   test('Given 配置层 When 检查 Then tool-builder 已登记为退役默认 Skill', () => {
-    const configPaths = readFileSync(join(appRoot, 'src/main/lib/config-paths.ts'), 'utf8')
+    const configPaths = readFileSync(join(appRoot, '../../packages/daemon/src/lib/config-paths.ts'), 'utf8')
     const retiredBlock = configPaths.match(/RETIRED_DEFAULT_SKILL_SLUGS[^=]*=\s*\[([\s\S]*?)\]/)
 
     expect(retiredBlock).not.toBeNull()

@@ -1,8 +1,8 @@
 {
   "name": "@proma/cli",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "license": "AGPL-3.0-only",
-  "description": "proma — Proma 命令行工具。面向有限上下文的 Agent 消费者，提供会话的渐进式读取（list / info / outline / search / export）。",
+  "description": "proma — Proma 命令行工具。面向有限上下文的 Agent 消费者，提供会话的渐进式读取（list / info / outline / search / export）与后台控制面管理（daemon）。",
   "type": "module",
   "bin": {
     "proma": "./src/index.ts"
@@ -13,6 +13,7 @@
     "start": "bun src/index.ts"
   },
   "dependencies": {
+    "@proma/daemon-client": "workspace:*",
     "@proma/session-core": "workspace:*",
     "@proma/shared": "workspace:*"
   },

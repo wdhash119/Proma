@@ -1,9 +1,16 @@
 // 必须最先执行：自身 app.asar 之外的 .asar 路径一律走原生 fs，避免 Electron asar 层缓存文件句柄锁住构建目录
-import './lib/install-asar-fs-guard'
+import '@proma/daemon/lib/install-asar-fs-guard'
 import { app, BrowserWindow, dialog, Menu, protocol, screen, shell } from 'electron'
 import { join } from 'path'
 import { pathToFileURL } from 'url'
 import { existsSync } from 'fs'
+import { initElectronHostPlatform } from './platform/electron-host-platform'
+import {
+  acquireElectronControlLock,
+  cleanupElectronControlPlaneSync,
+  startElectronControlPlane,
+  stopElectronControlPlane,
+} from './platform/electron-control-plane'
 
 // Dev 与正式版使用独立的 userData 目录，避免共享 Chromium SingletonLock 导致 dev 启动被静默退出
 // 必须在任何会读取 userData 路径的模块加载之前执行
@@ -13,6 +20,10 @@ if (!app.isPackaged) {
   if (instance) app.setName(`Proma-${instance}`)
   app.setPath('userData', join(app.getPath('appData'), instance ? `@proma/electron-dev-${instance}` : '@proma/electron-dev'))
 }
+
+// 宿主平台抽象层在 userData 路径定案之后初始化（runtime 字段为动态 getter，但越早固定路径越安全）；
+// 确保后续所有服务通过 HostPlatform 广播事件与访问系统能力
+initElectronHostPlatform()
 
 // 单实例锁：防止重复启动同一个版本（dev/prod 因 userData 已隔离，互不影响）
 //
@@ -53,8 +64,8 @@ function registerProtocolsAndHandlers(): void {
 
 
 
-import { getSettings, updateSettings } from './lib/settings-service'
-import { handlePromaFileRequest } from './lib/local-file-protocol'
+import { getSettings, updateSettings } from '@proma/daemon/lib/settings-service'
+import { handlePromaFileRequest } from '@proma/daemon/lib/local-file-protocol'
 
 // 处理 EPIPE 错误：当 stdout/stderr 管道被关闭时（如 electronmon 重启），忽略写入错误
 // 这在开发环境热重载时经常发生，不影响应用功能
@@ -79,56 +90,57 @@ for (const key of Object.keys(process.env)) {
 import { createApplicationMenu } from './menu'
 import { registerIpcHandlers } from './ipc'
 import { createTray, destroyTray, getTray } from './tray'
-import { startRuntimeInitialization } from './lib/runtime-init'
-import { startDefaultSkillsMigration } from './lib/default-skills-migration'
-import { hasActiveAgentSessions, stopAllAgents } from './lib/agent-service'
-import { flushCollaborationBoardPersistenceSync } from './lib/agent-collaboration-board'
-import { startRetiredPiSessionArtifactSweep } from './lib/pi-artifact-retirement'
-import { stopAllTerminals } from './lib/terminal-service'
-import { sshSessionManager } from './lib/ssh-session-manager'
-import { sshPortForwardManager } from './lib/ssh-port-forward-manager'
-import { disposePiMcpConnections } from './lib/adapters/pi-mcp-tools'
-import { browserController } from './lib/browser-controller'
-import { flushAgentSessionIndexSync, markRunningDelegationsAsInterrupted } from './lib/agent-session-manager'
+import { startRuntimeInitialization } from '@proma/daemon/lib/runtime-init'
+import { startDefaultSkillsMigration } from '@proma/daemon/lib/default-skills-migration'
+import { hasActiveAgentSessions, stopAllAgents } from '@proma/daemon/lib/agent-service'
+import { flushCollaborationBoardPersistenceSync } from '@proma/daemon/lib/agent-collaboration-board'
+import { startRetiredPiSessionArtifactSweep } from '@proma/daemon/lib/pi-artifact-retirement'
+import { stopAllTerminals } from '@proma/daemon/lib/terminal-service'
+import { sshSessionManager } from '@proma/daemon/lib/ssh-session-manager'
+import { sshPortForwardManager } from '@proma/daemon/lib/ssh-port-forward-manager'
+import { disposePiMcpConnections } from '@proma/daemon/lib/adapters/pi-mcp-tools'
+import { browserController } from '@proma/daemon/lib/browser-controller'
+import { flushAgentSessionIndexSync, markRunningDelegationsAsInterrupted } from '@proma/daemon/lib/agent-session-manager'
 import { configureUpdater, initAutoUpdater, cleanupUpdater } from './lib/updater/auto-updater'
-import { startWorkspaceWatcher, stopWorkspaceWatcher } from './lib/workspace-watcher'
-import { getIsQuitting, setQuitting } from './lib/app-lifecycle'
-import { getMainWindow as getStoredMainWindow, setMainWindow as setStoredMainWindow } from './lib/main-window-store'
+import { startWorkspaceWatcher, stopWorkspaceWatcher } from '@proma/daemon/lib/workspace-watcher'
+import { getIsQuitting, setQuitting } from '@proma/daemon/lib/app-lifecycle'
+import { getMainWindow as getStoredMainWindow, setMainWindow as setStoredMainWindow } from '@proma/daemon/lib/main-window-store'
 import {
   registerBridge,
   startAllBridges,
   startBridgeSelfHealing,
   stopAllBridges,
   stopBridgeSelfHealing,
-} from './lib/bridge-registry'
-import { startScheduler, stopScheduler } from './lib/automation-scheduler'
-import { startPlanningReminderScheduler, stopPlanningReminderScheduler } from './lib/planning-reminder-scheduler'
-import { startCuaCdnChecks } from './lib/computer-use-cdn-runtime'
-import { getConfigDir } from './lib/config-paths'
+} from '@proma/daemon/lib/bridge-registry'
+import { startScheduler, stopScheduler } from '@proma/daemon/lib/automation-scheduler'
+import { startPlanningReminderScheduler, stopPlanningReminderScheduler } from '@proma/daemon/lib/planning-reminder-scheduler'
+import { startCuaCdnChecks } from '@proma/daemon/lib/computer-use-cdn-runtime'
+import { getConfigDir } from '@proma/daemon/lib/config-paths'
+import { migrateLegacySecrets } from '@proma/daemon/lib/secret-migration'
 import {
   initializeAppLogging,
   logMainDiagnostic,
   logRendererConsoleMessage,
-} from './lib/app-diagnostics-logger'
-import { startPlanningNativeSyncCoordinator, stopPlanningNativeSyncCoordinator } from './lib/planning-native-sync-coordinator'
-import { recoverPendingMemoryArchives } from './lib/memory-service'
-import { feishuBridgeManager } from './lib/feishu-bridge-manager'
-import { getFeishuMultiBotConfig } from './lib/feishu-config'
-import { stopFeishuSyncSleepBlocker, syncFeishuSyncSleepBlocker } from './lib/feishu-sleep-blocker'
+} from '@proma/daemon/lib/app-diagnostics-logger'
+import { startPlanningNativeSyncCoordinator, stopPlanningNativeSyncCoordinator } from '@proma/daemon/lib/planning-native-sync-coordinator'
+import { recoverPendingMemoryArchives } from '@proma/daemon/lib/memory-service'
+import { feishuBridgeManager } from '@proma/daemon/lib/feishu-bridge-manager'
+import { getFeishuMultiBotConfig } from '@proma/daemon/lib/feishu-config'
+import { stopFeishuSyncSleepBlocker, syncFeishuSyncSleepBlocker } from '@proma/daemon/lib/feishu-sleep-blocker'
 import {
   ensureWindowBoundsVisible,
   getPersistableMainWindowState,
   hideMacMainWindowAfterClose,
   normalizeWindowBoundsToVisibleArea,
   type WindowBounds,
-} from './lib/main-window-lifecycle'
-import { dingtalkBridgeManager } from './lib/dingtalk-bridge-manager'
-import { getDingTalkMultiBotConfig } from './lib/dingtalk-config'
-import { redactSensitiveLogValue } from './lib/bridge-log-redaction'
-import { slackBridgeManager } from './lib/slack-bridge-manager'
-import { getSlackConfig } from './lib/slack-config'
-import { wechatBridge } from './lib/wechat-bridge'
-import { getWeChatConfig } from './lib/wechat-config'
+} from '@proma/daemon/lib/main-window-lifecycle'
+import { dingtalkBridgeManager } from '@proma/daemon/lib/dingtalk-bridge-manager'
+import { getDingTalkMultiBotConfig } from '@proma/daemon/lib/dingtalk-config'
+import { redactSensitiveLogValue } from '@proma/daemon/lib/bridge-log-redaction'
+import { slackBridgeManager } from '@proma/daemon/lib/slack-bridge-manager'
+import { getSlackConfig } from '@proma/daemon/lib/slack-config'
+import { wechatBridge } from '@proma/daemon/lib/wechat-bridge'
+import { getWeChatConfig } from '@proma/daemon/lib/wechat-config'
 import { toggleQuickTaskWindow, destroyQuickTaskWindow } from './lib/quick-task-window'
 import {
   createVoiceDictationWindow,
@@ -137,11 +149,11 @@ import {
   shouldSuppressVoiceDictationActivate,
 } from './lib/voice-dictation-window'
 import { registerGlobalShortcut, unregisterAllGlobalShortcuts } from './lib/global-shortcut-service'
-import { disposeChangeRequestService, initChangeRequestService } from './lib/change-request-service'
-import { initExternalApiServer, stopExternalApiServer } from './lib/external-api-server'
-import { sweepOrphanSessionApiTokens } from './lib/external-api-token-store'
+import { disposeChangeRequestService, initChangeRequestService } from '@proma/daemon/lib/change-request-service'
+import { initExternalApiServer, stopExternalApiServer } from '@proma/daemon/lib/external-api-server'
+import { sweepOrphanSessionApiTokens } from '@proma/daemon/lib/external-api-token-store'
 import { setPromaVersion } from '@proma/core'
-import { canRecoverRenderer, RENDERER_RECOVERY_WINDOW_MS } from './lib/renderer-process-recovery'
+import { canRecoverRenderer, RENDERER_RECOVERY_WINDOW_MS } from '@proma/daemon/lib/renderer-process-recovery'
 import { TRAY_IPC_CHANNELS } from '../types'
 import { COMPUTER_USE_IPC_CHANNELS, PLANNING_IPC_CHANNELS } from '@proma/shared'
 
@@ -362,7 +374,8 @@ function createStartupSplashWindow(): void {
 
 /** 获取主窗口实例（供其他模块使用） */
 export function getMainWindow(): BrowserWindow | null {
-  return getStoredMainWindow()
+  // Electron 宿主以 BrowserWindow 实例 set，这里还原为桌面侧类型。
+  return getStoredMainWindow() as BrowserWindow | null
 }
 
 function installWindowsZoomInFallback(win: BrowserWindow): void {
@@ -749,6 +762,13 @@ app.whenReady().then(bootstrap).catch(handleBootstrapFailure)
  * 单点失败不应阻止窗口和托盘的创建（用户至少要能看到界面）。
  */
 async function bootstrap(): Promise<void> {
+  // 单实例互斥锁：必须在任何后台服务（bridges / scheduler / watcher / 控制面）启动前同步获取，
+  // 与独立 Headless Daemon 冲突时提示并阻止后续启动，避免双写 JSONL 与 IM 长连接互踢。
+  if (!acquireElectronControlLock()) {
+    app.quit()
+    return
+  }
+
   // 先把诊断日志落到 app.getPath('logs')；初始化失败也只告警，不阻断启动。
   safeRun('initializeAppLogging', () => {
     initializeAppLogging(app.getPath('logs'))
@@ -763,6 +783,15 @@ async function bootstrap(): Promise<void> {
 
   // 初始化 Proma 版本号（供 User-Agent 等全局标识使用）
   setPromaVersion(app.getVersion())
+
+  // 旧版 safeStorage 密文自动迁移为 proma-enc:v2：必须早于后台服务（Bridge/调度器/控制面）
+  // 读取密钥，让无头 Daemon 也能解密同一份配置；单文件失败只记录日志，不阻断启动。
+  safeRun('migrateLegacySecrets', () => {
+    const summary = migrateLegacySecrets({ configDir: getConfigDir() })
+    if (summary.migratedSecrets > 0) {
+      console.log(`[启动] 已自动迁移 ${summary.migratedSecrets} 项旧版密文（${summary.migratedFiles} 个文件）`)
+    }
+  })
 
   // 先显示不依赖 Renderer 的静态启动页；运行时检测耗时不会再变成用户可见的空白。
   createStartupSplashWindow()
@@ -901,7 +930,14 @@ async function bootstrap(): Promise<void> {
 
   // 启动定时任务调度器（恢复持久化的 active 任务）
   safeRun('startScheduler', startScheduler)
-  safeRun('startPlanningReminderScheduler', startPlanningReminderScheduler)
+  safeRun('startPlanningReminderScheduler', () => startPlanningReminderScheduler({
+    onNotificationClick: () => {
+      const target = BrowserWindow.getAllWindows().find((item) => !item.isDestroyed())
+      if (!target) return
+      target.show()
+      target.focus()
+    },
+  }))
 
   // Computer Use 驱动更新检查：启动先推缓存结论，之后按天（带抖动）访问 CDN。
   safeRun('startCuaCdnChecks', () => {
@@ -916,6 +952,7 @@ async function bootstrap(): Promise<void> {
     )
   })
   safeRun('startPlanningNativeSyncCoordinator', startPlanningNativeSyncCoordinator)
+  void safeAwait('startElectronControlPlane', startElectronControlPlane)
 
   app.on('activate', () => {
     if (shouldSuppressVoiceDictationActivate()) {
@@ -1036,6 +1073,9 @@ app.on('before-quit', () => {
   stopBridgeSelfHealing()
   stopAllBridges()
   void stopExternalApiServer()
+  // 先同步释放 daemon.lock 与发现文件，再异步停内嵌控制面 server
+  cleanupElectronControlPlaneSync()
+  void stopElectronControlPlane()
   // 停止 Computer Use 更新检查定时器
   stopCuaCdnUpdateChecks?.()
   stopCuaCdnUpdateChecks = undefined

@@ -4,7 +4,6 @@
  * 语音输入完成后优先写入 Proma 输入框，否则尝试写入当前光标位置。
  */
 
-import { BrowserWindow, clipboard } from 'electron'
 import { VOICE_DICTATION_IPC_CHANNELS } from '../../types'
 import type {
   VoiceDictationCommitInput,
@@ -16,8 +15,12 @@ import type {
 } from '../../types'
 import { getMainWindow } from '../index'
 import { pasteTextAtCurrentCursor } from './text-insertion-service'
-import { VoiceDictationOutputContextStore } from './voice-dictation-output-context'
-import { VoiceDictationTextDeliveryTracker } from './voice-dictation-text-delivery'
+import {
+  isTextOutputMainWindowFocused,
+  writeTextOutputClipboard,
+} from './text-output-host'
+import { VoiceDictationOutputContextStore } from '@proma/daemon/lib/voice-dictation-output-context'
+import { VoiceDictationTextDeliveryTracker } from '@proma/daemon/lib/voice-dictation-text-delivery'
 
 let targetWasPromaInput = false
 let activePreviewSessionId: string | null = null
@@ -28,8 +31,7 @@ const TEXT_DELIVERY_ACK_TIMEOUT_MS = 750
 
 /** 在显示语音浮窗前记录目标是否为 Proma 主窗口。 */
 export function captureVoiceDictationTarget(forcePromaInput?: boolean): boolean {
-  const mainWindow = getMainWindow()
-  targetWasPromaInput = forcePromaInput ?? BrowserWindow.getFocusedWindow() === mainWindow
+  targetWasPromaInput = forcePromaInput ?? isTextOutputMainWindowFocused()
   return targetWasPromaInput
 }
 
@@ -153,8 +155,10 @@ export async function commitVoiceDictationText(
         return { mode: 'proma-input', success: true, message: '已写入 Proma 输入框' }
       }
 
-      clipboard.writeText(trimmed)
-      return { mode: 'clipboard', success: true, message: 'Proma 输入框未确认接收，已复制到剪贴板' }
+      if (writeTextOutputClipboard(trimmed)) {
+        return { mode: 'clipboard', success: true, message: 'Proma 输入框未确认接收，已复制到剪贴板' }
+      }
+      return { mode: 'clipboard', success: false, message: 'Proma 输入框未确认接收，且当前环境无法写入剪贴板' }
     }
 
     if (outputContext.outputMode === 'auto') {
@@ -164,8 +168,10 @@ export async function commitVoiceDictationText(
         : { mode: 'clipboard', success: true, message: result.message }
     }
 
-    clipboard.writeText(trimmed)
-    return { mode: 'clipboard', success: true, message: '已复制到剪贴板' }
+    if (writeTextOutputClipboard(trimmed)) {
+      return { mode: 'clipboard', success: true, message: '已复制到剪贴板' }
+    }
+    return { mode: 'clipboard', success: false, message: '当前环境无法写入剪贴板，未输出文本' }
   } finally {
     releaseVoiceDictationOutputContext(input.outputContextId)
   }

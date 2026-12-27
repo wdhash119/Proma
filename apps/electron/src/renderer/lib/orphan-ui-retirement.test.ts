@@ -67,7 +67,7 @@ describe('渲染层孤儿组件与死 barrel 退役', () => {
   })
 
   test('Given SSH 服务 When 检查 Then 未接线的交互式命令构造已移除而命令执行保留', () => {
-    const source = readFileSync(join(appRoot, 'src/main/lib/ssh-service.ts'), 'utf8')
+    const source = readFileSync(join(appRoot, '../../packages/daemon/src/lib/ssh-service.ts'), 'utf8')
 
     expect(source).not.toContain('buildSshInteractiveCommand')
     expect(source).toContain('export async function execRemoteCommand')

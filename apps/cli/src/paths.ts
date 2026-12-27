@@ -1,9 +1,9 @@
 /**
  * 会话存储路径解析（electron-free）。
  *
- * Proma 主进程用 config-paths.ts 里的 getConfigDir()，其中通过 require('electron')
- * 判断 isPackaged 来在 .proma / .proma-dev 间切换——CLI 没有 electron 运行时，
- * 因此这里独立实现一份等价逻辑：
+ * Proma 主进程用 config-paths.ts 里的 getConfigDir()，它从 HostPlatform 的
+ * `runtime.isPackaged`（Electron 下映射自 app.isPackaged）在 .proma / .proma-dev 间切换——
+ * CLI 进程没有初始化 HostPlatform，也不依赖 Electron，因此这里独立实现一份等价逻辑：
  *   - 默认 ~/.proma
  *   - 环境变量 PROMA_DEV=1 → ~/.proma-dev
  *   - 显式 configDir 覆盖（CLI 的 --config-dir）优先级最高

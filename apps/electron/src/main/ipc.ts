@@ -7,26 +7,26 @@
 import {
   listSshConfigHosts,
   testSshConnection,
-} from './lib/ssh-service'
-import { sshSessionManager } from './lib/ssh-session-manager'
-import { sshPortForwardManager } from './lib/ssh-port-forward-manager'
+} from '@proma/daemon/lib/ssh-service'
+import { sshSessionManager } from '@proma/daemon/lib/ssh-session-manager'
+import { sshPortForwardManager } from '@proma/daemon/lib/ssh-port-forward-manager'
 import {
   applyExternalApiConfigUpdate,
   ensureExternalApiServerRunning,
   getExternalApiServerStatus,
-} from './lib/external-api-server'
+} from '@proma/daemon/lib/external-api-server'
 import {
   createSessionApiToken,
   listAllSessionApiTokens,
   listSessionApiTokens,
   normalizeExternalApiHost,
   revokeSessionApiToken,
-} from './lib/external-api-token-store'
-import { getCollaborationBoard } from './lib/agent-collaboration-board'
+} from '@proma/daemon/lib/external-api-token-store'
+import { getCollaborationBoard } from '@proma/daemon/lib/agent-collaboration-board'
 import {
   logRendererDiagnostic,
   normalizeRendererDiagnosticReport,
-} from './lib/app-diagnostics-logger'
+} from '@proma/daemon/lib/app-diagnostics-logger'
 import type { CollaborationBoardState, DeleteAgentSessionOptions, MemoryMcpSetupInfo } from '@proma/shared'
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -190,18 +190,18 @@ import type {
   AgentDelegationPolicy,
 } from '@proma/shared'
 import type { UserProfile, AppSettings, AppSettingsPatch } from '../types'
-import { getRuntimeReady, getRuntimeStatus, getGitRepoStatus, reinitializeRuntime } from './lib/runtime-init'
-import { ensureDefaultSkillsReady } from './lib/default-skills-migration'
-import { browserController } from './lib/browser-controller'
-import { computerUsePreview } from './lib/computer-use-preview'
-import { getComputerUseInstallationStatus } from './lib/computer-use-installation'
-import { getCuaUpdateStatus, refreshCuaUpdateStatus } from './lib/computer-use-cdn-runtime'
-import { acknowledgeTerminalOutput, closeTerminalsForSession, createTerminal, getTerminalSnapshot, killTerminal, resizeTerminal, writeTerminal } from './lib/terminal-service'
-import { getMainWindow } from './lib/main-window-store'
-import { resolveBrowserProfileKey } from './lib/browser-profile-policy'
-import { getUnstagedChanges, invalidateGitDiffCache, revertFile, getDiffContents, listWorktrees, getWorktreeChanges, getMainRepoRoot } from './lib/git-diff-service'
-import { getSshDiffContents, getSshUnstagedChanges, revertSshFile } from './lib/ssh-git-diff-service'
-import { registerPromaDirectoryPath, registerPromaFilePath } from './lib/local-file-protocol'
+import { getRuntimeReady, getRuntimeStatus, getGitRepoStatus, reinitializeRuntime } from '@proma/daemon/lib/runtime-init'
+import { ensureDefaultSkillsReady } from '@proma/daemon/lib/default-skills-migration'
+import { browserController } from '@proma/daemon/lib/browser-controller'
+import { computerUsePreview } from '@proma/daemon/lib/computer-use-preview'
+import { getComputerUseInstallationStatus } from '@proma/daemon/lib/computer-use-installation'
+import { getCuaUpdateStatus, refreshCuaUpdateStatus } from '@proma/daemon/lib/computer-use-cdn-runtime'
+import { acknowledgeTerminalOutput, closeTerminalsForSession, createTerminal, getTerminalSnapshot, killTerminal, resizeTerminal, writeTerminal } from '@proma/daemon/lib/terminal-service'
+import { getMainWindow } from '@proma/daemon/lib/main-window-store'
+import { resolveBrowserProfileKey } from '@proma/daemon/lib/browser-profile-policy'
+import { getUnstagedChanges, invalidateGitDiffCache, revertFile, getDiffContents, listWorktrees, getWorktreeChanges, getMainRepoRoot } from '@proma/daemon/lib/git-diff-service'
+import { getSshDiffContents, getSshUnstagedChanges, revertSshFile } from '@proma/daemon/lib/ssh-git-diff-service'
+import { registerPromaDirectoryPath, registerPromaFilePath } from '@proma/daemon/lib/local-file-protocol'
 import {
   authorizeDiscoveredVault,
   configureVault,
@@ -214,7 +214,7 @@ import {
   getVaultSummary,
   setVaultUserContext,
   clearVaultUserContext,
-} from './lib/vault-service'
+} from '@proma/daemon/lib/vault-service'
 import { registerUpdaterIpc } from './lib/updater/updater-ipc'
 import {
   listChannels,
@@ -226,14 +226,14 @@ import {
   fetchModels,
   getChannelById,
   getChannelPlanQuota,
-} from './lib/channel-manager'
-import { loginCodexOAuth, cancelCodexOAuthLogin } from './lib/codex-oauth-service'
-import { loginGithubCopilotOAuth, cancelGithubCopilotOAuthLogin } from './lib/github-copilot-oauth-service'
-import { loginXaiOAuth, cancelXaiOAuthLogin } from './lib/xai-oauth-service'
-import { loginQianwenOAuth, cancelQianwenOAuthLogin, sanitizeQianwenLoginError } from './lib/qianwen-oauth-service'
-import { openQianwenAuthWindow } from './lib/qianwen-auth-window'
-import type { QianwenAuthWindowHandle } from './lib/qianwen-auth-window'
-import { resolvePiReasoningCapability, resolveModelCapabilitySummariesBatch } from './lib/adapters/pi-model-registry'
+} from '@proma/daemon/lib/channel-manager'
+import { loginCodexOAuth, cancelCodexOAuthLogin } from '@proma/daemon/lib/codex-oauth-service'
+import { loginGithubCopilotOAuth, cancelGithubCopilotOAuthLogin } from '@proma/daemon/lib/github-copilot-oauth-service'
+import { loginXaiOAuth, cancelXaiOAuthLogin } from '@proma/daemon/lib/xai-oauth-service'
+import { loginQianwenOAuth, cancelQianwenOAuthLogin, sanitizeQianwenLoginError } from '@proma/daemon/lib/qianwen-oauth-service'
+import { openQianwenAuthWindow } from '@proma/daemon/lib/qianwen-auth-window'
+import type { QianwenAuthWindowHandle } from '@proma/daemon/lib/qianwen-auth-window'
+import { resolvePiReasoningCapability, resolveModelCapabilitySummariesBatch } from '@proma/daemon/lib/adapters/pi-model-registry'
 import { serializeCodexCredentials, serializeGithubCopilotCredentials, serializeQianwenPlanQuotaCredentials, serializeXaiCredentials } from '@proma/shared'
 import type { ChangeRequestsActionInput } from '@proma/shared'
 import type { CodexOAuthLoginMethod, QianwenOAuthDeviceCode } from '@proma/shared'
@@ -249,13 +249,13 @@ import {
   openFileDialog,
   openFileOrFolderDialog,
 } from './lib/attachment-service'
-import { getUserProfile, updateUserProfile } from './lib/user-profile-service'
-import { getSettings, updateSettings } from './lib/settings-service'
-import { promaSelfController } from './lib/proma-self-controller'
-import { appendCheckoutEntry, checkoutFromActiveWorktree } from './lib/session-checkout'
-import { handleChangeRequestsAction } from './lib/change-request-service'
-import { readWorktreeHeadCommit, restoreWorktree } from './lib/session-checkout-restore'
-import { getPreviewTempDir } from './lib/preview-temp-path'
+import { getUserProfile, updateUserProfile } from '@proma/daemon/lib/user-profile-service'
+import { getSettings, updateSettings } from '@proma/daemon/lib/settings-service'
+import { promaSelfController } from '@proma/daemon/lib/proma-self-controller'
+import { appendCheckoutEntry, checkoutFromActiveWorktree } from '@proma/daemon/lib/session-checkout'
+import { handleChangeRequestsAction } from '@proma/daemon/lib/change-request-service'
+import { readWorktreeHeadCommit, restoreWorktree } from '@proma/daemon/lib/session-checkout-restore'
+import { getPreviewTempDir } from '@proma/daemon/lib/preview-temp-path'
 import {
   applyMemoryImportBundle,
   buildMemoryExportBundle,
@@ -271,14 +271,14 @@ import {
   searchAllMemory,
   searchMemory,
   updateMemory,
-} from './lib/memory-service'
+} from '@proma/daemon/lib/memory-service'
 import {
   applyDreamProposalItems,
   dismissDreamProposal,
   listDreamProposals,
   onMemoryDreamUpdated,
   runMemoryDream,
-} from './lib/memory-dream-service'
+} from '@proma/daemon/lib/memory-dream-service'
 import {
   applyProjectMapProposal,
   dismissProjectMapProposal,
@@ -286,30 +286,30 @@ import {
   getProjectMapHealth,
   listProjectMapProposals,
   onProjectMapUpdated,
-} from './lib/project-map-proposal-service'
+} from '@proma/daemon/lib/project-map-proposal-service'
 import {
   clearTranscriptIndex,
   getTranscriptIndexStatus,
   rebuildWorkspaceTranscriptIndex,
-} from './lib/transcript-index-service'
+} from '@proma/daemon/lib/transcript-index-service'
 import {
   getWorkspaceMemorySettings,
   updateWorkspaceMemorySettings,
-} from './lib/agent-workspace-manager'
-import { writeTextFileAtomic } from './lib/safe-file'
-import { getSkillUsage } from './lib/skill-usage-service'
-import { listSessionArtifacts, removeSessionArtifact } from './lib/session-artifact-service'
+} from '@proma/daemon/lib/agent-workspace-manager'
+import { writeTextFileAtomic } from '@proma/daemon/lib/safe-file'
+import { getSkillUsage } from '@proma/daemon/lib/skill-usage-service'
+import { listSessionArtifacts, removeSessionArtifact } from '@proma/daemon/lib/session-artifact-service'
 import { setDockBadgeCount } from './lib/dock-badge-service'
 
-import { checkEnvironment } from './lib/environment-checker'
-import { fetchInstallerManifest, findInstallerSource } from './lib/installer-manifest'
+import { checkEnvironment } from '@proma/daemon/lib/environment-checker'
+import { fetchInstallerManifest, findInstallerSource } from '@proma/daemon/lib/installer-manifest'
 import {
   cancelInstallerDownload,
   downloadInstaller,
   launchInstaller,
-} from './lib/installer-downloader'
-import { getProxySettings, saveProxySettings } from './lib/proxy-settings-service'
-import { detectSystemProxy } from './lib/system-proxy-detector'
+} from '@proma/daemon/lib/installer-downloader'
+import { getProxySettings, saveProxySettings } from '@proma/daemon/lib/proxy-settings-service'
+import { detectSystemProxy } from '@proma/daemon/lib/system-proxy-detector'
 import {
   listAutomations,
   getAutomation,
@@ -318,8 +318,8 @@ import {
   validateExplicitAutomationScheduleFields,
   updateAutomation,
   deleteAutomation,
-} from './lib/automation-manager'
-import { runAutomationNow, broadcastChanged as broadcastAutomationsChanged } from './lib/automation-scheduler'
+} from '@proma/daemon/lib/automation-manager'
+import { runAutomationNow, broadcastChanged as broadcastAutomationsChanged } from '@proma/daemon/lib/automation-scheduler'
 import {
   listTodos,
   getTodo,
@@ -345,15 +345,15 @@ import {
   listPlanningNativeSyncConflicts,
   resolvePlanningNativeSyncConflict,
   savePlanningSyncProfile,
-} from './lib/planning-manager'
-import { broadcastPlanningChanged } from './lib/planning-events'
+} from '@proma/daemon/lib/planning-manager'
+import { broadcastPlanningChanged } from '@proma/daemon/lib/planning-events'
 import {
   getPlanningNativeSyncStatus,
   listPlanningNativeSyncTargets,
   listPlanningNativeConnectionTargets,
   requestPlanningNativeSyncAccess,
-} from './lib/planning-native-sync-service'
-import { runPlanningNativeSync } from './lib/planning-native-sync-coordinator'
+} from '@proma/daemon/lib/planning-native-sync-service'
+import { runPlanningNativeSync } from '@proma/daemon/lib/planning-native-sync-coordinator'
 import {
   listAgentSessions,
   listActiveAgentSessions,
@@ -373,28 +373,28 @@ import {
   searchAgentSessionReferences,
   resolveAgentCwd,
   buildWorktreeClearUpdates,
-} from './lib/agent-session-manager'
-import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, updateAgentSessionLiveCompactControl, resyncLiveCompactForActiveSessions } from './lib/agent-service'
-import { normalizeVisibleEmbeddedSessionIds } from './lib/agent-stream-forwarder'
-import { deleteAgentSessionCompletely, releaseAttachedFileWatchers, releaseDirectoryWatcherIfUnreferenced } from './lib/agent-session-delete'
-import { enableSteward, getStewardConfig, updateStewardConfig } from './lib/steward-service'
-import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled, onStewardWorkerMessage } from './lib/steward-events'
-import { cancelStewardRelay, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from './lib/steward-relay-service'
+} from '@proma/daemon/lib/agent-session-manager'
+import { runAgent, stopAgent, stopAgentAndDrain, saveFilesToAgentSession, saveFilesToWorkspaceFiles, isAgentSessionActive, isAgentSessionBusy, listActiveAgentSessionSnapshots, listQueuedAgentMessages, reserveAgentSessionStart, submitOrEnqueueAgentMessage, cancelAgentQueuedMessage, moveAgentQueuedMessage, rewindAgentSession, setVisibleAgentSession, setVisibleEmbeddedAgentSessions, setAgentSessionLiveCompactEnabled, updateAgentSessionLiveCompactControl, resyncLiveCompactForActiveSessions } from '@proma/daemon/lib/agent-service'
+import { normalizeVisibleEmbeddedSessionIds } from '@proma/daemon/lib/agent-stream-forwarder'
+import { deleteAgentSessionCompletely, releaseAttachedFileWatchers, releaseDirectoryWatcherIfUnreferenced } from '@proma/daemon/lib/agent-session-delete'
+import { enableSteward, getStewardConfig, updateStewardConfig } from '@proma/daemon/lib/steward-service'
+import { onStewardProjectsChanged, onStewardRelaysChanged, onStewardRelaySettled, onStewardWorkerMessage } from '@proma/daemon/lib/steward-events'
+import { cancelStewardRelay, listStewardRelayDtos, processRelayDeliveryOutbox, pruneStewardRelays, toStewardRelayDto } from '@proma/daemon/lib/steward-relay-service'
 import {
   assertStewardOriginSession,
-} from './lib/adapters/pi-steward-tools'
-import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
-import { askUserService } from './lib/agent-ask-user-service'
-import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getBundledCliPath, getBundledDefaultSkillsDir, getConfigDir, getWorkspaceSkillsDir } from './lib/config-paths'
-import { getCachedDefaultAppInfo, saveCachedDefaultAppInfo } from './lib/default-app-cache'
-import { calculateStorageStats, cleanupStorage, cleanupTempFiles, scanOrphanData, cleanupOrphanData } from './lib/storage-service'
+} from '@proma/daemon/lib/adapters/pi-steward-tools'
+import { resolvePathAgainstAgentCwd } from '@proma/daemon/lib/agent-file-path'
+import { askUserService } from '@proma/daemon/lib/agent-ask-user-service'
+import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getBundledCliPath, getBundledDefaultSkillsDir, getConfigDir, getWorkspaceSkillsDir } from '@proma/daemon/lib/config-paths'
+import { getCachedDefaultAppInfo, saveCachedDefaultAppInfo } from '@proma/daemon/lib/default-app-cache'
+import { calculateStorageStats, cleanupStorage, cleanupTempFiles, scanOrphanData, cleanupOrphanData } from '@proma/daemon/lib/storage-service'
 import {
   deleteOldData,
   getDataRootInfo,
   migrateDataRoot,
   preflightDataMigration,
   rollbackDataRoot,
-} from './lib/data-migration-service'
+} from '@proma/daemon/lib/data-migration-service'
 import {
   listAgentWorkspaces,
   listAgentWorkspacesWithProjectRootStatus,
@@ -448,17 +448,17 @@ import {
   detachWorkspaceFile,
   getWorktreeRepos,
   cleanupStaleWorkspaceAttachedPaths,
-} from './lib/agent-workspace-manager'
+} from '@proma/daemon/lib/agent-workspace-manager'
 import {
   assertNotUserGlobalSkill,
   getUserGlobalSkills,
   isUserGlobalSkillSlug,
   readUserGlobalSkillContent,
   setUserGlobalSkillEnabled,
-} from './lib/user-global-skills'
-import { movePathSafely } from './lib/file-move-service'
-import { subscribeWorkspaceMemoryChanges } from './lib/workspace-memory-change-watcher'
-import { deleteMcpCredential, startMcpOAuth, saveMcpApiKey, saveMcpOAuthClientSecret } from './lib/mcp-oauth-service'
+} from '@proma/daemon/lib/user-global-skills'
+import { movePathSafely } from '@proma/daemon/lib/file-move-service'
+import { subscribeWorkspaceMemoryChanges } from '@proma/daemon/lib/workspace-memory-change-watcher'
+import { deleteMcpCredential, startMcpOAuth, saveMcpApiKey, saveMcpOAuthClientSecret } from '@proma/daemon/lib/mcp-oauth-service'
 
 /** Renderer-scoped refcounted subscriptions; disposed on explicit tab cleanup or renderer destruction. */
 const workspaceMemoryWatchSubscriptions = new Map<number, Map<string, { count: number; unsubscribe: () => void }>>()
@@ -528,13 +528,13 @@ import {
   setDefaultPersona,
   importPersonaMarkdown,
   exportPersonaMarkdown,
-} from './lib/persona-manager'
-import { buildSystemPrompt } from './lib/agent-prompt-builder'
+} from '@proma/daemon/lib/persona-manager'
+import { buildSystemPrompt } from '@proma/daemon/lib/agent-prompt-builder'
 import {
   listReleases as listGitHubReleases,
   getReleaseByTag,
-} from './lib/github-release-service'
-import { watchAttachedDirectory } from './lib/workspace-watcher'
+} from '@proma/daemon/lib/github-release-service'
+import { watchAttachedDirectory } from '@proma/daemon/lib/workspace-watcher'
 import {
   getFeishuConfig,
   getDecryptedAppSecret,
@@ -542,24 +542,24 @@ import {
   saveFeishuBotConfig,
   removeFeishuBot,
   getDecryptedBotAppSecret,
-} from './lib/feishu-config'
-import { feishuBridgeManager } from './lib/feishu-bridge-manager'
-import { syncFeishuSyncSleepBlocker } from './lib/feishu-sleep-blocker'
-import { presenceService } from './lib/feishu-presence'
-import { getDingTalkConfig, getDecryptedClientSecret, getDingTalkMultiBotConfig, saveDingTalkBotConfig, removeDingTalkBot, getDecryptedBotClientSecret } from './lib/dingtalk-config'
-import { listShallowDirectory } from './lib/directory-listing'
-import { dingtalkBridgeManager } from './lib/dingtalk-bridge-manager'
-import { redactSensitiveLogValue } from './lib/bridge-log-redaction'
+} from '@proma/daemon/lib/feishu-config'
+import { feishuBridgeManager } from '@proma/daemon/lib/feishu-bridge-manager'
+import { syncFeishuSyncSleepBlocker } from '@proma/daemon/lib/feishu-sleep-blocker'
+import { presenceService } from '@proma/daemon/lib/feishu-presence'
+import { getDingTalkConfig, getDecryptedClientSecret, getDingTalkMultiBotConfig, saveDingTalkBotConfig, removeDingTalkBot, getDecryptedBotClientSecret } from '@proma/daemon/lib/dingtalk-config'
+import { listShallowDirectory } from '@proma/daemon/lib/directory-listing'
+import { dingtalkBridgeManager } from '@proma/daemon/lib/dingtalk-bridge-manager'
+import { redactSensitiveLogValue } from '@proma/daemon/lib/bridge-log-redaction'
 import {
   getSlackSettingsConfig,
   removeSlackBot,
   saveSlackBotConfig,
   toSlackBotSettingsConfig,
-} from './lib/slack-config'
-import { slackBridgeManager } from './lib/slack-bridge-manager'
-import { buildSlackManifest } from './lib/slack/manifest'
-import { getWeChatConfig } from './lib/wechat-config'
-import { wechatBridge } from './lib/wechat-bridge'
+} from '@proma/daemon/lib/slack-config'
+import { slackBridgeManager } from '@proma/daemon/lib/slack-bridge-manager'
+import { buildSlackManifest } from '@proma/daemon/lib/slack/manifest'
+import { getWeChatConfig } from '@proma/daemon/lib/wechat-config'
+import { wechatBridge } from '@proma/daemon/lib/wechat-bridge'
 
 /** 已知编辑器应用名称白名单（macOS） */
 const KNOWN_EDITORS = [
@@ -818,14 +818,14 @@ function getPreviewCandidateBasePaths(options?: FileAccessOptions): string[] | u
 async function resolveFileAccessPath(filePath: string, options?: FileAccessOptions): Promise<string> {
   const [{ resolve }, { resolveFilePath }] = await Promise.all([
     import('node:path'),
-    import('./lib/file-preview-service'),
+    import('@proma/daemon/lib/file-preview-service'),
   ])
   return resolveFilePath(filePath, getPreviewCandidateBasePaths(options)) ?? resolve(filePath)
 }
 
 /** 所有内联预览在注册文件 URL 或读取内容前，都必须验证最终 realpath 的授权范围。 */
 async function resolveAuthorizedPreviewPath(filePath: string, options?: FileAccessOptions): Promise<string | null> {
-  const { isAbsolutePreviewPath, resolveFilePath } = await import('./lib/file-preview-service')
+  const { isAbsolutePreviewPath, resolveFilePath } = await import('@proma/daemon/lib/file-preview-service')
   const candidateBasePaths = (getPreviewCandidateBasePaths(options) ?? [])
     .filter((basePath) => isExplicitPreviewDirectoryPath(basePath, options))
   const resolved = resolveFilePath(filePath, candidateBasePaths)
@@ -1077,7 +1077,7 @@ async function validateAndConditionallyPersistMcp(
   expectedPersistedFingerprint: string,
   expectedRefreshGeneration: number,
 ): Promise<import('@proma/shared').McpConnectionMutationResult> {
-  const { validateMcpServer } = await import('./lib/mcp-validator')
+  const { validateMcpServer } = await import('@proma/daemon/lib/mcp-validator')
   const result = await validateMcpServer(name, candidateEntry, workspaceSlug)
   const verification = {
     success: result.valid,
@@ -3405,7 +3405,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.TEST_MCP_SERVER,
     async (_, workspaceSlug: string, name: string, entry: import('@proma/shared').McpServerEntry): Promise<{ success: boolean; message: string }> => {
-      const { validateMcpServer } = await import('./lib/mcp-validator')
+      const { validateMcpServer } = await import('@proma/daemon/lib/mcp-validator')
       const result = await validateMcpServer(name, entry, workspaceSlug)
       return {
         success: result.valid,
@@ -4208,7 +4208,7 @@ export function registerIpcHandlers(): void {
     async (_, filePath: string, candidateBasePaths?: string[]): Promise<boolean> => {
       const { resolve } = await import('node:path')
       const { existsSync } = await import('node:fs')
-      const { resolveTargetPath } = await import('./lib/file-preview-service')
+      const { resolveTargetPath } = await import('@proma/daemon/lib/file-preview-service')
 
       const resolvedPath = resolveTargetPath(filePath, candidateBasePaths?.length ? candidateBasePaths : undefined)
       if (!existsSync(resolvedPath)) {
@@ -4224,7 +4224,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     'file:resolve-and-read',
     async (_, filePath: string, access?: FileAccessOptions | string[]): Promise<import('@proma/shared').FilePreviewReadResult | null> => {
-      const { resolveAndReadFile } = await import('./lib/file-preview-service')
+      const { resolveAndReadFile } = await import('@proma/daemon/lib/file-preview-service')
       const options = normalizeFileAccessOptions(access)
       const resolved = await resolveAuthorizedPreviewPath(filePath, options)
       return resolved ? resolveAndReadFile(resolved) : null
@@ -4272,7 +4272,7 @@ export function registerIpcHandlers(): void {
     async (_, filePath: string, content: string, access?: FileAccessOptions | string[]): Promise<boolean> => {
       if (typeof content !== 'string') return false
       const { writeFileSync } = await import('node:fs')
-      const { resolveFilePath } = await import('./lib/file-preview-service')
+      const { resolveFilePath } = await import('@proma/daemon/lib/file-preview-service')
       const options = normalizeFileAccessOptions(access)
       const allowedBasePaths = getAllowedCandidateBasePaths(options)
       const resolved = resolveFilePath(filePath, allowedBasePaths)
@@ -4290,7 +4290,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     'file:resolve-markdown-media',
     async (_, markdownFilePath: string, src: string, access?: FileAccessOptions | string[]): Promise<ResolvedFileUrl | null> => {
-      const { resolveMarkdownRelativeMediaPath } = await import('./lib/markdown-media-service')
+      const { resolveMarkdownRelativeMediaPath } = await import('@proma/daemon/lib/markdown-media-service')
       const options = normalizeFileAccessOptions(access)
       const result = resolveMarkdownRelativeMediaPath(markdownFilePath, src, options)
       if (!result) return null
@@ -4349,7 +4349,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     'file:prepare-pdf-preview',
     async (_, filePath: string, access?: FileAccessOptions | string[]): Promise<{ tmpHtmlUrl: string } | null> => {
-      const { preparePdfPreview } = await import('./lib/file-preview-service')
+      const { preparePdfPreview } = await import('@proma/daemon/lib/file-preview-service')
       const options = normalizeFileAccessOptions(access)
       const resolved = await resolveAuthorizedPreviewPath(filePath, options)
       if (!resolved) return null
@@ -4362,7 +4362,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     'file:office-to-html',
     async (_, filePath: string, access?: FileAccessOptions | string[]): Promise<import('@proma/shared').OfficePreviewResult | null> => {
-      const { convertOfficeToHtml } = await import('./lib/file-preview-service')
+      const { convertOfficeToHtml } = await import('@proma/daemon/lib/file-preview-service')
       const options = normalizeFileAccessOptions(access)
       const resolved = await resolveAuthorizedPreviewPath(filePath, options)
       if (!resolved) return null
@@ -4375,7 +4375,7 @@ export function registerIpcHandlers(): void {
     'file:read-binary-base64',
     async (_, filePath: string, access?: FileAccessOptions | string[], maxSize?: number): Promise<string | null> => {
       const { readFileSync, statSync } = await import('node:fs')
-      const { resolveFilePath } = await import('./lib/file-preview-service')
+      const { resolveFilePath } = await import('@proma/daemon/lib/file-preview-service')
       const options = normalizeFileAccessOptions(access)
       // 该接口会把原始文件内容送回 renderer，只允许读取已授权路径；不能接受
       // 预览场景使用的 unrestricted 标志，避免 renderer 借此读取任意本地文件。
@@ -5489,7 +5489,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.GET_SETTINGS,
     async (): Promise<VoiceDictationSettings> => {
-      const { getVoiceDictationSettings } = await import('./lib/voice-dictation-settings-service')
+      const { getVoiceDictationSettings } = await import('@proma/daemon/lib/voice-dictation-settings-service')
       return getVoiceDictationSettings()
     }
   )
@@ -5497,7 +5497,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.UPDATE_SETTINGS,
     async (_, updates: VoiceDictationSettingsUpdate): Promise<VoiceDictationSettings> => {
-      const { updateVoiceDictationSettings } = await import('./lib/voice-dictation-settings-service')
+      const { updateVoiceDictationSettings } = await import('@proma/daemon/lib/voice-dictation-settings-service')
       return updateVoiceDictationSettings(updates)
     }
   )
@@ -5505,8 +5505,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.TEST_CONNECTION,
     async (_, updates?: VoiceDictationSettingsUpdate): Promise<VoiceDictationTestResult> => {
-      const { getVoiceDictationSettings } = await import('./lib/voice-dictation-settings-service')
-      const { testDoubaoAsrConnection } = await import('./lib/doubao-asr-service')
+      const { getVoiceDictationSettings } = await import('@proma/daemon/lib/voice-dictation-settings-service')
+      const { testDoubaoAsrConnection } = await import('@proma/daemon/lib/doubao-asr-service')
       const settings = { ...getVoiceDictationSettings(), ...(updates ?? {}) }
       return testDoubaoAsrConnection(settings)
     }
@@ -5517,7 +5517,7 @@ export function registerIpcHandlers(): void {
     async (event, input?: VoiceDictationToggleInput): Promise<boolean> => {
       const [{ toggleVoiceDictationWindow }, { normalizeVoicePressToTalkRequest }] = await Promise.all([
         import('./lib/voice-dictation-window'),
-        import('./lib/voice-press-to-talk-ownership'),
+        import('@proma/daemon/lib/voice-press-to-talk-ownership'),
       ])
       const sourceWindow = BrowserWindow.fromWebContents(event.sender)
       const sourceInputId = typeof input?.sourceInputId === 'string' && input.sourceInputId.length > 0 && input.sourceInputId.length <= 512
@@ -5532,8 +5532,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.START,
     async (event, input: VoiceDictationStartInput): Promise<void> => {
-      const { getVoiceDictationSettings } = await import('./lib/voice-dictation-settings-service')
-      const { startDoubaoAsrSession } = await import('./lib/doubao-asr-service')
+      const { getVoiceDictationSettings } = await import('@proma/daemon/lib/voice-dictation-settings-service')
+      const { startDoubaoAsrSession } = await import('@proma/daemon/lib/doubao-asr-service')
       const win = BrowserWindow.fromWebContents(event.sender)
       if (!win) throw new Error('语音输入窗口不存在')
       await startDoubaoAsrSession(input.sessionId, getVoiceDictationSettings(), win)
@@ -5543,7 +5543,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.SEND_AUDIO,
     async (_, input: VoiceDictationAudioChunkInput): Promise<void> => {
-      const { sendDoubaoAsrAudio } = await import('./lib/doubao-asr-service')
+      const { sendDoubaoAsrAudio } = await import('@proma/daemon/lib/doubao-asr-service')
       sendDoubaoAsrAudio(input.sessionId, input.data)
     }
   )
@@ -5573,7 +5573,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.STOP,
     async (_, input: VoiceDictationStopInput): Promise<void> => {
-      const { stopDoubaoAsrSession } = await import('./lib/doubao-asr-service')
+      const { stopDoubaoAsrSession } = await import('@proma/daemon/lib/doubao-asr-service')
       await stopDoubaoAsrSession(input.sessionId)
     }
   )
@@ -5581,7 +5581,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.CANCEL,
     async (_, input: VoiceDictationStopInput): Promise<void> => {
-      const { cancelDoubaoAsrSession } = await import('./lib/doubao-asr-service')
+      const { cancelDoubaoAsrSession } = await import('@proma/daemon/lib/doubao-asr-service')
       const { clearVoiceDictationPreview } = await import('./lib/text-output-service')
       clearVoiceDictationPreview(
         input.previewSessionId ?? input.sessionId,
@@ -5595,7 +5595,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.PREVIEW,
     async (_, input: VoiceDictationPreviewInput): Promise<void> => {
-      const { getVoiceDictationSettings } = await import('./lib/voice-dictation-settings-service')
+      const { getVoiceDictationSettings } = await import('@proma/daemon/lib/voice-dictation-settings-service')
       const { previewVoiceDictationText } = await import('./lib/text-output-service')
       previewVoiceDictationText(input, getVoiceDictationSettings())
     }
@@ -5616,7 +5616,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     VOICE_DICTATION_IPC_CHANNELS.COMMIT,
     async (_, input: VoiceDictationCommitInput): Promise<VoiceDictationCommitResult> => {
-      const { getVoiceDictationSettings } = await import('./lib/voice-dictation-settings-service')
+      const { getVoiceDictationSettings } = await import('@proma/daemon/lib/voice-dictation-settings-service')
       const { commitVoiceDictationText } = await import('./lib/text-output-service')
       return commitVoiceDictationText(input, getVoiceDictationSettings())
     }

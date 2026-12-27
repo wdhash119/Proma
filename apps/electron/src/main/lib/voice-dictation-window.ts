@@ -14,14 +14,14 @@ import {
   type VoiceDictationShownEvent,
   type VoicePressToTalkRequest,
 } from '../../types'
-import { getSettings } from './settings-service'
-import { getVoiceDictationSettings } from './voice-dictation-settings-service'
+import { getSettings } from '@proma/daemon/lib/settings-service'
+import { getVoiceDictationSettings } from '@proma/daemon/lib/voice-dictation-settings-service'
 import {
   beginVoiceDictationOutputContext,
   captureVoiceDictationTarget,
   releaseVoiceDictationOutputContext,
 } from './text-output-service'
-import { canStartVoicePressToTalk, canStopVoicePressToTalk, type VoiceDictationLifecycleState } from './voice-press-to-talk-ownership'
+import { canStartVoicePressToTalk, canStopVoicePressToTalk, type VoiceDictationLifecycleState } from '@proma/daemon/lib/voice-press-to-talk-ownership'
 import { getMainWindow } from '../index'
 
 const INDICATOR_WIDTH = 360

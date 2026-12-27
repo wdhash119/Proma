@@ -1,0 +1,2427 @@
+/**
+ * 渠道管理器
+ *
+ * 负责渠道的 CRUD 操作、API Key 加密/解密、连接测试。
+ * 使用 Electron safeStorage 进行 API Key 加密（底层使用 OS 级加密）。
+ * 数据持久化到 ~/.proma/channels.json。
+ */
+
+import { readFileSync, existsSync } from 'node:fs'
+import { decodeSecretString, encodeSecretString, isSecretEncryptionAvailable } from './host-secret-codec'
+import { randomUUID } from 'node:crypto'
+import { getChannelsPath } from './config-paths'
+import type {
+  Channel,
+  ChannelCreateInput,
+  ChannelUpdateInput,
+  ChannelsConfig,
+  ChannelTestResult,
+  ChannelDirectTestInput,
+  ChannelModel,
+  ChannelPlanQuotaResult,
+  ChannelPlanQuotaWindow,
+  CodexOAuthCredentials,
+  GithubCopilotOAuthCredentials,
+  XaiOAuthCredentials,
+  FetchModelsInput,
+  FetchModelsResult,
+  ProviderType,
+  QianwenPlanQuotaCredentials,
+} from '@proma/shared'
+import {
+  extractZhipuCodingTeamApiToken,
+  normalizeModelCapabilityOverrides,
+  parseZhipuTeamCredentials,
+  PROVIDER_DEFAULT_URLS,
+  parseCodexCredentials,
+  serializeCodexCredentials,
+  isCodexCredentialExpired,
+  parseGithubCopilotCredentials,
+  serializeGithubCopilotCredentials,
+  isGithubCopilotCredentialExpired,
+  parseXaiCredentials,
+  serializeXaiCredentials,
+  isXaiCredentialExpired,
+  isQianwenTokenPlanProvider,
+  parseQianwenPlanQuotaCredentials,
+} from '@proma/shared'
+import { refreshCodexOAuth } from './codex-oauth-service'
+import { refreshGithubCopilotOAuth } from './github-copilot-oauth-service'
+import { refreshXaiOAuth } from './xai-oauth-service'
+import { parseMiniMaxPlanQuotaResponse, resolveMiniMaxPlanQuotaUrl } from './minimax-plan-quota'
+import {
+  isOfficialOpenCodeGoBaseUrl,
+  parseOpenCodeGoPlanQuotaResponse,
+  resolveOpenCodeGoModelsUrl,
+  resolveOpenCodeGoPlanQuotaUrl,
+} from './opencode-go-plan-quota'
+import { refreshXaiOAuthCredentialsSerial, rememberXaiOAuthCredentials } from './xai-oauth-credentials'
+import { parseCodexPlanQuotaResponse } from './codex-plan-quota'
+import { queryGithubCopilotPlanQuota } from './github-copilot-plan-quota'
+import { queryQianwenPlanQuota, invalidateQianwenDerivedToken } from './qianwen-plan-quota'
+import { triggerQianwenAutoRenewIfNeeded } from './qianwen-quota-auto-renew'
+import { listCodexModels, listGithubCopilotModels, listXaiModels } from './adapters/kernel-model-registry'
+import { getFetchFn } from './proxy-fetch'
+import { getEffectiveProxyUrl } from './proxy-settings-service'
+import {
+  getPromaUserAgent,
+  migrateCompatibleChannelBaseUrl,
+  normalizeBaseUrl,
+  resolveAnthropicMessagesUrl,
+  resolveAnthropicModelsUrl,
+  resolveOpenAIModelsUrl,
+} from '@proma/core'
+import { normalizeHttpResponse, normalizeRequestError } from './channel-test-error'
+import { writeJsonFileAtomic } from './safe-file'
+import { tryGetHostPlatform } from '@proma/host-platform'
+
+/** 当前应用版本（宿主注入；纯 Bun/无宿主时回退 0.0.0）。 */
+function getPromaAppVersion(): string {
+  return tryGetHostPlatform()?.runtime.appVersion ?? '0.0.0'
+}
+
+/** 当前配置版本 */
+const CONFIG_VERSION = 7
+const RETIRED_VOLCENGINE_PROVIDERS = new Set<string>(['doubao', 'ark-coding-plan'])
+
+/** 连接测试 / 模型拉取的统一超时时间 */
+const CHANNEL_TEST_TIMEOUT_MS = 15_000
+// ChatGPT backend 首次经代理 / Cloudflare 建连可能超过普通模型探测的 15 秒。
+const CODEX_PLAN_QUOTA_TIMEOUT_MS = 30_000
+const DEEPSEEK_PRESET_MODELS: ChannelModel[] = [
+  { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', enabled: true },
+  { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', enabled: true },
+  { id: 'deepseek-flash', name: 'DeepSeek Flash', enabled: true },
+  { id: 'deepseek-v4-flash-vision-exp', name: 'DeepSeek V4 Flash Vision Exp', enabled: true },
+]
+const KIMI_PRESET_MODELS: ChannelModel[] = [
+  { id: 'kimi-k3', name: 'Kimi K3', enabled: true },
+  { id: 'kimi-k2.6', name: 'Kimi K2.6', enabled: true },
+]
+const XIAOMI_PRESET_MODELS: ChannelModel[] = [
+  { id: 'mimo-v2.6-pro', name: 'MiMo V2.6 Pro', enabled: true },
+  { id: 'mimo-v2.6-flash', name: 'MiMo V2.6 Flash', enabled: true },
+  // 官方限流为定制服务，默认不勾选，用户按需启用。
+  { id: 'mimo-v2.6-pro-ultraspeed', name: 'MiMo V2.6 Pro UltraSpeed', enabled: false },
+]
+const QWEN_TOKEN_PLAN_PRESET_MODELS: ChannelModel[] = [
+  { id: 'qwen3.8-max-preview', name: 'Qwen3.8 Max Preview', enabled: true },
+  { id: 'qwen3.7-max', name: 'Qwen3.7 Max', enabled: true },
+  { id: 'qwen3.7-flash', name: 'Qwen3.7 Flash', enabled: true },
+  { id: 'qwen3.6-flash', name: 'Qwen3.6 Flash', enabled: true },
+]
+/**
+ * 千问AI平台 API（按量计费）预设文本模型。
+ * OpenAI 兼容端点支持 GET /models 实时拉取；Anthropic 端点未开放模型列表，用此预设兜底。
+ */
+const QIANWEN_API_PRESET_MODELS: ChannelModel[] = [
+  { id: 'qwen3.8-max', name: 'Qwen3.8 Max', enabled: true },
+  { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', enabled: true },
+  { id: 'qwen3.7-max', name: 'Qwen3.7 Max', enabled: true },
+  { id: 'qwen3.7-plus', name: 'Qwen3.7 Plus', enabled: true },
+  { id: 'qwen3.6-flash', name: 'Qwen3.6 Flash', enabled: true },
+]
+/**
+ * 千问AI平台 Token Plan 预设模型（仅文本生成类，含平台路由的第三方模型）。
+ * 个人版/团队版专属 API Key 与按量计费 Key 不通用；auto 为平台智能路由模型。
+ * qwen4-max-preview 为限时预览权益，默认不勾选，用户按需启用。
+ */
+const QIANWEN_TOKEN_PLAN_PRESET_MODELS: ChannelModel[] = [
+  { id: 'auto', name: 'Auto (智能路由)', enabled: true },
+  { id: 'qwen4-max', name: 'Qwen4 Max', enabled: true },
+  { id: 'qwen4-max-preview', name: 'Qwen4 Max Preview', enabled: false },
+  { id: 'qwen3.8-max', name: 'Qwen3.8 Max', enabled: true },
+  { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', enabled: true },
+  { id: 'qwen3.7-max', name: 'Qwen3.7 Max', enabled: false },
+  { id: 'qwen3.7-plus', name: 'Qwen3.7 Plus', enabled: false },
+  { id: 'qwen3.6-flash', name: 'Qwen3.6 Flash', enabled: true },
+  { id: 'glm-5.3', name: 'GLM-5.3', enabled: false },
+  { id: 'glm-5.2', name: 'GLM-5.2', enabled: false },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', enabled: false },
+  { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', enabled: false },
+]
+/**
+ * 一次性模型候选更新。每个更新使用独立 ID，避免新增模型时重新加入用户已删除的旧候选。
+ * 更新独立于 config schema version，商业版等更高版本配置也能安全收到 OSS 新模型。
+ */
+const PRESET_MODEL_CANDIDATE_UPDATES: readonly {
+  id: string
+  candidates?: Partial<Record<ProviderType, readonly ChannelModel[]>>
+  nameCorrections?: Partial<Record<ProviderType, readonly {
+    id: string
+    from: string
+    to: string
+  }[]>>
+}[] = [
+  {
+    id: 'deepseek-flash-v1',
+    candidates: {
+      deepseek: [
+        { id: 'deepseek-flash', name: 'DeepSeek Flash', enabled: false },
+      ],
+    },
+  },
+  {
+    id: 'model-candidates-v3',
+    candidates: {
+      deepseek: [
+        { id: 'deepseek-v4-flash-vision-exp', name: 'DeepSeek V4 Flash Vision Exp', enabled: false },
+      ],
+      zhipu: [
+        { id: 'glm-5.3', name: 'GLM-5.3', enabled: false },
+        { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', enabled: false },
+      ],
+      'zhipu-coding': [
+        { id: 'glm-5.3', name: 'GLM-5.3', enabled: false },
+        { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', enabled: false },
+      ],
+      'zhipu-coding-team': [
+        { id: 'glm-5.3', name: 'GLM-5.3', enabled: false },
+        { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', enabled: false },
+      ],
+    },
+  },
+  {
+    // 已应用 model-candidates-v3 的存量渠道也必须收到 FlashX。
+    id: 'model-candidates-v4',
+    candidates: {
+      zhipu: [
+        { id: 'glm-5.3-flashx', name: 'GLM-5.3-FlashX', enabled: false },
+      ],
+      'zhipu-coding': [
+        { id: 'glm-5.3-flashx', name: 'GLM-5.3-FlashX', enabled: false },
+      ],
+      'zhipu-coding-team': [
+        { id: 'glm-5.3-flashx', name: 'GLM-5.3-FlashX', enabled: false },
+      ],
+    },
+  },
+  {
+    id: 'openai-codex-gpt-6-astra-v1',
+    candidates: {
+      // Codex 登录/拉取会启用全部精选模型；存量渠道迁移保持同一语义。
+      'openai-codex': [
+        { id: 'gpt-6-astra', name: 'GPT-6 Astra', enabled: true },
+      ],
+    },
+  },
+  {
+    id: 'openai-codex-gpt-6-astra-display-name-v1',
+    nameCorrections: {
+      // 只修正曾发布过的错误默认名，保留用户自定义名称和 enabled 状态。
+      'openai-codex': [
+        { id: 'gpt-6-astra', from: 'GPT-6-Astra', to: 'GPT-6 Astra' },
+      ],
+    },
+  },
+  {
+    id: 'openai-codex-gpt-6-sol-luna-v1',
+    candidates: {
+      'openai-codex': [
+        { id: 'gpt-6-sol', name: 'GPT-6 Sol', enabled: true },
+        { id: 'gpt-6-luna', name: 'GPT-6 Luna', enabled: true },
+      ],
+    },
+  },
+  {
+    // 小米 MiMo-V2.6 系列（2026-09-22 发布，1M 上下文）；v2.5 系列于 2026-10-21 下线，
+    // 仅以候选形式补充新模型，不改动存量渠道已启用的旧模型。
+    id: 'xiaomi-mimo-v2-6-v1',
+    candidates: {
+      xiaomi: [
+        { id: 'mimo-v2.6-pro', name: 'MiMo V2.6 Pro', enabled: true },
+        { id: 'mimo-v2.6-flash', name: 'MiMo V2.6 Flash', enabled: true },
+        { id: 'mimo-v2.6-pro-ultraspeed', name: 'MiMo V2.6 Pro UltraSpeed', enabled: false },
+      ],
+      'xiaomi-token-plan': [
+        { id: 'mimo-v2.6-pro', name: 'MiMo V2.6 Pro', enabled: true },
+        { id: 'mimo-v2.6-flash', name: 'MiMo V2.6 Flash', enabled: true },
+        { id: 'mimo-v2.6-pro-ultraspeed', name: 'MiMo V2.6 Pro UltraSpeed', enabled: false },
+      ],
+    },
+  },
+]
+
+/**
+ * 为连接测试 / 模型拉取请求统一附加超时信号。
+ * 避免供应商不响应时请求无限挂起。
+ */
+function withTimeout(init: RequestInit, timeoutMs = CHANNEL_TEST_TIMEOUT_MS): RequestInit {
+  return { ...init, signal: AbortSignal.timeout(timeoutMs) }
+}
+
+function cloneModels(models: ChannelModel[]): ChannelModel[] {
+  return models.map((model) => ({ ...model }))
+}
+
+function createPresetModelsResult(
+  providerName: string,
+  models: ChannelModel[],
+  reason = '未开放模型列表端点',
+): FetchModelsResult {
+  return {
+    success: true,
+    message: `${providerName} ${reason}，已加载 ${models.length} 个预设模型`,
+    models: cloneModels(models),
+  }
+}
+
+function resolveFirstTestModelId(models?: ChannelModel[]): string | undefined {
+  return models?.find((model) => model.enabled)?.id ?? models?.[0]?.id
+}
+
+function resolveDeepSeekTestModelId(modelId?: string, models?: ChannelModel[]): string {
+  const explicitModelId = modelId?.trim()
+  if (explicitModelId) return explicitModelId
+  return resolveFirstTestModelId(models) ?? DEEPSEEK_PRESET_MODELS[0]!.id
+}
+
+function resolveKimiTestModelId(modelId?: string, models?: ChannelModel[]): string {
+  const explicitModelId = modelId?.trim()
+  if (explicitModelId) return explicitModelId
+  return resolveFirstTestModelId(models) ?? KIMI_PRESET_MODELS[0]!.id
+}
+
+function resolveXiaomiTestModelId(modelId?: string, models?: ChannelModel[]): string {
+  const explicitModelId = modelId?.trim()
+  if (explicitModelId) return explicitModelId
+  return resolveFirstTestModelId(models) ?? XIAOMI_PRESET_MODELS[0]!.id
+}
+
+function resolveQwenTokenPlanTestModelId(modelId?: string, models?: ChannelModel[]): string {
+  const explicitModelId = modelId?.trim()
+  if (explicitModelId) return explicitModelId
+  return resolveFirstTestModelId(models) ?? QWEN_TOKEN_PLAN_PRESET_MODELS[0]!.id
+}
+
+function resolveQianwenTestModelId(
+  modelId: string | undefined,
+  models: ChannelModel[] | undefined,
+  presets: ChannelModel[],
+): string {
+  const explicitModelId = modelId?.trim()
+  if (explicitModelId) return explicitModelId
+  return resolveFirstTestModelId(models) ?? presets[0]!.id
+}
+
+function resolveDeepSeekModelsUrl(baseUrl: string): string {
+  return `${new URL(baseUrl.trim()).origin}/models`
+}
+
+function resolveKimiModelsUrl(baseUrl: string): string {
+  const origin = new URL(baseUrl.trim()).origin
+  return `${origin}/v1/models`
+}
+
+function inferProviderFromBaseUrl(provider: ProviderType, baseUrl: string): ProviderType {
+  try {
+    const parsedUrl = new URL(baseUrl.trim())
+    const hostname = parsedUrl.hostname
+    if (hostname === 'token-plan.cn-beijing.maas.aliyuncs.com') {
+      return 'qwen-token-plan'
+    }
+    // 千问AI平台：同一域名下按路径区分 OpenAI 兼容与 Anthropic 兼容端点。
+    if (hostname === 'token-plan.maas.qianwenaiapi.com') {
+      return parsedUrl.pathname.startsWith('/compatible-mode') ? 'qianwen-token-plan-openai' : 'qianwen-token-plan'
+    }
+    if (hostname === 'maas.qianwenaiapi.com') {
+      return parsedUrl.pathname.startsWith('/apps/anthropic') ? 'qianwen-anthropic' : 'qianwen'
+    }
+    if (hostname.startsWith('token-plan-') && hostname.endsWith('.xiaomimimo.com')) {
+      return 'xiaomi-token-plan'
+    }
+    if (hostname === 'api.xiaomimimo.com') {
+      return 'xiaomi'
+    }
+    if (hostname === 'api.moonshot.cn' || hostname === 'api.moonshot.ai') {
+      return 'kimi-api'
+    }
+    if (hostname === 'opencode.ai' && (parsedUrl.pathname.startsWith('/inference/go') || parsedUrl.pathname.startsWith('/zen/go'))) {
+      return 'opencode-go-openai'
+    }
+    return provider
+  } catch {
+    return provider
+  }
+}
+
+/**
+ * 将渠道配置迁移到最新 schema 版本。
+ *
+ * v1 → v2：custom / anthropic-compatible 两类通用兼容渠道的 baseUrl 语义从「Base URL（运行时
+ * 自动补端点后缀）」改为「完整请求地址（原样使用）」。把存量 baseUrl 一次性补全为旧版本实际
+ * 请求过的完整端点，使升级后的运行时行为与升级前保持一致。详见 migrateCompatibleChannelBaseUrl。
+ *
+ * v2 → v3：重命名内置火山方舟渠道。仅更新仍使用旧默认名称的渠道，保留用户自定义名称。
+ *
+ * v3 → v4：将豆包 API 的默认展示名更新为火山引擎 API。
+ *
+ * v4 → v5：将使用默认 DashScope Anthropic 兼容端点的通义千问渠道切换为 OpenAI 兼容端点。
+ * 自定义 Anthropic 端点不自动迁移，避免改变用户明确配置的请求协议。
+ *
+ * v5 → v6：历史版本曾清理旧版 OpenCode Go 渠道；现已按官方 Console Go 规范重新支持，不再清理。
+ *
+ * v6 → v7：删除火山方舟 Token Plan 与 Agent Plan 存量渠道；火山引擎 API 保留。
+ *
+ * @returns 迁移后的配置；`changed` 标记是否发生实际变更（决定是否需要回写文件）
+ */
+function migrateConfig(config: ChannelsConfig): { config: ChannelsConfig; changed: boolean } {
+  const version = config.version ?? 1
+  const retainedChannels = config.channels.filter((channel) => {
+    if (RETIRED_VOLCENGINE_PROVIDERS.has(channel.provider)) {
+      console.warn(`[渠道管理] 已移除下线的火山方舟套餐渠道: ${channel.name} (${channel.id}, ${channel.provider})`)
+      return false
+    }
+    return true
+  })
+  const removedLegacyChannel = retainedChannels.length !== config.channels.length
+  if (version >= CONFIG_VERSION) {
+    return removedLegacyChannel
+      ? { config: { ...config, channels: retainedChannels }, changed: true }
+      : { config, changed: false }
+  }
+
+  const channels = retainedChannels.map((channel) => {
+    let migratedChannel = channel
+    if (version < 2 && (channel.provider === 'custom' || channel.provider === 'anthropic-compatible')) {
+      const migratedUrl = migrateCompatibleChannelBaseUrl(channel.baseUrl, channel.provider)
+      if (migratedUrl !== channel.baseUrl) {
+        console.log(
+          `[渠道管理] v${version}→v2 迁移渠道 ${channel.name} (${channel.provider}) Base URL: ${channel.baseUrl} → ${migratedUrl}`,
+        )
+        migratedChannel = { ...migratedChannel, baseUrl: migratedUrl }
+      }
+    }
+    if (version < 4 && migratedChannel.provider === 'doubao-api' && migratedChannel.name === '豆包 API') {
+      migratedChannel = { ...migratedChannel, name: '火山引擎 API' }
+    }
+    if (version < 5
+      && migratedChannel.provider === 'qwen-anthropic'
+      && normalizeBaseUrl(migratedChannel.baseUrl) === normalizeBaseUrl(PROVIDER_DEFAULT_URLS['qwen-anthropic'])) {
+      console.log(
+        `[渠道管理] v${version}→v5 迁移渠道 ${migratedChannel.name}：通义千问 Anthropic 兼容端点 → OpenAI 兼容端点`,
+      )
+      migratedChannel = {
+        ...migratedChannel,
+        provider: 'qwen',
+        baseUrl: PROVIDER_DEFAULT_URLS.qwen,
+      }
+    }
+    return migratedChannel
+  })
+
+  return { config: { ...config, version: Math.max(version, CONFIG_VERSION), channels }, changed: true }
+}
+
+/**
+ * 应用尚未执行的一次性模型候选更新。更新 ID 不依赖 schema version，以兼容由其他版本写入的更高配置版本。
+ */
+function applyPresetModelCandidateUpdates(config: ChannelsConfig): { config: ChannelsConfig; changed: boolean } {
+  const appliedUpdates = new Set(config.appliedPresetModelUpdates ?? [])
+  let channels = config.channels
+  let changed = false
+
+  for (const update of PRESET_MODEL_CANDIDATE_UPDATES) {
+    if (appliedUpdates.has(update.id)) continue
+
+    channels = channels.map((channel) => {
+      const candidates = update.candidates?.[channel.provider] ?? []
+      const nameCorrections = update.nameCorrections?.[channel.provider] ?? []
+      if (candidates.length === 0 && nameCorrections.length === 0) return channel
+
+      // 模型 ID 在 Pi 运行时按大小写不敏感处理；迁移也保持相同语义，避免旧配置的
+      // 大小写或多余空白变体被重复添加为独立候选。
+      const normalizeModelId = (modelId: string) => modelId.trim().toLowerCase()
+      const existingModelIds = new Set(channel.models.map((model) => normalizeModelId(model.id)))
+      const missingCandidates = candidates.filter((model) => !existingModelIds.has(normalizeModelId(model.id)))
+      let models = missingCandidates.length > 0
+        ? [...channel.models, ...cloneModels(missingCandidates)]
+        : channel.models
+
+      if (missingCandidates.length > 0) {
+        console.log(
+          `[渠道管理] 预设更新 ${update.id} 为渠道 ${channel.name} (${channel.provider}) 添加 ${missingCandidates.length} 个候选模型`,
+        )
+      }
+
+      const correctionById = new Map(nameCorrections.map((correction) => [correction.id, correction]))
+      let correctedNames = 0
+      models = models.map((model) => {
+        const correction = correctionById.get(model.id)
+        if (!correction || model.name !== correction.from) return model
+        correctedNames += 1
+        return { ...model, name: correction.to }
+      })
+
+      if (correctedNames > 0) {
+        console.log(
+          `[渠道管理] 预设更新 ${update.id} 为渠道 ${channel.name} (${channel.provider}) 修正 ${correctedNames} 个模型显示名`,
+        )
+      }
+
+      if (missingCandidates.length === 0 && correctedNames === 0) return channel
+      return { ...channel, models }
+    })
+
+    appliedUpdates.add(update.id)
+    changed = true
+  }
+
+  if (!changed) return { config, changed: false }
+  return {
+    config: {
+      ...config,
+      channels,
+      appliedPresetModelUpdates: [...appliedUpdates],
+    },
+    changed: true,
+  }
+}
+
+/**
+ * 读取渠道配置文件
+ *
+ * 读取时自动将旧版本配置迁移到 CONFIG_VERSION，并在发生变更时回写。
+ */
+function readConfig(): ChannelsConfig {
+  const configPath = getChannelsPath()
+
+  if (!existsSync(configPath)) {
+    return { version: CONFIG_VERSION, channels: [] }
+  }
+
+  try {
+    const raw = readFileSync(configPath, 'utf-8')
+    const parsed = JSON.parse(raw) as ChannelsConfig
+    const schemaMigration = migrateConfig(parsed)
+    const presetModelUpdate = applyPresetModelCandidateUpdates(schemaMigration.config)
+    const config = presetModelUpdate.config
+    if (schemaMigration.changed || presetModelUpdate.changed) {
+      writeConfig(config)
+      console.log('[渠道管理] 渠道配置已迁移并持久化')
+    }
+    return config
+  } catch (error) {
+    console.error('[渠道管理] 读取配置文件失败:', error)
+    return { version: CONFIG_VERSION, channels: [] }
+  }
+}
+
+/**
+ * 写入渠道配置文件
+ */
+function writeConfig(config: ChannelsConfig): void {
+  const configPath = getChannelsPath()
+
+  try {
+    writeJsonFileAtomic(configPath, config)
+  } catch (error) {
+    console.error('[渠道管理] 写入配置文件失败:', error)
+    throw new Error('写入渠道配置失败')
+  }
+}
+
+/**
+ * 加密 API Key
+ *
+ * 使用 Electron safeStorage 加密，底层使用：
+ * - macOS: Keychain
+ * - Windows: DPAPI
+ * - Linux: Secret Service API
+ *
+ * @returns base64 编码的加密字符串
+ */
+function encryptApiKey(plainKey: string): string {
+  if (!isSecretEncryptionAvailable()) {
+    console.warn('[渠道管理] safeStorage 加密不可用，将以明文存储')
+    return plainKey
+  }
+
+  return encodeSecretString(plainKey)
+}
+
+/**
+ * 解密 API Key
+ *
+ * @param encryptedKey base64 编码的加密字符串或 proma-enc:v2 信封
+ * @returns 明文 API Key
+ */
+function decryptKey(encryptedKey: string): string {
+  if (!isSecretEncryptionAvailable()) {
+    // 如果加密不可用，假设存储的是明文
+    return encryptedKey
+  }
+
+  try {
+    return decodeSecretString(encryptedKey)
+  } catch (error) {
+    console.error('[渠道管理] 解密 API Key 失败:', error)
+    throw new Error('解密 API Key 失败')
+  }
+}
+
+/**
+ * 获取所有渠道
+ *
+ * 返回的渠道中 apiKey 保持加密状态。
+ * 首次调用时，如果没有任何 DeepSeek 渠道，自动创建预设渠道。
+ */
+export function listChannels(): Channel[] {
+  const config = readConfig()
+
+  // 首次使用：如果没有 DeepSeek 渠道，自动创建预设
+  const hasDeepSeek = config.channels.some(
+    (c) => c.provider === 'deepseek' || c.baseUrl.includes('api.deepseek.com'),
+  )
+  if (!hasDeepSeek) {
+    const now = Date.now()
+    const presetChannel: Channel = {
+      id: randomUUID(),
+      name: 'DeepSeek',
+      provider: 'deepseek',
+      baseUrl: PROVIDER_DEFAULT_URLS.deepseek,
+      apiKey: encryptApiKey(''),
+      models: cloneModels(DEEPSEEK_PRESET_MODELS),
+      enabled: false,
+      createdAt: now,
+      updatedAt: now,
+    }
+    config.channels.push(presetChannel)
+    writeConfig(config)
+    console.log('[渠道管理] 已自动创建 DeepSeek 预设渠道')
+    return config.channels
+  }
+
+  return config.channels
+}
+
+/**
+ * 按 ID 获取渠道
+ *
+ * 返回的渠道中 apiKey 保持加密状态。
+ */
+export function getChannelById(id: string): Channel | undefined {
+  const config = readConfig()
+  return config.channels.find((c) => c.id === id)
+}
+
+/** 规范化模型列表中的手动能力覆盖：非法字段丢弃，无有效覆盖时移除该键。 */
+function sanitizeChannelModels(models: ChannelModel[]): ChannelModel[] {
+  return models.map((model) => {
+    const next = { ...model }
+    const capabilities = normalizeModelCapabilityOverrides(next.capabilities)
+    if (capabilities) next.capabilities = capabilities
+    else delete next.capabilities
+    return next
+  })
+}
+
+/**
+ * 创建新渠道
+ *
+ * @param input 渠道创建数据（apiKey 为明文，会自动加密）
+ * @returns 创建后的渠道（apiKey 为加密态）
+ */
+export function createChannel(input: ChannelCreateInput): Channel {
+  const config = readConfig()
+  const now = Date.now()
+
+  const channel: Channel = {
+    id: randomUUID(),
+    name: input.name,
+    provider: input.provider,
+    baseUrl: input.baseUrl,
+    apiKey: encryptApiKey(input.apiKey),
+    models: sanitizeChannelModels(input.models),
+    enabled: input.enabled,
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  config.channels.push(channel)
+  writeConfig(config)
+
+  console.log(`[渠道管理] 已创建渠道: ${channel.name} (${channel.id})`)
+  return channel
+}
+
+/**
+ * 更新渠道
+ *
+ * @param id 渠道 ID
+ * @param input 更新数据（apiKey 为明文，空字符串表示不更新）
+ * @returns 更新后的渠道
+ */
+export function updateChannel(id: string, input: ChannelUpdateInput): Channel {
+  const config = readConfig()
+  const index = config.channels.findIndex((c) => c.id === id)
+
+  if (index === -1) {
+    throw new Error(`渠道不存在: ${id}`)
+  }
+
+  const existing = config.channels[index]!
+
+  // 额度查询凭据只属于千问 Token Plan：provider 改为其他类型时自动移除，
+  // 非千问渠道显式传入非空凭据则直接拒绝，避免它被秘密写进无关渠道。
+  const nextProvider = input.provider ?? existing.provider
+  const requestedPlanQuotaCredential = input.planQuotaCredential
+  if (requestedPlanQuotaCredential !== undefined
+    && requestedPlanQuotaCredential !== null
+    && requestedPlanQuotaCredential !== ''
+    && !isQianwenTokenPlanProvider(nextProvider)) {
+    throw new Error('只有千问 Token Plan 渠道可以保存额度查询凭据')
+  }
+  const planQuotaCredential: string | undefined = requestedPlanQuotaCredential === null
+    || requestedPlanQuotaCredential === ''
+    || !isQianwenTokenPlanProvider(nextProvider)
+    ? undefined
+    : requestedPlanQuotaCredential !== undefined
+      ? encryptApiKey(requestedPlanQuotaCredential)
+      // undefined 保留已保存的登录，避免表单自动保存意外清除。
+      : existing.planQuotaCredential
+
+  const updated: Channel = {
+    ...existing,
+    name: input.name ?? existing.name,
+    provider: nextProvider,
+    baseUrl: input.baseUrl ?? existing.baseUrl,
+    apiKey: input.apiKey ? encryptApiKey(input.apiKey) : existing.apiKey,
+    models: input.models ? sanitizeChannelModels(input.models) : existing.models,
+    enabled: input.enabled ?? existing.enabled,
+    updatedAt: Date.now(),
+  }
+  if (planQuotaCredential !== undefined) updated.planQuotaCredential = planQuotaCredential
+  else delete updated.planQuotaCredential
+
+  // 自动续期开关只属于千问 Token Plan；provider 改为其他类型时一并清除。
+  const planQuotaAutoRenew = isQianwenTokenPlanProvider(nextProvider)
+    ? input.planQuotaAutoRenew ?? existing.planQuotaAutoRenew
+    : undefined
+  if (planQuotaAutoRenew !== undefined) updated.planQuotaAutoRenew = planQuotaAutoRenew
+  else delete updated.planQuotaAutoRenew
+
+  config.channels[index] = updated
+  writeConfig(config)
+
+  console.log(`[渠道管理] 已更新渠道: ${updated.name} (${updated.id})`)
+  return updated
+}
+
+/**
+ * 删除渠道
+ */
+export function deleteChannel(id: string): void {
+  const config = readConfig()
+  const index = config.channels.findIndex((c) => c.id === id)
+
+  if (index === -1) {
+    throw new Error(`渠道不存在: ${id}`)
+  }
+
+  const removed = config.channels.splice(index, 1)[0]!
+  writeConfig(config)
+  // 派生额度凭证只驻留内存：删除渠道时一并清除，避免旧 access token 留到进程结束。
+  invalidateQianwenDerivedToken(removed.id)
+
+  console.log(`[渠道管理] 已删除渠道: ${removed.name} (${removed.id})`)
+}
+
+/**
+ * 解密渠道的 API Key
+ *
+ * 仅在用户需要查看时调用。
+ */
+export function decryptApiKey(channelId: string): string {
+  const config = readConfig()
+  const channel = config.channels.find((c) => c.id === channelId)
+
+  if (!channel) {
+    throw new Error(`渠道不存在: ${channelId}`)
+  }
+
+  return decryptKey(channel.apiKey)
+}
+
+/**
+ * 进行中的 codex token 刷新（按 channelId 去重）。
+ *
+ * 多个 Agent 会话可能并发触发同一渠道的 token 刷新；若不去重会造成对
+ * OpenAI token 端点的重复请求，且后写覆盖先写。此 Map 保证同一渠道同一时刻
+ * 只有一次刷新在飞行，其余调用复用同一 Promise。对应 memory 里记过的
+ * 「OAuth 刷新需并发锁」经验。
+ */
+const inflightCodexRefresh = new Map<string, Promise<CodexOAuthCredentials>>()
+
+/**
+ * 后台凭据回写后广播渠道变更。
+ *
+ * OAuth 刷新与凭据续期都是主进程自行写盘，调用方没有任何 invoke 能把结果回传
+ * 渲染层；不广播时设置页与模型选择器会一直显示旧凭据（例如仍提示「登录已过期」）。
+ *
+ * 用动态导入而非静态 import：广播模块依赖 electron.BrowserWindow，而本模块的
+ * 纯逻辑单测经常只 mock safeStorage 等少量导出，静态引入会在链接期把测试拖挂。
+ * 广播失败只意味着界面刷新推迟到下次读盘，绝不能让它把已成功的凭据保存记成失败。
+ */
+function notifyChannelChanged(channelId: string): void {
+  void import('./channel-events')
+    .then(({ broadcastChannelChanged }) => broadcastChannelChanged(channelId))
+    .catch((error: unknown) => {
+      console.warn('[渠道管理] 渠道变更广播失败，界面刷新将延后:', channelId, error)
+    })
+}
+
+/** 保存 Pi 或 Proma 刷新后的完整 Codex OAuth 凭据。 */
+export function persistCodexOAuthCredentials(channelId: string, credentials: CodexOAuthCredentials): void {
+  const channel = getChannelById(channelId)
+  if (!channel || channel.provider !== 'openai-codex') {
+    throw new Error(`Codex 渠道不存在或类型不匹配: ${channelId}`)
+  }
+
+  const existing = parseCodexCredentials(decryptKey(channel.apiKey))
+  const merged = {
+    ...credentials,
+    accountId: credentials.accountId ?? existing?.accountId,
+  }
+  updateChannel(channelId, { apiKey: serializeCodexCredentials(merged) })
+  // 必须在写盘成功之后广播：渲染层收到事件就会立刻回读渠道列表。
+  notifyChannelChanged(channelId)
+}
+
+/**
+ * 解析渠道存储的 ChatGPT (Codex) OAuth 凭据，按需刷新并回写。
+ * Pi runtime 必须接收完整 credential，才能在长时间运行时按真实 expires 刷新 token。
+ */
+export async function resolveCodexOAuthCredentials(channelId: string): Promise<CodexOAuthCredentials> {
+  const config = readConfig()
+  const channel = config.channels.find((c) => c.id === channelId)
+  if (!channel) {
+    throw new Error(`渠道不存在: ${channelId}`)
+  }
+
+  const credentials = parseCodexCredentials(decryptKey(channel.apiKey))
+  if (!credentials) {
+    throw new Error('ChatGPT 登录凭据无效或缺失，请重新登录')
+  }
+
+  if (!isCodexCredentialExpired(credentials)) {
+    return credentials
+  }
+
+  const existing = inflightCodexRefresh.get(channelId)
+  if (existing) return existing
+
+  const refreshPromise = (async (): Promise<CodexOAuthCredentials> => {
+    try {
+      const refreshed = await refreshCodexOAuth(credentials.refresh)
+      const merged = {
+        ...refreshed,
+        accountId: refreshed.accountId ?? credentials.accountId,
+      }
+      persistCodexOAuthCredentials(channelId, merged)
+      return merged
+    } finally {
+      inflightCodexRefresh.delete(channelId)
+    }
+  })()
+
+  inflightCodexRefresh.set(channelId, refreshPromise)
+  return refreshPromise
+}
+
+/** 返回当前有效的 Codex access token，兼容只需要 bearer token 的调用方。 */
+async function resolveCodexAccessToken(channelId: string): Promise<string> {
+  return (await resolveCodexOAuthCredentials(channelId)).access
+}
+
+/** 同一 GitHub Copilot 渠道的 refresh 去重。 */
+const inflightGithubCopilotRefresh = new Map<string, Promise<GithubCopilotOAuthCredentials>>()
+
+/**
+ * 条件回写刷新凭据：当前渠道仍是启动时的凭据才更新。
+ *
+ * 该操作没有 await，因此同一运行时的回调会在 JavaScript 事件循环中顺序执行；
+ * 重新登录后旧会话的快照不再匹配，无法覆盖新账号。
+ */
+export function persistGithubCopilotOAuthCredentials(
+  channelId: string,
+  credentials: GithubCopilotOAuthCredentials,
+  expectedCredentials: GithubCopilotOAuthCredentials,
+): boolean {
+  const channel = getChannelById(channelId)
+  if (!channel || channel.provider !== 'github-copilot') {
+    throw new Error(`GitHub Copilot 渠道不存在或类型不匹配: ${channelId}`)
+  }
+  const current = parseGithubCopilotCredentials(decryptKey(channel.apiKey))
+  if (!current || serializeGithubCopilotCredentials(current) !== serializeGithubCopilotCredentials(expectedCredentials)) {
+    console.info(`[GitHub Copilot OAuth] 已忽略过期凭据回写: ${channelId}`)
+    return false
+  }
+  updateChannel(channelId, { apiKey: serializeGithubCopilotCredentials(credentials) })
+  notifyChannelChanged(channelId)
+  return true
+}
+
+/** 解析渠道存储的 GitHub Copilot 凭据，按需刷新并条件回写。 */
+export async function resolveGithubCopilotOAuthCredentials(channelId: string): Promise<GithubCopilotOAuthCredentials> {
+  const channel = getChannelById(channelId)
+  if (!channel || channel.provider !== 'github-copilot') {
+    throw new Error('GitHub Copilot 渠道不存在或类型不匹配')
+  }
+  const credentials = parseGithubCopilotCredentials(decryptKey(channel.apiKey))
+  if (!credentials) throw new Error('GitHub Copilot 登录凭据无效或缺失，请重新登录')
+  if (!isGithubCopilotCredentialExpired(credentials)) return credentials
+
+  const existing = inflightGithubCopilotRefresh.get(channelId)
+  if (existing) return existing
+  const refreshPromise = (async (): Promise<GithubCopilotOAuthCredentials> => {
+    try {
+      const refreshed = await refreshGithubCopilotOAuth(credentials)
+      persistGithubCopilotOAuthCredentials(channelId, refreshed, credentials)
+      return refreshed
+    } finally {
+      inflightGithubCopilotRefresh.delete(channelId)
+    }
+  })()
+  inflightGithubCopilotRefresh.set(channelId, refreshPromise)
+  return refreshPromise
+}
+
+/** 保存 Pi 或 Proma 刷新后的完整 xAI OAuth 凭据。 */
+export function persistXaiOAuthCredentials(channelId: string, credentials: XaiOAuthCredentials): void {
+  const channel = getChannelById(channelId)
+  if (!channel || channel.provider !== 'xai') {
+    throw new Error(`xAI 渠道不存在或类型不匹配: ${channelId}`)
+  }
+  updateChannel(channelId, { apiKey: serializeXaiCredentials(credentials) })
+  rememberXaiOAuthCredentials(channelId, credentials, true)
+  notifyChannelChanged(channelId)
+}
+
+/** 解析 xAI（Grok/X 订阅）凭据，按 expiry 刷新并回写加密渠道存储。 */
+export async function resolveXaiOAuthCredentials(channelId: string): Promise<XaiOAuthCredentials> {
+  const config = readConfig()
+  const channel = config.channels.find((c) => c.id === channelId)
+  if (!channel || channel.provider !== 'xai') {
+    throw new Error('xAI 订阅渠道不存在或类型不匹配')
+  }
+  const credentials = parseXaiCredentials(decryptKey(channel.apiKey))
+  if (!credentials) throw new Error('xAI 登录凭据无效或缺失，请重新登录')
+  if (!isXaiCredentialExpired(credentials)) {
+    return rememberXaiOAuthCredentials(channelId, credentials)
+  }
+
+  const refreshed = await refreshXaiOAuthCredentialsSerial(
+    channelId,
+    credentials,
+    (current) => refreshXaiOAuth(current.refresh),
+  )
+  persistXaiOAuthCredentials(channelId, refreshed)
+  return refreshed
+}
+
+async function resolveXaiAccessToken(channelId: string): Promise<string> {
+  return (await resolveXaiOAuthCredentials(channelId)).access
+}
+
+/**
+ * 解析渠道运行时实际使用的认证 token。
+ *
+ * 普通渠道直接解密 API Key；ChatGPT (Codex) OAuth 渠道的 apiKey 字段存储的是
+ * OAuth 凭据 JSON，运行时必须取出 access token 并按需刷新。
+ */
+export async function resolveChannelRuntimeApiKey(channelId: string): Promise<string> {
+  const channel = getChannelById(channelId)
+  if (!channel) {
+    throw new Error(`渠道不存在: ${channelId}`)
+  }
+
+  if (channel.provider === 'openai-codex') return resolveCodexAccessToken(channelId)
+  if (channel.provider === 'github-copilot') return (await resolveGithubCopilotOAuthCredentials(channelId)).access
+  if (channel.provider === 'xai') return resolveXaiAccessToken(channelId)
+  return decryptApiKey(channelId)
+}
+
+/**
+ * 测试 Anthropic 兼容 API 连接（Anthropic / DeepSeek / Kimi API / Kimi Coding Plan / MiniMax）
+ *
+ * DeepSeek / Kimi 等内置供应商会按协议根路径补全端点。
+ * Anthropic 兼容格式使用用户填写的完整请求地址。
+ * Coding Plan 渠道必须发送 Proma User-Agent，否则返回 403。
+ */
+async function testAnthropicCompatible(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+  provider: ProviderType = 'anthropic',
+): Promise<ChannelTestResult> {
+  const url = resolveAnthropicModelsUrl(baseUrl, provider)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const headers: Record<string, string> = {
+    'anthropic-version': '2023-06-01',
+  }
+  if (provider === 'kimi-coding' || provider === 'zhipu-coding' || provider === 'zhipu-coding-team') {
+    const authToken = provider === 'zhipu-coding-team' ? extractZhipuCodingTeamApiToken(apiKey) : apiKey
+    headers.Authorization = `Bearer ${authToken}`
+    headers['User-Agent'] = getPromaUserAgent(getPromaAppVersion())
+  } else if (provider === 'xiaomi-token-plan') {
+    headers.Authorization = `Bearer ${apiKey}`
+    headers['User-Agent'] = getPromaUserAgent(getPromaAppVersion())
+  } else if (provider === 'minimax' || provider === 'qwen-anthropic') {
+    headers.Authorization = `Bearer ${apiKey}`
+  } else {
+    headers['x-api-key'] = apiKey
+    headers.Authorization = `Bearer ${apiKey}`
+  }
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers,
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * DeepSeek 的 /models 端点可用性与具体模型可用性不完全等价。
+ * 连接测试使用渠道第一个可用模型发极小 messages 请求，更贴近真实使用路径。
+ */
+async function testDeepSeekMessages(
+  baseUrl: string,
+  apiKey: string,
+  modelId: string,
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  const url = resolveAnthropicMessagesUrl(baseUrl, 'deepseek')
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'POST',
+    headers: {
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: modelId,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'ping' }],
+    }),
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * Kimi API 的连接测试使用 Anthropic messages 端点和第一个可用模型。
+ */
+async function testKimiMessages(
+  baseUrl: string,
+  apiKey: string,
+  modelId: string,
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  const url = resolveAnthropicMessagesUrl(baseUrl, 'kimi-api')
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'POST',
+    headers: {
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: modelId,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'ping' }],
+    }),
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * 小米 API 的模型可用性需要走真实 messages 请求验证。
+ */
+async function testXiaomiMessages(
+  baseUrl: string,
+  apiKey: string,
+  modelId: string,
+  provider: 'xiaomi' | 'xiaomi-token-plan',
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  const url = resolveAnthropicMessagesUrl(baseUrl, provider)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const headers: Record<string, string> = {
+    'anthropic-version': '2023-06-01',
+    'content-type': 'application/json',
+  }
+  if (provider === 'xiaomi-token-plan') {
+    headers.Authorization = `Bearer ${apiKey}`
+    headers['User-Agent'] = getPromaUserAgent(getPromaAppVersion())
+  } else {
+    headers['api-key'] = apiKey
+  }
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: modelId,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'ping' }],
+    }),
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * 通义千问 Token Plan 未开放 /models，连接测试改用用户选择的模型发起极小的 messages 请求。
+ */
+async function testQwenTokenPlanMessages(
+  baseUrl: string,
+  apiKey: string,
+  modelId: string,
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  const url = resolveAnthropicMessagesUrl(baseUrl, 'qwen-token-plan')
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'POST',
+    headers: {
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+    },
+    body: JSON.stringify({
+      model: modelId,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'ping' }],
+    }),
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * 千问AI平台的 Anthropic 兼容端点（API 与 Token Plan）未开放 /models，
+ * 连接测试改用用户选择的模型发起极小的 messages 请求（与通义千问 Token Plan 同策略）。
+ */
+async function testQianwenMessages(
+  baseUrl: string,
+  apiKey: string,
+  modelId: string,
+  provider: 'qianwen-anthropic' | 'qianwen-token-plan',
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  const url = resolveAnthropicMessagesUrl(baseUrl, provider)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'POST',
+    headers: {
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: modelId,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'ping' }],
+    }),
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * 测试 OpenAI 兼容 API 连接（OpenAI / Custom）
+ */
+async function testOpenAICompatible(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+  _provider: ProviderType = 'openai',
+): Promise<ChannelTestResult> {
+  const url = resolveOpenAIModelsUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+/**
+ * 测试 OpenCode Go 连接。
+ * 官方 /inference/go/v1/models 为公开端点，不校验 Key；连接测试改用 /inference/go/v1/usage
+ * 验证 API Key 与 Go 订阅有效性（401 Key 无效，403 无有效 Go 订阅）。
+ * 第三方代理则回退到标准 OpenAI 兼容 /models 探测。
+ */
+async function testOpenCodeGo(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  if (!isOfficialOpenCodeGoBaseUrl(baseUrl)) {
+    const url = resolveOpenCodeGoModelsUrl(baseUrl)
+    const fetchFn = getFetchFn(proxyUrl)
+    const response = await fetchFn(url, withTimeout({
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+      },
+    }))
+    return normalizeHttpResponse(response)
+  }
+
+  const quota = await queryOpenCodeGoPlanQuota(apiKey, baseUrl, proxyUrl)
+  if (!quota.supported) {
+    return { success: false, message: quota.message || 'OpenCode Go 连接失败' }
+  }
+  return { success: true, message: 'OpenCode Go 连接成功，订阅有效' }
+}
+
+/**
+ * 从 OpenCode Go 模型目录拉取对话模型（排除 decision/embedding 等非对话类型）。
+ */
+async function fetchOpenCodeGoModels(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+): Promise<FetchModelsResult> {
+  const url = resolveOpenCodeGoModelsUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+  }
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`
+  }
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers,
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as {
+    data?: Array<{ id: string; name?: string; type?: string }>
+  }
+  const items = (data.data ?? []).filter((item) => !item.type || item.type === 'chat')
+  const models: ChannelModel[] = items.map((item) => ({
+    id: item.id,
+    name: item.name || item.id,
+    enabled: true,
+  }))
+  models.sort((a, b) => a.id.localeCompare(b.id))
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个 OpenCode Go 模型`,
+    models,
+  }
+}
+
+/**
+ * 测试 Google Generative AI API 连接
+ */
+async function testGoogle(baseUrl: string, apiKey: string, proxyUrl?: string): Promise<ChannelTestResult> {
+  const url = normalizeBaseUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(`${url}/v1beta/models?key=${apiKey}`, withTimeout({
+    method: 'GET',
+  }))
+
+  return normalizeHttpResponse(response)
+}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function normalizePlanQuotaTimestamp(value?: number | string): number | undefined {
+  if (value == null || value === '') return undefined
+  const timestamp = typeof value === 'number' ? value : new Date(value).getTime()
+  if (!Number.isFinite(timestamp)) return undefined
+  return timestamp > 0 && timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp
+}
+
+function planQuotaResetAt(value?: number | string): Pick<ChannelPlanQuotaWindow, 'resetAt'> {
+  const resetAt = normalizePlanQuotaTimestamp(value)
+  return resetAt ? { resetAt } : {}
+}
+
+function createUnsupportedPlanQuota(provider: ProviderType, message: string, requiresLogin = false): ChannelPlanQuotaResult {
+  return {
+    supported: false,
+    provider,
+    windows: [],
+    updatedAt: Date.now(),
+    message,
+    ...(requiresLogin ? { requiresLogin: true } : {}),
+  }
+}
+
+/**
+ * 查询 ChatGPT (Codex) OAuth 订阅的滚动额度。
+ *
+ * `wham/usage` 是 Codex CLI 使用的 ChatGPT backend 接口；除 bearer token 外，
+ * 团队/企业账号还需要 `ChatGPT-Account-Id` 以定位当前订阅。
+ */
+async function queryCodexPlanQuota(
+  channelId: string,
+  serializedCredentials: string,
+  proxyUrl?: string,
+): Promise<ChannelPlanQuotaResult> {
+  const credentials = parseCodexCredentials(serializedCredentials)
+  if (!credentials) {
+    return createUnsupportedPlanQuota('openai-codex', 'ChatGPT 登录凭据无效或缺失，请重新登录')
+  }
+
+  const accessToken = await resolveCodexAccessToken(channelId)
+  // token 刷新时会把新凭据回写到 Channel，重新读取以取得可能更新的 accountId。
+  const activeCredentials = parseCodexCredentials(decryptApiKey(channelId)) ?? credentials
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: 'application/json',
+    'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+  }
+  if (activeCredentials.accountId) {
+    headers['ChatGPT-Account-Id'] = activeCredentials.accountId
+  }
+
+  try {
+    const response = await getFetchFn(proxyUrl)(
+      'https://chatgpt.com/backend-api/wham/usage',
+      withTimeout({ method: 'GET', headers }, CODEX_PLAN_QUOTA_TIMEOUT_MS),
+    )
+    const responseText = await response.text()
+    if (!response.ok) {
+      return createUnsupportedPlanQuota('openai-codex', `ChatGPT Codex 额度查询失败: HTTP ${response.status}`)
+    }
+
+    try {
+      return parseCodexPlanQuotaResponse(JSON.parse(responseText))
+    } catch {
+      return createUnsupportedPlanQuota('openai-codex', 'ChatGPT Codex 额度响应格式错误')
+    }
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      return createUnsupportedPlanQuota('openai-codex', 'ChatGPT Codex 额度查询超时，请检查网络或代理后重试')
+    }
+    throw error
+  }
+}
+
+async function queryKimiPlanQuota(apiKey: string, proxyUrl?: string): Promise<ChannelPlanQuotaResult> {
+  const fetchFn = getFetchFn(proxyUrl)
+  const response = await fetchFn('https://api.kimi.com/coding/v1/usages', withTimeout({
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+      Authorization: `Bearer ${apiKey}`,
+    },
+  }))
+  const responseText = await response.text()
+  if (!response.ok) {
+    return createUnsupportedPlanQuota('kimi-coding', `Kimi 额度查询失败: HTTP ${response.status}`)
+  }
+
+  let data: {
+    usage?: { remaining?: string | number; used?: string | number; resetTime?: string }
+    limits?: Array<{
+      window: { duration: number; timeUnit: string }
+      detail: { remaining?: string | number; used?: string | number; resetTime?: string }
+    }>
+    code?: string
+  }
+  try {
+    data = JSON.parse(responseText)
+  } catch {
+    return createUnsupportedPlanQuota('kimi-coding', 'Kimi 额度响应格式错误')
+  }
+
+  if (data.code) {
+    return createUnsupportedPlanQuota('kimi-coding', `Kimi 额度查询失败: ${data.code}`)
+  }
+  if (!data.usage) {
+    return createUnsupportedPlanQuota('kimi-coding', 'Kimi 未返回订阅额度数据')
+  }
+
+  const windows: ChannelPlanQuotaWindow[] = []
+  const summaryRemaining = clampPercent(Number(data.usage.remaining ?? 0))
+  const summaryUsed = clampPercent(Number(data.usage.used ?? (100 - summaryRemaining)))
+  windows.push({
+    type: 'weekly',
+    label: '每周额度',
+    remainingPercent: summaryRemaining,
+    usedPercent: summaryUsed,
+    ...planQuotaResetAt(data.usage.resetTime),
+  })
+
+  for (const item of data.limits ?? []) {
+    const remaining = clampPercent(Number(item.detail.remaining ?? 0))
+    const used = clampPercent(Number(item.detail.used ?? (100 - remaining)))
+    const duration = item.window.duration
+    const isFiveHourWindow = (duration === 5 && item.window.timeUnit === 'TIME_UNIT_HOUR')
+      || (duration === 300 && item.window.timeUnit === 'TIME_UNIT_MINUTE')
+    const unitLabel = item.window.timeUnit === 'TIME_UNIT_HOUR'
+      ? '小时'
+      : item.window.timeUnit === 'TIME_UNIT_MINUTE'
+        ? '分钟'
+        : item.window.timeUnit === 'TIME_UNIT_DAY'
+          ? '天'
+          : item.window.timeUnit === 'TIME_UNIT_MONTH'
+            ? '月'
+            : item.window.timeUnit
+    windows.push({
+      type: isFiveHourWindow ? '5h' : 'custom',
+      label: isFiveHourWindow ? '每 5 小时' : `${duration} ${unitLabel}`,
+      remainingPercent: remaining,
+      usedPercent: used,
+      ...planQuotaResetAt(item.detail.resetTime),
+    })
+  }
+
+  return {
+    supported: true,
+    provider: 'kimi-coding',
+    planName: 'Kimi For Coding',
+    windows,
+    updatedAt: Date.now(),
+  }
+}
+
+async function queryMiniMaxPlanQuota(apiKey: string, baseUrl: string, proxyUrl?: string): Promise<ChannelPlanQuotaResult> {
+  const fetchFn = getFetchFn(proxyUrl)
+  const requestUrl = resolveMiniMaxPlanQuotaUrl(baseUrl)
+
+  const response = await fetchFn(requestUrl, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+    },
+  }))
+  const responseText = await response.text()
+  if (!response.ok) {
+    return createUnsupportedPlanQuota('minimax', `MiniMax M Plan 额度查询失败: HTTP ${response.status}`)
+  }
+
+  let data: unknown
+  try {
+    data = JSON.parse(responseText)
+  } catch {
+    return createUnsupportedPlanQuota('minimax', 'MiniMax M Plan 额度响应格式错误')
+  }
+
+  return parseMiniMaxPlanQuotaResponse(data)
+}
+
+async function queryOpenCodeGoPlanQuota(
+  apiKey: string,
+  baseUrl: string,
+  proxyUrl?: string,
+): Promise<ChannelPlanQuotaResult> {
+  const fetchFn = getFetchFn(proxyUrl)
+  const requestUrl = resolveOpenCodeGoPlanQuotaUrl(baseUrl)
+
+  const response = await fetchFn(requestUrl, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+      'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+    },
+  }))
+  const responseText = await response.text()
+  let parsed: unknown
+  try {
+    parsed = responseText ? JSON.parse(responseText) : undefined
+  } catch {
+    parsed = undefined
+  }
+
+  if (!response.ok) {
+    const serverMsg = (parsed && typeof parsed === 'object')
+      ? (typeof (parsed as { error?: { message?: unknown } }).error?.message === 'string'
+        ? (parsed as { error: { message: string } }).error.message.trim()
+        : typeof (parsed as { message?: unknown }).message === 'string'
+          ? (parsed as { message: string }).message.trim()
+          : '')
+      : ''
+    if (response.status === 401) {
+      return createUnsupportedPlanQuota('opencode-go-openai', serverMsg || 'OpenCode Go API Key 无效')
+    }
+    if (response.status === 403) {
+      return createUnsupportedPlanQuota('opencode-go-openai', serverMsg || '当前工作区未开通有效的 OpenCode Go 订阅')
+    }
+    return createUnsupportedPlanQuota(
+      'opencode-go-openai',
+      serverMsg || `OpenCode Go 额度查询失败: HTTP ${response.status}`,
+    )
+  }
+
+  if (parsed === undefined) {
+    return createUnsupportedPlanQuota('opencode-go-openai', 'OpenCode Go 额度响应格式错误')
+  }
+
+  return parseOpenCodeGoPlanQuotaResponse(parsed)
+}
+
+function formatDeepSeekBalanceAmount(currency: string | undefined, value: string | number | undefined): string {
+  const raw = value == null ? 0 : Number(value)
+  const amount = Number.isFinite(raw) ? raw : 0
+  const normalizedCurrency = (currency ?? '').trim().toUpperCase()
+  if (normalizedCurrency === 'CNY' || normalizedCurrency === 'RMB') {
+    return `¥${amount.toFixed(2)}`
+  }
+  if (normalizedCurrency === 'USD') {
+    return `$${amount.toFixed(2)}`
+  }
+  if (normalizedCurrency) {
+    return `${normalizedCurrency} ${amount.toFixed(2)}`
+  }
+  return amount.toFixed(2)
+}
+
+async function queryDeepSeekBalance(apiKey: string, baseUrl: string, proxyUrl?: string): Promise<ChannelPlanQuotaResult> {
+  const fetchFn = getFetchFn(proxyUrl)
+  let requestUrl = 'https://api.deepseek.com/user/balance'
+  try {
+    requestUrl = `${new URL(baseUrl).origin}/user/balance`
+  } catch {
+    // 保持官方默认查询地址
+  }
+
+  const response = await fetchFn(requestUrl, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+      'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+    },
+  }))
+  const responseText = await response.text()
+  if (!response.ok) {
+    return createUnsupportedPlanQuota('deepseek', `DeepSeek 余额查询失败: HTTP ${response.status}`)
+  }
+
+  let data: {
+    is_available?: boolean
+    balance_infos?: Array<{
+      currency?: string
+      total_balance?: string
+      granted_balance?: string
+      topped_up_balance?: string
+    }>
+    error?: { message?: string }
+  }
+  try {
+    data = JSON.parse(responseText)
+  } catch {
+    return createUnsupportedPlanQuota('deepseek', 'DeepSeek 余额响应格式错误')
+  }
+
+  if (data.error?.message) {
+    return createUnsupportedPlanQuota('deepseek', data.error.message)
+  }
+
+  const balances = data.balance_infos ?? []
+  if (balances.length === 0) {
+    return createUnsupportedPlanQuota('deepseek', 'DeepSeek 未返回余额数据')
+  }
+
+  const preferred = balances.find((item) => (item.currency ?? '').toUpperCase() === 'CNY')
+    ?? balances.find((item) => Number(item.total_balance ?? 0) > 0)
+    ?? balances[0]!
+  const amountLabel = formatDeepSeekBalanceAmount(preferred.currency, preferred.total_balance)
+  const granted = Number(preferred.granted_balance ?? 0)
+  const toppedUp = Number(preferred.topped_up_balance ?? 0)
+  const total = Number(preferred.total_balance ?? 0)
+  const denominator = granted + toppedUp
+  const remainingPercent = denominator > 0
+    ? clampPercent((total / denominator) * 100)
+    : data.is_available === false
+      ? 0
+      : 100
+
+  return {
+    supported: true,
+    provider: 'deepseek',
+    planName: 'DeepSeek 账户余额',
+    windows: [{
+      type: 'custom',
+      label: '账户余额',
+      remainingPercent,
+      usedPercent: clampPercent(100 - remainingPercent),
+      remainingLabel: amountLabel,
+      showProgress: denominator > 0,
+    }],
+    updatedAt: Date.now(),
+    message: data.is_available === false ? 'DeepSeek 账户余额不可用' : undefined,
+  }
+}
+
+interface ZhipuQuotaLimitItem {
+  type: 'TIME_LIMIT' | 'TOKENS_LIMIT'
+  unit?: number
+  number?: number
+  percentage?: number
+  remaining?: number
+  usage?: number
+  currentValue?: number
+  nextResetTime?: number
+  usageDetails?: Array<{
+    modelCode: string
+    usage: number
+  }>
+}
+
+interface ZhipuQuotaResponse {
+  code?: number
+  msg?: string
+  success?: boolean
+  data?: {
+    limits?: ZhipuQuotaLimitItem[]
+    level?: string
+  }
+}
+
+function createZhipuQuotaUrl(baseUrl: string, query?: Record<string, string>): string {
+  let requestUrl = 'https://bigmodel.cn/api/monitor/usage/quota/limit'
+  try {
+    const hostname = new URL(baseUrl).hostname
+    if (hostname === 'api.z.ai') {
+      requestUrl = 'https://api.z.ai/api/monitor/usage/quota/limit'
+    } else if (hostname === 'open.bigmodel.cn') {
+      requestUrl = 'https://open.bigmodel.cn/api/monitor/usage/quota/limit'
+    }
+  } catch {
+    // 保持默认查询地址
+  }
+
+  const url = new URL(requestUrl)
+  for (const [key, value] of Object.entries(query ?? {})) {
+    url.searchParams.set(key, value)
+  }
+  return url.toString()
+}
+
+function createZhipuInternationalQuotaUrl(query?: Record<string, string>): string {
+  const url = new URL('https://api.z.ai/api/monitor/usage/quota/limit')
+  for (const [key, value] of Object.entries(query ?? {})) {
+    url.searchParams.set(key, value)
+  }
+  return url.toString()
+}
+
+function createZhipuTeamQuotaUrl(): string {
+  const url = new URL('https://bigmodel.cn/api/monitor/usage/quota/limit')
+  url.searchParams.set('type', '2')
+  return url.toString()
+}
+
+async function fetchZhipuQuota(
+  apiKey: string,
+  requestUrl: string,
+  proxyUrl?: string,
+): Promise<ZhipuQuotaResponse | { error: string }> {
+  const fetchFn = getFetchFn(proxyUrl)
+  const response = await fetchFn(requestUrl, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: apiKey,
+      'Content-Type': 'application/json',
+      'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+    },
+  }))
+  const responseText = await response.text()
+  if (!response.ok) {
+    return { error: `智谱 Coding Plan 额度查询失败: HTTP ${response.status}` }
+  }
+
+  try {
+    return JSON.parse(responseText) as ZhipuQuotaResponse
+  } catch {
+    return { error: '智谱 Coding Plan 额度响应格式错误' }
+  }
+}
+
+async function fetchZhipuTeamQuota(
+  credentials: import('@proma/shared').ZhipuTeamCredentials,
+  proxyUrl?: string,
+): Promise<ZhipuQuotaResponse | { error: string }> {
+  const fetchFn = getFetchFn(proxyUrl)
+  const headers: Record<string, string> = {
+    Authorization: credentials.apiKey,
+    Accept: 'application/json, text/plain, */*',
+    'Content-Type': 'application/json',
+    'set-language': 'zh',
+    Referer: 'https://bigmodel.cn/coding-plan/team/usage-stats',
+    'User-Agent': getPromaUserAgent(getPromaAppVersion()),
+  }
+  if (credentials.organization) {
+    headers['bigmodel-organization'] = credentials.organization
+  }
+  if (credentials.project) {
+    headers['bigmodel-project'] = credentials.project
+  }
+
+  const response = await fetchFn(createZhipuTeamQuotaUrl(), withTimeout({
+    method: 'GET',
+    headers,
+  }))
+  const responseText = await response.text()
+  if (!response.ok) {
+    return { error: `智谱 Coding Plan 团队版额度查询失败: HTTP ${response.status}` }
+  }
+
+  try {
+    return JSON.parse(responseText) as ZhipuQuotaResponse
+  } catch {
+    return { error: '智谱 Coding Plan 团队版额度响应格式错误' }
+  }
+}
+
+async function testZhipuCodingTeam(
+  apiKey: string,
+  baseUrl: string,
+  proxyUrl?: string,
+): Promise<ChannelTestResult> {
+  const teamCredentials = parseZhipuTeamCredentials(apiKey)
+  if (teamCredentials) {
+    const response = await fetchZhipuTeamQuota(teamCredentials, proxyUrl)
+    if ('error' in response) {
+      return { success: false, message: response.error }
+    }
+    const quotaResult = parseZhipuQuotaData(response, 'GLM Coding Plan 团队版', 'zhipu-coding-team')
+    if (!quotaResult.supported || quotaResult.windows.length === 0) {
+      return {
+        success: false,
+        message: quotaResult.message || '智谱 Coding Plan 团队版未返回窗口额度数据',
+      }
+    }
+    return { success: true, message: '智谱 Coding Plan 团队版额度查询成功' }
+  }
+
+  const authToken = extractZhipuCodingTeamApiToken(apiKey)
+  if (!authToken) {
+    return {
+      success: false,
+      message: '请填写 API Token；组织 ID 和项目 ID 可选',
+    }
+  }
+
+  return await testAnthropicCompatible(baseUrl, apiKey, proxyUrl, 'zhipu-coding-team')
+}
+
+function parseZhipuQuotaData(
+  data: ZhipuQuotaResponse,
+  planName: string,
+  provider: ProviderType = 'zhipu-coding',
+): ChannelPlanQuotaResult {
+  if (!data.success || data.code !== 200) {
+    return createUnsupportedPlanQuota(provider, data.msg || '智谱 Coding Plan 额度查询失败')
+  }
+
+  const limits = data.data?.limits ?? []
+  const windows: ChannelPlanQuotaWindow[] = []
+  const tokenLimits = limits
+    .filter((item) => item.type === 'TOKENS_LIMIT')
+    .map((item, index) => ({ item, index }))
+    .sort((left, right) => {
+      const leftReset = normalizePlanQuotaTimestamp(left.item.nextResetTime)
+      const rightReset = normalizePlanQuotaTimestamp(right.item.nextResetTime)
+      if (leftReset && rightReset && leftReset !== rightReset) {
+        return leftReset - rightReset
+      }
+      return left.index - right.index
+    })
+
+  for (const { item, index } of tokenLimits) {
+    const used = clampPercent(item.percentage ?? 0)
+    const type = item.unit === 3
+      ? '5h'
+      : item.unit === 6
+        ? 'weekly'
+        : item.unit == null && index === 0
+          ? '5h'
+          : item.unit == null && index === 1
+            ? 'weekly'
+            : undefined
+    if (!type) continue
+    windows.push({
+      type,
+      label: type === '5h' ? '每 5 小时' : '每周额度',
+      remainingPercent: clampPercent(100 - used),
+      usedPercent: used,
+      ...planQuotaResetAt(item.nextResetTime),
+    })
+  }
+
+  const timeLimit = limits.find((item) => item.type === 'TIME_LIMIT')
+  if (timeLimit) {
+    const remainingCount = Number(timeLimit.remaining ?? 0)
+    const totalCount = Number(timeLimit.usage ?? 0)
+    const usedCount = Number(timeLimit.currentValue ?? (totalCount > 0 ? totalCount - remainingCount : 0))
+    const total = totalCount > 0 ? totalCount : remainingCount + usedCount
+    const remainingPercent = total > 0 ? (remainingCount / total) * 100 : 0
+    windows.push({
+      type: 'custom',
+      label: 'MCP 每月',
+      remainingPercent: clampPercent(remainingPercent),
+      usedPercent: clampPercent(100 - remainingPercent),
+    })
+  }
+
+  if (windows.length === 0) {
+    return createUnsupportedPlanQuota(provider, '智谱 Coding Plan 未返回窗口额度数据')
+  }
+
+  return {
+    supported: true,
+    provider,
+    planName,
+    windows,
+    updatedAt: Date.now(),
+  }
+}
+
+async function queryZhipuPlanQuota(
+  apiKey: string,
+  baseUrl: string,
+  proxyUrl?: string,
+  provider: ProviderType = 'zhipu-coding',
+): Promise<ChannelPlanQuotaResult> {
+  if (provider === 'zhipu-coding-team') {
+    const teamCredentials = parseZhipuTeamCredentials(apiKey)
+    if (!teamCredentials) {
+      return createUnsupportedPlanQuota(
+        'zhipu-coding-team',
+        '请填写 API Token；组织 ID 和项目 ID 可选',
+      )
+    }
+    const teamResponse = await fetchZhipuTeamQuota(teamCredentials, proxyUrl)
+    if ('error' in teamResponse) {
+      return createUnsupportedPlanQuota('zhipu-coding-team', teamResponse.error)
+    }
+    return parseZhipuQuotaData(teamResponse, 'GLM Coding Plan 团队版', 'zhipu-coding-team')
+  }
+
+  const requestUrls = Array.from(new Set([
+    createZhipuQuotaUrl(baseUrl),
+    createZhipuQuotaUrl(baseUrl, { type: '1' }),
+    createZhipuInternationalQuotaUrl(),
+    createZhipuInternationalQuotaUrl({ type: '1' }),
+  ]))
+
+  let lastUnsupported: ChannelPlanQuotaResult | undefined
+  for (const requestUrl of requestUrls) {
+    const response = await fetchZhipuQuota(apiKey, requestUrl, proxyUrl)
+    if ('error' in response) {
+      lastUnsupported = createUnsupportedPlanQuota(provider, response.error)
+      continue
+    }
+
+    const result = parseZhipuQuotaData(response, 'GLM Coding Plan', provider)
+    if (result.supported && result.windows.length > 0) {
+      return result
+    }
+    lastUnsupported = result
+  }
+
+  return lastUnsupported ?? createUnsupportedPlanQuota(provider, '智谱 Coding Plan 未返回窗口额度数据')
+}
+
+async function queryQianwenChannelPlanQuota(
+  channel: Channel,
+  provider: 'qianwen-token-plan' | 'qianwen-token-plan-openai',
+): Promise<ChannelPlanQuotaResult> {
+  // 返回前统一触发自动续期门控（开关关闭/非登录失败/冷却期内均为无操作）。
+  const finish = (result: ChannelPlanQuotaResult): ChannelPlanQuotaResult => {
+    triggerQianwenAutoRenewIfNeeded(channel, result)
+    return result
+  }
+
+  if (!channel.planQuotaCredential) {
+    return finish(createUnsupportedPlanQuota(provider, '请先在编辑渠道中登录千问账号', true))
+  }
+
+  let credentials: QianwenPlanQuotaCredentials | null
+  try {
+    credentials = parseQianwenPlanQuotaCredentials(decryptKey(channel.planQuotaCredential))
+  } catch {
+    credentials = null
+  }
+  if (!credentials) {
+    return finish(createUnsupportedPlanQuota(provider, '千问登录凭据无效，请重新登录', true))
+  }
+
+  try {
+    const proxyUrl = await getEffectiveProxyUrl()
+    return finish(await queryQianwenPlanQuota(channel.id, provider, credentials, proxyUrl))
+  } catch {
+    return finish(createUnsupportedPlanQuota(provider, '千问额度查询失败，请稍后重试'))
+  }
+}
+
+export async function getChannelPlanQuota(channelId: string): Promise<ChannelPlanQuotaResult> {
+  const channel = getChannelById(channelId)
+  if (!channel) {
+    return createUnsupportedPlanQuota('custom', '渠道不存在')
+  }
+
+  let provider: ProviderType
+  try {
+    provider = inferProviderFromBaseUrl(channel.provider, channel.baseUrl)
+  } catch {
+    provider = channel.provider
+  }
+
+  // 千问 Token Plan 的额度来自账号 OAuth 登录，与推理用的 sk-sp Key 完全独立：
+  // 必须在解密 apiKey 之前分流，避免把推理 Key 送进额度查询。
+  if (provider === 'qianwen-token-plan' || provider === 'qianwen-token-plan-openai') {
+    return queryQianwenChannelPlanQuota(channel, provider)
+  }
+
+  let apiKey: string
+  try {
+    apiKey = decryptKey(channel.apiKey)
+  } catch {
+    return createUnsupportedPlanQuota(provider, '无法读取渠道 API Key')
+  }
+
+  try {
+    const proxyUrl = await getEffectiveProxyUrl()
+    if (provider === 'github-copilot') {
+      return await queryGithubCopilotPlanQuota(apiKey, proxyUrl)
+    }
+    if (provider === 'openai-codex') {
+      return await queryCodexPlanQuota(channelId, apiKey, proxyUrl)
+    }
+    if (provider === 'deepseek') {
+      return await queryDeepSeekBalance(apiKey, channel.baseUrl, proxyUrl)
+    }
+    if (provider === 'kimi-coding' || channel.baseUrl.includes('api.kimi.com/coding')) {
+      return await queryKimiPlanQuota(apiKey, proxyUrl)
+    }
+    if (provider === 'minimax') {
+      return await queryMiniMaxPlanQuota(apiKey, channel.baseUrl, proxyUrl)
+    }
+    if (provider === 'opencode-go-openai') {
+      return await queryOpenCodeGoPlanQuota(apiKey, channel.baseUrl, proxyUrl)
+    }
+    if (provider === 'zhipu' || provider === 'zhipu-coding' || provider === 'zhipu-coding-team') {
+      return await queryZhipuPlanQuota(apiKey, channel.baseUrl, proxyUrl, provider)
+    }
+    return createUnsupportedPlanQuota(provider, '当前渠道未提供可用的余额或订阅额度查询接口')
+  } catch (error) {
+    const message = provider === 'github-copilot'
+      ? 'GitHub Copilot 额度查询失败，请检查网络或代理后重试'
+      : error instanceof Error ? error.message : '订阅额度查询失败'
+    return createUnsupportedPlanQuota(provider, message)
+  }
+}
+
+// ===== 直接测试连接 =====
+
+/**
+ * 直接测试连接（无需已保存渠道）
+ *
+ * 使用传入的明文凭证直接向提供商发送测试请求。
+ * 适用于创建/编辑渠道时用户在保存前先验证连接。
+ */
+export async function testChannelDirect(input: ChannelDirectTestInput): Promise<ChannelTestResult> {
+  const proxyUrl = await getEffectiveProxyUrl()
+  const provider = inferProviderFromBaseUrl(input.provider, input.baseUrl)
+
+  try {
+    switch (provider) {
+      case 'anthropic':
+      case 'anthropic-compatible':
+      case 'deepseek':
+      case 'kimi-api':
+      case 'kimi-coding':
+      case 'zhipu-coding':
+      case 'zhipu-coding-team':
+      case 'minimax':
+      case 'xiaomi':
+      case 'xiaomi-token-plan':
+      case 'qwen-anthropic':
+      case 'qwen-token-plan':
+      case 'qianwen-anthropic':
+      case 'qianwen-token-plan':
+        if (provider === 'deepseek') {
+          return await testDeepSeekMessages(
+            input.baseUrl,
+            input.apiKey,
+            resolveDeepSeekTestModelId(input.modelId),
+            proxyUrl,
+          )
+        }
+        if (provider === 'kimi-api') {
+          return await testKimiMessages(
+            input.baseUrl,
+            input.apiKey,
+            resolveKimiTestModelId(input.modelId),
+            proxyUrl,
+          )
+        }
+        if (provider === 'xiaomi') {
+          return await testXiaomiMessages(
+            input.baseUrl,
+            input.apiKey,
+            resolveXiaomiTestModelId(input.modelId),
+            'xiaomi',
+            proxyUrl,
+          )
+        }
+        if (provider === 'xiaomi-token-plan') {
+          return await testXiaomiMessages(
+            input.baseUrl,
+            input.apiKey,
+            resolveXiaomiTestModelId(input.modelId),
+            'xiaomi-token-plan',
+            proxyUrl,
+          )
+        }
+        if (provider === 'qwen-token-plan') {
+          return await testQwenTokenPlanMessages(
+            input.baseUrl,
+            input.apiKey,
+            resolveQwenTokenPlanTestModelId(input.modelId),
+            proxyUrl,
+          )
+        }
+        if (provider === 'qianwen-anthropic' || provider === 'qianwen-token-plan') {
+          return await testQianwenMessages(
+            input.baseUrl,
+            input.apiKey,
+            resolveQianwenTestModelId(
+              input.modelId,
+              undefined,
+              provider === 'qianwen-token-plan' ? QIANWEN_TOKEN_PLAN_PRESET_MODELS : QIANWEN_API_PRESET_MODELS,
+            ),
+            provider,
+            proxyUrl,
+          )
+        }
+        if (provider === 'zhipu-coding-team') {
+          return await testZhipuCodingTeam(input.apiKey, input.baseUrl, proxyUrl)
+        }
+        return await testAnthropicCompatible(input.baseUrl, input.apiKey, proxyUrl, provider)
+      case 'opencode-go-openai':
+        return await testOpenCodeGo(input.baseUrl, input.apiKey, proxyUrl)
+      case 'openai':
+      case 'openai-responses':
+      case 'zhipu':
+      case 'doubao-api':
+      case 'qwen':
+      case 'qianwen':
+      case 'qianwen-token-plan-openai':
+      case 'custom':
+        return await testOpenAICompatible(input.baseUrl, input.apiKey, proxyUrl, provider)
+      case 'google':
+        return await testGoogle(input.baseUrl, input.apiKey, proxyUrl)
+      default:
+        return { success: false, message: `不支持的提供商: ${provider}` }
+    }
+  } catch (error) {
+    return normalizeRequestError(error)
+  }
+}
+
+// ===== 模型拉取相关 =====
+
+/**
+ * 从供应商 API 拉取可用模型列表
+ *
+ * 直接使用传入的凭证（无需已保存渠道），支持创建渠道时预先拉取模型。
+ * 针对不同供应商使用不同的 API 端点和响应解析。
+ */
+export async function fetchModels(input: FetchModelsInput): Promise<FetchModelsResult> {
+  const proxyUrl = await getEffectiveProxyUrl()
+  const provider = inferProviderFromBaseUrl(input.provider, input.baseUrl)
+
+  try {
+    switch (provider) {
+      case 'anthropic':
+      case 'anthropic-compatible':
+      case 'deepseek':
+      case 'kimi-api':
+      case 'kimi-coding':
+      case 'zhipu-coding':
+      case 'zhipu-coding-team':
+      case 'minimax':
+      case 'xiaomi':
+      case 'xiaomi-token-plan':
+      case 'qwen-anthropic':
+      case 'qwen-token-plan':
+      case 'qianwen-anthropic':
+      case 'qianwen-token-plan':
+      case 'openai-codex':
+      case 'github-copilot':
+      case 'xai':
+        if (provider === 'openai-codex') {
+          const credentials = parseCodexCredentials(input.apiKey)
+          if (!credentials) throw new Error('ChatGPT 登录凭据无效或缺失，请重新登录')
+          const codexModels = await listCodexModels(credentials)
+          return {
+            success: true,
+            message: `已加载 ${codexModels.length} 个 ChatGPT (Codex) 模型`,
+            models: codexModels.map((m) => ({ id: m.id, name: m.name, enabled: true, source: 'fetched' as const })),
+          }
+        }
+        if (provider === 'github-copilot') {
+          const credentials = parseGithubCopilotCredentials(input.apiKey)
+          if (!credentials) throw new Error('GitHub Copilot 登录凭据无效，请重新登录')
+          const copilotModels = await listGithubCopilotModels(credentials)
+          return {
+            success: true,
+            message: `已加载 ${copilotModels.length} 个 GitHub Copilot 可用模型`,
+            models: copilotModels.map((m) => ({ id: m.id, name: m.name, enabled: true, source: 'fetched' as const })),
+          }
+        }
+        if (provider === 'xai') {
+          const xaiModels = await listXaiModels()
+          return {
+            success: true,
+            message: `已加载 ${xaiModels.length} 个 xAI（Grok）模型`,
+            models: xaiModels.map((m) => ({ id: m.id, name: m.name, enabled: true, source: 'fetched' as const })),
+          }
+        }
+        if (provider === 'deepseek') {
+          return await fetchDeepSeekModels(input.baseUrl, input.apiKey, proxyUrl)
+        }
+        if (provider === 'kimi-api') {
+          return await fetchKimiModels(input.baseUrl, input.apiKey, proxyUrl)
+        }
+        if (provider === 'xiaomi') {
+          return createPresetModelsResult('小米 API', XIAOMI_PRESET_MODELS)
+        }
+        if (provider === 'xiaomi-token-plan') {
+          return createPresetModelsResult('小米 Token Plan', XIAOMI_PRESET_MODELS)
+        }
+        if (provider === 'qwen-token-plan') {
+          return createPresetModelsResult('通义千问 Token Plan', QWEN_TOKEN_PLAN_PRESET_MODELS)
+        }
+        if (provider === 'qianwen-anthropic') {
+          return createPresetModelsResult('千问AI平台 API', QIANWEN_API_PRESET_MODELS)
+        }
+        if (provider === 'qianwen-token-plan') {
+          return createPresetModelsResult('千问AI平台 Token Plan', QIANWEN_TOKEN_PLAN_PRESET_MODELS)
+        }
+        return await fetchAnthropicCompatibleModels(input.baseUrl, input.apiKey, proxyUrl, provider)
+      case 'opencode-go-openai':
+        return await fetchOpenCodeGoModels(input.baseUrl, input.apiKey, proxyUrl)
+      case 'openai':
+      case 'openai-responses':
+      case 'zhipu':
+      case 'doubao-api':
+      case 'qwen':
+      case 'qianwen':
+      case 'qianwen-token-plan-openai':
+      case 'custom':
+        return await fetchOpenAICompatibleModels(input.baseUrl, input.apiKey, proxyUrl, provider)
+      case 'google':
+        return await fetchGoogleModels(input.baseUrl, input.apiKey, proxyUrl)
+      default:
+        return { success: false, message: `不支持的供应商: ${provider}`, models: [] }
+    }
+  } catch (error) {
+    console.error('[渠道管理] 拉取模型列表失败:', error)
+    const result = normalizeRequestError(error)
+    return { success: false, message: result.message, models: [] }
+  }
+}
+
+/**
+ * 从 DeepSeek 原生模型 API 拉取模型列表。
+ *
+ * DeepSeek 的 Anthropic 对话端点是 /anthropic/v1/messages，但模型列表端点固定在 /models。
+ */
+async function fetchDeepSeekModels(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+): Promise<FetchModelsResult> {
+  const url = resolveDeepSeekModelsUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as { data?: OpenAIModelItem[] }
+  const items = data.data ?? []
+
+  const models: ChannelModel[] = items.map((item) => ({
+    id: item.id,
+    name: item.id,
+    enabled: true,
+  }))
+
+  models.sort((a, b) => a.id.localeCompare(b.id))
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个模型`,
+    models,
+  }
+}
+
+/**
+ * 从 Kimi OpenAI-compatible 模型列表端点拉取模型。
+ *
+ * Kimi 的 Anthropic 对话端点保留 /anthropic/v1/messages；模型列表使用官方 /v1/models。
+ */
+async function fetchKimiModels(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+): Promise<FetchModelsResult> {
+  const url = resolveKimiModelsUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as { data?: OpenAIModelItem[] }
+  const items = data.data ?? []
+
+  const models: ChannelModel[] = items.map((item) => ({
+    id: item.id,
+    name: item.id,
+    enabled: true,
+  }))
+
+  models.sort((a, b) => a.id.localeCompare(b.id))
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个模型`,
+    models,
+  }
+}
+
+/**
+ * Anthropic API 模型响应项
+ */
+interface AnthropicModelItem {
+  id: string
+  display_name?: string
+  type?: string
+}
+
+/**
+ * 从 Anthropic 兼容 API 拉取模型列表（Anthropic / DeepSeek / Kimi API / Kimi Coding Plan / MiniMax）
+ *
+ * DeepSeek / Kimi 等内置供应商会按协议根路径补全模型端点。
+ * Anthropic 兼容格式使用完整请求地址，不再推导模型端点。
+ * Coding Plan 渠道必须发送 Proma User-Agent。
+ * 文档: https://docs.anthropic.com/en/api/models-list
+ */
+async function fetchAnthropicCompatibleModels(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+  provider: ProviderType = 'anthropic',
+): Promise<FetchModelsResult> {
+  const url = resolveAnthropicModelsUrl(baseUrl, provider)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const headers: Record<string, string> = {
+    'anthropic-version': '2023-06-01',
+  }
+  if (provider === 'kimi-coding' || provider === 'zhipu-coding' || provider === 'zhipu-coding-team') {
+    const authToken = provider === 'zhipu-coding-team' ? extractZhipuCodingTeamApiToken(apiKey) : apiKey
+    headers.Authorization = `Bearer ${authToken}`
+    headers['User-Agent'] = getPromaUserAgent(getPromaAppVersion())
+  } else if (provider === 'xiaomi-token-plan') {
+    headers.Authorization = `Bearer ${apiKey}`
+    headers['User-Agent'] = getPromaUserAgent(getPromaAppVersion())
+  } else if (provider === 'minimax' || provider === 'qwen-anthropic') {
+    headers.Authorization = `Bearer ${apiKey}`
+  } else {
+    headers['x-api-key'] = apiKey
+    headers.Authorization = `Bearer ${apiKey}`
+  }
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers,
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as { data?: AnthropicModelItem[] }
+  const items = data.data ?? []
+
+  const models: ChannelModel[] = items.map((item) => ({
+    id: item.id,
+    name: item.display_name || item.id,
+    enabled: true,
+  }))
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个模型`,
+    models,
+  }
+}
+
+/**
+ * OpenAI 兼容 API 模型响应项
+ */
+interface OpenAIModelItem {
+  id: string
+  owned_by?: string
+}
+
+/**
+ * 从 OpenAI 兼容 API 拉取模型列表（OpenAI / Custom）
+ *
+ * API: GET {baseUrl}/models
+ * 通用 OpenAI 兼容格式，适用于大部分第三方供应商。
+ */
+async function fetchOpenAICompatibleModels(
+  baseUrl: string,
+  apiKey: string,
+  proxyUrl?: string,
+  _provider: ProviderType = 'openai',
+): Promise<FetchModelsResult> {
+  const url = resolveOpenAIModelsUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(url, withTimeout({
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as { data?: OpenAIModelItem[] }
+  const items = data.data ?? []
+
+  const models: ChannelModel[] = items.map((item) => ({
+    id: item.id,
+    name: item.id,
+    enabled: true,
+  }))
+
+  // 按模型 ID 字母排序，方便用户查找
+  models.sort((a, b) => a.id.localeCompare(b.id))
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个模型`,
+    models,
+  }
+}
+
+/**
+ * Google Generative AI 模型响应项
+ */
+interface GoogleModelItem {
+  name: string
+  displayName?: string
+  description?: string
+  supportedGenerationMethods?: string[]
+}
+
+/**
+ * 从 Google Generative AI API 拉取模型列表
+ *
+ * API: GET /v1beta/models?key={apiKey}
+ * 仅返回支持 generateContent 的模型（排除纯 embedding 模型）。
+ */
+async function fetchGoogleModels(baseUrl: string, apiKey: string, proxyUrl?: string): Promise<FetchModelsResult> {
+  const url = normalizeBaseUrl(baseUrl)
+  const fetchFn = getFetchFn(proxyUrl)
+
+  const response = await fetchFn(`${url}/v1beta/models?key=${apiKey}`, withTimeout({
+    method: 'GET',
+  }))
+
+  if (!response.ok) {
+    const result = await normalizeHttpResponse(response)
+    return { success: false, message: result.message, models: [] }
+  }
+
+  const data = await response.json() as { models?: GoogleModelItem[] }
+  const items = data.models ?? []
+
+  // 保留对话生成、图像（predict）、视频（predictLongRunning）与实时音频（bidiGenerateContent）模型，
+  // 排除纯 embedding / aqa 模型。
+  const supportedMethods = new Set(['generateContent', 'predict', 'predictLongRunning', 'bidiGenerateContent'])
+  const chatModels = items.filter((item) =>
+    item.supportedGenerationMethods?.some((method) => supportedMethods.has(method))
+  )
+
+  const models: ChannelModel[] = chatModels.map((item) => {
+    // Google 模型 name 格式为 "models/gemini-pro"，提取实际 ID
+    const id = item.name.replace(/^models\//, '')
+    return {
+      id,
+      name: item.displayName || id,
+      enabled: true,
+    }
+  })
+
+  return {
+    success: true,
+    message: `成功获取 ${models.length} 个模型`,
+    models,
+  }
+}

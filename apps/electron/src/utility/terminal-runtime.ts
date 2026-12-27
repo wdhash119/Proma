@@ -13,6 +13,7 @@ import {
 } from '@proma/shared'
 import { resolveTerminalShell } from './terminal-shell-resolver'
 import { resolveSshTerminalCommand } from './terminal-ssh-resolver'
+import { bootstrapRuntimeEndpoint, createNodeIpcMessagePort } from './runtime-endpoint-bootstrap'
 
 type MessagePortLike = {
   on(event: 'message', listener: (event: { data: unknown }) => void): void
@@ -60,29 +61,42 @@ const OUTPUT_FLUSH_DELAY_MS = 16
 const IN_FLIGHT_ACK_TIMEOUT_MS = 250
 const terminals = new Map<string, ManagedTerminal>()
 const parentPort = (process as typeof process & { parentPort?: ParentPortLike }).parentPort
+const bootstrap = bootstrapRuntimeEndpoint()
 let runtimePort: MessagePortLike | undefined
 
-if (!parentPort) {
-  console.error('[TerminalRuntime] Electron parentPort is unavailable')
-  process.exit(1)
-}
-
-parentPort.on('message', (event) => {
-  const value = event?.data as Record<string, unknown> | undefined
-  const transfer = value?.data && typeof value.data === 'object' ? value.data as Record<string, unknown> : value
-  if (!transfer || transfer.type !== 'proma-terminal-runtime-port') return
-  const port = event.ports?.[0] ?? value?.port as MessagePortLike | undefined
-  if (!port) {
-    console.error('[TerminalRuntime] invalid MessagePort bootstrap message')
-    process.exit(1)
-  }
+function attachRuntimePort(port: MessagePortLike): void {
   runtimePort?.close()
   runtimePort = port
   port.on('message', (message) => handleRequest(message.data))
   port.start()
   port.postMessage({ type: 'terminal.ready', pid: process.pid })
-})
-parentPort.start?.()
+}
+
+if (bootstrap?.transport === 'electron-utility-process') {
+  if (!parentPort) {
+    console.error('[TerminalRuntime] Electron parentPort is unavailable')
+    process.exit(1)
+  }
+  parentPort.on('message', (event) => {
+    const value = event?.data as Record<string, unknown> | undefined
+    const transfer = value?.data && typeof value.data === 'object' ? value.data as Record<string, unknown> : value
+    if (!transfer || transfer.type !== 'proma-terminal-runtime-port') return
+    const port = event.ports?.[0] ?? value?.port as MessagePortLike | undefined
+    if (!port) {
+      console.error('[TerminalRuntime] invalid MessagePort bootstrap message')
+      process.exit(1)
+    }
+    attachRuntimePort(port)
+  })
+  parentPort.start?.()
+} else if (bootstrap?.transport === 'node-ipc') {
+  // Node/Bun IPC：直接 attach 合成端口并发 terminal.ready；
+  // launcher 预发的 bootstrap 握手消息不是 terminal.* 请求，会被 isRuntimeRequest 忽略。
+  attachRuntimePort(createNodeIpcMessagePort(bootstrap))
+} else {
+  console.error('[TerminalRuntime] runtime transport is unavailable')
+  process.exit(1)
+}
 
 function handleRequest(raw: unknown): void {
   if (!isRuntimeRequest(raw)) return

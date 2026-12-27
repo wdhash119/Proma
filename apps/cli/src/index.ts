@@ -26,6 +26,7 @@ import './commands/outline'
 import './commands/search'
 import './commands/export'
 import './commands/api'
+import './commands/daemon'
 import './commands/mcp'
 import './commands/memory-mcp'
 

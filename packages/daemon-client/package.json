@@ -1,0 +1,24 @@
+{
+  "name": "@proma/daemon-client",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "description": "Proma 本地控制面客户端 SDK（零 Electron 依赖）：自动发现 daemon-control.json、Cookie Token 鉴权、JSON-RPC 2.0 与断线重连 WS 事件订阅。",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@proma/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@proma/daemon": "workspace:*",
+    "@proma/host-platform": "workspace:*",
+    "typescript": "^5.0.0"
+  }
+}

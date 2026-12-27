@@ -13,13 +13,13 @@
 import { autoUpdater } from 'electron-updater'
 import { BrowserWindow, app } from 'electron'
 import { join } from 'node:path'
-import type { UpdateStatus } from './updater-types'
-import { UPDATER_IPC_CHANNELS } from './updater-types'
-import { createIdleInstallScheduler } from './idle-install-scheduler'
-import { isNewerVersion } from './version'
-import { createUpdateCacheCleanup, getDefaultUpdaterBaseCacheDirectory, shouldDeferUpdateCacheCleanup } from './update-cache-cleanup'
-import { GITHUB_FILE_PROXY_MIRRORS, isMissingFeedErrorMessage, isNetworkErrorMessage, proxiedReleaseFeedUrl } from '../github-proxy'
-import { GITHUB_REPO_OWNER, GITHUB_REPO_NAME, getLatestReleaseTag } from '../github-release-service'
+import type { UpdateStatus } from '@proma/daemon/lib/updater/updater-types'
+import { UPDATER_IPC_CHANNELS } from '@proma/daemon/lib/updater/updater-types'
+import { createIdleInstallScheduler } from '@proma/daemon/lib/updater/idle-install-scheduler'
+import { isNewerVersion } from '@proma/daemon/lib/updater/version'
+import { createUpdateCacheCleanup, getDefaultUpdaterBaseCacheDirectory, shouldDeferUpdateCacheCleanup } from '@proma/daemon/lib/updater/update-cache-cleanup'
+import { GITHUB_FILE_PROXY_MIRRORS, isMissingFeedErrorMessage, isNetworkErrorMessage, proxiedReleaseFeedUrl } from '@proma/daemon/lib/github-proxy'
+import { GITHUB_REPO_OWNER, GITHUB_REPO_NAME, getLatestReleaseTag } from '@proma/daemon/lib/github-release-service'
 
 /** 当前更新状态 */
 let currentStatus: UpdateStatus = { status: 'idle' }

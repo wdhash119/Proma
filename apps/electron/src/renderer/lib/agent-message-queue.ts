@@ -50,13 +50,8 @@ export function createAgentQueuedMessage(
   return message
 }
 
-/**
- * 队列消息真正开始执行时，renderer 是否应追加乐观用户气泡。
- * 内部隐藏回合（如协同看板自动唤醒）只建立流式状态，不作为用户消息展示。
- */
-export function shouldAppendOptimisticQueuedUserMessage(status: { internal?: boolean }): boolean {
-  return status.internal !== true
-}
+// 判定实现位于 @proma/shared（daemon 契约测试与 renderer 共用），这里保留原导入路径。
+export { shouldAppendOptimisticQueuedUserMessage } from '@proma/shared'
 
 export function createQueuedAgentStreamState(
   previous: Pick<AgentStreamState, 'model' | 'inputTokens' | 'contextWindow'> | undefined,

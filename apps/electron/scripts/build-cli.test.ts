@@ -124,6 +124,32 @@ describe('打包与发布配置契约', () => {
     expect(distScript).not.toContain('bun --compile')
   })
 
+  test('build:headless 打包 Headless Daemon 入口、复用 build:main 的 external 并进入 build 链', () => {
+    const pkg = JSON.parse(readFileSync(resolve(electronDir, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>
+    }
+    const headlessScript = pkg.scripts['build:headless'] ?? ''
+    expect(headlessScript.length).toBeGreaterThan(0)
+    expect(headlessScript).toContain('src/headless/proma-daemon.ts')
+    expect(headlessScript).toContain('--bundle')
+    expect(headlessScript).toContain('--platform=node')
+    expect(headlessScript).toContain('--format=cjs')
+    expect(headlessScript).toContain('--outfile=dist/proma-daemon.cjs')
+
+    const mainScript = pkg.scripts['build:main'] ?? ''
+    const mainExternals = mainScript.match(/--external:\S+/g) ?? []
+    expect(mainExternals.length).toBeGreaterThan(0)
+    for (const external of mainExternals) {
+      expect(headlessScript).toContain(external)
+    }
+
+    const buildScript = pkg.scripts['build'] ?? ''
+    const headlessIndex = buildScript.indexOf('bun run build:headless')
+    const resourcesIndex = buildScript.indexOf('bun run build:resources')
+    expect(headlessIndex).toBeGreaterThan(-1)
+    expect(resourcesIndex).toBeGreaterThan(headlessIndex)
+  })
+
   test('文档不再声明 resources/bin 是 115MB 自包含二进制', () => {
     const doc = readFileSync(resolve(repoRoot, 'docs/closed-source-parity.md'), 'utf8')
     expect(doc).toContain('proma-cli.mjs')

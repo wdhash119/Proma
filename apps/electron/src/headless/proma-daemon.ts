@@ -27,7 +27,8 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { LocalControlServer } from '@proma/daemon'
 
 function parseConfigDirArg(argv: string[]): string | undefined {
@@ -42,18 +43,66 @@ function parseConfigDirArg(argv: string[]): string | undefined {
   return undefined
 }
 
-/** 读取应用版本（`apps/electron/package.json`），失败时回退 0.0.0。 */
+/**
+ * 收集当前模块可能所在的目录，兼容两种运行形态：
+ * - 源码（Bun/ESM）：`apps/electron/src/headless`，`import.meta.dir` / `import.meta.url` 可用；
+ * - esbuild CJS bundle（`dist/proma-daemon.cjs`，打包后在 `app.asar/dist`）：只有 `__dirname` 真实可用，
+ *   `import.meta` 被 esbuild 置为空对象。
+ */
+function collectVersionBaseDirs(): string[] {
+  const dirs: string[] = []
+
+  // CJS bundle：`__dirname` 为 bundle 所在目录；ESM 环境下未定义，用 typeof 判断避免 ReferenceError。
+  if (typeof __dirname === 'string' && __dirname.length > 0) {
+    dirs.push(__dirname)
+  }
+
+  // Bun 源码运行：`import.meta.dir` 可用；CJS bundle 下为 undefined。
+  const metaDir: unknown = import.meta.dir
+  if (typeof metaDir === 'string' && metaDir.length > 0) {
+    dirs.push(metaDir)
+  }
+
+  // ESM：由 `import.meta.url`（file:// URL）推导模块目录；非法或非 file 协议时忽略该来源。
+  const metaUrl: unknown = import.meta.url
+  if (typeof metaUrl === 'string' && metaUrl.startsWith('file:')) {
+    try {
+      dirs.push(dirname(fileURLToPath(metaUrl)))
+    } catch {
+      // 非法 file URL 只表示该来源不可用，继续使用其他候选目录
+    }
+  }
+
+  return [...new Set(dirs)]
+}
+
+/**
+ * 读取应用版本，失败时回退 0.0.0。
+ *
+ * 候选路径（按模块目录逐个尝试，`../package.json` 优先于 `../../package.json`）：
+ * - 源码：`src/headless/../../package.json` → `apps/electron/package.json`；
+ * - 打包后：`app.asar/dist/../package.json` → `app.asar/package.json`（electron-builder 写入的应用版本）。
+ */
 function resolveAppVersion(): string {
   try {
-    const packageJsonPath = resolve(import.meta.dir, '../../package.json')
-    if (!existsSync(packageJsonPath)) return '0.0.0'
-    const parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { version?: unknown }
-    return typeof parsed.version === 'string' && parsed.version.trim().length > 0
-      ? parsed.version.trim()
-      : '0.0.0'
+    for (const baseDir of collectVersionBaseDirs()) {
+      for (const relativePath of ['../package.json', '../../package.json']) {
+        try {
+          const packageJsonPath = resolve(baseDir, relativePath)
+          if (!existsSync(packageJsonPath)) continue
+          const parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { version?: unknown }
+          if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+            return parsed.version.trim()
+          }
+        } catch {
+          // 单个候选文件读取/解析失败时继续尝试下一个候选
+        }
+      }
+    }
   } catch {
-    return '0.0.0'
+    // 兜底：任何未预期的异常都不影响 daemon 启动
   }
+  return '0.0.0'
 }
 
 /** 启动步骤隔离：单项失败只记录日志，不阻断后续启动步骤（对应桌面端 index.ts 的 safeRun/safeAwait）。 */

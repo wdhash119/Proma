@@ -105,6 +105,25 @@ describe('OpenCode Go 内核模型注册与多协议路由', () => {
     expect(registered[1]?.headers?.['x-opencode-session']).toBe('sess-opencode-456')
   })
 
+  test('存量渠道仍标记 openai-responses 但 baseUrl 为 OpenCode 官方端点时，同样注入 x-opencode-session', async () => {
+    const { gateway, registered } = createCapturingGateway()
+
+    const built = await buildKernelModel(gateway, createInput({
+      provider: 'openai-responses',
+      apiKey: 'oc_sk_legacy',
+      baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+      model: 'deepseek-v4.1-flash',
+      sessionId: 'sess-legacy-opencode',
+      channelName: 'OpenCode Go',
+    }))
+
+    expect(built.api).toBe('openai-responses')
+    const headers = registered[0]?.headers as Record<string, string>
+    expect(headers.Authorization).toBe('Bearer oc_sk_legacy')
+    expect(headers['User-Agent']).toMatch(/^Proma\//)
+    expect(headers['x-opencode-session']).toBe('sess-legacy-opencode')
+  })
+
   test('第三方代理地址不改写为官方域名，回退到 OpenAI Chat Completions', async () => {
     const { gateway } = createCapturingGateway()
 

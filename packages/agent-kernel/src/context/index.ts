@@ -12,6 +12,10 @@ export {
   MAX_AUTOMATIC_COMPACTION_CONTINUATIONS,
   COMPACTION_CONTINUATION_PROMPT,
 } from './compaction-engine.ts'
+export {
+  estimateContextMessageTokens,
+  estimateProjectedContextTokens,
+} from './context-usage.ts'
 export type {
   TokenEstimator,
   CompactionCut,

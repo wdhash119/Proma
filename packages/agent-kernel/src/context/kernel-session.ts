@@ -38,12 +38,12 @@ import {
   CompactionEngine,
   COMPACTION_CONTINUATION_PROMPT,
   DEFAULT_COMPACTION_RESERVE_TOKENS,
-  estimateMessagesTokens,
   planCompactionContinuation,
   shouldTriggerThresholdCompaction,
   type CompactSessionResult,
   type TokenEstimator,
 } from './compaction-engine.ts'
+import { estimateProjectedContextTokens } from './context-usage.ts'
 import {
   ContextPipeline,
   type ContextPipelineHooks,
@@ -309,10 +309,7 @@ export class KernelSession {
   /** 手动/指定原因压缩上下文；发射 compaction_start / compaction_end 事件。 */
   async compact(options: KernelSessionCompactOptions = {}): Promise<CompactSessionResult> {
     const reason: KernelCompactionReason = options.reason ?? 'manual'
-    const tokensBefore = estimateMessagesTokens(
-      this.store.buildProjection().messages,
-      this.compactionOptions.tokenEstimator,
-    )
+    const tokensBefore = estimateProjectedContextTokens(this.store)
     this.emit({
       type: 'compaction_start',
       reason,
@@ -689,8 +686,7 @@ export class KernelSession {
 
     // 阈值自动压缩
     if (this.compactionOptions.autoThreshold !== false) {
-      const projection = this.store.buildProjection()
-      const tokens = estimateMessagesTokens(projection.messages, this.compactionOptions.tokenEstimator)
+      const tokens = estimateProjectedContextTokens(this.store)
       const reserveOption = this.compactionOptions.reserveTokens
       const reserveTokens = typeof reserveOption === 'function'
         ? reserveOption()

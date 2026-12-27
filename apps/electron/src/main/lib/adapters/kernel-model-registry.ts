@@ -192,6 +192,18 @@ function normalizeKernelBaseUrl(baseUrl: string, provider: ProviderType, api: Pi
   return trimmed
 }
 
+function isOpenCodeGoEndpoint(provider: ProviderType, baseUrl: string | undefined): boolean {
+  if (provider === 'opencode-go-openai') return true
+  if (!baseUrl?.trim()) return false
+  try {
+    const parsed = new URL(baseUrl.trim())
+    if (parsed.hostname.toLowerCase() !== 'opencode.ai') return false
+    return parsed.pathname.startsWith('/inference/go') || parsed.pathname.startsWith('/zen/go')
+  } catch {
+    return false
+  }
+}
+
 function supportsDeveloperRole(provider: ProviderType): boolean {
   return provider !== 'doubao-api'
     && provider !== 'qwen'
@@ -244,10 +256,12 @@ function buildCustomModelConfig(input: KernelModelBuildInput, resolvedModelId: s
       headers['User-Agent'] = getPromaUserAgent()
     }
   }
-  if (provider === 'opencode-go-openai') {
+  if (isOpenCodeGoEndpoint(provider, input.baseUrl)) {
     headers.Authorization = `Bearer ${apiKey}`
     headers['User-Agent'] = getPromaUserAgent()
-    if (input.sessionId) headers['x-opencode-session'] = input.sessionId
+    // 官方 OpenCode 网关要求 x-opencode-session 才能稳定路由；不能只依赖 provider 标签，
+    // 存量渠道可能仍标记为 openai-responses 但 baseUrl 指向 opencode.ai。
+    headers['x-opencode-session'] = input.sessionId?.trim() || 'proma-opencode-session'
   }
   const compat = {
     ...(supportsDeveloperRole(provider) ? {} : { supportsDeveloperRole: false }),

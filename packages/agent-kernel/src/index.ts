@@ -131,6 +131,8 @@ export {
   estimateTokens,
   estimateMessageTokens,
   estimateMessagesTokens,
+  estimateContextMessageTokens,
+  estimateProjectedContextTokens,
   planCompactionContinuation,
   DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
   DEFAULT_COMPACTION_RESERVE_TOKENS,

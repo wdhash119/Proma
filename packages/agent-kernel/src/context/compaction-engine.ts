@@ -13,6 +13,7 @@ import type { KernelMessage, KernelUserMessage } from '../types/message.ts'
 import type { SessionTreeEntry } from '../session/types.ts'
 import { SessionTreeStore, validateToolCallPairing } from '../session/session-tree-store.ts'
 import type { SessionCompactionEntry } from '../session/types.ts'
+import { estimateProjectedContextTokens } from './context-usage.ts'
 
 export type TokenEstimator = (text: string) => number
 
@@ -365,8 +366,7 @@ export async function compactSession(
     }
   }
 
-  const currentProjection = store.buildProjection()
-  const tokensBefore = estimateMessagesTokens(currentProjection.messages, estimator)
+  const tokensBefore = estimateProjectedContextTokens(store)
   const now = options.now ?? (() => Date.now())
   options.signal?.throwIfAborted()
   const summary = await generateSummary({

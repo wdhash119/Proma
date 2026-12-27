@@ -28,6 +28,11 @@ import type {
   AgentStreamPayload,
   ExternalApiServerConfig,
   ExternalApiServerStatus,
+  MemoryCandidateRecord,
+  MemoryDocumentPayload,
+  MemoryFactOperationPayload,
+  MemorySearchResultItem,
+  MemoryUpdateTargetResult,
   PromaPermissionMode,
   SDKMessage,
   SessionApiTokenRecord,
@@ -35,6 +40,20 @@ import type {
   WeChatBridgeState,
 } from '@proma/shared'
 import { getConfigDir } from './config-paths'
+import { getAgentWorkspace } from './agent-workspace-manager'
+import {
+  buildInjectedMemorySnapshot,
+  listMemoryOverview,
+  MemoryError,
+  readMemoryDocument,
+  searchAllMemory,
+  updateMemory,
+  type InjectedMemorySnapshot,
+  type InjectedMemoryTier,
+} from './memory-service'
+import { searchMemoryHybrid } from './memory-index-service'
+import { proposeMemoryCandidate } from './memory-candidate-service'
+import { withMemoryWriteLock } from './project-memory-scaffold'
 import { agentEventBus, isAgentSessionBusy, runAgentHeadless, stopAgent } from './agent-service'
 import {
   createAgentSession,
@@ -121,6 +140,39 @@ export interface ExternalApiServerDeps {
       text: string
       contextToken?: string
     }) => Promise<{ chatId: string; sessionId?: string }>
+  }
+  memory: {
+    listWorkspaces: () => Array<{
+      slug: string
+      name: string
+      projectRootPath?: string
+      themeCount: number
+      totalChars: number
+      updatedAt?: number
+    }>
+    getWorkspaceById: (workspaceId: string) => { id: string; slug: string; name: string } | undefined
+    buildContext: (workspaceSlug: string | undefined, tier: Exclude<InjectedMemoryTier, 'none'>) => InjectedMemorySnapshot
+    searchWorkspace: (query: string, workspaceSlug: string | undefined, limit: number) => MemorySearchResultItem[]
+    searchAll: (query: string, limit: number) => MemorySearchResultItem[]
+    inspect: (target: string, workspaceSlug?: string) => MemoryDocumentPayload
+    propose: (input: {
+      workspaceSlug: string
+      parentSessionId: string
+      childSessionId: string
+      target?: string
+      rule: string
+      evidence: string
+      pitfall?: string
+    }) => MemoryCandidateRecord
+    update: (
+      input: {
+        target: string
+        revision: string
+        summary: string
+        operations: MemoryFactOperationPayload[]
+      },
+      workspaceSlug?: string,
+    ) => Promise<MemoryUpdateTargetResult>
   }
 }
 
@@ -370,6 +422,29 @@ function createDefaultDeps(): ExternalApiServerDeps {
       stop: () => wechatBridge.stop(),
       bindChatToSession: (chatId, sessionId) => wechatBridge.bindChatToSession(chatId, sessionId),
       sendText: (params) => wechatBridge.sendExternalText(params),
+    },
+    memory: {
+      listWorkspaces: () => listMemoryOverview().projects.map((project) => ({
+        slug: project.slug,
+        name: project.name,
+        ...(project.projectRootPath ? { projectRootPath: project.projectRootPath } : {}),
+        themeCount: project.themeCount,
+        totalChars: project.totalChars,
+        ...(project.updatedAt !== undefined ? { updatedAt: project.updatedAt } : {}),
+      })),
+      getWorkspaceById: (workspaceId) => {
+        const ws = getAgentWorkspace(workspaceId)
+        return ws ? { id: ws.id, slug: ws.slug, name: ws.name } : undefined
+      },
+      buildContext: (workspaceSlug, tier) => buildInjectedMemorySnapshot(workspaceSlug, tier),
+      searchWorkspace: (query, workspaceSlug, limit) => searchMemoryHybrid(query, workspaceSlug, limit),
+      searchAll: (query, limit) => searchAllMemory(query, limit),
+      inspect: (target, workspaceSlug) => readMemoryDocument(target, workspaceSlug),
+      propose: (input) => proposeMemoryCandidate(input),
+      update: async (input, workspaceSlug) => {
+        const lockKey = `memory:${workspaceSlug ?? 'global'}:${input.target}`
+        return await withMemoryWriteLock(lockKey, () => updateMemory(input, workspaceSlug))
+      },
     },
   }
 }
@@ -974,6 +1049,11 @@ export class ExternalApiServer {
       return
     }
 
+    if (pathname.startsWith('/v1/memory/')) {
+      await this.handleMemoryRequest(req, res, method, pathname, url)
+      return
+    }
+
     const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)(?:\/(messages|runs|stop))?$/)
     if (sessionMatch) {
       const sessionId = decodePathSegment(sessionMatch[1]!)
@@ -1398,6 +1478,217 @@ export class ExternalApiServer {
     }
 
     sendError(res, 404, 'not_found', `未知微信通道路由: ${method} ${pathname}`)
+  }
+
+  private resolveAllowedMemoryWorkspaceSlug(token: SessionApiTokenRecord): {
+    isGlobal: boolean
+    allowedSlug?: string
+  } {
+    if (token.scope === 'global') return { isGlobal: true }
+    const meta = this.deps.getSessionMeta(token.sessionId)
+    if (!meta?.workspaceId) return { isGlobal: false }
+    const ws = this.deps.memory.getWorkspaceById(meta.workspaceId)
+    return { isGlobal: false, allowedSlug: ws?.slug }
+  }
+
+  private async handleMemoryRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    url: URL,
+  ): Promise<void> {
+    const token = this.authenticate(req, res)
+    if (!token) return
+
+    const scope = this.resolveAllowedMemoryWorkspaceSlug(token)
+    const enforceWorkspaceAccess = (requestedSlug: string | undefined): boolean => {
+      if (scope.isGlobal || !requestedSlug) return true
+      if (!scope.allowedSlug || requestedSlug !== scope.allowedSlug) {
+        sendError(res, 403, 'forbidden', '该 Token 仅限访问其绑定会话所属的工作区与全局画像')
+        return false
+      }
+      return true
+    }
+
+    if (pathname === '/v1/memory/workspaces' && method === 'GET') {
+      const all = this.deps.memory.listWorkspaces()
+      const workspaces = scope.isGlobal
+        ? all
+        : (scope.allowedSlug ? all.filter((ws) => ws.slug === scope.allowedSlug) : [])
+      sendJson(res, 200, { workspaces })
+      return
+    }
+
+    if (pathname === '/v1/memory/context' && method === 'GET') {
+      const rawTier = (url.searchParams.get('tier') ?? 'main').trim()
+      if (rawTier !== 'main' && rawTier !== 'subagent' && rawTier !== 'headless') {
+        sendError(res, 400, 'invalid_request', 'tier 仅支持 main / subagent / headless')
+        return
+      }
+      const requestedSlug = url.searchParams.get('workspaceSlug')?.trim() || undefined
+      if (!enforceWorkspaceAccess(requestedSlug)) return
+      const effectiveSlug = requestedSlug ?? (scope.isGlobal ? undefined : scope.allowedSlug)
+      const snapshot = this.deps.memory.buildContext(effectiveSlug, rawTier)
+      sendJson(res, 200, {
+        workspaceSlug: effectiveSlug ?? null,
+        ...snapshot,
+      })
+      return
+    }
+
+    if (pathname === '/v1/memory/search' && method === 'GET') {
+      const q = (url.searchParams.get('q') ?? '').trim()
+      if (!q) {
+        sendError(res, 400, 'invalid_request', '参数 q 不能为空')
+        return
+      }
+      const rawLimit = Number(url.searchParams.get('limit') ?? '20')
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 20
+      const requestedSlug = url.searchParams.get('workspaceSlug')?.trim() || undefined
+      if (!enforceWorkspaceAccess(requestedSlug)) return
+
+      const effectiveSlug = requestedSlug ?? (scope.isGlobal ? undefined : scope.allowedSlug)
+      const results = effectiveSlug
+        ? this.deps.memory.searchWorkspace(q, effectiveSlug, limit)
+        : (scope.isGlobal
+          ? this.deps.memory.searchAll(q, limit)
+          : this.deps.memory.searchWorkspace(q, undefined, limit))
+
+      sendJson(res, 200, {
+        query: q,
+        workspaceSlug: effectiveSlug ?? null,
+        results,
+      })
+      return
+    }
+
+    if (pathname === '/v1/memory/inspect' && method === 'GET') {
+      const target = (url.searchParams.get('target') ?? '').trim()
+      if (!target) {
+        sendError(res, 400, 'invalid_request', '参数 target 不能为空')
+        return
+      }
+      const requestedSlug = url.searchParams.get('workspaceSlug')?.trim() || undefined
+      if (!enforceWorkspaceAccess(requestedSlug)) return
+      const effectiveSlug = target === 'global-profile'
+        ? undefined
+        : (requestedSlug ?? (scope.isGlobal ? undefined : scope.allowedSlug))
+      try {
+        const doc = this.deps.memory.inspect(target, effectiveSlug)
+        sendJson(res, 200, doc)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const status = error instanceof MemoryError ? 400 : 500
+        sendError(res, status, 'invalid_memory_target', message)
+      }
+      return
+    }
+
+    if (pathname === '/v1/memory/propose' && method === 'POST') {
+      let body: Record<string, unknown>
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        const code = error instanceof Error ? error.message : 'INVALID_JSON'
+        sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+        return
+      }
+      const workspaceSlug = typeof body.workspaceSlug === 'string' ? body.workspaceSlug.trim() : ''
+      const rule = typeof body.rule === 'string' ? body.rule.trim() : ''
+      const evidence = typeof body.evidence === 'string' ? body.evidence.trim() : ''
+      if (!workspaceSlug || !rule || !evidence) {
+        sendError(res, 400, 'invalid_request', 'workspaceSlug、rule 与 evidence 均不能为空')
+        return
+      }
+      if (!enforceWorkspaceAccess(workspaceSlug)) return
+      const pitfall = typeof body.pitfall === 'string' && body.pitfall.trim() ? body.pitfall.trim() : undefined
+      const target = typeof body.target === 'string' && body.target.trim() ? body.target.trim() : undefined
+      const source = typeof body.source === 'string' && body.source.trim() ? body.source.trim() : 'external-mcp'
+      try {
+        const candidate = this.deps.memory.propose({
+          workspaceSlug,
+          parentSessionId: 'external-mcp',
+          childSessionId: source,
+          ...(target ? { target } : {}),
+          rule,
+          evidence,
+          ...(pitfall ? { pitfall } : {}),
+        })
+        sendJson(res, 201, { ok: true, candidate })
+      } catch (error) {
+        sendError(res, 400, 'memory_propose_failed', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    if (pathname === '/v1/memory/update' && method === 'POST') {
+      let body: Record<string, unknown>
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        const code = error instanceof Error ? error.message : 'INVALID_JSON'
+        sendError(res, code === 'BODY_TOO_LARGE' ? 413 : 400, 'invalid_request', '请求体必须是合法 JSON 对象')
+        return
+      }
+      if (body.content !== undefined) {
+        sendError(res, 400, 'content_not_allowed', '外部 API 仅支持 operations 增量操作，拒绝整篇 content 覆盖')
+        return
+      }
+      const target = typeof body.target === 'string' ? body.target.trim() : ''
+      const revision = typeof body.revision === 'string' ? body.revision.trim() : ''
+      const summary = typeof body.summary === 'string' ? body.summary.trim() : ''
+      const operations = body.operations
+      if (!target || !revision || !summary) {
+        sendError(res, 400, 'invalid_request', 'target、revision 与 summary 均不能为空')
+        return
+      }
+      if (!/^[0-9a-f]{64}$/i.test(revision)) {
+        sendError(res, 400, 'invalid_revision', 'revision 必须是 64 位 sha256 十六进制字符串')
+        return
+      }
+      if (!Array.isArray(operations) || operations.length === 0) {
+        sendError(res, 400, 'invalid_request', 'operations 必须是非空数组')
+        return
+      }
+      const allowedOps = new Set(['add', 'update', 'remove', 'upsert-section', 'remove-section'])
+      for (const item of operations) {
+        if (!item || typeof item !== 'object' || !allowedOps.has(String((item as { op?: unknown }).op))) {
+          sendError(res, 400, 'invalid_request', 'operations 包含非法的 op 类型')
+          return
+        }
+      }
+      const requestedSlug = typeof body.workspaceSlug === 'string' && body.workspaceSlug.trim()
+        ? body.workspaceSlug.trim()
+        : undefined
+      if (!enforceWorkspaceAccess(requestedSlug)) return
+      const effectiveSlug = target === 'global-profile'
+        ? undefined
+        : (requestedSlug ?? (scope.isGlobal ? undefined : scope.allowedSlug))
+
+      try {
+        const result = await this.deps.memory.update(
+          {
+            target,
+            revision,
+            summary,
+            operations: operations as MemoryFactOperationPayload[],
+          },
+          effectiveSlug,
+        )
+        sendJson(res, 200, { ok: true, ...result })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (message.includes('记忆已被修改')) {
+          sendError(res, 409, 'revision_conflict', message)
+          return
+        }
+        sendError(res, 400, 'memory_update_failed', message)
+      }
+      return
+    }
+
+    sendError(res, 404, 'not_found', `未知记忆路由: ${method} ${pathname}`)
   }
 
   private async handleOpenAiChatCompletions(req: IncomingMessage, res: ServerResponse): Promise<void> {

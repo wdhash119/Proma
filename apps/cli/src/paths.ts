@@ -43,3 +43,15 @@ function getSessionsDir(opts: PathOptions = {}): string {
 export function getSessionMessagesPath(id: string, opts: PathOptions = {}): string {
   return join(getSessionsDir(opts), `${id}.jsonl`)
 }
+
+export function getWorkspacesIndexPath(opts: PathOptions = {}): string {
+  return join(resolveConfigDir(opts), 'agent-workspaces.json')
+}
+
+export function getGlobalMemoryFilePath(opts: PathOptions = {}): string {
+  return join(resolveConfigDir(opts), 'memory', 'user_profile.md')
+}
+
+export function getWorkspaceMemoryDir(slug: string, opts: PathOptions = {}): string {
+  return join(resolveConfigDir(opts), 'agent-workspaces', slug, 'memory')
+}

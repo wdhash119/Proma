@@ -2135,8 +2135,6 @@ interface WorkspaceConfig {
   disabledCliIntegrationIds?: string[]
   /** 当前工作区禁用的 Proma 内置 Skill slug 名单（不移动共享只读目录）。 */
   disabledDefaultSkillSlugs?: string[]
-  /** User consent for Agent-initiated maintenance of the two AGENTS.md files. */
-  projectKnowledgeMaintenanceApproved?: boolean
   /** Internal scheduling metadata only; Markdown remains the long-term memory source. */
   memoryReview?: {
     lastPromptAt?: number
@@ -2180,7 +2178,6 @@ function readWorkspaceConfig(workspaceSlug: string): WorkspaceConfig {
         ? [...new Set(data.disabledCliIntegrationIds.filter((id): id is string => typeof id === 'string' && id.length > 0))]
         : undefined,
       disabledDefaultSkillSlugs: normalizeDisabledDefaultSkillSlugs(data.disabledDefaultSkillSlugs),
-      projectKnowledgeMaintenanceApproved: data.projectKnowledgeMaintenanceApproved === true ? true : undefined,
       // Read the prior public setting only to preserve its cooldown timestamp; its
       // interval is intentionally ignored after switching to the fixed internal cadence.
       memoryReview: (() => {
@@ -2281,17 +2278,6 @@ export function setCliIntegrationEnabled(workspaceSlug: string, id: string, enab
     ...config,
     disabledCliIntegrationIds: [...disabledIds].sort(),
   })
-}
-
-/** Whether the user explicitly enabled Agent-initiated maintenance of both AGENTS.md files. */
-export function isWorkspaceProjectKnowledgeMaintenanceApproved(workspaceSlug: string): boolean {
-  return readWorkspaceConfig(workspaceSlug).projectKnowledgeMaintenanceApproved === true
-}
-
-/** Records the explicit consent obtained from the “同意并开始建立” guided action. */
-export function approveWorkspaceProjectKnowledgeMaintenance(workspaceSlug: string): void {
-  const config = readWorkspaceConfig(workspaceSlug)
-  writeWorkspaceConfig(workspaceSlug, { ...config, projectKnowledgeMaintenanceApproved: true })
 }
 
 /** Internal-only cooldown state for the fixed workspace memory-review cadence. */

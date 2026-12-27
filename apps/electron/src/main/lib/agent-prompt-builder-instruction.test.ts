@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
@@ -19,7 +19,6 @@ type MemoryServiceModule = typeof import('./memory-service')
 
 let buildSystemPrompt: PromptBuilderModule['buildSystemPrompt']
 let setMemoryRootsForTesting: MemoryServiceModule['setMemoryRootsForTesting']
-let root: string
 let memoryRoot: string
 
 beforeAll(async () => {
@@ -40,119 +39,68 @@ beforeEach(() => {
 
 afterEach(() => {
   setMemoryRootsForTesting(undefined)
-  if (root) rmSync(root, { recursive: true, force: true })
   rmSync(memoryRoot, { recursive: true, force: true })
   resetEnvMocks()
 })
 
-function makeWorkspace(): { workspaceRoot: string; projectRoot: string; instructionContext: import('./project-instruction-state').ProjectInstructionContext } {
-  root = mkdtempSync(join(tmpdir(), 'proma-prompt-builder-'))
-  const workspaceRoot = join(root, 'workspace')
-  const projectRoot = join(root, 'project')
-  mkdirSync(workspaceRoot, { recursive: true })
-  mkdirSync(projectRoot, { recursive: true })
-  return {
-    workspaceRoot,
-    projectRoot,
-    instructionContext: {
-      projectRoot,
-      canonicalProjectRoot: projectRoot,
-      workspaceSlug: 'default',
-      workspaceRoot,
-    },
-  }
-}
-
 const productivityTools = { todosEnabled: false, calendarEnabled: false, obsidianEnabled: false }
 
-describe('系统提示词中的项目规则段', () => {
-  test('Given 尚未完成首次维护 When 构建提示词 Then 注入首次维护段', () => {
-    const { instructionContext } = makeWorkspace()
-
+describe('系统提示词中的知识维护边界与三层预算', () => {
+  test('Given 未批准自动维护 When 构建提示词 Then 默认只读且不注入旧自动维护段落', () => {
     const prompt = buildSystemPrompt({
       workspaceSlug: 'default',
-      sessionId: 'session-1',
-      permissionMode: 'bypassPermissions',
-      productivityTools,
-      instructionContext,
-    })
-
-    expect(prompt).toContain('## 首次项目能力维护')
-    expect(prompt).toContain('ProjectInstructionsMaintain')
-  })
-
-  test('Given 项目地图缺失 When 构建提示词 Then 注入本轮项目地图行动', () => {
-    const { instructionContext } = makeWorkspace()
-
-    const prompt = buildSystemPrompt({
-      workspaceSlug: 'default',
-      sessionId: 'session-1',
-      permissionMode: 'bypassPermissions',
-      productivityTools,
-      instructionContext,
-    })
-
-    expect(prompt).toContain('## 本轮项目地图行动')
-    expect(prompt).toContain('AGENTS.md')
-  })
-
-  test('Given 没有项目规则上下文 When 构建提示词 Then 不注入这两段', () => {
-    const prompt = buildSystemPrompt({
       sessionId: 'session-1',
       permissionMode: 'bypassPermissions',
       productivityTools,
     })
 
     expect(prompt).not.toContain('## 首次项目能力维护')
+    expect(prompt).not.toContain('ProjectInstructionsMaintain')
     expect(prompt).not.toContain('## 本轮项目地图行动')
+    expect(prompt).not.toContain('proma:knowledge-maintenance:start')
+    expect(prompt).not.toContain('优先维护已有 `<!-- proma:... -->`')
+    expect(prompt).toContain('严禁向其中写入本机绝对路径或 Proma 私有注释块')
+    expect(prompt).toContain('≤4000 非空白字符')
+    expect(prompt).toContain('≤3500 字符')
   })
 
-  test('Given 只读会话 When 构建提示词 Then 不催促首次维护', () => {
-    const { instructionContext } = makeWorkspace()
-    writeFileSync(join(instructionContext.workspaceRoot, 'AGENTS.md'), '# 旧外层规则\n', 'utf8')
-
+  test('Given 构建系统提示词 When 检查维护策略 Then 统一为默认只读且仅在明确要求或批准提案后更新', () => {
     const prompt = buildSystemPrompt({
       workspaceSlug: 'default',
       sessionId: 'session-1',
       permissionMode: 'bypassPermissions',
       productivityTools,
-      instructionContext: { ...instructionContext, allowInstructionMaintenance: false },
     })
 
-    expect(prompt).not.toContain('## 首次项目能力维护')
-    // 只读会话同样不要求改写项目地图。
-    expect(prompt).not.toContain('## 本轮项目地图行动')
+    expect(prompt).not.toContain('proma:knowledge-maintenance:start')
+    expect(prompt).not.toContain('优先维护已有 `<!-- proma:... -->`')
+    expect(prompt).toContain('默认只读')
+    expect(prompt).toContain('严禁向其中写入本机绝对路径或 Proma 私有注释块')
   })
 })
 
 describe('系统提示词中的协作画像命名', () => {
   test('Given 尚未建立协作画像 When 构建提示词 Then 指向 collaboration.md 而不是旧画像', () => {
-    const { instructionContext } = makeWorkspace()
-
     const prompt = buildSystemPrompt({
       workspaceSlug: 'default',
       sessionId: 'session-1',
       permissionMode: 'bypassPermissions',
       productivityTools,
-      instructionContext,
       memoryGuidance: { needsCollaborationProfile: true },
     })
 
     expect(prompt).toContain('## 协作知识状态')
     expect(prompt).toContain('memory/collaboration.md')
     expect(prompt).not.toContain('memory/user-profile.md')
-    expect(prompt).toContain('`collaboration.md` 与相关主题文件')
+    expect(prompt).toContain('`knowledge-maintenance` Skill')
   })
 
   test('Given 已建立协作画像 When 构建提示词 Then 不注入协作知识状态段', () => {
-    const { instructionContext } = makeWorkspace()
-
     const prompt = buildSystemPrompt({
       workspaceSlug: 'default',
       sessionId: 'session-1',
       permissionMode: 'bypassPermissions',
       productivityTools,
-      instructionContext,
       memoryGuidance: { needsCollaborationProfile: false },
     })
 

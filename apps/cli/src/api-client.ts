@@ -106,6 +106,89 @@ interface ApiSseEvent {
   data: unknown
 }
 
+export interface ApiMemoryWorkspaceSummary {
+  slug: string
+  name: string
+  projectRootPath?: string
+  themeCount: number
+  totalChars: number
+  updatedAt?: number
+}
+
+export interface ApiMemoryContextResult {
+  workspaceSlug: string | null
+  tier: 'main' | 'subagent' | 'headless'
+  profileBlock?: string
+  indexBlock?: string
+  profileTruncated: boolean
+  indexTruncated: boolean
+  themeCount: number
+}
+
+export interface ApiMemorySearchHit {
+  source: string
+  target: string
+  line: number
+  text: string
+  score: number
+  workspaceSlug?: string
+  projectName?: string
+  heading?: string
+  linkedTargets?: string[]
+}
+
+export interface ApiMemorySearchResult {
+  query: string
+  workspaceSlug: string | null
+  results: ApiMemorySearchHit[]
+}
+
+export interface ApiMemoryDocument {
+  target: string
+  kind: 'global-profile' | 'project-index' | 'project-theme'
+  content: string
+  revision: string
+  chars: number
+  path: string
+  budgetChars?: number
+}
+
+export interface ApiMemoryProposeInput {
+  workspaceSlug: string
+  rule: string
+  evidence: string
+  pitfall?: string
+  target?: string
+  source?: string
+}
+
+export interface ApiMemoryFactOperation {
+  op: 'add' | 'update' | 'remove' | 'upsert-section' | 'remove-section'
+  entry?: string
+  match?: string
+  after?: string
+  heading?: string
+  body?: string
+  source?: string
+  occurredAt?: string
+}
+
+export interface ApiMemoryUpdateInput {
+  workspaceSlug?: string
+  target: string
+  revision: string
+  operations: ApiMemoryFactOperation[]
+  summary: string
+}
+
+export interface ApiMemoryUpdateResult {
+  ok: boolean
+  target: string
+  revision: string
+  chars: number
+  snapshotId?: string
+}
+
 export class PromaApiError extends Error {
   readonly status: number
   readonly code: string
@@ -403,6 +486,57 @@ export class PromaApiClient {
     return this.requestJson('/v1/channels/wechat/send', {
       method: 'POST',
       body: params,
+    })
+  }
+
+  async listMemoryWorkspaces(): Promise<{ workspaces: ApiMemoryWorkspaceSummary[] }> {
+    return this.requestJson<{ workspaces: ApiMemoryWorkspaceSummary[] }>('/v1/memory/workspaces')
+  }
+
+  async getMemoryContext(opts: {
+    workspaceSlug?: string
+    tier?: 'main' | 'subagent' | 'headless'
+  } = {}): Promise<ApiMemoryContextResult> {
+    const params = new URLSearchParams()
+    if (opts.workspaceSlug) params.set('workspaceSlug', opts.workspaceSlug)
+    if (opts.tier) params.set('tier', opts.tier)
+    const qs = params.toString()
+    return this.requestJson<ApiMemoryContextResult>(`/v1/memory/context${qs ? `?${qs}` : ''}`)
+  }
+
+  async searchMemory(opts: {
+    query: string
+    workspaceSlug?: string
+    limit?: number
+  }): Promise<ApiMemorySearchResult> {
+    const params = new URLSearchParams()
+    params.set('q', opts.query)
+    if (opts.workspaceSlug) params.set('workspaceSlug', opts.workspaceSlug)
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit))
+    return this.requestJson<ApiMemorySearchResult>(`/v1/memory/search?${params.toString()}`)
+  }
+
+  async inspectMemory(opts: {
+    target: string
+    workspaceSlug?: string
+  }): Promise<ApiMemoryDocument> {
+    const params = new URLSearchParams()
+    params.set('target', opts.target)
+    if (opts.workspaceSlug) params.set('workspaceSlug', opts.workspaceSlug)
+    return this.requestJson<ApiMemoryDocument>(`/v1/memory/inspect?${params.toString()}`)
+  }
+
+  async proposeMemory(input: ApiMemoryProposeInput): Promise<{ ok: boolean; candidate: Record<string, unknown> }> {
+    return this.requestJson<{ ok: boolean; candidate: Record<string, unknown> }>('/v1/memory/propose', {
+      method: 'POST',
+      body: input,
+    })
+  }
+
+  async updateMemory(input: ApiMemoryUpdateInput): Promise<ApiMemoryUpdateResult> {
+    return this.requestJson<ApiMemoryUpdateResult>('/v1/memory/update', {
+      method: 'POST',
+      body: input,
     })
   }
 

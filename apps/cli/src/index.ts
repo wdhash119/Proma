@@ -27,6 +27,7 @@ import './commands/search'
 import './commands/export'
 import './commands/api'
 import './commands/mcp'
+import './commands/memory-mcp'
 
 function printHelp(): void {
   info('proma — Proma 会话读取与外部控制 CLI\n')

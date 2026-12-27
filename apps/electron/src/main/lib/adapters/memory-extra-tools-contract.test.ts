@@ -42,7 +42,6 @@ function globalProfilePath(): string {
 function buildTools(overrides: Partial<MemoryExtraToolsContext> = {}): FakeTool[] {
   return buildMemoryExtraTools(fakeSdk, {
     workspaceSlug,
-    projectRoot,
     ...overrides,
   }) as FakeTool[]
 }
@@ -89,11 +88,13 @@ afterEach(() => {
 })
 
 describe('工具契约', () => {
-  test('Given 可写用户会话 When 构建工具 Then 三个记忆工具都带中文标签与说明', () => {
-    const names = buildTools().map((tool) => tool.name)
+  test('Given 可写用户会话 When 构建工具 Then 仅提供两个记忆补充工具且不包含 MemoryInitialize', () => {
+    const tools = buildTools()
+    const names = tools.map((tool) => tool.name)
 
-    expect(names).toEqual(['MemoryInitialize', 'MemoryArchive', 'MemoryMigrateProfile'])
-    for (const tool of buildTools()) {
+    expect(names).toEqual(['MemoryArchive', 'MemoryMigrateProfile'])
+    expect(names).not.toContain('MemoryInitialize')
+    for (const tool of tools) {
       expect(tool.label.length).toBeGreaterThan(0)
       expect(tool.description.length).toBeGreaterThan(20)
       expect(tool.parameters).toBeObject()
@@ -104,10 +105,10 @@ describe('工具契约', () => {
     expect(buildTools({ workspaceSlug: undefined })).toEqual([])
   })
 
-  test('Given 自动化或协作子会话 When 构建工具 Then 不提供画像整合工具', () => {
+  test('Given 自动化或协作子会话 When 构建工具 Then 仅提供归档工具', () => {
     const names = buildTools({ allowProfileMigration: false }).map((tool) => tool.name)
 
-    expect(names).toEqual(['MemoryInitialize', 'MemoryArchive'])
+    expect(names).toEqual(['MemoryArchive'])
   })
 
   test('Given 归档工具 When 查看参数 Then 必须同时带主题与索引 revision', () => {
@@ -118,38 +119,6 @@ describe('工具契约', () => {
       .toEqual(['indexContent', 'indexRevision', 'revision', 'target'])
     expect((schema as { required: string[] }).required.sort())
       .toEqual(['indexContent', 'indexRevision', 'revision', 'target'])
-  })
-})
-
-describe('MemoryInitialize', () => {
-  test('Given 记忆文件缺失 When 初始化 Then 建立脚手架并在 AGENTS.md 挂上关联', async () => {
-    const result = payload(await findTool(buildTools(), 'MemoryInitialize').execute('call-1', {}))
-
-    expect(readFileSync(globalProfilePath(), 'utf8')).toContain('全局用户画像')
-    expect(readFileSync(join(memoryDir(), PROJECT_INDEX_TARGET), 'utf8')).toContain('项目记忆索引')
-    expect(result.profilePath).toBe(globalProfilePath())
-    expect(result.rulesPath).toBe(join(projectRoot, 'AGENTS.md'))
-    expect(result.rulesChanged).toBe(true)
-    const rules = readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')
-    expect(rules).toContain('- 先读本文件')
-    expect(rules).toContain('proma:memory:start')
-  })
-
-  test('Given 已经初始化 When 再次初始化 Then 幂等，不重复追加关联段', async () => {
-    const tool = findTool(buildTools(), 'MemoryInitialize')
-    await tool.execute('call-1', {})
-
-    const again = payload(await tool.execute('call-2', {}))
-
-    expect(again.rulesChanged).toBe(false)
-    const rules = readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')
-    expect(rules.split('proma:memory:start')).toHaveLength(2)
-  })
-
-  test('Given 没有项目根 When 初始化 Then 明确报错而不是猜路径', async () => {
-    const tool = findTool(buildTools({ projectRoot: undefined }), 'MemoryInitialize')
-
-    await expect(tool.execute('call-1', {})).rejects.toThrow('项目根目录')
   })
 })
 

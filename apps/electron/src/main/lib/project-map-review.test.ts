@@ -3,10 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  PROJECT_MAP_MAX_CHARS,
   PROJECT_MAP_MIN_CHARS,
   PROJECT_MAP_REVIEW_INTERVAL_MS,
-  buildProjectMapActionPrompt,
   completeProjectMapReview,
   inspectProjectMap,
   readProjectMapReviewState,
@@ -61,13 +59,14 @@ describe('项目地图读取', () => {
     expect(map.characterCount).toBeGreaterThanOrEqual(PROJECT_MAP_MIN_CHARS)
   })
 
-  test('Given 存在记忆关联块 When 计算字符数 Then 排除脚手架', () => {
-    const section = '<!-- proma:memory:start -->\n## 记忆维护\n\n' + '- 占位内容\n'.repeat(200) + '<!-- proma:memory:end -->'
-    writeFileSync(join(projectRoot, 'AGENTS.md'), `# 项目\n\n- 规则\n\n${section}\n`, 'utf8')
+  test('Given 存在遗留受管块 When 计算字符数 Then 排除记忆与知识维护受管块', () => {
+    const memoryBlock = '<!-- proma:memory:start -->\n## 记忆维护\n\n' + '- 占位内容\n'.repeat(200) + '<!-- proma:memory:end -->'
+    const knowledgeBlock = '<!-- proma:knowledge-maintenance:start -->\n## 协作知识演进\n\n' + '- 协议占位\n'.repeat(200) + '<!-- proma:knowledge-maintenance:end -->'
+    writeFileSync(join(projectRoot, 'AGENTS.md'), `# 项目\n\n- 规则\n\n${memoryBlock}\n\n${knowledgeBlock}\n`, 'utf8')
 
     const map = inspectProjectMap(projectRoot)
 
-    // 只有 "# 项目" 与 "- 规则" 计入，标记块整体排除。
+    // 只有 "# 项目" 与 "- 规则" 计入，两种受管块整体排除。
     expect(map.characterCount).toBeLessThan(50)
   })
 
@@ -140,47 +139,5 @@ describe('复查记录', () => {
   test('Given 项目地图缺失 When 记录复查 Then 拒绝', () => {
     expect(() => completeProjectMapReview(workspaceRoot, projectRoot, 'x', '核验'))
       .toThrow('缺失或不可安全修改')
-  })
-})
-
-describe('项目地图行动提示', () => {
-  test('Given 地图缺失 When 生成提示 Then 要求本轮建立', () => {
-    const prompt = buildProjectMapActionPrompt(readProjectMapReviewState(workspaceRoot, projectRoot))
-
-    expect(prompt).toContain('本轮项目地图行动')
-    expect(prompt).toContain('缺失')
-    expect(prompt).toContain('建立项目地图')
-    expect(prompt).toContain('ProjectMapInspect')
-    expect(prompt).toContain('ProjectMapReviewComplete')
-  })
-
-  test('Given 内容超预算 When 生成提示 Then 要求下沉瘦身而非继续追加', () => {
-    writeMap('- 细则\n'.repeat(PROJECT_MAP_MAX_CHARS))
-
-    const prompt = buildProjectMapActionPrompt(readProjectMapReviewState(workspaceRoot, projectRoot))
-
-    expect(prompt).toContain('超过常驻项目护栏预算')
-    expect(prompt).toContain('禁止继续直接追加细节')
-    expect(prompt).toContain('下沉式瘦身')
-  })
-
-  test('Given 不可安全修改 When 生成提示 Then 不产生行动', () => {
-    const real = join(root, 'real.md')
-    writeFileSync(real, '# x\n', 'utf8')
-    symlinkSync(real, join(projectRoot, 'AGENTS.md'))
-
-    expect(buildProjectMapActionPrompt(readProjectMapReviewState(workspaceRoot, projectRoot)))
-      .toBeUndefined()
-  })
-
-  test('Given 内容充分且刚复查 When 生成提示 Then 不打扰', () => {
-    writeMap('- 这条规则描述了项目里必须遵守的约定、常用命令与目录结构说明\n'.repeat(20))
-    const map = inspectProjectMap(projectRoot)
-    const now = Date.now()
-    completeProjectMapReview(workspaceRoot, projectRoot, map.revision!, '核验完成', now)
-
-    const prompt = buildProjectMapActionPrompt(readProjectMapReviewState(workspaceRoot, projectRoot, now))
-
-    expect(prompt).toBeUndefined()
   })
 })

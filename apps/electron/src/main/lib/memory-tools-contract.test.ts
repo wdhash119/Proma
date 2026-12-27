@@ -74,7 +74,7 @@ describe('记忆工具契约', () => {
     expect(skill).toContain('MemoryAudit')
     expect(skill).toContain('候选不是语义结论')
     expect(skill).toContain('仍需确认')
-    expect(skill).toContain('version: "1.0.7"')
+    expect(skill).toContain('version: "1.0.8"')
   })
 
   test('Given 系统提示词 When 检查 Then 记忆工具说明覆盖 MemoryAudit', () => {

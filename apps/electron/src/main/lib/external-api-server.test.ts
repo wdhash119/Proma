@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentSessionMeta, AgentStreamPayload, SDKMessage, WeChatBridgeState } from '@proma/shared'
+import type { AgentSessionMeta, AgentStreamPayload, MemoryCandidateRecord, SDKMessage, WeChatBridgeState } from '@proma/shared'
 import type { ExternalApiServer as ExternalApiServerClass, ExternalApiServerDeps } from './external-api-server'
+import { MemoryError } from './memory-service'
 import { createSessionApiToken, verifySessionApiToken } from './external-api-token-store'
 import { reclaimEnvMocks } from './test-support/env-mocks'
 import { reclaimAgentServiceMocks } from './test-support/agent-service-mocks'
@@ -38,6 +40,8 @@ describe('ExternalApiServer', () => {
   let eventHandlers: Set<(sessionId: string, payload: AgentStreamPayload) => void>
   let lastRunInput: Parameters<ExternalApiServerDeps['runHeadless']>[0] | null
   let sessions: Map<string, AgentSessionMeta>
+  let memoryDocs: Map<string, { content: string; revision: string }>
+  let memoryCandidates: MemoryCandidateRecord[]
 
   const emitEvent = (sessionId: string, payload: AgentStreamPayload): void => {
     for (const handler of eventHandlers) {
@@ -64,6 +68,14 @@ describe('ExternalApiServer', () => {
     wechatSent = []
     eventHandlers = new Set()
     lastRunInput = null
+    const sha = (value: string): string => createHash('sha256').update(value, 'utf8').digest('hex')
+    memoryDocs = new Map([
+      ['global::global-profile', { content: '- 偏好中文', revision: sha('- 偏好中文') }],
+      ['alpha::MEMORY.md', { content: '# Alpha Index\n- [架构](arch.md)', revision: sha('# Alpha Index\n- [架构](arch.md)') }],
+      ['alpha::arch.md', { content: '# 架构\n- 原子写', revision: sha('# 架构\n- 原子写') }],
+      ['beta::MEMORY.md', { content: '# Beta Index\n- secret', revision: sha('# Beta Index\n- secret') }],
+    ])
+    memoryCandidates = []
     sessions = new Map<string, AgentSessionMeta>([
       ['sess-alpha', {
         id: 'sess-alpha',
@@ -205,6 +217,104 @@ describe('ExternalApiServer', () => {
         sendText: async (params) => {
           wechatSent.push({ chatId: params.chatId, sessionId: params.sessionId, text: params.text })
           return { chatId: params.chatId ?? 'wx-user-1', sessionId: params.sessionId }
+        },
+      },
+      memory: {
+        listWorkspaces: () => [
+          { slug: 'alpha', name: 'Alpha WS', projectRootPath: '/repo/alpha', themeCount: 1, totalChars: 30, updatedAt: 1700000002000 },
+          { slug: 'beta', name: 'Beta WS', projectRootPath: '/repo/beta', themeCount: 0, totalChars: 15, updatedAt: 1700000001000 },
+        ],
+        getWorkspaceById: (workspaceId) => {
+          if (workspaceId === 'ws-1') return { id: 'ws-1', slug: 'alpha', name: 'Alpha WS' }
+          if (workspaceId === 'ws-2') return { id: 'ws-2', slug: 'beta', name: 'Beta WS' }
+          return undefined
+        },
+        buildContext: (workspaceSlug, tier) => ({
+          tier,
+          ...(tier !== 'subagent' ? { profileBlock: '- 偏好中文' } : {}),
+          ...(workspaceSlug ? { indexBlock: `# ${workspaceSlug} Index` } : {}),
+          profileTruncated: false,
+          indexTruncated: false,
+          themeCount: workspaceSlug === 'alpha' ? 1 : 0,
+        }),
+        searchWorkspace: (query, workspaceSlug, limit) => ([
+          {
+            source: workspaceSlug ? `项目记忆/arch.md` : '全局画像',
+            target: workspaceSlug ? 'arch.md' : 'global-profile',
+            line: 2,
+            text: `hit:${query}`,
+            score: 1.5,
+            ...(workspaceSlug ? { workspaceSlug } : {}),
+            heading: '架构',
+            linkedTargets: ['notes.md'],
+          },
+        ]).slice(0, limit),
+        searchAll: (query, limit) => ([
+          {
+            source: 'Alpha WS/项目记忆/arch.md',
+            target: 'arch.md',
+            line: 2,
+            text: `alpha:${query}`,
+            score: 2,
+            workspaceSlug: 'alpha',
+            projectName: 'Alpha WS',
+          },
+          {
+            source: 'Beta WS/项目记忆/MEMORY.md',
+            target: 'MEMORY.md',
+            line: 2,
+            text: `beta:${query}`,
+            score: 1,
+            workspaceSlug: 'beta',
+            projectName: 'Beta WS',
+          },
+        ]).slice(0, limit),
+        inspect: (target, workspaceSlug) => {
+          if (target.includes('..') || target.includes('/')) {
+            throw new MemoryError(`非法的记忆目标：${target}`)
+          }
+          const key = target === 'global-profile' ? 'global::global-profile' : `${workspaceSlug ?? ''}::${target}`
+          const doc = memoryDocs.get(key) ?? { content: '', revision: sha('') }
+          return {
+            target,
+            kind: target === 'global-profile' ? 'global-profile' : (target === 'MEMORY.md' ? 'project-index' : 'project-theme'),
+            content: doc.content,
+            revision: doc.revision,
+            chars: doc.content.replace(/\s/g, '').length,
+            path: `/mock/${key}`,
+          }
+        },
+        propose: (input) => {
+          const rec: MemoryCandidateRecord = {
+            candidateId: `cand_${memoryCandidates.length + 1}`,
+            parentSessionId: input.parentSessionId,
+            workspaceSlug: input.workspaceSlug,
+            childSessionId: input.childSessionId,
+            ...(input.target ? { target: input.target } : {}),
+            rule: input.rule,
+            evidence: input.evidence,
+            ...(input.pitfall ? { pitfall: input.pitfall } : {}),
+            createdAt: Date.now(),
+            status: 'pending',
+          }
+          memoryCandidates.push(rec)
+          return rec
+        },
+        update: async (input, workspaceSlug) => {
+          const key = input.target === 'global-profile' ? 'global::global-profile' : `${workspaceSlug ?? ''}::${input.target}`
+          const current = memoryDocs.get(key) ?? { content: '', revision: sha('') }
+          if (input.revision !== current.revision) {
+            throw new MemoryError(`记忆已被修改，请重新读取后再写入（当前 revision: ${current.revision}）`)
+          }
+          const nextContent = `${current.content}\n${input.operations[0]?.entry ?? ''}`.trim()
+          const nextRevision = sha(nextContent)
+          memoryDocs.set(key, { content: nextContent, revision: nextRevision })
+          return {
+            target: input.target,
+            revision: nextRevision,
+            chars: nextContent.replace(/\s/g, '').length,
+            snapshotId: 'snap-1',
+          }
         },
       },
     })
@@ -613,5 +723,174 @@ describe('ExternalApiServer', () => {
     })
     expect(sent.status).toBe(200)
     // mock sendText 未记录 contextToken，但服务端已对非 global 丢弃该字段；至少验证请求成功。
+  })
+
+  test('enforces auth and workspace scope boundaries on /v1/memory/* endpoints', async () => {
+    // 1. Missing token → 401
+    expect((await fetch(`${baseUrl}/v1/memory/workspaces`)).status).toBe(401)
+
+    // 2. Session token (bound to ws-1 / alpha) only sees alpha workspace
+    const sessWs = await fetch(`${baseUrl}/v1/memory/workspaces`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(sessWs.status).toBe(200)
+    const sessWsBody = await sessWs.json() as { workspaces: Array<{ slug: string }> }
+    expect(sessWsBody.workspaces.map((w) => w.slug)).toEqual(['alpha'])
+
+    // 3. Global token sees all workspaces
+    const globalWs = await fetch(`${baseUrl}/v1/memory/workspaces`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(globalWs.status).toBe(200)
+    const globalWsBody = await globalWs.json() as { workspaces: Array<{ slug: string }> }
+    expect(globalWsBody.workspaces.map((w) => w.slug)).toEqual(['alpha', 'beta'])
+
+    // 4. Session token accessing another workspace returns 403
+    expect((await fetch(`${baseUrl}/v1/memory/context?workspaceSlug=beta`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })).status).toBe(403)
+    expect((await fetch(`${baseUrl}/v1/memory/search?q=test&workspaceSlug=beta`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })).status).toBe(403)
+    expect((await fetch(`${baseUrl}/v1/memory/inspect?target=MEMORY.md&workspaceSlug=beta`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })).status).toBe(403)
+    expect((await fetch(`${baseUrl}/v1/memory/propose`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceSlug: 'beta', rule: 'r', evidence: 'e' }),
+    })).status).toBe(403)
+
+    // 5. Session token can access global-profile
+    const globalProfile = await fetch(`${baseUrl}/v1/memory/inspect?target=global-profile`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(globalProfile.status).toBe(200)
+    const gpBody = await globalProfile.json() as { target: string; revision: string }
+    expect(gpBody.target).toBe('global-profile')
+    expect(gpBody.revision).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  test('supports /v1/memory context, search, inspect, propose, and operations-only update with revision conflict', async () => {
+    // context
+    const ctxRes = await fetch(`${baseUrl}/v1/memory/context?workspaceSlug=alpha&tier=subagent`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(ctxRes.status).toBe(200)
+    const ctxBody = await ctxRes.json() as { workspaceSlug: string; tier: string; profileBlock?: string; indexBlock?: string }
+    expect(ctxBody.workspaceSlug).toBe('alpha')
+    expect(ctxBody.tier).toBe('subagent')
+    expect(ctxBody.profileBlock).toBeUndefined()
+    expect(ctxBody.indexBlock).toBe('# alpha Index')
+
+    // search: missing q → 400
+    expect((await fetch(`${baseUrl}/v1/memory/search`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })).status).toBe(400)
+
+    // search: workspace hybrid
+    const wsSearch = await fetch(`${baseUrl}/v1/memory/search?q=atom&workspaceSlug=alpha`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(wsSearch.status).toBe(200)
+    const wsSearchBody = await wsSearch.json() as { results: Array<{ heading?: string; linkedTargets?: string[] }> }
+    expect(wsSearchBody.results[0]?.heading).toBe('架构')
+    expect(wsSearchBody.results[0]?.linkedTargets).toEqual(['notes.md'])
+
+    // search: global all
+    const allSearch = await fetch(`${baseUrl}/v1/memory/search?q=atom`, {
+      headers: { Authorization: `Bearer ${tokenGlobal}` },
+    })
+    expect(allSearch.status).toBe(200)
+    const allSearchBody = await allSearch.json() as { results: Array<{ workspaceSlug?: string }> }
+    expect(allSearchBody.results.map((r) => r.workspaceSlug)).toEqual(['alpha', 'beta'])
+
+    // inspect + illegal target
+    const inspectRes = await fetch(`${baseUrl}/v1/memory/inspect?target=arch.md&workspaceSlug=alpha`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })
+    expect(inspectRes.status).toBe(200)
+    const doc = await inspectRes.json() as { content: string; revision: string }
+    expect(doc.content).toContain('原子写')
+    expect((await fetch(`${baseUrl}/v1/memory/inspect?target=../secret.md&workspaceSlug=alpha`, {
+      headers: { Authorization: `Bearer ${tokenAlpha}` },
+    })).status).toBe(400)
+
+    // propose
+    const proposeRes = await fetch(`${baseUrl}/v1/memory/propose`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceSlug: 'alpha',
+        rule: '使用原子写',
+        evidence: 'safe-file.ts',
+        source: 'codex',
+      }),
+    })
+    expect(proposeRes.status).toBe(201)
+    const proposeBody = await proposeRes.json() as { ok: boolean; candidate: MemoryCandidateRecord }
+    expect(proposeBody.ok).toBe(true)
+    expect(proposeBody.candidate.parentSessionId).toBe('external-mcp')
+    expect(proposeBody.candidate.childSessionId).toBe('codex')
+
+    // update: reject full content overwrite & empty operations
+    const rejectContent = await fetch(`${baseUrl}/v1/memory/update`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceSlug: 'alpha',
+        target: 'arch.md',
+        revision: doc.revision,
+        content: 'nope',
+        operations: [{ op: 'add', entry: '- x' }],
+        summary: 'bad',
+      }),
+    })
+    expect(rejectContent.status).toBe(400)
+
+    const rejectEmpty = await fetch(`${baseUrl}/v1/memory/update`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceSlug: 'alpha',
+        target: 'arch.md',
+        revision: doc.revision,
+        operations: [],
+        summary: 'bad',
+      }),
+    })
+    expect(rejectEmpty.status).toBe(400)
+
+    // update: valid operations succeed
+    const updateOk = await fetch(`${baseUrl}/v1/memory/update`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceSlug: 'alpha',
+        target: 'arch.md',
+        revision: doc.revision,
+        operations: [{ op: 'add', entry: '- 新增规范' }],
+        summary: '外部 MCP 增量更新',
+      }),
+    })
+    expect(updateOk.status).toBe(200)
+    const updateBody = await updateOk.json() as { ok: boolean; revision: string; snapshotId?: string }
+    expect(updateBody.ok).toBe(true)
+    expect(updateBody.revision).not.toBe(doc.revision)
+    expect(updateBody.snapshotId).toBe('snap-1')
+
+    // update: stale revision → 409 conflict
+    const conflict = await fetch(`${baseUrl}/v1/memory/update`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenAlpha}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceSlug: 'alpha',
+        target: 'arch.md',
+        revision: doc.revision,
+        operations: [{ op: 'add', entry: '- 过期写入' }],
+        summary: '冲突测试',
+      }),
+    })
+    expect(conflict.status).toBe(409)
   })
 })

@@ -3,13 +3,12 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  detectLegacyManagedBlocks,
   ensureMemoryFiles,
   getActiveMemoryWriteLockCountForTesting,
   getProjectMemoryPaths,
-  hasMemoryAssociation,
-  linkProjectMemory,
-  memoryAssociationSection,
   resetMemoryWriteLocksForTesting,
+  stripLegacyManagedBlocks,
   stripMemoryAssociation,
   withMemoryWriteLock,
 } from './project-memory-scaffold'
@@ -122,121 +121,56 @@ describe('记忆初始化数据保护', () => {
   })
 })
 
-describe('AGENTS.md 记忆关联', () => {
-  test('Given AGENTS.md 不存在 When 关联 Then 建立带标记块的最小文件', () => {
-    const result = linkProjectMemory(ctx())
+describe('遗留受管块检测与剥离', () => {
+  const memoryBlock = '<!-- proma:memory:start -->\n## 记忆维护\n\n- [user_profile.md](<C:\\Users\\a\\.proma\\memory\\user_profile.md>)\n<!-- proma:memory:end -->'
+  const knowledgeBlock = '<!-- proma:knowledge-maintenance:start -->\n## 协作知识演进\n\n- 维护约定\n<!-- proma:knowledge-maintenance:end -->'
 
-    expect(result.changed).toBe(true)
-    const content = readFileSync(result.path, 'utf8')
-    expect(content).toContain('<!-- proma:memory:start -->')
-    expect(content).toContain('<!-- proma:memory:end -->')
-    expect(content).toContain('## 记忆维护')
-    expect(hasMemoryAssociation(ctx(), content)).toBe(true)
-  })
-
-  test('Given 存在旧 CLAUDE.md When 关联 Then 保留其入口引用', () => {
-    writeFileSync(join(projectRoot, 'CLAUDE.md'), '# 旧规则\n', 'utf8')
-
-    const result = linkProjectMemory(ctx())
-
-    expect(readFileSync(result.path, 'utf8')).toContain('[CLAUDE.md](./CLAUDE.md)')
-  })
-
-  test('Given 已有规则正文 When 关联 Then 只追加标记块并保留正文', () => {
-    const original = '# 项目约定\n\n- 使用 Bun\n'
-    writeFileSync(join(projectRoot, 'AGENTS.md'), original, 'utf8')
-
-    linkProjectMemory(ctx())
-
-    const content = readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')
-    expect(content.startsWith('# 项目约定')).toBe(true)
-    expect(content).toContain('- 使用 Bun')
-    expect(content).toContain('<!-- proma:memory:start -->')
-  })
-
-  test('Given 已有关联 When 再次关联 Then 幂等不重复追加', () => {
-    linkProjectMemory(ctx())
-    const first = readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')
-
-    const second = linkProjectMemory(ctx())
-
-    expect(second.changed).toBe(false)
-    expect(readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')).toBe(first)
-  })
-
-  test('Given 记忆目录变化 When 重新关联 Then 原位替换路径而非追加第二个块', () => {
-    linkProjectMemory(ctx())
-    // 模拟记忆根迁移：换一套目录后重新关联。
-    setMemoryRootsForTesting({
-      globalMemoryDir: join(root, 'global-memory-2'),
-      projectMemoryDir: () => join(root, 'workspace-memory-2'),
+  test('Given 无受管块的正文 When 检测 Then 两项均为 false', () => {
+    expect(detectLegacyManagedBlocks('# 项目约定\n\n- 使用 Bun\n')).toEqual({
+      hasMemoryBlock: false,
+      hasKnowledgeBlock: false,
     })
-
-    const result = linkProjectMemory(ctx())
-
-    const content = readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')
-    expect(result.changed).toBe(true)
-    expect(content.split('<!-- proma:memory:start -->')).toHaveLength(2)
-    expect(content).toContain('global-memory-2')
   })
 
-  test('Given AGENTS.md 是 256–512 KiB 非空文件 When 关联 Then 保留正文并追加标记块', () => {
-    const original = `# 项目约定\n\n${'用户规则\n'.repeat(24 * 1024)}`
-    writeFileSync(join(projectRoot, 'AGENTS.md'), original, 'utf8')
-
-    const result = linkProjectMemory(ctx())
-
-    const content = readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')
-    expect(result.changed).toBe(true)
-    expect(content.startsWith('# 项目约定')).toBe(true)
-    expect(content).toContain('用户规则')
-    expect(content).toContain('<!-- proma:memory:start -->')
+  test('Given 仅含 proma:memory 块 When 检测 Then 只标记 hasMemoryBlock', () => {
+    expect(detectLegacyManagedBlocks(`# 项目约定\n\n${memoryBlock}\n`)).toEqual({
+      hasMemoryBlock: true,
+      hasKnowledgeBlock: false,
+    })
   })
 
-  test('Given AGENTS.md 超过 512 KiB When 关联 Then 拒绝覆盖并保留原文件', () => {
-    const content = 'a'.repeat(MAX_MEMORY_FILE_BYTES + 1024)
-    writeFileSync(join(projectRoot, 'AGENTS.md'), content, 'utf8')
-
-    expect(() => linkProjectMemory(ctx())).toThrow('不能自动覆盖')
-    expect(readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')).toBe(content)
+  test('Given 仅含 proma:knowledge-maintenance 块 When 检测 Then 只标记 hasKnowledgeBlock', () => {
+    expect(detectLegacyManagedBlocks(`# 项目约定\n\n${knowledgeBlock}\n`)).toEqual({
+      hasMemoryBlock: false,
+      hasKnowledgeBlock: true,
+    })
   })
 
-  test('Given AGENTS.md 是符号链接 When 关联 Then 拒绝读写链接', () => {
-    const real = join(root, 'real-agents.md')
-    writeFileSync(real, '# 真实规则\n', 'utf8')
-    symlinkSync(real, join(projectRoot, 'AGENTS.md'))
+  test('Given 同时含两种受管块 When 检测与剥离 Then 全部移除并规整空行且保留正文', () => {
+    const input = `# 项目约定\n\n${knowledgeBlock}\n\n- 使用 Bun\n\n${memoryBlock}\n`
 
-    expect(() => linkProjectMemory(ctx())).toThrow('符号链接')
-    expect(readFileSync(real, 'utf8')).toBe('# 真实规则\n')
+    expect(detectLegacyManagedBlocks(input)).toEqual({
+      hasMemoryBlock: true,
+      hasKnowledgeBlock: true,
+    })
+    expect(stripLegacyManagedBlocks(input)).toBe('# 项目约定\n\n- 使用 Bun\n')
+    expect(stripMemoryAssociation(input)).toBe('# 项目约定\n\n- 使用 Bun\n')
   })
 
-  test('Given 检查后规则被外部修改 When 带旧 revision 关联 Then 中止且不写入', () => {
-    writeFileSync(join(projectRoot, 'AGENTS.md'), '# 项目约定\n\n- 新规则\n', 'utf8')
+  test('Given 块位于开头或连续出现 When 剥离 Then 无前导空行且仅以单个换行结尾', () => {
+    const input = `${memoryBlock}\n\n${knowledgeBlock}\n   \n# 正文\n\n\n`
 
-    expect(() => linkProjectMemory(ctx(), { expectedRevision: '0'.repeat(64) })).toThrow('外部修改')
-    expect(readFileSync(join(projectRoot, 'AGENTS.md'), 'utf8')).toBe('# 项目约定\n\n- 新规则\n')
-  })
-})
-
-describe('记忆关联块与预算', () => {
-  test('Given 包含标记块 When 计算字符数 Then 排除脚手架部分', () => {
-    const section = memoryAssociationSection(ctx())
-    const content = `# 项目\n\n- 规则\n\n${section}`
-
-    const stripped = stripMemoryAssociation(content)
-
-    expect(stripped).not.toContain('proma:memory')
-    expect(stripped).toContain('- 规则')
+    expect(stripLegacyManagedBlocks(input)).toBe('# 正文\n')
   })
 
-  test('Given 生成关联块 When 检查 Then 含三条预算与绝对路径', () => {
-    const section = memoryAssociationSection(ctx())
-    const paths = getProjectMemoryPaths(ctx())
+  test('Given 正文仅含受管块与空白 When 剥离 Then 返回空串', () => {
+    expect(stripLegacyManagedBlocks(`  \n${memoryBlock}\n${knowledgeBlock}\n  `)).toBe('')
+  })
 
-    expect(section).toContain('≤4000 非空白字符')
-    expect(section).toContain('≤3500 字符')
-    expect(section).toContain(paths.profile)
-    expect(section).toContain(paths.index)
+  test('Given CRLF 换行 When 剥离 Then 输出规整且不残留多余空行', () => {
+    const input = `# 项目\r\n\r\n${memoryBlock.replace(/\n/g, '\r\n')}\r\n\r\n- 规则\r\n`
+
+    expect(stripLegacyManagedBlocks(input)).toBe('# 项目\n\n- 规则\n')
   })
 })
 

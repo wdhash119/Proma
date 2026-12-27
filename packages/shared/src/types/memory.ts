@@ -360,6 +360,133 @@ export interface TranscriptIndexRebuildResult {
   status: TranscriptIndexStatus
 }
 
+// ===== 项目地图只读诊断与 Diff 提案审批流（阶段 2） =====
+
+/** 项目根 AGENTS.md 健康状态。 */
+export type ProjectMapHealthStatus =
+  | 'healthy'
+  | 'missing'
+  | 'empty'
+  | 'too_short'
+  | 'over_budget'
+  | 'review_due'
+  | 'unwritable'
+
+/** 项目根 AGENTS.md 中检测到的遗留 Proma 受管注释块。 */
+export interface ProjectMapLegacyBlocks {
+  hasMemoryBlock: boolean
+  hasKnowledgeBlock: boolean
+}
+
+/** 项目根 AGENTS.md 只读健康诊断摘要。 */
+export interface ProjectMapHealthSummary {
+  workspaceSlug: string
+  projectRoot: string
+  /** 项目根 AGENTS.md 绝对路径。 */
+  path: string
+  exists: boolean
+  status: ProjectMapHealthStatus
+  /** 剔除旧受管块后的净非空白字符数。 */
+  characterCount: number
+  /** 常驻项目护栏预算（非空白字符，固定 4000）。 */
+  budgetChars: number
+  /** 低于该字符数视为内容过短（固定 200）。 */
+  minChars: number
+  modifiedAt?: number
+  checkedAt?: number
+  reviewDue: boolean
+  /** 内容哈希（sha256(content ?? '')，不含 mtime）。 */
+  revision?: string
+  legacyBlocks: ProjectMapLegacyBlocks
+  /** 项目根存在 CLAUDE.md / CLAUDE.MD 且尚未建立有效 AGENTS.md。 */
+  hasLegacyClaudeMd: boolean
+  /** Proma 工作区外层存在待合并的旧 AGENTS.md 路径列表（重合时为空）。 */
+  legacyOuterAgentsPaths: string[]
+}
+
+/** 项目地图提案类型。 */
+export type ProjectMapProposalKind =
+  | 'strip_legacy_blocks'
+  | 'migrate_outer_agents'
+  | 'create'
+  | 'slim_down'
+  | 'refresh'
+  | 'migrate_claude'
+
+/** 旧外层规则源文件快照，用于批准时并发校验与可恢复归档。 */
+export interface ProjectMapLegacyOuterSource {
+  path: string
+  revision: string
+}
+
+/** 单份待审/已审项目地图修改提案。 */
+export interface ProjectMapProposal {
+  id: string
+  workspaceSlug: string
+  projectRoot: string
+  targetPath: string
+  kind: ProjectMapProposalKind
+  /** 生成提案时目标 AGENTS.md 的 64 位 sha256；缺失时为 sha256('')。 */
+  baseRevision: string
+  beforeContent: string
+  afterContent: string
+  summary: string
+  /** slim_down 等场景配套下沉到 memory/*.md 与 MEMORY.md 的记忆项。 */
+  memoryItems?: MemoryDreamProposalItem[]
+  /** migrate_outer_agents 场景关联的旧外层源文件列表。 */
+  legacyOuterSources?: ProjectMapLegacyOuterSource[]
+  status: 'pending' | 'applied' | 'dismissed' | 'stale'
+  createdAt: number
+  appliedAt?: number
+  backupPath?: string
+}
+
+export interface ProjectMapProposalGenerateInput {
+  workspaceSlug: string
+  kind: ProjectMapProposalKind
+  channelId?: string
+  modelId?: string
+}
+
+export interface ProjectMapProposalGenerateResult {
+  status: 'completed' | 'empty' | 'error'
+  sessionId?: string
+  proposal?: ProjectMapProposal
+  message?: string
+}
+
+export interface ProjectMapProposalApplyInput {
+  workspaceSlug: string
+  proposalId: string
+}
+
+export interface ProjectMapProposalApplyResult {
+  status: 'applied' | 'stale' | 'error'
+  proposal: ProjectMapProposal
+  backupPath?: string
+  message?: string
+}
+
+export interface ProjectMapProposalDismissInput {
+  workspaceSlug: string
+  proposalId: string
+}
+
+export interface ProjectMapUpdatedEvent {
+  workspaceSlug: string
+  proposalId?: string
+  reason: 'created' | 'applied' | 'dismissed' | 'stale' | 'gc'
+}
+
+/** 跨工具共享记忆（MCP）本地配置生成器所需的基础信息。 */
+export interface MemoryMcpSetupInfo {
+  cliPath: string
+  cliExists: boolean
+  configDir: string
+  apiServerRunning: boolean
+  apiBaseUrl?: string
+}
+
 export const MEMORY_IPC_CHANNELS = {
   /** 列出全局画像与所有项目的记忆概况 */
   OVERVIEW: 'memory:overview',
@@ -405,4 +532,18 @@ export const MEMORY_IPC_CHANNELS = {
   TRANSCRIPT_INDEX_REBUILD: 'memory:transcript-index-rebuild',
   /** 清空工作区或全局派生 Transcript FTS5 索引缓存 */
   TRANSCRIPT_INDEX_CLEAR: 'memory:transcript-index-clear',
+  /** 只读诊断项目根 AGENTS.md 健康度 */
+  PROJECT_MAP_HEALTH: 'memory:project-map-health',
+  /** 列出工作区的项目地图修改提案 */
+  PROJECT_MAP_PROPOSAL_LIST: 'memory:project-map-proposal-list',
+  /** 生成项目地图修改提案（确定性快路径或只读 Headless LLM） */
+  PROJECT_MAP_PROPOSAL_GENERATE: 'memory:project-map-proposal-generate',
+  /** 审批并应用一条项目地图修改提案 */
+  PROJECT_MAP_PROPOSAL_APPLY: 'memory:project-map-proposal-apply',
+  /** 忽略一条项目地图修改提案 */
+  PROJECT_MAP_PROPOSAL_DISMISS: 'memory:project-map-proposal-dismiss',
+  /** 主进程推送项目地图状态/提案变更事件 */
+  PROJECT_MAP_UPDATED: 'memory:project-map-updated',
+  /** 获取跨工具共享记忆（MCP）本地接入信息 */
+  GET_MCP_SETUP_INFO: 'memory:get-mcp-setup-info',
 } as const

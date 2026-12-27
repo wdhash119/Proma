@@ -26,7 +26,7 @@ import {
   logRendererDiagnostic,
   normalizeRendererDiagnosticReport,
 } from './lib/app-diagnostics-logger'
-import type { CollaborationBoardState, DeleteAgentSessionOptions } from '@proma/shared'
+import type { CollaborationBoardState, DeleteAgentSessionOptions, MemoryMcpSetupInfo } from '@proma/shared'
 import { ipcMain, nativeTheme, shell, dialog, BrowserWindow, app, clipboard } from 'electron'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
@@ -279,6 +279,14 @@ import {
   runMemoryDream,
 } from './lib/memory-dream-service'
 import {
+  applyProjectMapProposal,
+  dismissProjectMapProposal,
+  generateProjectMapProposal,
+  getProjectMapHealth,
+  listProjectMapProposals,
+  onProjectMapUpdated,
+} from './lib/project-map-proposal-service'
+import {
   clearTranscriptIndex,
   getTranscriptIndexStatus,
   rebuildWorkspaceTranscriptIndex,
@@ -376,7 +384,7 @@ import {
 } from './lib/adapters/pi-steward-tools'
 import { resolvePathAgainstAgentCwd } from './lib/agent-file-path'
 import { askUserService } from './lib/agent-ask-user-service'
-import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getBundledDefaultSkillsDir, getConfigDir, getWorkspaceSkillsDir } from './lib/config-paths'
+import { getAgentSessionWorkspacePath, getAgentWorkspacesDir, getBundledCliPath, getBundledDefaultSkillsDir, getConfigDir, getWorkspaceSkillsDir } from './lib/config-paths'
 import { getCachedDefaultAppInfo, saveCachedDefaultAppInfo } from './lib/default-app-cache'
 import { calculateStorageStats, cleanupStorage, cleanupTempFiles, scanOrphanData, cleanupOrphanData } from './lib/storage-service'
 import {
@@ -431,7 +439,6 @@ import {
   listWorkspaceAutoMemoryFiles,
   readWorkspaceAutoMemoryFile,
   writeWorkspaceAutoMemoryFile,
-  approveWorkspaceProjectKnowledgeMaintenance,
   getWorkspaceAttachedDirectories,
   getWorkspaceAttachedFiles,
   attachWorkspaceDirectory,
@@ -3671,13 +3678,6 @@ export function registerIpcHandlers(): void {
 
   // 发送 Agent 消息（触发 Agent SDK 流式响应）
   ipcMain.handle(
-    AGENT_IPC_CHANNELS.APPROVE_WORKSPACE_PROJECT_KNOWLEDGE_MAINTENANCE,
-    async (_, workspaceSlug: string): Promise<void> => {
-      approveWorkspaceProjectKnowledgeMaintenance(workspaceSlug)
-    },
-  )
-
-  ipcMain.handle(
     AGENT_IPC_CHANNELS.SEND_MESSAGE,
     async (event, input: AgentSendInput): Promise<void> => {
       const releaseStart = reserveAgentSessionStart(input.sessionId)
@@ -3688,8 +3688,14 @@ export function registerIpcHandlers(): void {
             console.error('[飞书 Session 镜像] 流式卡片初始化失败:', error)
           })
         }
-        // runGeneration 是主进程内部运行身份；internalTurn 是主进程内部隐藏回合标记；renderer IPC 绝不能指定或复用它们。
-        const { runGeneration: _ignoredRunGeneration, internalTurn: _ignoredInternalTurn, ...publicInput } = input as AgentSendInput & { runGeneration?: unknown }
+        // runGeneration 是主进程内部运行身份；internalTurn / memoryDreamMode / projectMapProposalMode 是主进程内部模式标记；renderer IPC 绝不能指定或复用它们。
+        const {
+          runGeneration: _ignoredRunGeneration,
+          internalTurn: _ignoredInternalTurn,
+          memoryDreamMode: _ignoredMemoryDreamMode,
+          projectMapProposalMode: _ignoredProjectMapProposalMode,
+          ...publicInput
+        } = input as AgentSendInput & { runGeneration?: unknown }
         await runAgent(publicInput, event.sender)
       } finally {
         releaseStart()
@@ -3731,8 +3737,13 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.SUBMIT_OR_ENQUEUE_MESSAGE,
     async (event, input: import('@proma/shared').AgentSubmitOrEnqueueInput): Promise<import('@proma/shared').AgentSubmitOrEnqueueResult> => {
-      // internalTurn 仅限主进程内部队列写入；renderer 提交消息入口必须剥离，防止伪造隐藏回合。
-      const { internalTurn: _ignoredInternalTurn, ...publicInput } = input
+      // internalTurn / memoryDreamMode / projectMapProposalMode 仅限主进程内部入口设置；renderer 提交消息入口必须剥离。
+      const {
+        internalTurn: _ignoredInternalTurn,
+        memoryDreamMode: _ignoredMemoryDreamMode,
+        projectMapProposalMode: _ignoredProjectMapProposalMode,
+        ...publicInput
+      } = input
       return submitOrEnqueueAgentMessage(publicInput, event.sender)
     },
   )
@@ -6329,6 +6340,86 @@ export function registerIpcHandlers(): void {
       if (!win.isDestroyed()) {
         win.webContents.send(MEMORY_IPC_CHANNELS.DREAM_UPDATED, event)
       }
+    }
+  })
+
+  // ===== 阶段 2：项目地图只读诊断与 Diff 提案审批 =====
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.PROJECT_MAP_HEALTH, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    return getProjectMapHealth(slug)
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_LIST, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    return slug ? listProjectMapProposals(slug) : []
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_GENERATE, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    const kind = payload.kind
+    const validKinds = new Set([
+      'strip_legacy_blocks',
+      'migrate_outer_agents',
+      'create',
+      'slim_down',
+      'refresh',
+      'migrate_claude',
+    ])
+    if (!slug || typeof kind !== 'string' || !validKinds.has(kind)) {
+      throw new Error('workspaceSlug 与合法的 kind 必填')
+    }
+    return generateProjectMapProposal({
+      workspaceSlug: slug,
+      kind: kind as import('@proma/shared').ProjectMapProposalKind,
+      ...(typeof payload.channelId === 'string' && payload.channelId.trim() ? { channelId: payload.channelId.trim() } : {}),
+      ...(typeof payload.modelId === 'string' && payload.modelId.trim() ? { modelId: payload.modelId.trim() } : {}),
+    })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_APPLY, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    const proposalId = typeof payload.proposalId === 'string' ? payload.proposalId.trim() : ''
+    if (!slug || !proposalId) throw new Error('workspaceSlug 与 proposalId 必填')
+    return applyProjectMapProposal({ workspaceSlug: slug, proposalId })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_DISMISS, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    const slug = readOptionalSlug(payload.workspaceSlug)
+    const proposalId = typeof payload.proposalId === 'string' ? payload.proposalId.trim() : ''
+    if (!slug || !proposalId) throw new Error('workspaceSlug 与 proposalId 必填')
+    return dismissProjectMapProposal({ workspaceSlug: slug, proposalId })
+  })
+
+  onProjectMapUpdated((event) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(MEMORY_IPC_CHANNELS.PROJECT_MAP_UPDATED, event)
+      }
+    }
+  })
+
+  // ===== 阶段 3：跨工具共享记忆（MCP）配置信息 =====
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.GET_MCP_SETUP_INFO, async (): Promise<MemoryMcpSetupInfo> => {
+    const binName = process.platform === 'win32' ? 'proma.exe' : 'proma'
+    const bundled = getBundledCliPath()
+    const candidate = bundled ?? (
+      app.isPackaged
+        ? join(process.resourcesPath, 'bin', binName)
+        : join(app.getAppPath(), 'resources', 'bin', binName)
+    )
+    const status = getExternalApiServerStatus()
+    return {
+      cliPath: candidate,
+      cliExists: Boolean(bundled) || existsSync(candidate),
+      configDir: getConfigDir(),
+      apiServerRunning: status.running,
+      ...(status.baseUrl ? { apiBaseUrl: status.baseUrl } : {}),
     }
   })
 

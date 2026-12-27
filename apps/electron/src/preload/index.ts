@@ -241,6 +241,15 @@ import type {
   MemoryDreamUpdatedEvent,
   TranscriptIndexRebuildResult,
   TranscriptIndexStatus,
+  ProjectMapHealthSummary,
+  ProjectMapProposal,
+  ProjectMapProposalGenerateInput,
+  ProjectMapProposalGenerateResult,
+  ProjectMapProposalApplyInput,
+  ProjectMapProposalApplyResult,
+  ProjectMapProposalDismissInput,
+  ProjectMapUpdatedEvent,
+  MemoryMcpSetupInfo,
 } from '@proma/shared'
 
 /**
@@ -845,10 +854,6 @@ export interface ElectronAPI {
     callback: (change: import('@proma/shared').WorkspaceMemoryFileChange) => void,
   ) => () => void
 
-  /** 记录用户对 Agent 主动维护两份 AGENTS.md 的明确授权。 */
-  approveWorkspaceProjectKnowledgeMaintenance: (workspaceSlug: string) => Promise<void>
-
-
   /** renderer 报告当前可见的 Agent 会话，用于提升其流式更新频率。 */
   setVisibleAgentStreamSession: (sessionId: string | null) => Promise<void>
 
@@ -1375,6 +1380,13 @@ export interface ElectronAPI {
   getTranscriptIndexStatus: (workspaceSlug?: string) => Promise<TranscriptIndexStatus>
   rebuildTranscriptIndex: (workspaceSlug: string) => Promise<TranscriptIndexRebuildResult>
   clearTranscriptIndex: (workspaceSlug?: string) => Promise<TranscriptIndexStatus>
+  getProjectMapHealth: (workspaceSlug: string) => Promise<ProjectMapHealthSummary>
+  listProjectMapProposals: (workspaceSlug: string) => Promise<ProjectMapProposal[]>
+  generateProjectMapProposal: (input: ProjectMapProposalGenerateInput) => Promise<ProjectMapProposalGenerateResult>
+  applyProjectMapProposal: (input: ProjectMapProposalApplyInput) => Promise<ProjectMapProposalApplyResult>
+  dismissProjectMapProposal: (input: ProjectMapProposalDismissInput) => Promise<ProjectMapProposal>
+  onProjectMapUpdated: (callback: (event: ProjectMapUpdatedEvent) => void) => () => void
+  getMemoryMcpSetupInfo: () => Promise<MemoryMcpSetupInfo>
 }
 
 /**
@@ -2191,10 +2203,6 @@ const electronAPI: ElectronAPI = {
   },
 
 
-  approveWorkspaceProjectKnowledgeMaintenance: (workspaceSlug: string) => {
-    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.APPROVE_WORKSPACE_PROJECT_KNOWLEDGE_MAINTENANCE, workspaceSlug)
-  },
-
   setVisibleAgentStreamSession: (sessionId: string | null) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.SET_VISIBLE_STREAM_SESSION, sessionId)
   },
@@ -3008,6 +3016,25 @@ const electronAPI: ElectronAPI = {
       ipcRenderer.removeListener(MEMORY_IPC_CHANNELS.DREAM_UPDATED, listener)
     }
   },
+  getProjectMapHealth: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.PROJECT_MAP_HEALTH, workspaceSlug),
+  listProjectMapProposals: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_LIST, workspaceSlug),
+  generateProjectMapProposal: (input: ProjectMapProposalGenerateInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_GENERATE, input),
+  applyProjectMapProposal: (input: ProjectMapProposalApplyInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_APPLY, input),
+  dismissProjectMapProposal: (input: ProjectMapProposalDismissInput) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.PROJECT_MAP_PROPOSAL_DISMISS, input),
+  onProjectMapUpdated: (callback: (event: ProjectMapUpdatedEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: ProjectMapUpdatedEvent): void => callback(payload)
+    ipcRenderer.on(MEMORY_IPC_CHANNELS.PROJECT_MAP_UPDATED, listener)
+    return () => {
+      ipcRenderer.removeListener(MEMORY_IPC_CHANNELS.PROJECT_MAP_UPDATED, listener)
+    }
+  },
+  getMemoryMcpSetupInfo: () =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GET_MCP_SETUP_INFO),
 
   // ===== 外部控制 / 会话级 API =====
   getExternalApiStatus: () =>

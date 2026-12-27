@@ -4,7 +4,6 @@ import { basename, dirname, join } from 'node:path'
 import { writeJsonFileAtomic, writeTextFileAtomic } from './safe-file'
 import {
   INSTRUCTION_FILE_NAMES,
-  instructionArchiveDirectory,
   instructionHistoryDirectory,
   instructionPathKey,
   isSameInstructionPath,
@@ -97,8 +96,8 @@ function writeInstructionMigrationJournal(ctx: ProjectInstructionContext, journa
 }
 
 /** 归档目录：`instruction-archive/<时间戳>-<id 前缀>`，同一秒内多次迁移也不会互相覆盖。 */
-function createArchiveDirectory(ctx: ProjectInstructionContext, id: string): string {
-  const base = instructionArchiveDirectory(ctx)
+export function createInstructionArchiveDirectory(workspaceRoot: string, id: string): string {
+  const base = join(workspaceRoot, 'instruction-archive')
   mkdirSync(base, { recursive: true })
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   let candidate = join(base, `${stamp}-${id.slice(0, 8)}`)
@@ -109,6 +108,36 @@ function createArchiveDirectory(ctx: ProjectInstructionContext, id: string): str
   }
   mkdirSync(candidate, { recursive: true })
   return candidate
+}
+
+/** 供旧外层迁移与阶段 2 提案审批共用的可恢复归档函数（移动不删除）。 */
+export function archiveInstructionFilesToWorkspace(
+  workspaceRoot: string,
+  id: string,
+  sources: Array<{ path: string; revision: string }>,
+): string | undefined {
+  const existing: InstructionFileSnapshot[] = []
+  for (const source of sources) {
+    const current = readInstructionFile(source.path)
+    if (current.content === null) continue
+    if (current.revision !== source.revision) {
+      throw new Error('归档前外层规则发生变化，已保留源文件，请重新核对后再合并。')
+    }
+    existing.push(current)
+  }
+  if (existing.length === 0) return undefined
+  const directory = createInstructionArchiveDirectory(workspaceRoot, id)
+  for (const file of existing) {
+    let destination = join(directory, basename(file.path))
+    let suffix = 2
+    while (existsSync(destination)) {
+      destination = join(directory, `${basename(file.path)}.${suffix}`)
+      suffix += 1
+    }
+    // 移动而非删除：用户仍能在工作区归档目录里找回原文。
+    renameSync(file.path, destination)
+  }
+  return directory
 }
 
 /** 校验记录描述的目标与来源仍然属于当前项目，避免旧记录串到别的项目。 */
@@ -131,26 +160,7 @@ function archiveLegacySources(
   ctx: ProjectInstructionContext,
   journal: InstructionMigrationJournal,
 ): string | undefined {
-  const existing: InstructionFileSnapshot[] = []
-  for (const source of journal.sources) {
-    const current = readInstructionFile(source.path)
-    if (current.content === null) continue
-    if (current.revision !== source.revision) throw new Error('归档前外层规则发生变化，已保留源文件，请重新核对后再合并。')
-    existing.push(current)
-  }
-  if (existing.length === 0) return undefined
-  const directory = createArchiveDirectory(ctx, journal.id)
-  for (const file of existing) {
-    let destination = join(directory, basename(file.path))
-    let suffix = 2
-    while (existsSync(destination)) {
-      destination = join(directory, `${basename(file.path)}.${suffix}`)
-      suffix += 1
-    }
-    // 移动而非删除：用户仍能在工作区归档目录里找回原文。
-    renameSync(file.path, destination)
-  }
-  return directory
+  return archiveInstructionFilesToWorkspace(ctx.workspaceRoot, journal.id, journal.sources)
 }
 
 /**
@@ -202,7 +212,7 @@ function withLegacyClaudeEntry(projectRoot: string, content: string): string {
 /**
  * 合并旧外层规则到项目 `AGENTS.md`。
  *
- * 调用方必须先 `ProjectInstructionsInspect`，并提交全部来源的当前版本：
+ * 调用方必须先重新检查当前两侧规则，并提交全部来源的当前版本：
  * 任一侧在读取后发生变化都会拒绝提交，避免用过期内容覆盖用户的新编辑。
  */
 export function mergeProjectInstructions(
@@ -221,7 +231,7 @@ export function mergeProjectInstructions(
   const sourcesMatch = state.sources.length === proposal.sources.length
     && state.sources.every((source) => proposal.sources.some((item) => item.path === source.path && item.revision === source.revision))
   if (state.target.revision !== proposal.targetRevision || !sourcesMatch) {
-    throw new Error('请重新使用 ProjectInstructionsInspect 读取当前两侧规则再合并。')
+    throw new Error('请重新检查当前两侧规则再合并。')
   }
   if (!proposal.content.trim() || !proposal.summary.trim()) {
     throw new Error('请提供合并后的有效正文和逐项保留、去重、冲突处理依据。')
@@ -254,9 +264,9 @@ export function mergeProjectInstructions(
 export function resumeProjectInstructions(ctx: ProjectInstructionContext, id: string): string {
   assertMigrationAllowed(ctx)
   const journal = readInstructionMigrationJournal(ctx, id)
-  if (!journal) throw new Error('未找到该迁移记录，请重新使用 ProjectInstructionsInspect 检查。')
+  if (!journal) throw new Error('未找到该迁移记录，请重新检查当前规则。')
   if (journal.status === 'completed') return id
-  if (journal.status === 'superseded') throw new Error('该迁移计划已退役，请重新使用 ProjectInstructionsInspect 读取当前两侧规则。')
+  if (journal.status === 'superseded') throw new Error('该迁移计划已退役，请重新检查当前两侧规则。')
   assertJournalMatchesContext(ctx, journal)
   return applyInstructionMigration(ctx, journal)
 }
@@ -265,13 +275,13 @@ export function resumeProjectInstructions(ctx: ProjectInstructionContext, id: st
  * 退役旧迁移计划，保留用户当前的所有编辑。
  *
  * 只把因迁移而缺失的旧外层文件从快照恢复回来，其余文件保持原样；
- * 之后必须重新 Inspect 并按最新版本再次合并。已完成或已退役的记录直接返回，
+ * 之后必须重新检查并按最新版本再次合并。已完成或已退役的记录直接返回，
  * 不能借重规划复活已归档的来源。
  */
 export function replanProjectInstructions(ctx: ProjectInstructionContext, id: string): string {
   assertMigrationAllowed(ctx)
   const journal = readInstructionMigrationJournal(ctx, id)
-  if (!journal) throw new Error('未找到该迁移记录，请重新使用 ProjectInstructionsInspect 检查。')
+  if (!journal) throw new Error('未找到该迁移记录，请重新检查当前规则。')
   if (journal.status === 'completed') return id
   if (journal.status === 'superseded') return id
   assertJournalMatchesContext(ctx, journal)

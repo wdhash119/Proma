@@ -45,7 +45,6 @@ import { isAgentWorktreeBindingAuthorized } from '../worktree-authorization'
 import { fetchPageAsMarkdown, formatWebFetchOutcome } from '../web-fetch-service'
 import { formatWebSearchOutcome, searchWeb } from '../web-search-service'
 import { buildPromaSelfTools } from './pi-proma-self-tools'
-import { buildInstructionMigrationTools, resolveInstructionContext } from './pi-instruction-migration-tools'
 import { buildMemoryExtraTools } from './pi-memory-extra-tools'
 import { buildPiCollaborationBoardTools } from '../agent-collaboration-tools'
 import { buildComputerUseTools } from './pi-computer-use-tools'
@@ -136,8 +135,6 @@ interface PiBuiltinToolsContext {
   productivityTools?: ProductivityToolsSettings
   /** Proma 自操作的高副作用动作需要用户明确同意（当前仅创建项目）。 */
   requestPromaSelfApproval?: import('../proma-self-controller').PromaSelfApprovalRequester
-  /** 已解析的项目规则维护上下文；省略时按工作区与会话现场解析。 */
-  instructionContext?: import('../project-instruction-state').ProjectInstructionContext
   /** 本轮委派策略快照；与系统提示词同源，保证工具 schema 与文案一致。 */
   delegationPolicy?: DelegationPolicySnapshot
 }
@@ -1793,21 +1790,14 @@ export async function buildPiBuiltinTools(
   const selfControlAvailable = ctx.triggeredBy !== 'automation'
     && ctx.triggeredBy !== 'delegation'
     && ctx.triggeredBy !== 'external'
-  const instructionContext = ctx.instructionContext ?? resolveInstructionContext({
-    workspaceSlug: ctx.workspaceSlug,
-    sessionId: ctx.sessionId,
-    agentCwd: ctx.agentCwd,
-    triggeredBy: ctx.triggeredBy,
-  })
 
-  // 记忆组补充工具：初始化、归档与旧画像整合都会写真实长期记忆，
+  // 记忆组补充工具：归档与旧画像整合都会写真实长期记忆，
   // 因此需要工作区上下文；委派子会话遵循 P2 单写者协议跳过写入工具，无人值守会话与外部 Bridge 不获得画像整合能力。
   if (ctx.triggeredBy !== 'delegation') {
     try {
       tools.push(...buildMemoryExtraTools(sdk, {
         workspaceSlug: ctx.workspaceSlug,
-        projectRoot: instructionContext?.projectRoot ?? ctx.agentCwd,
-        allowProfileMigration: instructionContext?.allowProfileMigration ?? selfControlAvailable,
+        allowProfileMigration: selfControlAvailable,
       }) as ToolDefinition[])
     } catch (error) {
       console.error('[Pi 桥接] 注入记忆补充工具失败:', error)
@@ -1819,16 +1809,6 @@ export async function buildPiBuiltinTools(
       tools.push(...buildPromaSelfTools(sdk, ctx) as ToolDefinition[])
     } catch (error) {
       console.error('[Pi 桥接] 注入 Proma 自操作工具失败:', error)
-    }
-  }
-
-  // 项目规则组：首次能力维护与项目地图复查都要求用户在场的可解释写入，
-  // 与自操作工具共用「仅用户主会话」的条件。
-  if (selfControlAvailable && instructionContext) {
-    try {
-      tools.push(...buildInstructionMigrationTools(sdk, instructionContext) as ToolDefinition[])
-    } catch (error) {
-      console.error('[Pi 桥接] 注入项目规则工具失败:', error)
     }
   }
 

@@ -67,6 +67,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { SettingsCard, SettingsSection } from './primitives'
 import { MemoryImportDialog } from './MemoryImportDialog'
+import { MemoryMcpSetupCard } from './MemoryMcpSetupCard'
 import { MemoryDreamPanel } from '@/components/agent-skills/MemoryDreamPanel'
 import { cn } from '@/lib/utils'
 
@@ -819,6 +820,8 @@ export function MemorySettings(): React.ReactElement {
           )}
         </SettingsCard>
       </SettingsSection>
+
+      <MemoryMcpSetupCard />
 
       <AlertDialog
         open={pendingNavigation !== null}

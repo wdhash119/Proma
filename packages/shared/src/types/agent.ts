@@ -1697,6 +1697,11 @@ export interface AgentSendInput {
    * 启用后禁用自动标题与预注入快照，强制收紧工具白名单为只读记忆/Transcript 与提案提交。
    */
   memoryDreamMode?: boolean
+  /**
+   * 仅主进程项目地图提案引擎使用的受控只读模式。
+   * 仅允许 read / ls / find / grep / MemoryInspect / MemorySearch / SubmitProjectMapProposal。
+   */
+  projectMapProposalMode?: boolean
 }
 
 // ===== Agent 队列消息 =====
@@ -2422,7 +2427,6 @@ export const AGENT_IPC_CHANNELS = {
   STOP_WORKSPACE_MEMORY_WATCH: 'agent:stop-workspace-memory-watch',
   /** 当前 workspace memory/ 文件发生变化。 */
   WORKSPACE_MEMORY_FILE_CHANGED: 'agent:workspace-memory-file-changed',
-  APPROVE_WORKSPACE_PROJECT_KNOWLEDGE_MAINTENANCE: 'agent:approve-workspace-project-knowledge-maintenance',
 
   // 流式事件（主进程 → 渲染进程推送）
   /** Agent 流式事件 */

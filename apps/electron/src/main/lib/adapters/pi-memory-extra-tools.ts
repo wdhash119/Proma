@@ -1,7 +1,7 @@
 /**
- * 记忆组补充工具：`MemoryInitialize` / `MemoryArchive` / `MemoryMigrateProfile`。
+ * 记忆组补充工具：`MemoryArchive` / `MemoryMigrateProfile`。
  *
- * 这三个动作都会真实改动用户长期记忆，因此：
+ * 这两个动作都会真实改动用户长期记忆，因此：
  * - 都必须带 revision，冲突时宁可返回 `reconciliation_required` 也不覆盖；
  * - 归档是移动到 `memory/.archive/`，画像迁移把来源移到 `.profile-migrations/archive/`，都可恢复；
  * - 无人值守会话（自动化 / 协作子会话）不提供画像整合工具，避免替用户改写跨项目画像。
@@ -21,12 +21,7 @@ import {
   PROJECT_INDEX_TARGET,
   type MemoryArchiveResult,
 } from '../memory-service'
-import {
-  ensureMemoryFiles,
-  linkProjectMemory,
-  withMemoryWriteLock,
-  type ProjectMemoryContext,
-} from '../project-memory-scaffold'
+import { withMemoryWriteLock } from '../project-memory-scaffold'
 import {
   listPendingProfileMigrations,
   migrateProfile,
@@ -37,10 +32,8 @@ import {
 } from '../agent-memory-migration'
 
 export interface MemoryExtraToolsContext {
-  /** 当前会话工作区；缺失时不提供项目记忆初始化与归档。 */
+  /** 当前会话工作区；缺失时不提供项目记忆归档与画像整合工具。 */
   workspaceSlug?: string
-  /** 当前项目根，用于在 `AGENTS.md` 里挂记忆入口。 */
-  projectRoot?: string
   /** 画像整合是否可用；自动化与协作子会话为 false。 */
   allowProfileMigration?: boolean
 }
@@ -151,12 +144,6 @@ async function assertThemeRevisionCurrent(
   throw new MemoryError(`记忆已被修改，请重新读取后再归档（当前 revision: ${revision}）`)
 }
 
-function projectMemoryContext(ctx: MemoryExtraToolsContext): ProjectMemoryContext {
-  const workspaceSlug = requireWorkspace(ctx)
-  if (!ctx.projectRoot) throw new Error('当前会话没有项目根目录，无法在 AGENTS.md 中建立记忆关联。')
-  return { projectRoot: ctx.projectRoot, workspaceSlug }
-}
-
 function readString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
@@ -185,31 +172,12 @@ const REVISION_SCHEMA = { minLength: 64, maxLength: 64 }
 const CONTENT_SCHEMA = { minLength: 1, maxLength: 512 * 1024 }
 
 export function buildMemoryExtraTools(sdk: ToolSdk, ctx: MemoryExtraToolsContext): unknown[] {
-  // 三个工具都作用在当前工作区的记忆目录上；没有工作区就没有可维护的目标。
+  // 两个工具都作用在当前工作区的记忆目录上；没有工作区就没有可维护的目标。
   if (!ctx.workspaceSlug) return []
 
   const defineTool = sdk.defineTool as (definition: unknown) => unknown
 
   const tools: unknown[] = [
-    defineTool({
-      name: 'MemoryInitialize',
-      label: '建立必需记忆与项目关联',
-      promptSnippet: '初始化全局画像与当前项目 MEMORY.md，并在项目 AGENTS.md 中建立受管记忆关联',
-      description: '确保全局 user_profile.md 与当前项目 MEMORY.md 存在，且只放真实脚手架；随后在项目 AGENTS.md 中追加明确的记忆维护段与绝对路径链接，保留既有规则与 CLAUDE.md 入口。只在可写的项目任务中使用，只读或计划阶段不要调用。完成后按需补充项目事实与已确认的用户事实，不要编造画像。',
-      parameters: Type.Object({}),
-      async execute(): Promise<AgentToolResult<unknown>> {
-        const memoryCtx = projectMemoryContext(ctx)
-        const created = ensureMemoryFiles(memoryCtx)
-        const linked = await withMemoryWriteLock(`memory-link:${memoryCtx.workspaceSlug}`, () => linkProjectMemory(memoryCtx))
-        return jsonToolResult({
-          profilePath: created.profile,
-          indexPath: created.index,
-          createdFiles: created.created,
-          rulesPath: linked.path,
-          rulesChanged: linked.changed,
-        })
-      },
-    }),
     defineTool({
       name: 'MemoryArchive',
       label: '归档过期记忆主题',

@@ -9,6 +9,7 @@ import { SettingsCard } from '@/components/settings/primitives'
 import { AgentActionHint } from '@/components/agent/AgentActionHint'
 import { WorkspaceMemoryChangeShelf } from './WorkspaceMemoryChangeShelf'
 import { MemoryDreamPanel } from './MemoryDreamPanel'
+import { ProjectMapHealthCard } from './ProjectMapHealthCard'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { agentPendingPromptAtom } from '@/atoms/agent-atoms'
 import { memoryFileNavigationAtom, workspaceMemoryChangesAtom } from '@/atoms/memory-change-atoms'
@@ -16,7 +17,6 @@ import { useCreateSession } from '@/hooks/useCreateSession'
 import { cn } from '@/lib/utils'
 import { LiveMarkdownEditor } from '@/components/markdown/LiveMarkdownEditor'
 import {
-  buildWorkspaceKnowledgeBootstrapPrompt,
   buildWorkspaceSessionEvidencePrompt,
   MEMORY_HISTORY_RANGE_OPTIONS,
   type MemoryHistoryRange,
@@ -92,7 +92,6 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
   const [loadingFile, setLoadingFile] = React.useState(false)
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set())
   const [isDirty, setIsDirty] = React.useState(false)
-  const [bootstrapping, setBootstrapping] = React.useState(false)
   const [scanningHistory, setScanningHistory] = React.useState(false)
   const [historyRange, setHistoryRange] = React.useState<MemoryHistoryRange>('1m')
   const [contentMatches, setContentMatches] = React.useState<Map<string, string>>(new Map())
@@ -372,38 +371,23 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
   }, [flushPendingSave])
 
 
-  const startGuidedSession = async (message: string, kind: 'bootstrap' | 'history'): Promise<void> => {
-    const setLoadingState = kind === 'bootstrap' ? setBootstrapping : setScanningHistory
-    setLoadingState(true)
+  const handleScanSessionEvidence = async (): Promise<void> => {
+    if (scanningHistory || !hasProfile) return
+    setScanningHistory(true)
     try {
       const sessionId = await createAgent()
       if (!sessionId) {
         toast.error('创建 Agent 会话失败')
         return
       }
-      setPendingPrompt({ sessionId, message })
-      toast.success(kind === 'bootstrap' ? '已创建项目地图与协作画像引导会话' : '已创建会话补证据任务')
+      setPendingPrompt({ sessionId, message: buildWorkspaceSessionEvidencePrompt(historyRange) })
+      toast.success('已创建会话补证据任务')
     } catch (err) {
       console.error('[工作区记忆] 创建引导会话失败:', err)
       toast.error(err instanceof Error ? err.message : '创建引导会话失败')
     } finally {
-      setLoadingState(false)
+      setScanningHistory(false)
     }
-  }
-
-  const handleBootstrapKnowledge = async (): Promise<void> => {
-    if (bootstrapping) return
-    try {
-      await window.electronAPI.approveWorkspaceProjectKnowledgeMaintenance(workspaceSlug)
-      await startGuidedSession(buildWorkspaceKnowledgeBootstrapPrompt(), 'bootstrap')
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '记录项目知识维护授权失败')
-    }
-  }
-
-  const handleScanSessionEvidence = async (): Promise<void> => {
-    if (scanningHistory || !hasProfile) return
-    await startGuidedSession(buildWorkspaceSessionEvidencePrompt(historyRange), 'history')
   }
 
   // 文件名之外也可按正文内容检索。只在用户主动搜索时读取文本文件，做 180ms 防抖、
@@ -513,20 +497,9 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
         </div>
       )}
       {embedded && <AgentActionHint action="查找、补充或整理项目记忆" />}
-      {!embedded && <SettingsCard divided={false}>
-        <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0">
-            <div className="text-sm font-medium text-foreground">建立项目地图与协作画像</div>
-            <div className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              点击即授权 Agent 基于可验证证据维护项目根与 Proma 工作区的 AGENTS.md；随后在真实协作中逐步校准你的偏好。不会扫描历史会话。
-            </div>
-          </div>
-          <Button onClick={handleBootstrapKnowledge} disabled={bootstrapping}>
-            <Sparkles size={14} className="mr-1.5" />
-            {bootstrapping ? '创建中...' : '同意并开始建立'}
-          </Button>
-        </div>
-      </SettingsCard>}
+      {!embedded && (
+        <ProjectMapHealthCard workspaceSlug={workspaceSlug} onApplied={() => void refresh()} />
+      )}
 
       {!embedded && <SettingsCard divided={false}>
         <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -585,8 +558,8 @@ export function WorkspaceMemoryTab({ workspaceSlug, sessionId, search, embedded 
               <FileButton
                 active={selected?.kind === 'agents'}
                 icon={<FileText size={14} />}
-                label="AGENTS.md"
-                meta="Proma 工作区项目指令"
+                label="工作区覆写规则（AGENTS.md）"
+                meta="Proma 工作区专用"
                 onClick={() => void openAgents(summary)}
                 onReveal={() => window.electronAPI.showItemInFolder(summary.agentsMd.path)}
               />

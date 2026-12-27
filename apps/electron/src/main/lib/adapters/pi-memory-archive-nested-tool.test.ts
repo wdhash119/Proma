@@ -62,7 +62,6 @@ function themePath(): string {
 function buildArchiveTool(overrides: Partial<MemoryExtraToolsContext> = {}): FakeTool {
   const tools = buildMemoryExtraTools(fakeSdk, {
     workspaceSlug,
-    projectRoot,
     ...overrides,
   }) as FakeTool[]
   const tool = tools.find((item) => item.name === 'MemoryArchive')

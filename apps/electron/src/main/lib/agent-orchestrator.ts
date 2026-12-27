@@ -49,8 +49,9 @@ import { getFetchFn } from './proxy-fetch'
 import { getEffectiveProxyUrl } from './proxy-settings-service'
 import { recordSkillUsage } from './skill-usage-service'
 import { appendSDKMessages, updateAgentSessionMeta, getAgentSessionMeta, getAgentSessionMessages, removeSDKErrorMessage, updateSDKUserMessageSkillActivations, rewindPiAgentSession, resolveAgentCwd, getActiveWorktreePath, getAgentCwdMode, getSessionWorkbenchLayout, isAgentSessionDeleting, isDefaultAgentSessionTitle } from './agent-session-manager'
-import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceProjectKnowledgeMaintenanceApproved, isWorkspaceTranscriptSearchEnabled, getDisabledDefaultSkillSlugs, getInactiveWorkspaceSkillSlugs } from './agent-workspace-manager'
+import { getAgentWorkspace, getProjectFilesPath, getWorkspaceMcpConfig, getWorkspaceAttachedDirectories, getWorkspaceAttachedFiles, getWorkspaceAgentsMdPath, readWorkspaceAgentsMd, getWorkspaceMemoryGuidance, isWorkspaceTranscriptSearchEnabled, getDisabledDefaultSkillSlugs, getInactiveWorkspaceSkillSlugs } from './agent-workspace-manager'
 import { MEMORY_DREAM_ALLOWED_TOOLS, maybeTriggerIdleDream } from './memory-dream-service'
+import { PROJECT_MAP_PROPOSAL_ALLOWED_TOOLS } from './project-map-proposal-service'
 import { getLocalProjectRootStatus } from './project-root-health'
 import { getMcpApiKeyEnvironment, getMcpOAuthHeaders } from './mcp-oauth-service'
 import { existsSync } from 'node:fs'
@@ -76,7 +77,6 @@ import { buildPiBuiltinTools } from './adapters/pi-builtin-tools'
 import { buildDelegationPolicySnapshot } from './delegation-target'
 import { getCollaborationBoard } from './agent-collaboration-board'
 import { shouldForceVisionRelayRead } from './vision-relay-policy'
-import { resolveInstructionContext } from './adapters/pi-instruction-migration-tools'
 import type { PromaSelfApprovalRequester } from './proma-self-controller'
 import { PROMA_SELF_PROJECT_CONSENT_LABEL, hasPromaSelfProjectConsent } from './proma-self-control-policy'
 import { getAgentVaultRoots, getVaultUserContext } from './vault-service'
@@ -974,8 +974,10 @@ export class AgentOrchestrator {
       callbacks.onComplete(messages, { ...opts, runGeneration })
       // 前台会话正常完成后，按工作区设置异步检查是否满足空闲 Dreaming 条件；
       // 自动化/委派/外部桥接与 Dreaming 自身不触发，避免递归与无人值守副作用。
-      const isDreamCompletion = input.memoryDreamMode === true || sessionMeta?.memoryDreamMode === true
-      if (!isDreamCompletion && !input.triggeredBy && workspaceSlug && opts?.stoppedByUser !== true) {
+      const isInternalMaintenanceCompletion = input.projectMapProposalMode === true
+        || input.memoryDreamMode === true
+        || sessionMeta?.memoryDreamMode === true
+      if (!isInternalMaintenanceCompletion && !input.triggeredBy && workspaceSlug && opts?.stoppedByUser !== true) {
         maybeTriggerIdleDream(workspaceSlug)
       }
     }
@@ -1103,13 +1105,6 @@ export class AgentOrchestrator {
       let piBuiltinTools: unknown[] = []
       let piMcpTools: unknown[] = []
       const piSdk = await import('@earendil-works/pi-coding-agent')
-      // 项目规则维护上下文一次解析、两处复用：工具注入与系统提示必须看到同一状态。
-      const instructionContext = resolveInstructionContext({
-        workspaceSlug,
-        sessionId,
-        agentCwd,
-        triggeredBy: input.triggeredBy,
-      })
       // Proma 自操作的高副作用动作（当前仅创建项目）必须由用户明确同意。
       // 复用 AskUserQuestion 卡片，让用户在不离开对话的前提下批准或拒绝。
       const requestPromaSelfApproval: PromaSelfApprovalRequester = async (_kind, signal) => {
@@ -1154,7 +1149,6 @@ export class AgentOrchestrator {
         lastWindowsTerminalProfile: appSettings.lastWindowsTerminalProfile,
         productivityTools,
         requestPromaSelfApproval,
-        instructionContext,
         delegationPolicy: delegationPolicySnapshot,
       })
       piBuiltinTools = builtinMcpResult.tools
@@ -1251,10 +1245,18 @@ export class AgentOrchestrator {
       const initialPermissionMode: PromaPermissionMode = PROMA_DEFAULT_PERMISSION_MODE
       this.sessionPermissionModes.set(sessionId, initialPermissionMode)
 
-      const isMemoryDreamMode = input.memoryDreamMode === true || sessionMeta?.memoryDreamMode === true
+      const isProjectMapProposalMode = input.projectMapProposalMode === true
+      const isMemoryDreamMode = !isProjectMapProposalMode && (input.memoryDreamMode === true || sessionMeta?.memoryDreamMode === true)
+      const isRestrictedMaintenanceMode = isMemoryDreamMode || isProjectMapProposalMode
 
       // 动态 canUseTool：保留参数校验与无人值守安全护栏，其余一律放行。
       const canUseTool = async (toolName: string, toolInput: Record<string, unknown>, options: CanUseToolOptions): Promise<PermissionResult> => {
+        if (isProjectMapProposalMode && !PROJECT_MAP_PROPOSAL_ALLOWED_TOOLS.has(toolName)) {
+          return {
+            behavior: 'deny' as const,
+            message: `项目地图提案只读模式禁止调用工具 ${toolName}`,
+          }
+        }
         if (isMemoryDreamMode && !MEMORY_DREAM_ALLOWED_TOOLS.has(toolName)) {
           return {
             behavior: 'deny' as const,
@@ -1352,22 +1354,19 @@ export class AgentOrchestrator {
         projectInstructions?.sources.map(({ path, content }) => ({ path, content })) ?? [],
       )
       // 每次前台对话都基于受管 memory/ 的真实缺口给出渐进引导；自动化、桥接与委派绝不主动追问。
-      const projectKnowledgeMaintenanceApproved = workspaceSlug
-        ? isWorkspaceProjectKnowledgeMaintenanceApproved(workspaceSlug)
-        : false
-      const memoryGuidance = workspaceSlug && !automationContext && !input.triggeredBy && !isMemoryDreamMode
+      const memoryGuidance = workspaceSlug && !automationContext && !input.triggeredBy && !isRestrictedMaintenanceMode
         ? getWorkspaceMemoryGuidance(workspaceSlug)
         : undefined
       // Historical sessions are supplementary evidence only. Do not invite a scan
       // before a collaboration profile has been established through real dialogue.
-      const memoryRefreshOpportunity = workspaceSlug && !automationContext && !input.triggeredBy && !isMemoryDreamMode && !memoryGuidance?.needsCollaborationProfile
+      const memoryRefreshOpportunity = workspaceSlug && !automationContext && !input.triggeredBy && !isRestrictedMaintenanceMode && !memoryGuidance?.needsCollaborationProfile
         ? claimWorkspaceMemoryRefreshOpportunity(workspaceSlug)
         : undefined
-      const selfControlAvailable = !isMemoryDreamMode
+      const selfControlAvailable = !isRestrictedMaintenanceMode
         && input.triggeredBy !== 'automation'
         && input.triggeredBy !== 'delegation'
         && input.triggeredBy !== 'external'
-      const injectedMemoryTier: InjectedMemoryTier = isMemoryDreamMode
+      const injectedMemoryTier: InjectedMemoryTier = isRestrictedMaintenanceMode
         ? 'none'
         : input.triggeredBy === 'delegation'
           ? 'subagent'
@@ -1394,21 +1393,19 @@ export class AgentOrchestrator {
         collaborationAvailable,
         currentModelId: selectedModelId,
         projectInstructions,
-        projectKnowledgeMaintenanceApproved,
         productivityTools,
         memoryGuidance,
         memoryRefreshOpportunity,
         injectedMemory,
         memoryProposeOnly: input.triggeredBy === 'delegation',
-        transcriptSearchEnabled: !isMemoryDreamMode && !!workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug),
+        transcriptSearchEnabled: !isRestrictedMaintenanceMode && !!workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug),
         selfControlAvailable,
-        instructionContext,
         persona: sessionPersona,
         delegationPolicy: delegationPolicySnapshot,
         isSteward: isStewardRouterSession,
       }) + (automationContext ? `\n\n## 定时任务执行上下文\n\n${automationContext}` : '')
       const startAutoTitleGeneration = (): void => {
-        if (titleGenerationStarted || internalTurn || isMemoryDreamMode) return
+        if (titleGenerationStarted || internalTurn || isRestrictedMaintenanceMode) return
         titleGenerationStarted = true
 
         // 标题请求与前台 Agent run 使用独立的 Codex Responses 请求，可并发执行。
@@ -1490,8 +1487,9 @@ export class AgentOrchestrator {
         model: selectedModelId,
         cwd: isMemoryDreamMode ? join(tmpdir(), 'proma-memory-dream', workspaceSlug || 'default') : agentCwd,
         ...(input.triggeredBy ? { triggeredBy: input.triggeredBy } : {}),
+        ...(isProjectMapProposalMode ? { projectMapProposalMode: true } : {}),
         ...(isMemoryDreamMode ? { memoryDreamMode: true } : {}),
-        ...((isMemoryDreamMode || (workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug)))
+        ...(!isProjectMapProposalMode && (isMemoryDreamMode || (workspaceSlug && isWorkspaceTranscriptSearchEnabled(workspaceSlug)))
           ? { transcriptSearchEnabled: true }
           : {}),
         apiKey,

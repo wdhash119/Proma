@@ -94,7 +94,7 @@ describe('项目规则迁移', () => {
       ...base,
       content: '# 合并\n',
       summary: '合并',
-    })).toThrow('请重新使用 ProjectInstructionsInspect 读取当前两侧规则再合并')
+    })).toThrow('请重新检查当前两侧规则再合并')
   })
 
   test('Given 旧来源在检查后被改动 When 提交合并 Then 拒绝提交并保留旧文件', () => {
@@ -105,7 +105,7 @@ describe('项目规则迁移', () => {
       ...base,
       content: '# 合并\n',
       summary: '合并',
-    })).toThrow('请重新使用 ProjectInstructionsInspect 读取当前两侧规则再合并')
+    })).toThrow('请重新检查当前两侧规则再合并')
     expect(existsSync(join(workspaceRoot, 'AGENTS.md'))).toBe(true)
   })
 

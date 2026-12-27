@@ -86,6 +86,11 @@ import {
   submitDreamProposal,
   type SubmitDreamProposalItemInput,
 } from '../memory-dream-service'
+import {
+  PROJECT_MAP_PROPOSAL_ALLOWED_TOOLS,
+  submitProjectMapProposalFromTool,
+  type SubmitProjectMapProposalMemoryItemInput,
+} from '../project-map-proposal-service'
 import { presentArtifacts } from '../session-artifact-service'
 import { ProjectInstructionScopeController } from './pi-project-instruction-scope'
 import type { ProjectInstructionSource } from '../project-instruction-resolver'
@@ -235,6 +240,8 @@ export interface PiAgentQueryOptions extends AgentQueryInput {
   transcriptSearchEnabled?: boolean
   /** 离线记忆整理（Dreaming）受控只读模式：仅暴露白名单工具并注入 SubmitDreamProposal。 */
   memoryDreamMode?: boolean
+  /** 项目地图提案受控只读模式：仅暴露 read/ls/find/grep/MemoryInspect/MemorySearch/SubmitProjectMapProposal。 */
+  projectMapProposalMode?: boolean
   /** 触发来源：delegation 时启用 P2 单写者隔离（屏蔽 MemoryUpdate，改注 MemoryPropose）。 */
   triggeredBy?: 'user' | 'automation' | 'delegation' | 'external'
   /** Workspace that owns `additionalSkillPaths`, used for relocatable Skill previews. */
@@ -1117,11 +1124,71 @@ function buildMemoryV2ToolDefinitions(
   options: {
     transcriptSearchEnabled: boolean
     memoryDreamMode: boolean
+    projectMapProposalMode: boolean
     isDelegation: boolean
   },
 ): ToolDefinition[] {
   if (!workspaceSlug) return []
   const definitions: unknown[] = []
+
+  if (options.projectMapProposalMode) {
+    definitions.push(
+      sdk.defineTool({
+        name: 'SubmitProjectMapProposal',
+        label: '提交项目地图提案',
+        description: '将项目根 AGENTS.md 的只读起草、瘦身下沉、复查或迁移提案提交至待审队列。严禁在 afterContent 中写入本机绝对路径或 <!-- proma:... --> 注释块。',
+        promptSnippet: '提交待审项目根 AGENTS.md Diff 提案（含可选瘦身下沉记忆项）。',
+        parameters: Type.Object({
+          afterContent: Type.String({ description: '拟写入项目根 AGENTS.md 的完整 Markdown 正文（不含本机绝对路径与 <!-- proma:... --> 注释块）。' }),
+          summary: Type.String({ description: '简洁中文说明：核验依据、变更内容或冲突取舍。' }),
+          memoryItems: Type.Optional(Type.Array(Type.Object({
+            kind: Type.Union([
+              Type.Literal('correct'),
+              Type.Literal('add'),
+              Type.Literal('merge'),
+              Type.Literal('archive'),
+              Type.Literal('index_sync'),
+            ]),
+            target: Type.String({ description: '目标记忆文件名（如 MEMORY.md 或主题文件名）。' }),
+            baseRevision: Type.String({ description: 'MemoryInspect 返回的 64 位 sha256；新建主题填 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855。' }),
+            rationale: Type.String({ description: '下沉到项目记忆的原因说明。' }),
+            operations: Type.Optional(Type.Array(Type.Object({
+              op: Type.Union([
+                Type.Literal('add'),
+                Type.Literal('update'),
+                Type.Literal('remove'),
+                Type.Literal('upsert-section'),
+                Type.Literal('remove-section'),
+              ]),
+              entry: Type.Optional(Type.String()),
+              match: Type.Optional(Type.String()),
+              after: Type.Optional(Type.String()),
+              heading: Type.Optional(Type.String()),
+              body: Type.Optional(Type.String()),
+              source: Type.Optional(Type.String()),
+              occurredAt: Type.Optional(Type.String()),
+            }))),
+            content: Type.Optional(Type.String()),
+          }))),
+        }),
+        async execute(_toolCallId, params) {
+          const input = params as Record<string, unknown>
+          const proposal = submitProjectMapProposalFromTool(sessionId, {
+            afterContent: String(input.afterContent ?? ''),
+            summary: String(input.summary ?? ''),
+            ...(Array.isArray(input.memoryItems)
+              ? { memoryItems: input.memoryItems as SubmitProjectMapProposalMemoryItemInput[] }
+              : {}),
+          })
+          return createJsonToolResult({
+            proposalId: proposal.id,
+            memoryItemCount: proposal.memoryItems?.length ?? 0,
+          })
+        },
+      }),
+    )
+    return definitions.map((tool) => tool as ToolDefinition)
+  }
 
   if (options.transcriptSearchEnabled || options.memoryDreamMode) {
     definitions.push(
@@ -1880,9 +1947,11 @@ export class PiAgentAdapter implements AgentProviderAdapter {
       // 仅当会话配了用户 MCP 工具（orchestrator 显式传入的白名单）才启用 deferred + 检索回退；
       // 内置 planning/automation 产品工具虽用 mcp__ 前缀但永不裁剪，无用户 MCP 的会话零变化。
       const deferrableMcpNames = new Set(input.mcpToolNames ?? [])
-      // Dreaming 只读整理模式完全不注册 MCP 工具与 tool_search，白名单只面向受信任的产品工具。
-      const isDreamMode = input.memoryDreamMode === true
-      const useToolSearch = !isDreamMode && deferrableMcpNames.size > 0
+      // Dreaming 与项目地图提案只读模式完全不注册 MCP 工具与 tool_search，白名单只面向受信任工具。
+      const isProjectMapProposalMode = input.projectMapProposalMode === true
+      const isDreamMode = !isProjectMapProposalMode && input.memoryDreamMode === true
+      const isRestrictedMaintenanceMode = isDreamMode || isProjectMapProposalMode
+      const useToolSearch = !isRestrictedMaintenanceMode && deferrableMcpNames.size > 0
       const piContextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW
       const liveCompactBigGateTokens = input.liveCompact?.thresholds.bigGateTokens
       // 先拿真实加载结果，再决定原生压缩保留线：请求开关本身不构成“算法就绪”。
@@ -1919,12 +1988,13 @@ export class PiAgentAdapter implements AgentProviderAdapter {
           isDelegation: input.triggeredBy === 'delegation',
         }),
         ...buildMemoryV2ToolDefinitions(sdk, input.skillWorkspaceSlug, input.sessionId, {
-          transcriptSearchEnabled: input.transcriptSearchEnabled === true,
-          memoryDreamMode: input.memoryDreamMode === true,
+          transcriptSearchEnabled: !isProjectMapProposalMode && input.transcriptSearchEnabled === true,
+          memoryDreamMode: isDreamMode,
+          projectMapProposalMode: isProjectMapProposalMode,
           isDelegation: input.triggeredBy === 'delegation',
         }),
-        // Dreaming 模式下不注册任何 MCP 自定义工具，避免同名工具绕过按名称过滤的白名单。
-        ...(isDreamMode
+        // 只读维护模式下不注册任何 MCP 自定义工具，避免同名工具绕过按名称过滤的白名单。
+        ...(isRestrictedMaintenanceMode
           ? []
           : wrapCustomToolDefinitions(
               input.customTools === undefined
@@ -1935,9 +2005,11 @@ export class PiAgentAdapter implements AgentProviderAdapter {
               input.canUseTool,
             )),
       ]
-      const customTools = isDreamMode
-        ? rawCustomTools.filter((tool) => MEMORY_DREAM_ALLOWED_TOOLS.has(tool.name))
-        : rawCustomTools
+      const customTools = isProjectMapProposalMode
+        ? rawCustomTools.filter((tool) => PROJECT_MAP_PROPOSAL_ALLOWED_TOOLS.has(tool.name))
+        : isDreamMode
+          ? rawCustomTools.filter((tool) => MEMORY_DREAM_ALLOWED_TOOLS.has(tool.name))
+          : rawCustomTools
 
       if (useToolSearch) {
         const deferredMcpCount = (input.customTools ?? []).filter((tool) => deferrableMcpNames.has(tool.name)).length

@@ -1,20 +1,26 @@
 /**
- * 项目地图（项目根 `AGENTS.md`）的读取、复查记录与行动提示。
+ * 项目地图（项目根 `AGENTS.md`）的读取与复查记录原语。
  *
  * 「项目地图」指项目根那一份常驻 `AGENTS.md`：它记录不看就会在本项目犯错的
- * 子项目结构、常用命令与红线。这里负责三件事：
+ * 子项目结构、常用命令与红线。这里负责两件事：
  * 1. 读出内容、字符数、revision，并判断是否需要复查；
- * 2. 记录「实际完成复查」的时间（写 Proma 元数据，不碰文件 mtime）；
- * 3. 生成注入系统提示的「本轮项目地图行动」段落。
+ * 2. 记录「实际完成复查」的时间（写 Proma 元数据，不碰文件 mtime）。
  *
- * 字符数一律排除 `proma:memory` 关联块，避免把脚手架算进预算。
+ * 字符数一律排除遗留 `proma:*` 受管块，避免把历史脚手架算进预算。
  */
 
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { stripMemoryAssociation } from './project-memory-scaffold'
+import type { ProjectMapHealthStatus, ProjectMapHealthSummary } from '@proma/shared'
+import { detectLegacyManagedBlocks, stripLegacyManagedBlocks } from './project-memory-scaffold'
+import { inspectLegacyProjectInstructions } from './project-instruction-inspect'
 import { writeJsonFileAtomic } from './safe-file'
+
+/** 计算项目地图正文哈希（仅依赖正文内容，不含 mtime，避免仅 touch 误报冲突）。 */
+export function hashProjectMapContent(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex')
+}
 
 /** 项目地图复查间隔：一周。 */
 export const PROJECT_MAP_REVIEW_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
@@ -67,7 +73,7 @@ export function inspectProjectMap(projectRoot: string): ProjectMapSnapshot {
       const stats = lstatSync(path)
       if (!stats.isFile()) return { path, status: '不可安全修改' }
       const content = readFileSync(path, 'utf8')
-      const projectContent = stripMemoryAssociation(content)
+      const projectContent = stripLegacyManagedBlocks(content)
       const characterCount = countChars(projectContent)
       return {
         path,
@@ -155,36 +161,77 @@ export function completeProjectMapReview(
   return record
 }
 
+/** 检测项目根是否存在普通文件形态的 CLAUDE.md / CLAUDE.MD。 */
+function hasRegularLegacyClaudeMd(projectRoot: string): boolean {
+  for (const name of ['CLAUDE.md', 'CLAUDE.MD'] as const) {
+    try {
+      if (lstatSync(join(projectRoot, name)).isFile()) return true
+    } catch { /* 不存在或不可读取时按不存在处理 */ }
+  }
+  return false
+}
+
 /**
- * 生成注入系统提示的「本轮项目地图行动」段落。
+ * 只读诊断项目根 AGENTS.md 的健康度。
  *
- * 无需要处理的事项时返回 undefined：普通问答、打开页面不该触发事实周检。
+ * 状态优先级：`unwritable` > `missing` > `empty` > `too_short` > `over_budget` > `review_due` > `healthy`。
+ * 返回的 `revision` 仅基于正文 `sha256(content ?? '')`，不含 mtime。
  */
-export function buildProjectMapActionPrompt(map: ProjectMapReviewState): string | undefined {
-  const actions: string[] = []
+export function inspectProjectMapHealth(
+  workspaceSlug: string,
+  workspaceRoot: string,
+  projectRoot: string,
+  now = Date.now(),
+): ProjectMapHealthSummary {
+  const state = readProjectMapReviewState(workspaceRoot, projectRoot, now)
+  const content = state.content ?? ''
+  const exists = state.status !== '缺失' && state.status !== '不可安全修改'
+  const characterCount = exists ? (state.characterCount ?? 0) : 0
+  const legacyBlocks = exists
+    ? detectLegacyManagedBlocks(content)
+    : { hasMemoryBlock: false, hasKnowledgeBlock: false }
 
-  if (map.status === '不可安全修改') return undefined
-
-  if (map.status === '缺失') {
-    actions.push('当前项目 AGENTS.md 缺失。本轮若在此项目开展工作，请根据已核验事实，在任务结束前建立项目地图。')
-  } else if (map.characterCount === 0) {
-    actions.push('当前项目 AGENTS.md 已存在但内容为空（0 个非空白字符）。本轮若在此项目开展工作，请根据已核验事实，在任务结束前补全该文件。')
-  } else if (map.characterCount !== undefined && map.characterCount < PROJECT_MAP_MIN_CHARS) {
-    actions.push(`当前项目 AGENTS.md 仅有 ${map.characterCount} 个非空白字符，对项目要求、结构或使用方式的描述可能明显不足。本轮项目任务中必须核验并确定需要补充或更新的内容，在收尾前完成有事实依据的更新；保留已有有效规则。若现有内容已足够或证据不足以补充，应说明判断，不为凑字数扩写。`)
-  } else if (map.characterCount !== undefined && map.characterCount > PROJECT_MAP_MAX_CHARS) {
-    actions.push(`当前项目 AGENTS.md 已有 ${map.characterCount} 个非空白字符，超过常驻项目护栏预算（${PROJECT_MAP_MAX_CHARS} 非空白字符）。禁止继续直接追加细节。本轮若为可写项目任务，请在收尾前执行下沉式瘦身：AGENTS.md 只保留子项目结构、常用命令与跨任务必守的全局红线（压回 ≤${PROJECT_MAP_MAX_CHARS} 字符）；将特定模块 SOP、部署/对账细节、历史排障经过和某日核验快照拆入或合并进项目 memory/*.md 主题文件，并在 MEMORY.md 留一行场景索引，确保既有知识零丢失。`)
+  let status: ProjectMapHealthStatus
+  if (state.status === '不可安全修改') {
+    status = 'unwritable'
+  } else if (state.status === '缺失') {
+    status = 'missing'
+  } else if (characterCount === 0) {
+    status = 'empty'
+  } else if (characterCount < PROJECT_MAP_MIN_CHARS) {
+    status = 'too_short'
+  } else if (characterCount > PROJECT_MAP_MAX_CHARS) {
+    status = 'over_budget'
+  } else if (state.reviewDue) {
+    status = 'review_due'
+  } else {
+    status = 'healthy'
   }
 
-  if (map.reviewDue) {
-    const date = (time: number): string => new Date(time).toLocaleString('zh-CN', { hour12: false })
-    actions.push(`当前项目 AGENTS.md 上次修改于 ${date(map.modifiedAt ?? 0)}，${map.checkedAt ? `上次实际检查于 ${date(map.checkedAt)}` : '尚无当前版本的检查记录'}；距最近修改或检查已超过一周。部分要求或项目描述可能已经发生变化，请结合本轮项目任务检查是否仍然适用，必要时局部更新，并在实际完成核验后记录检查时间。`)
+  const hasValidAgents = exists && status !== 'empty' && status !== 'too_short'
+  const hasLegacyClaudeMd = !hasValidAgents && hasRegularLegacyClaudeMd(projectRoot)
+  const legacyOuter = inspectLegacyProjectInstructions({
+    workspaceSlug,
+    workspaceRoot,
+    projectRoot,
+  })
+  const legacyOuterAgentsPaths = legacyOuter.sources.map((source) => source.path)
+
+  return {
+    workspaceSlug,
+    projectRoot,
+    path: state.path,
+    exists,
+    status,
+    characterCount,
+    budgetChars: PROJECT_MAP_MAX_CHARS,
+    minChars: PROJECT_MAP_MIN_CHARS,
+    ...(state.modifiedAt !== undefined ? { modifiedAt: state.modifiedAt } : {}),
+    ...(state.checkedAt !== undefined ? { checkedAt: state.checkedAt } : {}),
+    reviewDue: state.reviewDue,
+    ...(exists ? { revision: hashProjectMapContent(content) } : {}),
+    legacyBlocks,
+    hasLegacyClaudeMd,
+    legacyOuterAgentsPaths,
   }
-
-  if (actions.length === 0) return undefined
-
-  return `## 本轮项目地图行动
-目标路径：\`${map.path}\`（${map.status}）。
-${actions.join('\n')}
-先读取 Coach 的 project-map reference；使用 ProjectMapInspect 读取当前文件与版本，结合本轮事实核验。若修改文件，写后再次调用 ProjectMapInspect 回读验证，再用返回的 revision 调用 ProjectMapReviewComplete，说明核验依据及更新或无需更新的结论。仅看到提醒、尚未核验或证据不足时，不得记录检查完成。检查时间由工具保存到 Proma 元数据，禁止通过 touch 或改写 AGENTS.md 日期代替。
-只读要求与用户明确禁止写入仍优先，此时不修改文件或记录检查时间；普通问答和打开页面不触发项目事实核验；运行时要求的一次性基础能力维护仍按专用工具自动完成，无需扫描项目或记录事实周检。无需单独的初始化授权，不为凑字数填充内容。`
 }

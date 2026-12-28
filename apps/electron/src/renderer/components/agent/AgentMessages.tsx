@@ -642,6 +642,8 @@ export function isAgentMessagesReady(
 /** AgentMessages 属性接口 */
 interface AgentMessagesProps {
   sessionId: string
+  /** 主内容区保活激活态；false 时跳过全局 document 监听，避免后台实例响应全局点击。 */
+  active?: boolean
   /** 用户在前端选择的模型 ID（用于显示渠道配置的 Model Name） */
   sessionModelId?: string
   /** 消息是否已完成首次加载 */
@@ -1360,6 +1362,7 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
 
 export const AgentMessages = React.memo(function AgentMessages({
   sessionId,
+  active = true,
   sessionModelId,
   messagesLoaded,
   persistedSDKMessages,
@@ -1526,19 +1529,23 @@ export const AgentMessages = React.memo(function AgentMessages({
   }, [pendingScrollToMessage, ready, sessionId, setPendingScrollToMessage, clearJumpHighlight, revealMessageGroup])
 
   React.useEffect(() => {
+    if (!active) {
+      clearHistoryQuoteHighlight()
+      return
+    }
     const root = historySelectionRootRef.current
     if (!root) return
     const clearOnPointerDown = (): void => {
       // 仅清理已存在的高亮；不读取 Selection 或触发历史渲染。
       clearHistoryQuoteHighlight()
     }
-    // 保留根外点击的高亮清理；该监听不参与选区捕获热路径。
+    // 保留根外点击的高亮清理；该监听不参与选区捕获热路径，且仅在激活槽位挂载。
     document.addEventListener('pointerdown', clearOnPointerDown, true)
     return () => {
       document.removeEventListener('pointerdown', clearOnPointerDown, true)
       clearHistoryQuoteHighlight()
     }
-  }, [clearHistoryQuoteHighlight])
+  }, [active, clearHistoryQuoteHighlight])
 
   React.useEffect(() => {
     clearHistoryQuoteHighlight()

@@ -63,8 +63,9 @@ describe('AgentView 保活宿主契约', () => {
     expect(source).toContain('active={sessionId === nextRetained.activeSessionId}')
     expect(source).toContain('<AgentView sessionId={sessionId} active={active} />')
     expect(source).toContain('deriveAgentKeepAliveState(retained, activeSessionId, knownSessionIds, AGENT_VIEW_KEEP_ALIVE_LIMIT)')
-    // preview 分支保持原有渲染不变
+    // preview 分支保持原有渲染，同时让 AgentKeepAliveHost 常驻挂载不销毁保活池
     expect(source).toContain('<PreviewTabContent sessionId={tab.sessionId} />')
+    expect(source).toContain('<AgentKeepAliveHost activeSessionId={isPreview ? null : tab.sessionId} />')
     expect(AGENT_VIEW_KEEP_ALIVE_LIMIT).toBeGreaterThanOrEqual(1)
   })
 

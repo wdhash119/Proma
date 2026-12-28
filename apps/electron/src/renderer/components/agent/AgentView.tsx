@@ -3193,6 +3193,7 @@ export function AgentView({ sessionId, embedded = false, active = true }: AgentV
         {/* 消息区域 */}
         <AgentMessages
           sessionId={sessionId}
+          active={active}
           sessionModelId={agentModelId || undefined}
           messagesLoaded={messagesLoaded}
           persistedSDKMessages={persistedSDKMessages}

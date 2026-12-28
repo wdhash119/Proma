@@ -86,8 +86,14 @@ interface WorkerState {
   pending: Map<number, PendingWorkerRequest>
 }
 
+/** 连续运行时失败达到该次数后进入冷却，避免坏环境下频繁重建 worker */ 
+const WORKER_MAX_CONSECUTIVE_FAILURES = 3
+const WORKER_RECOVERY_COOLDOWN_MS = 60_000
+
 let workerState: WorkerState | null = null
-let workerUnavailable = false
+let workerConstructUnavailable = false
+let workerConsecutiveFailures = 0
+let workerCooldownUntil = 0
 let nextRequestId = 0
 
 /** 让出事件循环一轮，供合作式分片解析与分片哈希使用。 */
@@ -160,7 +166,11 @@ export async function parseJsonlBytesLenientCooperatively(
 function handleWorkerFailure(state: WorkerState, error: Error): void {
   if (workerState === state) {
     workerState = null
-    workerUnavailable = true
+    workerConsecutiveFailures += 1
+    if (workerConsecutiveFailures >= WORKER_MAX_CONSECUTIVE_FAILURES) {
+      workerCooldownUntil = Date.now() + WORKER_RECOVERY_COOLDOWN_MS
+      workerConsecutiveFailures = 0
+    }
   }
   try {
     void state.worker.terminate()
@@ -184,7 +194,8 @@ function setWorkerRef(state: WorkerState, referenced: boolean): void {
 
 function ensureWorker(): WorkerState | null {
   if (workerState) return workerState
-  if (workerUnavailable) return null
+  if (workerConstructUnavailable) return null
+  if (workerCooldownUntil > Date.now()) return null
   try {
     const worker = new Worker(WORKER_SOURCE, { eval: true })
     const state: WorkerState = { worker, pending: new Map() }
@@ -204,6 +215,8 @@ function ensureWorker(): WorkerState | null {
       clearTimeout(pending.timer)
       setWorkerRef(state, state.pending.size > 0)
       if (response.ok) {
+        workerConsecutiveFailures = 0
+        workerCooldownUntil = 0
         pending.resolve({ records: response.records ?? [], errors: response.errors ?? [] })
       } else {
         pending.reject(new Error(response.error ?? 'worker 解析失败'))
@@ -222,7 +235,7 @@ function ensureWorker(): WorkerState | null {
     workerState = state
     return state
   } catch (error) {
-    workerUnavailable = true
+    workerConstructUnavailable = true
     console.warn('[SdkMessagesJsonl] 创建解析 worker 失败，回退合作式分片解析:', error)
     return null
   }
@@ -240,11 +253,9 @@ async function parseWithWorker(
   const id = (nextRequestId += 1)
   return await new Promise<SdkMessagesJsonlLenientParseResult>((resolve, reject) => {
     const timer = setTimeout(() => {
-      const pending = state.pending.get(id)
-      if (!pending) return
-      state.pending.delete(id)
-      setWorkerRef(state, state.pending.size > 0)
-      pending.reject(new Error(`worker 解析超时（${WORKER_REQUEST_TIMEOUT_MS}ms）`))
+      if (!state.pending.has(id)) return
+      // 超时立即终止卡死 worker 并重建，避免后台继续占 CPU 且阻塞后续队列请求
+      handleWorkerFailure(state, new Error(`worker 解析超时（${WORKER_REQUEST_TIMEOUT_MS}ms）`))
     }, WORKER_REQUEST_TIMEOUT_MS)
     state.pending.set(id, { resolve, reject, timer })
     setWorkerRef(state, true)

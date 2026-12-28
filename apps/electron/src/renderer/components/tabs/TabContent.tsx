@@ -66,11 +66,11 @@ export function AgentKeepAliveSlot({ sessionId, active }: AgentKeepAliveSlotProp
   return (
     <div
       ref={slotRef}
-      className="absolute inset-0 flex min-h-0 flex-col"
+      className={active ? 'absolute inset-0 z-10 flex min-h-0 flex-col' : 'absolute inset-0 z-0 flex min-h-0 flex-col'}
       data-agent-keep-alive-slot={sessionId}
       data-agent-keep-alive-active={active ? 'true' : 'false'}
       aria-hidden={active ? undefined : true}
-      style={active ? undefined : { visibility: 'hidden', pointerEvents: 'none' }}
+      style={active ? undefined : { visibility: 'hidden', pointerEvents: 'none', contain: 'layout style paint' }}
     >
       <TabErrorBoundary key={sessionId} sessionId={sessionId}>
         <React.Suspense fallback={<TabLoadingSkeleton />}>
@@ -82,7 +82,7 @@ export function AgentKeepAliveSlot({ sessionId, active }: AgentKeepAliveSlotProp
 }
 
 interface AgentKeepAliveHostProps {
-  activeSessionId: string
+  activeSessionId: string | null
 }
 
 /**
@@ -90,12 +90,15 @@ interface AgentKeepAliveHostProps {
  *
  * 新激活/淘汰在当前渲染帧同步派生（不必等 effect 再刷新一帧）；
  * 渲染顺序沿用状态里的稳定槽位顺序，key=sessionId，激活切换不会让已有槽位移动或重建。
+ * 切到文件预览 Tab 时传入 activeSessionId=null，保留后台保活池而不销毁重建。
  * 宿主随 conversations 视图卸载，离开该视图时不保留任何后台实例。
  */
 function AgentKeepAliveHost({ activeSessionId }: AgentKeepAliveHostProps): React.ReactElement {
   const knownSessionIds = useAtomValue(agentSessionIdsAtom)
   const [retained, setRetained] = React.useState<AgentKeepAliveState>(() => (
-    activateAgentKeepAliveSession(createAgentKeepAliveState(), activeSessionId, AGENT_VIEW_KEEP_ALIVE_LIMIT)
+    activeSessionId
+      ? activateAgentKeepAliveSession(createAgentKeepAliveState(), activeSessionId, AGENT_VIEW_KEEP_ALIVE_LIMIT)
+      : createAgentKeepAliveState()
   ))
 
   const nextRetained = React.useMemo(
@@ -144,15 +147,19 @@ export function TabContent({ tabId }: TabContentProps): React.ReactElement {
     )
   }
 
-  if (tab.type === 'preview') {
-    return (
-      <TabErrorBoundary key={tab.id} sessionId={tab.sessionId}>
-        <React.Suspense fallback={<TabLoadingSkeleton />}>
-          <PreviewTabContent sessionId={tab.sessionId} />
-        </React.Suspense>
-      </TabErrorBoundary>
-    )
-  }
-
-  return <AgentKeepAliveHost activeSessionId={tab.sessionId} />
+  const isPreview = tab.type === 'preview'
+  return (
+    <div className="relative flex h-full min-h-0 w-full flex-col">
+      <AgentKeepAliveHost activeSessionId={isPreview ? null : tab.sessionId} />
+      {isPreview && (
+        <div className="absolute inset-0 z-20 flex min-h-0 flex-col bg-background">
+          <TabErrorBoundary key={tab.id} sessionId={tab.sessionId}>
+            <React.Suspense fallback={<TabLoadingSkeleton />}>
+              <PreviewTabContent sessionId={tab.sessionId} />
+            </React.Suspense>
+          </TabErrorBoundary>
+        </div>
+      )}
+    </div>
+  )
 }

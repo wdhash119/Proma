@@ -335,4 +335,35 @@ describe('rg 可用与不可用两种路径走同一接口', () => {
     expect(status.activeScans).toBeGreaterThanOrEqual(0)
     expect(status.ttlMs).toBe(WORKSPACE_FILE_INDEX_TTL_MS)
   })
+
+  test('rg 因输出上限被 SIGTERM 截断（code=null, outputTruncated=true）时直接消费已有命中而不降级', async () => {
+    const matchLine = JSON.stringify({
+      type: 'match',
+      data: {
+        path: { text: 'src/web.ts' },
+        line_number: 3,
+        lines: { text: 'export const truncatedHit = true\n' },
+      },
+    })
+    const runtime = createWorkspaceFileIndexRuntime({
+      rgPath: 'fake-rg',
+      runProcess: async () => ({
+        stdout: `${matchLine}\n`,
+        stderr: '',
+        code: null,
+        timedOut: false,
+        outputTruncated: true,
+      }),
+    })
+
+    const result = await runtime.searchContents({
+      rootPath: fixtureRoot,
+      query: 'truncatedHit',
+      limit: 10,
+    })
+    expect(result.truncated).toBe(true)
+    expect(result.hits).toHaveLength(1)
+    expect(result.hits[0]?.path).toBe('src/web.ts')
+    expect(result.hits[0]?.line).toBe(3)
+  })
 })

@@ -344,8 +344,12 @@ describe('降级链构造', () => {
     expect(chain.slice(-2)).toEqual(['duckduckgo', 'bing_html'])
   })
 
-  test('Given 显式指定 provider When 构造降级链 Then 只尝试该引擎', () => {
+  test('Given 显式指定 provider When 构造降级链 Then 仅在该引擎可用时返回该引擎', () => {
     const chain = buildProviderChain(normalizeWebSearchRequest({ query: 'q', provider: 'bing_html' }), baseConfig())
     expect(chain).toEqual(['bing_html'])
+
+    // 未配置凭据或已禁用的显式 provider 应返回空链，避免跳过 missing_credentials 或污染熔断状态
+    const unavailable = buildProviderChain(normalizeWebSearchRequest({ query: 'q', provider: 'tavily' }), baseConfig())
+    expect(unavailable).toEqual([])
   })
 })

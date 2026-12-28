@@ -23,7 +23,7 @@ import {
 import { getWebSearchSettingsPath } from './config-paths'
 import { decodeSecretString, encodeSecretString, encodeSecretStringV2 } from './host-secret-codec'
 import { readJsonFileSafe, writeJsonFileAtomic } from './safe-file'
-import { DEFAULT_WEB_SEARCH_FALLBACK_ORDER } from './web-search/router'
+import { clearWebSearchRuntimeState, DEFAULT_WEB_SEARCH_FALLBACK_ORDER } from './web-search/router'
 import type {
   WebSearchProviderCredentials,
   WebSearchProviderRuntimeConfig,
@@ -228,6 +228,7 @@ export function updateWebSearchSettings(update: WebSearchSettingsUpdate): WebSea
   }
 
   writeStoredSettings(next)
+  clearWebSearchRuntimeState()
   return getWebSearchSettings()
 }
 

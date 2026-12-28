@@ -1286,6 +1286,41 @@ export function rebuildAllTranscriptIndex(
     if (!result.status.fts5Supported) break
   }
 
+  // 清理已删除工作区或无工作区归属的孤儿索引行，保持全量重建后索引与当前工作区一致
+  const cleanupLease = openTranscriptLease(deps)
+  if (cleanupLease.db) {
+    try {
+      const db = cleanupLease.db
+      const existingRows = db
+        .prepare('SELECT DISTINCT workspace_slug FROM indexed_sessions')
+        .all() as Array<{ workspace_slug?: string }>
+      const orphanSlugs = existingRows
+        .map((row) => row.workspace_slug ?? '')
+        .filter((slug) => !seen.has(slug))
+      if (orphanSlugs.length > 0) {
+        db.exec('BEGIN')
+        try {
+          const deleteChunks = db.prepare('DELETE FROM transcript_chunks WHERE workspace_slug = ?')
+          const deleteSessions = db.prepare('DELETE FROM indexed_sessions WHERE workspace_slug = ?')
+          const countSessions = db.prepare('SELECT COUNT(*) AS count FROM indexed_sessions WHERE workspace_slug = ?')
+          for (const orphanSlug of orphanSlugs) {
+            const countRow = countSessions.get(orphanSlug) as CountRow | undefined
+            removedSessions += Number(countRow?.count ?? 0)
+            deleteChunks.run(orphanSlug)
+            deleteSessions.run(orphanSlug)
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          try { db.exec('ROLLBACK') } catch { /* ignore */ }
+          throw error
+        }
+      }
+      clearFullSyncScopes(deps.dbPath)
+    } finally {
+      cleanupLease.release()
+    }
+  }
+
   return {
     indexedSessions,
     indexedChunks,

@@ -12,6 +12,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { basename, resolve } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import type { WorkspaceFileIndexCacheStatus } from '@proma/shared'
 import { scorePathMatch } from './workspace-path-fuzzy'
 
@@ -298,6 +299,8 @@ function runProcess(
   options: ProcessRunOptions,
 ): Promise<ProcessRunResult> {
   return new Promise((resolvePromise) => {
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
     let stdout = ''
     let stderr = ''
     let stdoutBytes = 0
@@ -343,12 +346,13 @@ function runProcess(
     }, options.timeoutMs)
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
       if (stdoutBytes >= options.maxOutputBytes) {
         outputTruncated = true
         return
       }
-      stdoutBytes += Buffer.byteLength(text, 'utf-8')
+      const byteLength = typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf-8') : chunk.length
+      const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk)
+      stdoutBytes += byteLength
       stdout += text
       if (stdoutBytes > options.maxOutputBytes) {
         outputTruncated = true
@@ -357,9 +361,11 @@ function runProcess(
     })
     child.stderr?.on('data', (chunk: Buffer | string) => {
       if (stderr.length > 8192) return
-      stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      stderr += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk)
     })
     child.on('error', (error: Error) => {
+      stdout += stdoutDecoder.end()
+      stderr += stderrDecoder.end()
       finish({
         stdout,
         stderr,
@@ -370,6 +376,8 @@ function runProcess(
       })
     })
     child.on('close', (code: number | null) => {
+      stdout += stdoutDecoder.end()
+      stderr += stderrDecoder.end()
       finish({ stdout, stderr, code, timedOut, outputTruncated })
     })
   })
@@ -456,8 +464,9 @@ async function listFilesWithRg(
     timeoutMs: RG_LIST_TIMEOUT_MS,
     maxOutputBytes: RG_LIST_MAX_OUTPUT_BYTES,
   })
-  // rg 退出码：0 有输出，1 无匹配/无文件，2 出错
-  if (result.error || result.timedOut || (result.code !== 0 && result.code !== 1)) {
+  // rg 退出码：0 有输出，1 无匹配/无文件，2 出错；因输出上限主动 SIGTERM 截断时 code 为 null，但已产出有效前缀
+  const truncatedCleanly = result.outputTruncated && !result.error && !result.timedOut
+  if (!truncatedCleanly && (result.error || result.timedOut || (result.code !== 0 && result.code !== 1))) {
     return { ok: false, files: [] }
   }
   const files: string[] = []
@@ -598,8 +607,9 @@ function sortDirsFirst(entries: WorkspaceFileSearchEntry[]): void {
 async function scanRootEntries(
   rootDir: string,
   options: ResolvedOptions,
+  resolveRgPath: () => string | null,
 ): Promise<ScannedEntries> {
-  const rgPath = options.rgPath === undefined ? detectRipgrepPath() : options.rgPath
+  const rgPath = resolveRgPath()
   if (rgPath) {
     const rgFiles = await listFilesWithRg(rootDir, rgPath, options.maxEntries, options.runner)
     if (rgFiles.ok) {
@@ -684,7 +694,8 @@ async function searchContentWithRg(
     timeoutMs: RG_CONTENT_TIMEOUT_MS,
     maxOutputBytes: RG_CONTENT_MAX_OUTPUT_BYTES,
   })
-  if (result.error || result.timedOut || (result.code !== 0 && result.code !== 1)) {
+  const truncatedCleanly = result.outputTruncated && !result.error && !result.timedOut
+  if (!truncatedCleanly && (result.error || result.timedOut || (result.code !== 0 && result.code !== 1))) {
     return { ok: false, hits: [], truncated: false }
   }
   const parsed = parseRgContentJson(result.stdout, options.limit)
@@ -701,30 +712,33 @@ async function searchContentFallback(
   query: string,
   options: { limit: number; caseSensitive: boolean; literal: boolean; ignoreRules: readonly GitignoreRule[] },
 ): Promise<{ hits: RawContentHit[]; truncated: boolean }> {
+  // 多扫 1 个文件以准确判断目录文件总数是否超过上限
   const scanned = await scanDirectoryFallback(rootDir, {
-    cap: Math.min(FALLBACK_CONTENT_MAX_FILES, 10_000),
+    cap: FALLBACK_CONTENT_MAX_FILES + 1,
     ignoreRules: options.ignoreRules,
   })
+  let truncated = scanned.files.length > FALLBACK_CONTENT_MAX_FILES
+  const filesToScan = truncated ? scanned.files.slice(0, FALLBACK_CONTENT_MAX_FILES) : scanned.files
   const needle = options.caseSensitive ? query : query.toLowerCase()
+  let compiledRegex: RegExp | null = null
+  if (!options.literal) {
+    try {
+      compiledRegex = new RegExp(query, options.caseSensitive ? '' : 'i')
+    } catch {
+      compiledRegex = null
+    }
+  }
   const hits: RawContentHit[] = []
-  let truncated = scanned.files.length > FALLBACK_CONTENT_MAX_FILES || false
   let cursor = 0
 
   const matchesLine = (line: string): boolean => {
-    if (options.literal) {
-      return options.caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle)
-    }
-    try {
-      const regex = new RegExp(query, options.caseSensitive ? '' : 'i')
-      return regex.test(line)
-    } catch {
-      return line.toLowerCase().includes(needle)
-    }
+    if (compiledRegex) return compiledRegex.test(line)
+    return options.caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle)
   }
 
   const worker = async (): Promise<void> => {
-    while (cursor < scanned.files.length && hits.length < options.limit) {
-      const rel = scanned.files[cursor++]
+    while (cursor < filesToScan.length && hits.length < options.limit) {
+      const rel = filesToScan[cursor++]
       if (!rel) return
       const abs = resolve(rootDir, rel)
       try {
@@ -852,7 +866,7 @@ export function createWorkspaceFileIndexRuntime(options: WorkspaceFileIndexRunti
     const workspaceEntries: WorkspaceFileSearchEntry[] = []
 
     // 根目录（session 来源，相对路径）
-    const rootScanned = await scanRootEntries(safeRoot, resolved)
+    const rootScanned = await scanRootEntries(safeRoot, resolved, resolveProbeRgPath)
     ensureDirEntries(
       rootScanned.files,
       rootScanned.dirs,
@@ -904,7 +918,7 @@ export function createWorkspaceFileIndexRuntime(options: WorkspaceFileIndexRunti
     if (DEFAULT_IGNORE_DIRS.has(name)) return
     const remaining = resolved.maxEntries - target.length
     if (remaining <= 0) return
-    const rgPath = resolved.rgPath === undefined ? detectRipgrepPath() : resolved.rgPath
+    const rgPath = resolveProbeRgPath()
     let scanned: ScannedEntries
     if (rgPath) {
       const rgFiles = await listFilesWithRg(attachedPath, rgPath, remaining, resolved.runner)
@@ -1077,7 +1091,7 @@ export function createWorkspaceFileIndexRuntime(options: WorkspaceFileIndexRunti
       targets.push({ dir: resolve(additionalPath), source: 'workspace', relative: false })
     }
 
-    const rgPath = resolved.rgPath === undefined ? detectRipgrepPath() : resolved.rgPath
+    const rgPath = resolveProbeRgPath()
     const hits: WorkspaceFileContentHit[] = []
     let truncated = false
 

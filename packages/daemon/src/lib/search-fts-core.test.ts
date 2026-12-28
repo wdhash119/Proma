@@ -110,6 +110,40 @@ describe('搜索能力优化 P1：统一全文检索底座与分级查询', () =
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
+
+  test('Given 并发租约或 WAL 写入改变主库文件 When 再次获取连接 Then 复用连接且不误删数据库', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'proma-fts-core-concurrent-'))
+    const dbPath = join(tempDir, 'concurrent.sqlite')
+    try {
+      const initialize = (db: ReturnType<typeof openDefaultSqliteDatabase>): void => {
+        db.exec('CREATE TABLE IF NOT EXISTS t_items (id INTEGER PRIMARY KEY, value TEXT);')
+      }
+      const leaseA = acquireSearchFtsConnection({ dbPath, initialize })
+      expect(leaseA.db).not.toBeNull()
+      leaseA.db!.prepare('INSERT INTO t_items (value) VALUES (?)').run('alpha')
+      leaseA.db!.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+
+      // 在 leaseA 尚未 release 前并发获取 leaseB，不应因主库 mtime/size 变化误删库
+      const leaseB = acquireSearchFtsConnection({ dbPath, initialize })
+      expect(leaseB.db).toBe(leaseA.db)
+      const row = leaseB.db!.prepare('SELECT COUNT(*) AS count FROM t_items').get() as { count?: number } | undefined
+      expect(Number(row?.count)).toBe(1)
+      expect(existsSync(dbPath)).toBe(true)
+
+      leaseB.release()
+      leaseA.release()
+    } finally {
+      resetSearchFtsPoolForTesting()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('Given 中英混合带标点词元 When 构造 FTS 查询 Then 独立 ASCII 词保留前缀匹配且不强制整段黏连前缀', () => {
+    const graded = buildGradedFtsQuery('配置.env')
+    expect(graded.strict).toContain('tokens_cjk:"配置"')
+    expect(graded.strict).toContain('content:"env"*')
+    expect(graded.strict).not.toContain('content:"配置.env"*')
+  })
 })
 
 describe('搜索能力优化 P1：Transcript 索引升级（滑窗、分级查询、跨工作区与增量队列）', () => {

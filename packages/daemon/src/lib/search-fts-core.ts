@@ -11,7 +11,7 @@
  * 5. 长消息分块：使用重叠滑窗替代固定长度截断，单条消息最多 32 块，超出后保留头尾。
  */
 
-import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname } from 'node:path'
 
@@ -106,21 +106,40 @@ function isMemoryDbPath(dbPath: string): boolean {
 
 interface PooledConnection {
   db: FtsSqliteDatabase
-  fingerprint: string | null
   idleTimer: ReturnType<typeof setTimeout> | null
 }
 
 /** 按 dbPath 缓存的连接池 */
 const pooledConnections = new Map<string, PooledConnection>()
 
-function readDbFileFingerprint(dbPath: string): string | null {
-  if (isMemoryDbPath(dbPath)) return null
-  if (!existsSync(dbPath)) return null
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
+
+function isSqliteCorruptionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(message)
+}
+
+/**
+ * 校验磁盘文件前 16 字节是否为合法 SQLite 魔数。
+ * 相比 mtimeMs:size 指纹：WAL checkpoint / 跨进程读不会改变魔数（零误杀），
+ * 但文件被外部覆盖为损坏字节时能立即检出，不受连接内存页缓存掩盖。
+ */
+function hasValidSqliteHeader(dbPath: string): boolean {
+  let fd: number | null = null
   try {
-    const stats = statSync(dbPath)
-    return `${stats.mtimeMs}:${stats.size}`
+    fd = openSync(dbPath, 'r')
+    const header = Buffer.alloc(SQLITE_HEADER_MAGIC.length)
+    const bytesRead = readSync(fd, header, 0, header.length, 0)
+    // 新建尚未落页的 0 字节文件放行；非空但魔数不匹配判定为损坏
+    if (bytesRead === 0) return true
+    if (bytesRead < SQLITE_HEADER_MAGIC.length) return false
+    return header.equals(SQLITE_HEADER_MAGIC)
   } catch {
-    return null
+    return false
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd) } catch { /* 忽略 */ }
+    }
   }
 }
 
@@ -234,29 +253,43 @@ export function acquireSearchFtsConnection(options: SearchFtsOpenOptions): Searc
   if (poolable) {
     const existing = pooledConnections.get(dbPath)
     if (existing) {
-      const currentFingerprint = readDbFileFingerprint(dbPath)
-      if (currentFingerprint !== null && existing.fingerprint === currentFingerprint) {
-        armIdleTimer(dbPath, existing)
-        let released = false
-        return {
-          db: existing.db,
-          fts5Supported: true,
-          release: () => {
-            if (released) return
-            released = true
-            const current = pooledConnections.get(dbPath)
-            if (current === existing) {
-              // 归还时刷新文件指纹：本连接自身写入/检查点造成的主库文件变化不算外部篡改
-              existing.fingerprint = readDbFileFingerprint(dbPath)
-              armIdleTimer(dbPath, existing)
-            }
-          },
+      if (existsSync(dbPath)) {
+        if (!hasValidSqliteHeader(dbPath)) {
+          invalidateSearchFtsConnection(dbPath)
+          removeSqliteDatabaseFiles(dbPath)
+          return createUnavailableLease('索引数据库文件头已损坏，已丢弃派生缓存，下次检索将自动重建')
         }
+        try {
+          // 轻量健康探活：允许 WAL checkpoint / 跨进程读造成的 mtime 与 size 正常变化，
+          // 仅在实际损坏时才丢弃缓存文件。
+          existing.db.prepare('SELECT 1').get()
+          armIdleTimer(dbPath, existing)
+          let released = false
+          return {
+            db: existing.db,
+            fts5Supported: true,
+            release: () => {
+              if (released) return
+              released = true
+              const current = pooledConnections.get(dbPath)
+              if (current === existing) {
+                armIdleTimer(dbPath, existing)
+              }
+            },
+          }
+        } catch (error) {
+          invalidateSearchFtsConnection(dbPath)
+          if (isSqliteCorruptionError(error)) {
+            removeSqliteDatabaseFiles(dbPath)
+            return createUnavailableLease('索引数据库已损坏，已丢弃派生缓存，下次检索将自动重建')
+          }
+          // 非损坏型瞬态错误（如连接异常关闭）：回收后走下方重新打开
+        }
+      } else {
+        // 主库文件在外部被删除：回收旧句柄并直接按下方流程安全重建
+        invalidateSearchFtsConnection(dbPath)
+        removeSqliteDatabaseFiles(dbPath)
       }
-      // 数据库文件被删除或被外部改写（可能已损坏）：丢弃派生缓存并降级本次调用，下次检索自动重建
-      invalidateSearchFtsConnection(dbPath)
-      removeSqliteDatabaseFiles(dbPath)
-      return createUnavailableLease('索引数据库文件在连接期间被删除或外部改写，已丢弃派生缓存，下次检索将自动重建')
     }
   }
 
@@ -285,7 +318,6 @@ export function acquireSearchFtsConnection(options: SearchFtsOpenOptions): Searc
     if (poolable) {
       const entry: PooledConnection = {
         db,
-        fingerprint: readDbFileFingerprint(dbPath),
         idleTimer: null,
       }
       pooledConnections.set(dbPath, entry)
@@ -299,7 +331,6 @@ export function acquireSearchFtsConnection(options: SearchFtsOpenOptions): Searc
           released = true
           const current = pooledConnections.get(dbPath)
           if (current === entry) {
-            entry.fingerprint = readDbFileFingerprint(dbPath)
             armIdleTimer(dbPath, entry)
           }
         },
@@ -433,14 +464,25 @@ function buildTermClause(part: string): string | null {
     }
   }
 
-  const asciiWords = part.match(ASCII_TOKEN_RE) ?? []
-  if (cjkRuns.length > 0 && asciiWords.length > 0) {
-    // 中英混合片段在 unicode61 下常被当成单个词元（如「关键字ZZZ」），
-    // 按整段前缀匹配，避免拆词后的 ASCII 前缀条件无法命中
-    const compact = part.trim()
-    if (compact) subTerms.push(`content:${escapeFtsPhrase(compact)}*`)
+  const asciiMatches = [...part.matchAll(ASCII_TOKEN_RE)]
+  if (cjkRuns.length > 0 && asciiMatches.length > 0) {
+    // 中英混合片段中：与 CJK 字符之间有标点/分隔符隔开的 ASCII 词元（如「配置.env」中的 env）
+    // 在 unicode61 下是独立词元，可直接前缀匹配；与 CJK 紧邻黏连的 ASCII（如「关键字ZZZ」）
+    // 在正文前置中文时会与前缀黏连成单个词元，交由上面的 tokens_cjk bigram 召回再由精排过滤。
+    for (const match of asciiMatches) {
+      const word = match[0]
+      const start = match.index ?? 0
+      const end = start + word.length
+      const prevChar = start > 0 ? part[start - 1]! : ''
+      const nextChar = end < part.length ? part[end]! : ''
+      const gluedToCjk = CJK_CHAR_RE.test(prevChar) || CJK_CHAR_RE.test(nextChar)
+      if (!gluedToCjk && word.length > 0) {
+        subTerms.push(`content:${escapeFtsPhrase(word)}*`)
+      }
+    }
   } else {
-    for (const word of asciiWords) {
+    for (const match of asciiMatches) {
+      const word = match[0]
       if (word.length > 0) {
         subTerms.push(`content:${escapeFtsPhrase(word)}*`)
       }

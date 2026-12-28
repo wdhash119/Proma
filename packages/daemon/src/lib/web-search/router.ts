@@ -72,10 +72,15 @@ interface CircuitState {
 const queryCache = new Map<string, CacheEntry>()
 const circuitStates = new Map<WebSearchProviderId, CircuitState>()
 
-/** 仅供测试：清空进程内缓存与熔断状态。 */
-export function resetWebSearchRuntimeStateForTests(): void {
+/** 清空进程内查询缓存与短熔断状态（设置变更或测试隔离时调用）。 */
+export function clearWebSearchRuntimeState(): void {
   queryCache.clear()
   circuitStates.clear()
+}
+
+/** 仅供测试：清空进程内缓存与熔断状态。 */
+export function resetWebSearchRuntimeStateForTests(): void {
+  clearWebSearchRuntimeState()
 }
 
 /** 仅供测试：读取当前缓存条目数。 */
@@ -111,7 +116,9 @@ export function buildProviderChain(
   request: NormalizedWebSearchRequest,
   config: WebSearchRuntimeConfig,
 ): WebSearchProviderId[] {
-  if (request.provider) return [request.provider]
+  if (request.provider) {
+    return isProviderUsable(request.provider, config.providers[request.provider]) ? [request.provider] : []
+  }
 
   const ordered: WebSearchProviderId[] = []
   const push = (id: WebSearchProviderId): void => {

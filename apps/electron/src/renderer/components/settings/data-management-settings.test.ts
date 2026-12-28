@@ -84,4 +84,49 @@ describe('数据管理设置页注册与页面契约', () => {
     expect(page).toContain('<SelectItem value="90">90 天</SelectItem>')
     expect(page).toContain('formatOrphanCleanupDays(orphanScan.days)')
   })
+
+  test('Given 数据管理页 When 检查 Then 搜索索引健康态区块展示三类索引', () => {
+    const page = readAppFile(`${SETTINGS_DIR}/DataManagementSettings.tsx`)
+
+    expect(page).toContain('title="搜索索引健康态"')
+    for (const title of [
+      '会话全文索引（会话搜索）',
+      '记忆 FTS 索引（记忆检索）',
+      '工作区文件索引缓存（@ 引用与内容搜索）',
+    ]) {
+      expect(page).toContain(title)
+    }
+    // 三类状态均经纯函数描述层渲染，便于不可用/未建立/健康态分别给文案。
+    expect(page).toContain('describeTranscriptIndexHealth(transcriptStatus)')
+    expect(page).toContain('describeMemoryIndexHealth(memoryIndexStatus)')
+    expect(page).toContain('describeWorkspaceFileCacheHealth(fileCacheStatus)')
+  })
+
+  test('Given 健康态区块 When 检查 Then 三类状态并行读取且互不阻塞', () => {
+    const page = readAppFile(`${SETTINGS_DIR}/DataManagementSettings.tsx`)
+
+    expect(page).toContain('Promise.allSettled([')
+    expect(page).toContain('window.electronAPI.getTranscriptIndexStatus()')
+    expect(page).toContain('window.electronAPI.getMemoryIndexStatus()')
+    expect(page).toContain('window.electronAPI.getWorkspaceFileIndexCacheStatus()')
+  })
+
+  test('Given 重建与清空入口 When 检查 Then 均有二次确认、加载态与结果反馈', () => {
+    const page = readAppFile(`${SETTINGS_DIR}/DataManagementSettings.tsx`)
+
+    expect(page).toContain('title="重建会话索引？"')
+    expect(page).toContain('title="清空会话索引缓存？"')
+    expect(page).toContain('window.electronAPI.rebuildTranscriptIndex()')
+    expect(page).toContain('window.electronAPI.clearTranscriptIndex()')
+    expect(page).toContain('loading={rebuildingTranscript}')
+    expect(page).toContain('loading={clearingTranscript}')
+    expect(page).toContain('重建会话索引')
+    expect(page).toContain('清空缓存')
+    // 重建后反馈会话/分块数与耗时，不可用时展示不可用原因。
+    expect(page).toContain('result.indexedSessions')
+    expect(page).toContain('result.indexedChunks')
+    expect(page).toContain('result.status.unavailableReason')
+    // 缓存尚未建立时清空按钮禁用，避免无意义操作。
+    expect(page).toContain('!transcriptStatus?.exists')
+  })
 })

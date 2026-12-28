@@ -1254,6 +1254,47 @@ export function rebuildWorkspaceTranscriptIndex(
   }
 }
 
+/**
+ * 全量重建所有已知工作区的派生 Transcript FTS5 索引缓存。
+ * 供数据管理设置页「重建会话索引」入口使用：逐个工作区清空并重新同步，返回聚合统计与全局状态。
+ */
+export function rebuildAllTranscriptIndex(
+  overrides?: TranscriptIndexDeps,
+): TranscriptIndexRebuildResult {
+  const startedAt = Date.now()
+  rememberExplicitDeps(overrides)
+  const deps = resolveDeps(overrides)
+
+  const slugs: string[] = []
+  const seen = new Set<string>()
+  for (const workspace of deps.listWorkspaces()) {
+    const canonicalSlug = normalizeWorkspaceSlug(workspace.slug, deps)
+    if (!canonicalSlug || seen.has(canonicalSlug)) continue
+    seen.add(canonicalSlug)
+    slugs.push(canonicalSlug)
+  }
+
+  let indexedSessions = 0
+  let indexedChunks = 0
+  let removedSessions = 0
+  for (const slug of slugs) {
+    const result = rebuildWorkspaceTranscriptIndex(slug, deps)
+    indexedSessions += result.indexedSessions
+    indexedChunks += result.indexedChunks
+    removedSessions += result.removedSessions
+    // 运行时不支持 FTS5 时后续工作区结果必然一致，直接停止避免重复探测
+    if (!result.status.fts5Supported) break
+  }
+
+  return {
+    indexedSessions,
+    indexedChunks,
+    removedSessions,
+    durationMs: Date.now() - startedAt,
+    status: getTranscriptIndexStatus(undefined, overrides),
+  }
+}
+
 /** 测试可注入的脏会话同步依赖覆盖 */
 let dirtySyncDepsOverride: TranscriptIndexDeps | null = null
 /** 最近一次显式传入的检索依赖，供写时增量队列在测试/多实例场景复用 */

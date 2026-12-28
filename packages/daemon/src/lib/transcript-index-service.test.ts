@@ -10,10 +10,12 @@ import {
   flushTranscriptDirtySessionsNow,
   getTranscriptIndexStatus,
   markTranscriptSessionDirty,
+  rebuildAllTranscriptIndex,
   rebuildWorkspaceTranscriptIndex,
   resetTranscriptDirtyQueueForTesting,
   searchWorkspaceTranscriptIndex,
   setTranscriptDirtySyncDepsForTesting,
+  TRANSCRIPT_INDEX_SCHEMA_VERSION,
   type TranscriptIndexDeps,
   type TranscriptSqliteDatabase,
 } from './transcript-index-service'
@@ -213,6 +215,28 @@ describe('transcript-index-service (Memory v2 P1-b)', () => {
     expect(status.exists).toBe(true)
     expect(status.workspaceIndexedSessions).toBe(2)
     expect(status.workspaceIndexedChunks).toBe(3)
+  })
+
+  test('rebuildAllTranscriptIndex 逐个工作区重建并聚合统计，状态带 schema 版本', () => {
+    const deps = createDeps({ listWorkspaces: () => [workspaceAlpha, workspaceBeta] })
+    const first = rebuildAllTranscriptIndex(deps)
+    expect(first.status.available).toBe(true)
+    expect(first.status.exists).toBe(true)
+    expect(first.status.schemaVersion).toBe(TRANSCRIPT_INDEX_SCHEMA_VERSION)
+    // 基础夹具：alpha 两个有效会话（3 块）+ beta 一个会话（1 块）
+    expect(first.indexedSessions).toBe(3)
+    expect(first.indexedChunks).toBe(4)
+    expect(first.removedSessions).toBe(0)
+    expect(first.status.indexedSessions).toBe(3)
+    expect(first.status.indexedChunks).toBe(4)
+
+    // 重复重建幂等：不会重复累计旧条目，工作区隔离仍成立
+    const second = rebuildAllTranscriptIndex(deps)
+    expect(second.indexedSessions).toBe(3)
+    expect(second.indexedChunks).toBe(4)
+    expect(second.status.indexedSessions).toBe(3)
+    expect(searchWorkspaceTranscriptIndex({ workspaceSlug: 'alpha', query: '9421' }, deps)?.map((hit) => hit.sessionId)).toEqual(['sess-alpha-2'])
+    expect(searchWorkspaceTranscriptIndex({ workspaceSlug: 'beta', query: '9421' }, deps)?.map((hit) => hit.sessionId)).toEqual(['sess-beta-1'])
   })
 
   test('增量同步与 AFTER DELETE 触发器保证旧内容被清理不漂移', () => {

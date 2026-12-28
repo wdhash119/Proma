@@ -426,6 +426,22 @@ export interface TranscriptIndexRebuildResult {
   status: TranscriptIndexStatus
 }
 
+/** 派生记忆 FTS5 索引缓存状态（纯派生缓存，可随时清空重建，不承载记忆真相）。 */
+export interface MemoryIndexStatus {
+  available: boolean
+  fts5Supported: boolean
+  exists: boolean
+  dbSizeBytes: number
+  /** 已分块的记忆小节数 */
+  indexedChunks: number
+  /** 已收录的记忆文件数 */
+  indexedFiles: number
+  /** 磁盘缓存的实际 schema 版本（PRAGMA user_version）；缓存未建立时省略。 */
+  schemaVersion?: number
+  lastUpdatedAt?: number
+  unavailableReason?: string
+}
+
 // ===== 项目地图只读诊断与 Diff 提案审批流（阶段 2） =====
 
 /** 项目根 AGENTS.md 健康状态。 */
@@ -598,6 +614,8 @@ export const MEMORY_IPC_CHANNELS = {
   TRANSCRIPT_INDEX_REBUILD: 'memory:transcript-index-rebuild',
   /** 清空工作区或全局派生 Transcript FTS5 索引缓存 */
   TRANSCRIPT_INDEX_CLEAR: 'memory:transcript-index-clear',
+  /** 查询派生记忆 FTS5 索引缓存状态（只读诊断） */
+  MEMORY_INDEX_STATUS: 'memory:memory-index-status',
   /** 只读诊断项目根 AGENTS.md 健康度 */
   PROJECT_MAP_HEALTH: 'memory:project-map-health',
   /** 列出工作区的项目地图修改提案 */

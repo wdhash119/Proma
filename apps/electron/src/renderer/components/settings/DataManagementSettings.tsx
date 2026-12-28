@@ -1,11 +1,12 @@
 /**
  * DataManagementSettings — 数据管理设置面板
  *
- * 四个区块：
+ * 五个区块：
  * 1. 存储用量：各数据类别的磁盘占用统计。
  * 2. 数据清理：临时文件、过期孤儿数据（扫描→预览→确认清理）与已归档会话。
  * 3. 数据目录：当前路径、整体迁移（指针文件方案）、删除旧数据与回滚。
  * 4. 跨设备迁移：原「数据迁移」页的压缩包/恢复引导。
+ * 5. 搜索索引健康态：会话全文索引 / 记忆 FTS 索引 / 工作区文件索引缓存的只读诊断与重建、清空入口。
  */
 
 import * as React from 'react'
@@ -46,6 +47,11 @@ import {
 import { cn } from '@/lib/utils'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type {
+  MemoryIndexStatus,
+  TranscriptIndexStatus,
+  WorkspaceFileIndexCacheStatus,
+} from '@proma/shared'
+import type {
   CleanupResult,
   DataMigrationPreflightResult,
   DataMigrationProgress,
@@ -62,6 +68,14 @@ import {
   normalizeOrphanCleanupDays,
   type StorageStats,
 } from './data-management'
+import {
+  describeMemoryIndexHealth,
+  describeTranscriptIndexHealth,
+  describeWorkspaceFileCacheHealth,
+  formatIndexDuration,
+  type SearchIndexHealthLevel,
+  type SearchIndexHealthView,
+} from './search-index-health'
 
 const ARCHIVE_MIGRATION_PROMPT = `请帮我创建一个可迁移的 Proma 数据压缩包。
 
@@ -110,6 +124,54 @@ function StorageBar({ stats }: { stats: StorageStats }): React.ReactElement {
           />
         )
       })}
+    </div>
+  )
+}
+
+const INDEX_BADGE_CLASS: Record<SearchIndexHealthLevel, string> = {
+  healthy: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+  empty: 'bg-muted text-muted-foreground',
+  unavailable: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  unknown: 'bg-muted text-muted-foreground',
+}
+
+function IndexHealthBlock({
+  title,
+  view,
+  action,
+}: {
+  title: string
+  view: SearchIndexHealthView
+  action?: React.ReactNode
+}): React.ReactElement {
+  return (
+    <div className="rounded-lg border border-border bg-muted/30 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-sm font-medium text-foreground">{title}</div>
+        <div className="flex items-center gap-2">
+          <span
+            className={cn(
+              'rounded-full px-2 py-0.5 text-xs font-medium',
+              INDEX_BADGE_CLASS[view.level],
+            )}
+          >
+            {view.badge}
+          </span>
+          {action}
+        </div>
+      </div>
+      <p className="mt-1 text-sm text-muted-foreground">{view.summary}</p>
+      {view.fields.length > 0 && (
+        <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-1.5 text-xs sm:grid-cols-2">
+          {view.fields.map((field) => (
+            <div key={field.label} className="flex items-center justify-between gap-3">
+              <dt className="text-muted-foreground">{field.label}</dt>
+              <dd className="text-right text-foreground tabular-nums">{field.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {view.note && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">{view.note}</p>}
     </div>
   )
 }
@@ -172,6 +234,16 @@ export function DataManagementSettings(): React.ReactElement {
   const [rollingBack, setRollingBack] = React.useState(false)
   const [restartDialog, setRestartDialog] = React.useState<{ title: string; description: string } | null>(null)
 
+  // 搜索索引健康态
+  const [transcriptStatus, setTranscriptStatus] = React.useState<TranscriptIndexStatus | null>(null)
+  const [memoryIndexStatus, setMemoryIndexStatus] = React.useState<MemoryIndexStatus | null>(null)
+  const [fileCacheStatus, setFileCacheStatus] = React.useState<WorkspaceFileIndexCacheStatus | null>(null)
+  const [loadingIndexHealth, setLoadingIndexHealth] = React.useState(false)
+  const [rebuildConfirmOpen, setRebuildConfirmOpen] = React.useState(false)
+  const [rebuildingTranscript, setRebuildingTranscript] = React.useState(false)
+  const [clearIndexConfirmOpen, setClearIndexConfirmOpen] = React.useState(false)
+  const [clearingTranscript, setClearingTranscript] = React.useState(false)
+
   const loadStats = React.useCallback(async (): Promise<void> => {
     setLoadingStats(true)
     try {
@@ -195,16 +267,49 @@ export function DataManagementSettings(): React.ReactElement {
     }
   }, [])
 
+  const loadIndexHealth = React.useCallback(async (): Promise<void> => {
+    setLoadingIndexHealth(true)
+    try {
+      // 三类索引互不阻塞：任一通道失败不影响其余健康态展示
+      const [transcript, memory, fileCache] = await Promise.allSettled([
+        window.electronAPI.getTranscriptIndexStatus(),
+        window.electronAPI.getMemoryIndexStatus(),
+        window.electronAPI.getWorkspaceFileIndexCacheStatus(),
+      ])
+      if (transcript.status === 'fulfilled') {
+        setTranscriptStatus(transcript.value)
+      } else {
+        console.error('[数据管理] 获取会话全文索引状态失败:', transcript.reason)
+        setTranscriptStatus(null)
+      }
+      if (memory.status === 'fulfilled') {
+        setMemoryIndexStatus(memory.value)
+      } else {
+        console.error('[数据管理] 获取记忆 FTS 索引状态失败:', memory.reason)
+        setMemoryIndexStatus(null)
+      }
+      if (fileCache.status === 'fulfilled') {
+        setFileCacheStatus(fileCache.value)
+      } else {
+        console.error('[数据管理] 获取工作区文件索引缓存状态失败:', fileCache.reason)
+        setFileCacheStatus(null)
+      }
+    } finally {
+      setLoadingIndexHealth(false)
+    }
+  }, [])
+
   React.useEffect(() => {
     void loadStats()
     void loadRootInfo()
+    void loadIndexHealth()
     window.electronAPI.getSettings().then((settings) => {
       setAutoCleanupTemp(settings.autoCleanupTempOnStart !== false)
       setArchivedDays(settings.autoCleanupArchivedDays ?? 0)
       setOrphanDays(normalizeOrphanCleanupDays(settings.orphanCleanupDays))
       setAutoCleanupOrphans(settings.autoCleanupOrphansOnStart === true)
     }).catch(console.error)
-  }, [loadRootInfo, loadStats])
+  }, [loadRootInfo, loadStats, loadIndexHealth])
 
   React.useEffect(() => {
     const unsubscribe = window.electronAPI.dataRoot.onProgress((next) => setProgress(next))
@@ -391,6 +496,52 @@ export function DataManagementSettings(): React.ReactElement {
       setDeletingOld(false)
     }
   }
+
+  const handleRebuildTranscriptIndex = async (): Promise<void> => {
+    if (rebuildingTranscript) return
+    setRebuildingTranscript(true)
+    try {
+      const result = await window.electronAPI.rebuildTranscriptIndex()
+      setRebuildConfirmOpen(false)
+      if (!result.status.available) {
+        toast.error(
+          result.status.unavailableReason
+            ? `会话索引不可用：${result.status.unavailableReason}`
+            : '会话索引不可用，当前运行环境缺少 FTS5 支持',
+        )
+      } else {
+        toast.success(
+          `已重建会话索引：${result.indexedSessions} 个会话 / ${result.indexedChunks} 个分块，用时 ${formatIndexDuration(result.durationMs)}`,
+        )
+      }
+      await loadIndexHealth()
+    } catch (e) {
+      console.error('[数据管理] 重建会话索引失败:', e)
+      toast.error(e instanceof Error ? e.message : '重建会话索引失败')
+    } finally {
+      setRebuildingTranscript(false)
+    }
+  }
+
+  const handleClearTranscriptIndex = async (): Promise<void> => {
+    if (clearingTranscript) return
+    setClearingTranscript(true)
+    try {
+      await window.electronAPI.clearTranscriptIndex()
+      setClearIndexConfirmOpen(false)
+      toast.success('已清空会话索引缓存，下次搜索会自动重建')
+      await loadIndexHealth()
+    } catch (e) {
+      console.error('[数据管理] 清空会话索引缓存失败:', e)
+      toast.error(e instanceof Error ? e.message : '清空会话索引缓存失败')
+    } finally {
+      setClearingTranscript(false)
+    }
+  }
+
+  const transcriptHealth = describeTranscriptIndexHealth(transcriptStatus)
+  const memoryHealth = describeMemoryIndexHealth(memoryIndexStatus)
+  const fileCacheHealth = describeWorkspaceFileCacheHealth(fileCacheStatus)
 
   const handleRollback = async (): Promise<void> => {
     if (rollingBack) return
@@ -865,7 +1016,88 @@ export function DataManagementSettings(): React.ReactElement {
         </div>
       </SettingsSection>
 
+      {/* 5. 搜索索引健康态 */}
+      <SettingsSection
+        title="搜索索引健康态"
+        description="以下索引均为可重建的派生缓存，不承载会话或记忆真相；清空或重建不会修改任何原始数据。"
+        action={
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void loadIndexHealth()}
+            disabled={loadingIndexHealth}
+            className="gap-1.5"
+          >
+            <RefreshCw size={14} className={cn(loadingIndexHealth && 'animate-spin')} />
+            刷新
+          </Button>
+        }
+      >
+        <div className="space-y-3">
+          <IndexHealthBlock
+            title="会话全文索引（会话搜索）"
+            view={transcriptHealth}
+            action={(
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setRebuildConfirmOpen(true)}
+                  disabled={rebuildingTranscript || clearingTranscript}
+                  className="h-7 gap-1 text-xs"
+                >
+                  <RotateCcw size={12} />
+                  {rebuildingTranscript ? '重建中...' : '重建会话索引'}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setClearIndexConfirmOpen(true)}
+                  disabled={rebuildingTranscript || clearingTranscript || !transcriptStatus?.exists}
+                  className="h-7 gap-1 text-xs"
+                >
+                  <Trash2 size={12} />
+                  {clearingTranscript ? '清空中...' : '清空缓存'}
+                </Button>
+              </div>
+            )}
+          />
+          <IndexHealthBlock title="记忆 FTS 索引（记忆检索）" view={memoryHealth} />
+          <IndexHealthBlock title="工作区文件索引缓存（@ 引用与内容搜索）" view={fileCacheHealth} />
+        </div>
+      </SettingsSection>
+
       {/* 确认与结果对话框 */}
+
+      <ConfirmDialog
+        open={rebuildConfirmOpen}
+        onOpenChange={setRebuildConfirmOpen}
+        title="重建会话索引？"
+        confirmLabel="开始重建"
+        loadingLabel="正在重建..."
+        loading={rebuildingTranscript}
+        onConfirm={() => void handleRebuildTranscriptIndex()}
+      >
+        <div className="space-y-2 text-sm">
+          <p>将清空现有会话全文索引条目，并从全部工作区的会话记录重新同步。重建期间会话搜索仍会回退到逐条扫描。</p>
+          <p className="text-xs text-muted-foreground">该操作只重建派生缓存，不会修改或删除任何会话消息。</p>
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={clearIndexConfirmOpen}
+        onOpenChange={setClearIndexConfirmOpen}
+        title="清空会话索引缓存？"
+        confirmLabel="清空缓存"
+        loadingLabel="正在清空..."
+        loading={clearingTranscript}
+        onConfirm={() => void handleClearTranscriptIndex()}
+      >
+        <div className="space-y-2 text-sm">
+          <p>将删除会话全文索引缓存文件，下次搜索会自动重建；重建完成前搜索会逐条扫描会话记录，速度较慢。</p>
+          <p className="text-xs text-muted-foreground">该操作只清空派生缓存，不会删除任何会话消息。</p>
+        </div>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={cleanupConfirmOpen}

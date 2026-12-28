@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import type { MemorySearchResultItem } from '@proma/shared'
+import type { MemoryIndexStatus, MemorySearchResultItem } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { extractLinkTargetsByKind, extractWikiLinks } from './memory-audit'
 import {
@@ -41,6 +41,7 @@ import {
   buildCjkTokens,
   buildGradedFtsQuery,
   invalidateSearchFtsConnection,
+  readSearchFtsSchemaVersion,
   removeSqliteDatabaseFiles,
   type FtsSqliteDatabase as TranscriptSqliteDatabase,
 } from './search-fts-core'
@@ -1140,6 +1141,87 @@ export function scheduleWorkspaceMemoryReindex(workspaceSlug: string, dbPath?: s
 export function clearMemoryIndex(dbPath?: string): void {
   const targetPath = dbPath ?? defaultMemoryIndexDbPath()
   removeSqliteDatabaseFiles(targetPath)
+}
+
+/** 计算 SQLite 缓存文件（含 WAL/SHM 附属文件）占用字节数 */
+function getMemoryIndexDbSizeBytes(dbPath: string): number {
+  let total = 0
+  for (const suffix of ['', '-wal', '-shm']) {
+    const file = `${dbPath}${suffix}`
+    if (!existsSync(file)) continue
+    try {
+      total += statSync(file).size
+    } catch {
+      // 忽略 stat 失败
+    }
+  }
+  return total
+}
+
+/** 记忆索引健康态只读诊断的依赖注入选项 */
+export interface MemoryIndexStatusOptions {
+  dbPath?: string
+  openDatabase?: (dbPath: string) => TranscriptSqliteDatabase
+}
+
+/**
+ * 只读诊断派生记忆 FTS5 索引缓存状态。
+ * 缓存文件不存在时仅用内存库探测 FTS5 能力，不创建空缓存文件，不触发同步。
+ */
+export function getMemoryIndexStatus(options?: MemoryIndexStatusOptions): MemoryIndexStatus {
+  const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
+  const exists = existsSync(dbPath)
+  const dbSizeBytes = getMemoryIndexDbSizeBytes(dbPath)
+  const openDatabase = options?.openDatabase
+
+  const lease = acquireSearchFtsConnection({
+    dbPath: exists ? dbPath : ':memory:',
+    ...(openDatabase ? { openDatabase } : {}),
+    initialize: initializeMemoryIndexSchema,
+    schemaVersion: MEMORY_INDEX_SCHEMA_VERSION,
+    resetSchema: resetMemoryIndexSchema,
+  })
+  if (!lease.db) {
+    return {
+      available: false,
+      fts5Supported: false,
+      exists,
+      dbSizeBytes,
+      indexedChunks: 0,
+      indexedFiles: 0,
+      ...(lease.unavailableReason ? { unavailableReason: lease.unavailableReason } : {}),
+    }
+  }
+
+  const db = lease.db
+  try {
+    const chunkRow = db.prepare('SELECT COUNT(*) AS count FROM memory_chunks').get() as { count?: number } | undefined
+    const fileRow = db
+      .prepare('SELECT COUNT(*) AS count, MAX(updated_at) AS latest FROM indexed_memory_files')
+      .get() as { count?: number; latest?: number } | undefined
+    return {
+      available: true,
+      fts5Supported: true,
+      exists,
+      dbSizeBytes: exists ? getMemoryIndexDbSizeBytes(dbPath) : 0,
+      indexedChunks: Number(chunkRow?.count ?? 0),
+      indexedFiles: Number(fileRow?.count ?? 0),
+      ...(exists ? { schemaVersion: readSearchFtsSchemaVersion(db) } : {}),
+      ...(typeof fileRow?.latest === 'number' ? { lastUpdatedAt: fileRow.latest } : {}),
+    }
+  } catch (error) {
+    return {
+      available: false,
+      fts5Supported: false,
+      exists,
+      dbSizeBytes,
+      indexedChunks: 0,
+      indexedFiles: 0,
+      unavailableReason: error instanceof Error ? error.message : String(error),
+    }
+  } finally {
+    lease.release()
+  }
 }
 
 /**

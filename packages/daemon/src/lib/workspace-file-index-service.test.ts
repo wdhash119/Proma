@@ -6,6 +6,7 @@ import {
   createWorkspaceFileIndexRuntime,
   DEFAULT_IGNORE_DIRS,
   detectRipgrepPath,
+  getWorkspaceFileIndexCacheStatus,
   isIgnoredByGitignore,
   parseGitignore,
   parseRgContentJson,
@@ -325,5 +326,13 @@ describe('rg 可用与不可用两种路径走同一接口', () => {
     const disabled = createWorkspaceFileIndexRuntime({ rgPath: null }).getCacheStatus()
     expect(disabled.rgAvailable).toBe(false)
     expect(disabled.rgPath).toBeUndefined()
+  })
+
+  test('默认运行时缓存状态在未扫描时返回零态且不抛错', () => {
+    const status = getWorkspaceFileIndexCacheStatus()
+    expect(typeof status.rgAvailable).toBe('boolean')
+    expect(status.cacheEntries).toBeGreaterThanOrEqual(0)
+    expect(status.activeScans).toBeGreaterThanOrEqual(0)
+    expect(status.ttlMs).toBe(WORKSPACE_FILE_INDEX_TTL_MS)
   })
 })

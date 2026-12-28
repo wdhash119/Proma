@@ -1196,3 +1196,19 @@ export function searchWorkspaceFileContents(input: WorkspaceFileContentSearchInp
 export function invalidateWorkspaceFileIndex(rootPath?: string): void {
   defaultRuntime?.invalidate(rootPath)
 }
+
+/**
+ * 只读诊断默认运行时的文件索引缓存状态（未创建过的运行时返回零态，不触发任何扫描）。
+ */
+export function getWorkspaceFileIndexCacheStatus(): WorkspaceFileIndexCacheStatus {
+  if (defaultRuntime) return defaultRuntime.getCacheStatus()
+  const rgPath = detectRipgrepPath()
+  return {
+    rgAvailable: rgPath !== null,
+    ...(rgPath !== null ? { rgPath } : {}),
+    cacheEntries: 0,
+    activeScans: 0,
+    ttlMs: WORKSPACE_FILE_INDEX_TTL_MS,
+    staleMaxAgeMs: WORKSPACE_FILE_INDEX_STALE_MAX_AGE_MS,
+  }
+}

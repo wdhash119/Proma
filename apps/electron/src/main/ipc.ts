@@ -23,7 +23,7 @@ import {
   revokeSessionApiToken,
 } from '@proma/daemon/lib/external-api-token-store'
 import { getCollaborationBoard } from '@proma/daemon/lib/agent-collaboration-board'
-import { searchWorkspaceFileContents, searchWorkspaceFiles } from '@proma/daemon/lib/workspace-file-index-service'
+import { searchWorkspaceFileContents, searchWorkspaceFiles, getWorkspaceFileIndexCacheStatus } from '@proma/daemon/lib/workspace-file-index-service'
 import {
   logRendererDiagnostic,
   normalizeRendererDiagnosticReport,
@@ -308,8 +308,10 @@ import {
 import {
   clearTranscriptIndex,
   getTranscriptIndexStatus,
+  rebuildAllTranscriptIndex,
   rebuildWorkspaceTranscriptIndex,
 } from '@proma/daemon/lib/transcript-index-service'
+import { getMemoryIndexStatus } from '@proma/daemon/lib/memory-index-service'
 import {
   getWorkspaceMemorySettings,
   updateWorkspaceMemorySettings,
@@ -4570,6 +4572,12 @@ export function registerIpcHandlers(): void {
     }
   )
 
+  // 查询工作区文件索引缓存状态（只读诊断，不触发扫描）
+  ipcMain.handle(
+    AGENT_IPC_CHANNELS.WORKSPACE_FILE_INDEX_STATUS,
+    async () => getWorkspaceFileIndexCacheStatus()
+  )
+
   // ===== 人设管理 =====
 
   // 获取人设配置
@@ -6241,9 +6249,10 @@ export function registerIpcHandlers(): void {
     return getTranscriptIndexStatus(slug)
   })
 
-  ipcMain.handle(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_REBUILD, async (_, workspaceSlug: unknown) => {
+  ipcMain.handle(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_REBUILD, async (_, workspaceSlug?: unknown) => {
     const slug = readOptionalSlug(workspaceSlug)
-    if (!slug) throw new Error('workspaceSlug 必填')
+    // 省略工作区时重建全部已知工作区（数据管理页全局入口）；指定工作区时保持原有行为
+    if (!slug) return rebuildAllTranscriptIndex()
     return rebuildWorkspaceTranscriptIndex(slug)
   })
 
@@ -6251,6 +6260,9 @@ export function registerIpcHandlers(): void {
     const slug = readOptionalSlug(workspaceSlug)
     return clearTranscriptIndex(slug)
   })
+
+  // 查询派生记忆 FTS5 索引缓存状态（只读诊断，不触发同步）
+  ipcMain.handle(MEMORY_IPC_CHANNELS.MEMORY_INDEX_STATUS, async () => getMemoryIndexStatus())
 
   onMemoryDreamUpdated((event) => {
     for (const win of BrowserWindow.getAllWindows()) {

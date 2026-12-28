@@ -83,6 +83,7 @@ import type {
   FileEntry,
   FileSearchResult,
   FileContentSearchResult,
+  WorkspaceFileIndexCacheStatus,
   EnvironmentCheckResult,
   InstallerManifest,
   InstallerDownloadRequest,
@@ -244,6 +245,7 @@ import type {
   MemoryDreamUpdatedEvent,
   TranscriptIndexRebuildResult,
   TranscriptIndexStatus,
+  MemoryIndexStatus,
   ProjectMapHealthSummary,
   ProjectMapProposal,
   ProjectMapProposalGenerateInput,
@@ -1037,6 +1039,9 @@ export interface ElectronAPI {
   /** 搜索工作区文件内容（Grep 模式，返回 file:line:snippet） */
   searchWorkspaceFileContent: (rootPath: string, query: string, limit?: number, additionalPaths?: string[], sessionPaths?: string[]) => Promise<FileContentSearchResult>
 
+  /** 查询工作区文件索引缓存状态（只读诊断） */
+  getWorkspaceFileIndexCacheStatus: () => Promise<WorkspaceFileIndexCacheStatus>
+
   // ===== 人设管理 =====
 
   /** 获取人设配置 */
@@ -1412,8 +1417,9 @@ export interface ElectronAPI {
   dismissMemoryDreamProposal: (input: MemoryDreamDismissInput) => Promise<MemoryDreamProposal>
   onMemoryDreamUpdated: (callback: (event: MemoryDreamUpdatedEvent) => void) => () => void
   getTranscriptIndexStatus: (workspaceSlug?: string) => Promise<TranscriptIndexStatus>
-  rebuildTranscriptIndex: (workspaceSlug: string) => Promise<TranscriptIndexRebuildResult>
+  rebuildTranscriptIndex: (workspaceSlug?: string) => Promise<TranscriptIndexRebuildResult>
   clearTranscriptIndex: (workspaceSlug?: string) => Promise<TranscriptIndexStatus>
+  getMemoryIndexStatus: () => Promise<MemoryIndexStatus>
   getProjectMapHealth: (workspaceSlug: string) => Promise<ProjectMapHealthSummary>
   listProjectMapProposals: (workspaceSlug: string) => Promise<ProjectMapProposal[]>
   generateProjectMapProposal: (input: ProjectMapProposalGenerateInput) => Promise<ProjectMapProposalGenerateResult>
@@ -2497,6 +2503,10 @@ const electronAPI: ElectronAPI = {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.SEARCH_WORKSPACE_FILE_CONTENT, rootPath, query, limit, additionalPaths, sessionPaths)
   },
 
+  getWorkspaceFileIndexCacheStatus: () => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.WORKSPACE_FILE_INDEX_STATUS)
+  },
+
   // 人设管理
   getPersonaConfig: () => {
     return ipcRenderer.invoke(PERSONA_IPC_CHANNELS.GET_CONFIG)
@@ -3078,10 +3088,12 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_DISMISS, input),
   getTranscriptIndexStatus: (workspaceSlug?: string) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_STATUS, workspaceSlug),
-  rebuildTranscriptIndex: (workspaceSlug: string) =>
+  rebuildTranscriptIndex: (workspaceSlug?: string) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_REBUILD, workspaceSlug),
   clearTranscriptIndex: (workspaceSlug?: string) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_CLEAR, workspaceSlug),
+  getMemoryIndexStatus: () =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.MEMORY_INDEX_STATUS),
   onMemoryDreamUpdated: (callback: (event: MemoryDreamUpdatedEvent) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: MemoryDreamUpdatedEvent): void => callback(payload)
     ipcRenderer.on(MEMORY_IPC_CHANNELS.DREAM_UPDATED, listener)

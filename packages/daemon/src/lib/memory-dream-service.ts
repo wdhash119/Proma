@@ -55,6 +55,11 @@ import {
   updateAgentSessionMeta,
 } from './agent-session-manager'
 import { gcMemoryCandidates, listPendingMemoryCandidates } from './memory-candidate-service'
+import {
+  analyzeWorkspaceMemoryGraph,
+  formatGraphReconciliationForDreamPrompt,
+  type MemoryGraphReconciliationReport,
+} from './memory-graph-reconcile'
 import { writeTextFileAtomic } from './safe-file'
 import { listRecentWorkspaceTranscriptSessions } from './transcript-search-service'
 import { getSettings } from './settings-service'
@@ -505,10 +510,11 @@ export function shouldTriggerIdleDream(
   return { eligible: true, reason: 'ok', newSessionIds }
 }
 
-function buildMemoryDreamPrompt(
+export function buildMemoryDreamPrompt(
   workspaceSlug: string,
   recentSessions: AgentSessionMeta[],
   pendingCandidates: Array<{ candidateId: string; target?: string; rule: string; evidence: string; pitfall?: string }> = [],
+  graphReconciliation?: MemoryGraphReconciliationReport,
 ): string {
   const sessionList = recentSessions.length > 0
     ? recentSessions.slice(0, 15).map((s) => `- ${s.id} | ${s.title} | updatedAt=${new Date(s.updatedAt).toISOString()}`).join('\n')
@@ -523,6 +529,7 @@ function buildMemoryDreamPrompt(
         ),
       ].join('\n')
     : ''
+  const graphSection = formatGraphReconciliationForDreamPrompt(graphReconciliation)
 
   return [
     `你正在对工作区 \`${workspaceSlug}\` 执行离线只读记忆整理（Memory Dreaming）。`,
@@ -533,8 +540,10 @@ function buildMemoryDreamPrompt(
     '3. 结合以下近期主会话列表，按需调用 `TranscriptSearch` / `TranscriptRead` 核实关键决策、用户纠错与新出现的长期事实（所有证据必须记录准确的 `sessionId` 和稳定 `messageId`）：',
     sessionList,
     candidateSection,
-    '4. 如果发现值得更新、纠错、去重或归档的项，调用 `SubmitDreamProposal` 提交一份结构化提案：',
-    '   - 优先使用 `operations`（单行 `- ` 条目增删改）；仅在整篇重排时使用 `content`。',
+    graphSection,
+    '4. 如果发现值得更新、纠错、去重、归档或跨主题显式补链（`[[target.md]]`）的项，调用 `SubmitDreamProposal` 提交一份结构化提案：',
+    '   - 优先使用 `operations`（单行 `- ` 条目增删改或块级 `upsert-section`）；仅在整篇重排时使用 `content`。',
+    '   - 补链提案应优先补充确实存在依赖/因果关系的跨主题 `[[target.md]]`，切勿向高连接度枢纽文件继续堆砌泛化链接。',
     '   - 每条提案项必须附带 `baseRevision`（来自刚才 `MemoryInspect` 的原文 revision）、`rationale` 与 `evidence`。',
     '   - 如果现有记忆已经准确、无需修改，直接说明“无需整理”并结束，不要提交空提案。',
     '',
@@ -656,6 +665,8 @@ async function runMemoryDreamInternal(
   })
   let pendingCandidates: ReturnType<typeof listPendingMemoryCandidates> = []
   try { pendingCandidates = listPendingMemoryCandidates(workspaceSlug) } catch { /* ignore */ }
+  let graphReconciliation: MemoryGraphReconciliationReport | undefined
+  try { graphReconciliation = analyzeWorkspaceMemoryGraph(workspaceSlug) } catch { /* ignore */ }
 
   // 创建隔离的临时只读目录，避免影响用户项目工作区
   const dreamCwd = join(tmpdir(), 'proma-memory-dream', workspaceSlug)
@@ -669,7 +680,7 @@ async function runMemoryDreamInternal(
   )
   updateAgentSessionMeta(session.id, { memoryDreamMode: true })
 
-  const prompt = buildMemoryDreamPrompt(workspaceSlug, recentSessions, pendingCandidates)
+  const prompt = buildMemoryDreamPrompt(workspaceSlug, recentSessions, pendingCandidates, graphReconciliation)
   const { runAgentHeadless, stopAgent } = await import('./agent-service')
 
   let runError: string | undefined

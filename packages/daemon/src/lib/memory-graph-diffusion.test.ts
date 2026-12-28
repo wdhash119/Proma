@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  buildSymbolAnchorEdges,
   computeHubFactor,
+  extractTechnicalSymbols,
   runLocalGraphDiffusion,
   type MemoryGraphChunkNode,
   type MemoryGraphEdge,
@@ -96,6 +98,39 @@ describe('memory-graph-diffusion (局部图扩散重排与 Hub 惩罚桥接物�
     expect(targetScore).toBeGreaterThan(indexScore)
     expect(result.keptChunkIds.has(1)).toBe(true)
     expect(result.keptChunkIds.has(2)).toBe(true)
+  })
+
+  test('阶段 2 隐式技术符号锚点：无 wikilink 时通过稀疏符号完成二跳桥接，且拒斥高频泛化符号', () => {
+    const symbols = extractTechnicalSymbols(
+      '启用 `node:sqlite` 与 busy_timeout 并忽略 [[other.md]] 与 2026-12-28 与 https://example.com/a_b',
+    )
+    expect(symbols).toContain('node:sqlite')
+    expect(symbols).toContain('busy_timeout')
+    expect(symbols).not.toContain('other.md')
+    expect(symbols).not.toContain('2026-12-28')
+
+    const nodes: MemoryGraphChunkNode[] = [
+      makeNode(1, 'preload-security.md', '渲染层仅通过 contextBridge 暴露 ipc-channel-token 与 common_hub_sym'),
+      makeNode(2, 'sandbox-bridge.md', '校验 ipc-channel-token 并绑定 session-nonce-guard，设置 nonce TTL 60s 与 common_hub_sym'),
+      makeNode(3, 'daemon-auth.md', '会话鉴权通过 session-nonce-guard 触发 token-rotation 与 common_hub_sym'),
+      makeNode(4, 'extra-a.md', '包含泛化符号 common_hub_sym'),
+      makeNode(5, 'extra-b.md', '包含泛化符号 common_hub_sym'),
+      makeNode(6, 'MEMORY.md', '索引页提及 ipc-channel-token 与 session-nonce-guard'),
+    ]
+
+    const symbolEdges = buildSymbolAnchorEdges(nodes, { maxTargetDf: 4 })
+    // common_hub_sym 出现在 5 个文件中 (> maxTargetDf=4)，不应连到 extra-a / extra-b
+    expect(symbolEdges.some((e) => e.sourceChunkId === 4 || e.targetChunkId === 4)).toBe(false)
+    // MEMORY.md 被排除
+    expect(symbolEdges.some((e) => e.sourceChunkId === 6 || e.targetChunkId === 6)).toBe(false)
+
+    const result = runLocalGraphDiffusion(nodes, symbolEdges, [
+      { chunkId: 1, seedScore: 0.032 },
+      { chunkId: 3, seedScore: 0.031 },
+    ])
+    expect(result.bridges).toHaveLength(1)
+    expect(result.bridges[0]!.chunkId).toBe(2)
+    expect(result.bridges[0]!.bridgedTargets.sort()).toEqual(['daemon-auth.md', 'preload-security.md'])
   })
 
   test('空输入或孤立节点安全返回且不抛异常', () => {

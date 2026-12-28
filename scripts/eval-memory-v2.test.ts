@@ -24,9 +24,10 @@ describe('scripts/eval-memory-v2 (§7.2 本地记忆增益评测)', () => {
     expect(fullV2.brokenRouteAndLinkCount).toBe(0)
     expect(baseline.brokenRouteAndLinkCount).toBeGreaterThan(0)
 
-    // 新增图谱扩散与枢纽抗噪夹具回归断言：二跳桥接拉满、精准目标进入 Top-3、枢纽噪声低于 Baseline
-    expect(report.graphProbeCount).toBe(2)
+    // 新增图谱扩散与枢纽抗噪夹具回归断言：显式+隐式二跳桥接全量召回、精准目标进入 Top-3、枢纽噪声低于 Baseline
+    expect(report.graphProbeCount).toBe(3)
     expect(report.scenarios).toContain('two_hop_bridge')
+    expect(report.scenarios).toContain('implicit_symbol_bridge')
     expect(report.scenarios).toContain('hub_noise_resistance')
     expect(fullV2.twoHopBridgeRecallRate).toBe(100)
     expect(fullV2.twoHopBridgeRecallRate).toBeGreaterThan(baseline.twoHopBridgeRecallRate)

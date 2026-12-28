@@ -269,9 +269,9 @@ import {
   readMemoryDocument,
   restoreMemoryRevision,
   searchAllMemory,
-  searchMemory,
   updateMemory,
 } from '@proma/daemon/lib/memory-service'
+import { searchMemoryHybrid } from '@proma/daemon/lib/memory-index-service'
 import {
   applyDreamProposalItems,
   dismissDreamProposal,
@@ -6114,7 +6114,7 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(MEMORY_IPC_CHANNELS.SEARCH, async (_, query: unknown, workspaceSlug: unknown, limit: unknown) => {
     if (!isNonEmptyString(query)) return []
-    return searchMemory(query, readOptionalSlug(workspaceSlug), typeof limit === 'number' ? limit : undefined)
+    return searchMemoryHybrid(query, readOptionalSlug(workspaceSlug), typeof limit === 'number' ? limit : undefined)
   })
 
   ipcMain.handle(MEMORY_IPC_CHANNELS.LIST_HISTORY, async (_, target: unknown, workspaceSlug: unknown, limit: unknown) => {

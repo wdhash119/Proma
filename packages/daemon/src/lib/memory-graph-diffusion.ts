@@ -21,9 +21,9 @@ export interface MemoryGraphChunkNode {
 export interface MemoryGraphEdge {
   sourceChunkId: number
   targetChunkId: number
-  /** 边关联强度 w ∈ (0, 1]：wikilink=1.0、mdlink=0.85、same_file=0.45。 */
+  /** 边关联强度 w ∈ (0, 1]：wikilink=1.0、mdlink=0.85、symbol=0.55、same_file=0.45。 */
   weight: number
-  kind: 'wikilink' | 'mdlink' | 'same_file'
+  kind: 'wikilink' | 'mdlink' | 'symbol' | 'same_file'
 }
 
 export interface GraphDiffusionSeed {
@@ -87,11 +87,126 @@ export interface GraphDiffusionResult {
 
 const DEFAULT_EXCLUDED_BRIDGE_TARGETS = new Set<string>(['MEMORY.md'])
 const INDEX_TARGET_DAMPING = 0.65
+const SYMBOL_STOPWORDS = new Set<string>([
+  'http', 'https', 'mailto', 'true', 'false', 'null', 'undefined',
+  'json', 'jsonl', 'utf-8', 'utf8', 'markdown', 'readme', 'todo', 'fixme',
+])
+const INLINE_CODE_RE = /`([^`\n]{3,48})`/g
+const COMPOUND_SYMBOL_RE = /\b[a-zA-Z][a-zA-Z0-9]*(?:[:._/-][a-zA-Z0-9]+)+\b/g
+const CAMEL_OR_ACRONYM_RE = /\b(?:[a-z]+[A-Z][a-zA-Z0-9]{1,}|[A-Z][A-Z0-9_]{2,})\b/g
+const PURE_DATE_OR_SEMVER_RE = /^(?:\d{4}-\d{2}-\d{2}|v?\d+(?:\.\d+)+)$/i
 
 /** 计算节点 Hub 阻尼系数 h_i = min(1, 1 / ln(max(degree, 2)))。 */
 export function computeHubFactor(degree: number): number {
   const safeDegree = Math.max(2, Number.isFinite(degree) ? degree : 2)
   return Math.min(1, 1 / Math.log(safeDegree))
+}
+
+/**
+ * 提取小节中的高区分度技术符号锚点（零 LLM、纯确定性）：
+ * 覆盖行内反引号标识符、复合技术标识（node:sqlite / busy_timeout / ipc-channel-token）、驼峰与全大写常量。
+ * 过滤 .md 文件名（已由显式链接边表达）、日期/版本号与通用停用词。
+ */
+export function extractTechnicalSymbols(text: string): string[] {
+  if (!text) return []
+  const stripped = text
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\[\[[^\]]+\]\]/g, ' ')
+  const seen = new Set<string>()
+  const push = (raw: string): void => {
+    const token = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '').toLowerCase()
+    if (token.length < 3 || token.length > 48) return
+    if (token.endsWith('.md')) return
+    if (SYMBOL_STOPWORDS.has(token)) return
+    if (PURE_DATE_OR_SEMVER_RE.test(token)) return
+    if (/^\d+$/.test(token)) return
+    seen.add(token)
+  }
+
+  INLINE_CODE_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = INLINE_CODE_RE.exec(stripped)) !== null) {
+    const inner = (match[1] ?? '').trim()
+    if (!inner || /\s/.test(inner)) continue
+    push(inner)
+  }
+
+  COMPOUND_SYMBOL_RE.lastIndex = 0
+  while ((match = COMPOUND_SYMBOL_RE.exec(stripped)) !== null) {
+    push(match[0]!)
+  }
+
+  CAMEL_OR_ACRONYM_RE.lastIndex = 0
+  while ((match = CAMEL_OR_ACRONYM_RE.exec(stripped)) !== null) {
+    push(match[0]!)
+  }
+
+  return [...seen]
+}
+
+/**
+ * 基于稀疏技术符号共现（2 <= targetDf <= maxTargetDf）构建隐式符号锚点边。
+ * 仅在跨主题、非索引排除文件间建立弱边（默认权 0.55），自动拒绝高频泛化符号防止制造枢纽噪声。
+ */
+export function buildSymbolAnchorEdges(
+  nodes: MemoryGraphChunkNode[],
+  options?: {
+    maxTargetDf?: number
+    weight?: number
+    excludedTargets?: Set<string>
+  },
+): MemoryGraphEdge[] {
+  const maxTargetDf = Math.max(2, options?.maxTargetDf ?? 4)
+  const weight = Math.min(0.8, Math.max(0.1, options?.weight ?? 0.55))
+  const excludedTargets = options?.excludedTargets ?? DEFAULT_EXCLUDED_BRIDGE_TARGETS
+
+  const symbolToChunks = new Map<string, MemoryGraphChunkNode[]>()
+  const symbolToTargets = new Map<string, Set<string>>()
+
+  for (const node of nodes) {
+    if (excludedTargets.has(node.target)) continue
+    const symbols = extractTechnicalSymbols(`${node.heading}\n${node.content}`)
+    for (const sym of symbols) {
+      let list = symbolToChunks.get(sym)
+      if (!list) {
+        list = []
+        symbolToChunks.set(sym, list)
+      }
+      list.push(node)
+
+      let targets = symbolToTargets.get(sym)
+      if (!targets) {
+        targets = new Set<string>()
+        symbolToTargets.set(sym, targets)
+      }
+      targets.add(node.target.toLowerCase())
+    }
+  }
+
+  const edges: MemoryGraphEdge[] = []
+  const seenPairs = new Set<string>()
+  for (const [sym, chunks] of symbolToChunks.entries()) {
+    const df = symbolToTargets.get(sym)?.size ?? 0
+    if (df < 2 || df > maxTargetDf) continue
+    for (let i = 0; i < chunks.length; i += 1) {
+      for (let j = i + 1; j < chunks.length; j += 1) {
+        const a = chunks[i]!
+        const b = chunks[j]!
+        if (a.target.toLowerCase() === b.target.toLowerCase()) continue
+        const pairKey = a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`
+        if (seenPairs.has(pairKey)) continue
+        seenPairs.add(pairKey)
+        edges.push({
+          sourceChunkId: a.id,
+          targetChunkId: b.id,
+          weight,
+          kind: 'symbol',
+        })
+      }
+    }
+  }
+
+  return edges
 }
 
 interface UndirectedNeighbor {
@@ -153,7 +268,7 @@ function buildUndirectedAdjacency(
     const prevB = mapB.get(src.id) ?? 0
     if (w > prevB) mapB.set(src.id, w)
 
-    if (edge.kind !== 'same_file') {
+    if (edge.kind === 'wikilink' || edge.kind === 'mdlink') {
       addTargetLink(src.target, dst.target)
     }
   }

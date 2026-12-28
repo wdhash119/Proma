@@ -96,8 +96,8 @@ export function buildPromaProductToolDefinitions(
     defineKernelTool({
       name: 'MemorySearch',
       label: '检索记忆',
-      description: '跨全局画像与项目记忆检索，返回来源、行号、命中片段与得分：保留原有逐行词法匹配（中文 2-gram、英文/版本号/路径按完整 token 与子段匹配，按命中权重与查询覆盖率排序），并在派生索引可用时融合 Markdown 小节 FTS5 检索与 1-hop 双向链接提示；不做同义词与语义联想。用于写入前确认已有事实，避免重复记账；结果只是检索候选，冲突事实必须读取原文核对，不能只按分数裁决。',
-      promptSnippet: '跨全局画像与项目记忆检索已有事实（词法逐行 + 小节 FTS5 + 1-hop 链接提示，不做语义联想）。',
+      description: '跨全局画像与项目记忆检索，返回来源、行号、命中片段与得分：保留原有逐行词法匹配（中文 2-gram、英文/版本号/路径按完整 token 与子段匹配，按命中权重与查询覆盖率排序），并在派生索引可用时融合 Markdown 小节 FTS5 检索、局部图扩散重排与 1-hop 双向链接提示；不做同义词与语义联想。若结果中出现 matchRole="bridge" 且附带 bridgedTargets，表示该小节是通过跨主题二跳桥接物化的关键上下文，请结合两端主题原文核对而非忽略。用于写入前确认已有事实，避免重复记账；结果只是检索候选，冲突事实必须读取原文核对，不能只按分数裁决。',
+      promptSnippet: '跨全局画像与项目记忆检索已有事实（词法逐行 + 小节 FTS5 + 局部图扩散与二跳桥接，不做语义联想）。',
       parameters: Type.Object({
         query: Type.String({ description: '检索文本；中文按 2-gram 分词，英文短语、版本号与路径按完整 token 及子段匹配，重复词不会加权。' }),
         limit: Type.Optional(Type.Number({ description: '最多返回条数，默认 20。' })),
@@ -106,7 +106,15 @@ export function buildPromaProductToolDefinitions(
         const input = params as Record<string, unknown>
         const query = typeof input.query === 'string' ? input.query : ''
         const limit = typeof input.limit === 'number' ? input.limit : undefined
-        return createJsonToolResult({ hits: searchMemoryHybrid(query, workspaceSlug, limit) })
+        const hits = searchMemoryHybrid(query, workspaceSlug, limit)
+        const bridges = hits
+          .filter((hit) => hit.matchRole === 'bridge')
+          .map((hit) => ({
+            target: hit.target,
+            line: hit.line,
+            bridgedTargets: hit.bridgedTargets ?? [],
+          }))
+        return createJsonToolResult(bridges.length > 0 ? { hits, bridges } : { hits })
       },
     }),
     defineKernelTool({

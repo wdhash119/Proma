@@ -22,6 +22,7 @@ import type { MemorySearchResultItem } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { extractWikiLinks } from './memory-audit'
 import {
+  buildSymbolAnchorEdges,
   runLocalGraphDiffusion,
   type GraphDiffusionConfig,
   type GraphDiffusionSeed,
@@ -737,6 +738,10 @@ export function searchMemoryHybrid(
     ? buildTargetLinkMap(slug)
     : new Map<string, string[]>()
 
+  const workspaceProjectName = slug
+    ? lexicalHits.find((h) => h.workspaceSlug === slug && h.projectName)?.projectName
+    : undefined
+
   // RRF 融合：Σ 1 / (60 + rank_i)
   const fused = new Map<string, MemoryHybridSearchHit & { rrf: number }>()
   const makeKey = (ws: string | undefined, target: string, line: number): string =>
@@ -771,6 +776,7 @@ export function searchMemoryHybrid(
         text: hit.text,
         score: Number((rrfDelta * 100).toFixed(4)),
         ...(ws ? { workspaceSlug: ws } : {}),
+        ...(ws && workspaceProjectName ? { projectName: workspaceProjectName } : {}),
         ...(hit.heading ? { heading: hit.heading } : {}),
         ...(links?.length ? { linkedTargets: links } : {}),
         rrf: rrfDelta,
@@ -861,6 +867,12 @@ export function searchMemoryHybrid(
           })
         }
       }
+      // 阶段 2：DF 有界稀疏技术符号锚点边（无 [[wikilink]] 时仍可跨主题桥接，自动拒斥泛化符号）
+      graphEdges.push(
+        ...buildSymbolAnchorEdges(nodes, {
+          excludedTargets: options?.diffusionConfig?.excludedBridgeTargets,
+        }),
+      )
 
       const resolveChunkId = (hit: MemoryHybridSearchHit): number | undefined => {
         if (hit.workspaceSlug !== slug) return undefined
@@ -958,6 +970,7 @@ export function searchMemoryHybrid(
               text: node.content.replace(/\s*\n+\s*/g, ' ').trim().slice(0, 300),
               score: Number((bridgeRankScore * 100).toFixed(4)),
               workspaceSlug: slug,
+              ...(workspaceProjectName ? { projectName: workspaceProjectName } : {}),
               ...(node.heading ? { heading: node.heading } : {}),
               ...(links?.length ? { linkedTargets: links } : {}),
               matchRole: 'bridge',

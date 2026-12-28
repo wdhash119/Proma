@@ -79,7 +79,7 @@ interface EvalProbe {
 
 interface GraphEvalProbe {
   id: string
-  scenario: 'two_hop_bridge' | 'hub_noise_resistance'
+  scenario: 'two_hop_bridge' | 'implicit_symbol_bridge' | 'hub_noise_resistance'
   query: string
   expectedHitTarget: string
   expectedHitSubstrings: string[]
@@ -128,6 +128,9 @@ function setupInitialFixtures(
       '- [并发写入与重试](ipc-concurrency.md) — 主进程队列重试策略',
       '- [索引失效与防抖](cache-invalidation.md) — 缓存同步与防抖窗口',
       '- [术语与总览枢纽](glossary-hub.md) — 跨模块高频概念索引',
+      '- [预加载安全边界](preload-security.md) — 渲染进程隔离规范',
+      '- [沙箱桥接校验](sandbox-bridge.md) — 跨进程凭证生命周期',
+      '- [守护进程鉴权](daemon-auth.md) — 本地会话鉴权策略',
       '- [已下线模块](deprecated-legacy.md) — 旧同步通道说明',
       '',
     ].join('\n'),
@@ -233,6 +236,40 @@ function setupInitialFixtures(
     ].join('\n'),
   )
 
+  // 阶段 2 隐式符号桥接夹具（零 [[wikilink]]，仅靠稀疏技术符号 ipc-channel-token / session-nonce-guard 串联）
+  writeFileEnsureDir(
+    join(memoryDir, 'preload-security.md'),
+    [
+      '# 预加载安全边界',
+      '',
+      '### 经验：渲染进程 contextBridge 隔离',
+      '- 渲染进程仅允许经由 contextBridge 暴露白名单 API，并在握手阶段携带 ipc-channel-token',
+      '',
+    ].join('\n'),
+  )
+
+  writeFileEnsureDir(
+    join(memoryDir, 'sandbox-bridge.md'),
+    [
+      '# 沙箱桥接校验',
+      '',
+      '### 经验：跨进程凭证生命周期约束',
+      '- 主进程校验 ipc-channel-token 后签发 session-nonce-guard，且强制设置 nonce TTL 60s',
+      '',
+    ].join('\n'),
+  )
+
+  writeFileEnsureDir(
+    join(memoryDir, 'daemon-auth.md'),
+    [
+      '# 守护进程鉴权',
+      '',
+      '### 经验：本地会话 lease-renewal 机制',
+      '- 守护进程基于 session-nonce-guard 校验请求签名，并在会话续期时执行 lease-renewal',
+      '',
+    ].join('\n'),
+  )
+
   // 历史主会话 JSONL（包含用户最新纠错与退役声明，供 P1 Transcript 检索 + Dreaming 吸收）
   const workspace: AgentWorkspace = {
     id: 'ws-eval-id',
@@ -333,6 +370,14 @@ function setupInitialFixtures(
       query: 'electron-builder 打包 并发写入 队列重试',
       expectedHitTarget: 'sqlite-runtime.md',
       expectedHitSubstrings: ['busy_timeout = 5000'],
+      hubTargets: ['MEMORY.md', 'glossary-hub.md'],
+    },
+    {
+      id: 'probe-implicit-symbol-bridge',
+      scenario: 'implicit_symbol_bridge',
+      query: 'contextBridge lease-renewal',
+      expectedHitTarget: 'sandbox-bridge.md',
+      expectedHitSubstrings: ['nonce TTL 60s'],
       hubTargets: ['MEMORY.md', 'glossary-hub.md'],
     },
     {
@@ -503,7 +548,7 @@ function evaluateConfig(params: {
           && probe.expectedHitSubstrings.every((sub) => h.text.includes(sub)),
       )
 
-    if (probe.scenario === 'two_hop_bridge') {
+    if (probe.scenario === 'two_hop_bridge' || probe.scenario === 'implicit_symbol_bridge') {
       bridgeTotal += 1
       if (matchesExpected(hits)) bridgeRecalled += 1
     } else if (probe.scenario === 'hub_noise_resistance') {
@@ -606,6 +651,7 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
         'duplicate_facts',
         'cross_theme_link',
         'two_hop_bridge',
+        'implicit_symbol_bridge',
         'hub_noise_resistance',
       ],
       metrics: [baseline, p0, fullV2],

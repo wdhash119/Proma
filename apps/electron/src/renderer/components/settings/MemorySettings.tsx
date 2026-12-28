@@ -650,16 +650,28 @@ export function MemorySettings(): React.ReactElement {
                     )}
                     {hits.map((hit) => (
                       <button
-                        key={`${hit.workspaceSlug ?? 'global'}:${hit.target}:${hit.line}`}
+                        key={`${hit.workspaceSlug ?? 'global'}:${hit.target}:${hit.line}:${hit.matchRole ?? 'primary'}`}
                         type="button"
                         onClick={() => openHit(hit)}
                         className="w-full rounded-md border border-border/50 px-2 py-1.5 text-left transition-colors hover:bg-muted/50"
                       >
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                          <Badge variant="outline" className="font-normal">{hit.projectName ?? '全局画像'}</Badge>
+                          <Badge variant="outline" className="font-normal">
+                            {hit.projectName ?? (hit.workspaceSlug ? (activeProject?.name ?? hit.workspaceSlug) : '全局画像')}
+                          </Badge>
+                          {hit.matchRole === 'bridge' && (
+                            <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">
+                              二跳桥接
+                            </Badge>
+                          )}
                           <span className="min-w-0 truncate font-mono">{hit.target}</span>
                           <span className="flex-shrink-0">第 {hit.line} 行</span>
                         </div>
+                        {hit.matchRole === 'bridge' && hit.bridgedTargets && hit.bridgedTargets.length >= 2 && (
+                          <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                            桥接：{hit.bridgedTargets.join(' ↔ ')}
+                          </div>
+                        )}
                         <div className="mt-1 line-clamp-2 text-xs">{hit.text}</div>
                       </button>
                     ))}

@@ -227,6 +227,8 @@ export interface ApiMemorySearchHit {
   projectName?: string
   heading?: string
   linkedTargets?: string[]
+  matchRole?: 'primary' | 'bridge'
+  bridgedTargets?: string[]
 }
 
 export interface ApiMemorySearchResult {

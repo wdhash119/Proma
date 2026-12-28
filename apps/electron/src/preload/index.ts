@@ -251,6 +251,8 @@ import type {
   ProjectMapProposalDismissInput,
   ProjectMapUpdatedEvent,
   MemoryMcpSetupInfo,
+  MemoryGraphReconciliationReport,
+  MemoryGraphProposeLinksResult,
 } from '@proma/shared'
 
 /**
@@ -1398,6 +1400,8 @@ export interface ElectronAPI {
   dismissProjectMapProposal: (input: ProjectMapProposalDismissInput) => Promise<ProjectMapProposal>
   onProjectMapUpdated: (callback: (event: ProjectMapUpdatedEvent) => void) => () => void
   getMemoryMcpSetupInfo: () => Promise<MemoryMcpSetupInfo>
+  getMemoryGraphHealth: (workspaceSlug: string) => Promise<MemoryGraphReconciliationReport>
+  proposeMemoryGraphLinks: (workspaceSlug: string) => Promise<MemoryGraphProposeLinksResult>
 }
 
 /**
@@ -3061,6 +3065,10 @@ const electronAPI: ElectronAPI = {
   },
   getMemoryMcpSetupInfo: () =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GET_MCP_SETUP_INFO),
+  getMemoryGraphHealth: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GRAPH_HEALTH, workspaceSlug),
+  proposeMemoryGraphLinks: (workspaceSlug: string) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GRAPH_PROPOSE_LINKS, workspaceSlug),
 
   // ===== 外部控制 / 会话级 API =====
   getExternalApiStatus: () =>

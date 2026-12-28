@@ -285,7 +285,47 @@ export interface MemoryDreamProposal {
   items: MemoryDreamProposalItem[]
 }
 
-/** 工作区级记忆高级设置（TranscriptSearch 显式授权开关 + Dreaming 自动模式）。 */
+/** 记忆图谱对齐产出的单条补链建议。 */
+export interface MemoryGraphLinkSuggestion {
+  kind: 'missing-cross-link' | 'asymmetric-wikilink'
+  /** 建议补充链接的源文件。 */
+  sourceTarget: string
+  /** 建议指向的目标主题文件。 */
+  targetFile: string
+  /** 触发该建议的共享稀疏技术符号（asymmetric-wikilink 时可能为空数组）。 */
+  sharedSymbols: string[]
+  /** 源文件中命中最相关的二级/三级小节标题（若有）。 */
+  sourceHeading?: string
+  /** 可直接作为 `- ` 事实条目追加的显式补链文本示例。 */
+  suggestedEntry: string
+  /** 排序分（越高越优先）。 */
+  score: number
+}
+
+/** 非索引主题文件枢纽膨胀告警。 */
+export interface MemoryGraphHubWarning {
+  target: string
+  degree: number
+  linkedTargets: string[]
+}
+
+/** 工作区记忆图谱健康度只读诊断报告。 */
+export interface MemoryGraphReconciliationReport {
+  workspaceSlug: string
+  scannedThemes: number
+  missingLinkSuggestions: MemoryGraphLinkSuggestion[]
+  asymmetricLinkSuggestions: MemoryGraphLinkSuggestion[]
+  hubWarnings: MemoryGraphHubWarning[]
+}
+
+/** 一键生成确定性图谱补链提案的结果。 */
+export interface MemoryGraphProposeLinksResult {
+  status: 'created' | 'empty'
+  proposal?: MemoryDreamProposal
+  report: MemoryGraphReconciliationReport
+}
+
+/** 工作区级记忆高级设置（TranscriptSearch 授权、Dreaming 自动模式、可选本地 Embedding 语义路）。 */
 export interface WorkspaceMemorySettings {
   workspaceSlug: string
   /** 是否授权本工作区 Agent 使用 TranscriptSearch / TranscriptRead 检索历史会话（默认 false）。 */
@@ -294,12 +334,21 @@ export interface WorkspaceMemorySettings {
   dreamAutoMode: MemoryDreamAutoMode
   /** 最近一次 Dreaming 完成时间戳。 */
   lastDreamedAt?: number
+  /** 是否启用可选本地/局域网 Embedding 语义检索路（默认 false，仅允许本机回环或同局域网私有地址）。 */
+  localEmbeddingEnabled?: boolean
+  /** OpenAI 兼容 Embedding 服务基地址（本机或同局域网，如 127.0.0.1:8000/v1 或 192.168.x.x:8000/v1）。 */
+  localEmbeddingBaseUrl?: string
+  /** Embedding 模型名称（默认 bge-m3，如 Qwen3-Embedding-0.6B）。 */
+  localEmbeddingModel?: string
 }
 
 export interface UpdateWorkspaceMemorySettingsInput {
   workspaceSlug: string
   transcriptSearchEnabled?: boolean
   dreamAutoMode?: MemoryDreamAutoMode
+  localEmbeddingEnabled?: boolean
+  localEmbeddingBaseUrl?: string
+  localEmbeddingModel?: string
 }
 
 export interface MemoryDreamTriggerInput {
@@ -550,4 +599,8 @@ export const MEMORY_IPC_CHANNELS = {
   PROJECT_MAP_UPDATED: 'memory:project-map-updated',
   /** 获取跨工具共享记忆（MCP）本地接入信息 */
   GET_MCP_SETUP_INFO: 'memory:get-mcp-setup-info',
+  /** 只读诊断工作区记忆图谱健康度（缺失跨主题链接、单向断链、枢纽膨胀） */
+  GRAPH_HEALTH: 'memory:graph-health',
+  /** 基于图谱诊断结果一键生成确定性补链 Dreaming 提案（零 LLM，不直接改写文件） */
+  GRAPH_PROPOSE_LINKS: 'memory:graph-propose-links',
 } as const

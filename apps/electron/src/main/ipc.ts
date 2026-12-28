@@ -271,13 +271,21 @@ import {
   searchAllMemory,
   updateMemory,
 } from '@proma/daemon/lib/memory-service'
-import { searchMemoryHybrid } from '@proma/daemon/lib/memory-index-service'
+import {
+  assertLocalEmbeddingUrl,
+  searchMemoryHybridAsync,
+} from '@proma/daemon/lib/memory-local-embedding'
+import {
+  analyzeWorkspaceMemoryGraph,
+  buildDeterministicGraphLinkProposalItems,
+} from '@proma/daemon/lib/memory-graph-reconcile'
 import {
   applyDreamProposalItems,
   dismissDreamProposal,
   listDreamProposals,
   onMemoryDreamUpdated,
   runMemoryDream,
+  submitDreamProposal,
 } from '@proma/daemon/lib/memory-dream-service'
 import {
   applyProjectMapProposal,
@@ -6114,7 +6122,7 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(MEMORY_IPC_CHANNELS.SEARCH, async (_, query: unknown, workspaceSlug: unknown, limit: unknown) => {
     if (!isNonEmptyString(query)) return []
-    return searchMemoryHybrid(query, readOptionalSlug(workspaceSlug), typeof limit === 'number' ? limit : undefined)
+    return searchMemoryHybridAsync(query, readOptionalSlug(workspaceSlug), typeof limit === 'number' ? limit : undefined)
   })
 
   ipcMain.handle(MEMORY_IPC_CHANNELS.LIST_HISTORY, async (_, target: unknown, workspaceSlug: unknown, limit: unknown) => {
@@ -6304,10 +6312,24 @@ export function registerIpcHandlers(): void {
       payload.dreamAutoMode === 'off' || payload.dreamAutoMode === 'idle_propose' || payload.dreamAutoMode === 'idle_auto_safe'
         ? payload.dreamAutoMode
         : undefined
+    const localEmbeddingEnabled = typeof payload.localEmbeddingEnabled === 'boolean'
+      ? payload.localEmbeddingEnabled
+      : undefined
+    let localEmbeddingBaseUrl: string | undefined
+    if (typeof payload.localEmbeddingBaseUrl === 'string') {
+      const trimmedUrl = payload.localEmbeddingBaseUrl.trim()
+      localEmbeddingBaseUrl = trimmedUrl ? assertLocalEmbeddingUrl(trimmedUrl) : ''
+    }
+    const localEmbeddingModel = typeof payload.localEmbeddingModel === 'string'
+      ? payload.localEmbeddingModel.trim()
+      : undefined
     return updateWorkspaceMemorySettings({
       workspaceSlug: slug,
       ...(transcriptSearchEnabled !== undefined ? { transcriptSearchEnabled } : {}),
       ...(dreamAutoMode !== undefined ? { dreamAutoMode } : {}),
+      ...(localEmbeddingEnabled !== undefined ? { localEmbeddingEnabled } : {}),
+      ...(localEmbeddingBaseUrl !== undefined ? { localEmbeddingBaseUrl } : {}),
+      ...(localEmbeddingModel !== undefined ? { localEmbeddingModel } : {}),
     })
   })
 
@@ -6350,6 +6372,28 @@ export function registerIpcHandlers(): void {
     const proposalId = typeof payload.proposalId === 'string' ? payload.proposalId.trim() : ''
     if (!slug || !proposalId) throw new Error('workspaceSlug 与 proposalId 必填')
     return dismissDreamProposal({ workspaceSlug: slug, proposalId })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.GRAPH_HEALTH, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    return analyzeWorkspaceMemoryGraph(slug)
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.GRAPH_PROPOSE_LINKS, async (_, workspaceSlug: unknown) => {
+    const slug = readOptionalSlug(workspaceSlug)
+    if (!slug) throw new Error('workspaceSlug 必填')
+    const report = analyzeWorkspaceMemoryGraph(slug)
+    const items = buildDeterministicGraphLinkProposalItems(slug)
+    if (items.length === 0) {
+      return { status: 'empty' as const, report }
+    }
+    const proposal = submitDreamProposal(slug, {
+      trigger: 'manual',
+      summary: `记忆图谱自动补链提案（${items.length} 条跨主题/双向链接建议）`,
+      items,
+    })
+    return { status: 'created' as const, proposal, report }
   })
 
   ipcMain.handle(MEMORY_IPC_CHANNELS.TRANSCRIPT_INDEX_STATUS, async (_, workspaceSlug?: unknown) => {

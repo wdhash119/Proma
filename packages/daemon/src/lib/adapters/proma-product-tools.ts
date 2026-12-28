@@ -16,7 +16,7 @@ import {
   type MemoryEntryOperation,
 } from '../memory-service'
 import { auditMemory } from '../memory-audit'
-import { searchMemoryHybrid } from '../memory-index-service'
+import { searchMemoryHybridAsync } from '../memory-local-embedding'
 import { markMemoryCandidatesStatus, proposeMemoryCandidate } from '../memory-candidate-service'
 import { getAgentSessionMeta } from '../agent-session-manager'
 import {
@@ -106,7 +106,7 @@ export function buildPromaProductToolDefinitions(
         const input = params as Record<string, unknown>
         const query = typeof input.query === 'string' ? input.query : ''
         const limit = typeof input.limit === 'number' ? input.limit : undefined
-        const hits = searchMemoryHybrid(query, workspaceSlug, limit)
+        const hits = await searchMemoryHybridAsync(query, workspaceSlug, limit)
         const bridges = hits
           .filter((hit) => hit.matchRole === 'bridge')
           .map((hit) => ({

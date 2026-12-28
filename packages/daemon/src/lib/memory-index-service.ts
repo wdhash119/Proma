@@ -56,30 +56,32 @@ interface MemorySectionChunk {
   linkedTargets: string[]
 }
 
-interface MemoryHybridSearchHit extends MemorySearchResultItem {
+export interface MemoryHybridSearchHit extends MemorySearchResultItem {
   heading?: string
   linkedTargets?: string[]
 }
 
-interface MemorySemanticScorerInput {
-  query: string
-  chunks: Array<{
-    workspaceSlug: string
-    target: string
-    heading: string
-    startLine: number
-    content: string
-  }>
+export interface MemoryIndexEmbeddingChunk {
+  workspaceSlug: string
+  target: string
+  heading: string
+  startLine: number
+  content: string
 }
 
-interface MemorySemanticScore {
+export interface MemorySemanticScorerInput {
+  query: string
+  chunks: MemoryIndexEmbeddingChunk[]
+}
+
+export interface MemorySemanticScore {
   workspaceSlug: string
   target: string
   startLine: number
   score: number
 }
 
-interface MemoryHybridSearchOptions {
+export interface MemoryHybridSearchOptions {
   dbPath?: string
   openDatabase?: (dbPath: string) => TranscriptSqliteDatabase
   /** 可选语义打分器（默认关闭，仅在用户显式启用且已校验通道支持 Embedding 时注入）。 */
@@ -252,6 +254,17 @@ function openReadyMemoryIndexDb(
         ON memory_graph_edges(workspace_slug);
       CREATE INDEX IF NOT EXISTS idx_memory_graph_edges_src
         ON memory_graph_edges(source_chunk_id);
+
+      CREATE TABLE IF NOT EXISTS memory_chunk_embeddings (
+        model_id TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        dimensions INTEGER NOT NULL,
+        vector_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (model_id, content_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_chunk_embeddings_model
+        ON memory_chunk_embeddings(model_id);
     `)
     initializedIndexDbPaths.add(dbPath)
     return db
@@ -650,69 +663,91 @@ export function searchMemoryHybrid(
     linkedTargets: string[]
   }> = []
   let graphChunkRows: MemoryGraphChunkRow[] = []
+  let semanticChunkRows: MemoryGraphChunkRow[] = []
   let graphEdgeRows: MemoryGraphEdgeRow[] = []
   const shouldDiffuse = Boolean(slug) && options?.enableGraphDiffusion !== false
+  const hasSemanticScorer = typeof options?.semanticScorer === 'function'
 
   const matchQuery = buildFts5MatchQuery(trimmed)
   const queryLower = trimmed.toLowerCase()
   const queryTokens = queryLower.split(/[\s,，。；;、]+/).filter((token) => token.length > 0)
   const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
-  if (matchQuery) {
+  if (matchQuery || hasSemanticScorer) {
     const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
     if (db) {
       try {
         syncScopedFilesWithDb(db, slug)
-        const rows = db
-          .prepare(
-            slug
-              ? `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
-                 FROM memory_chunks_fts
-                 JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
-                 WHERE memory_chunks_fts MATCH ?
-                   AND (c.workspace_slug = '' OR c.workspace_slug = ?)
-                 ORDER BY rank ASC
-                 LIMIT ?`
-              : `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
-                 FROM memory_chunks_fts
-                 JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
-                 WHERE memory_chunks_fts MATCH ?
-                   AND c.workspace_slug = ''
-                 ORDER BY rank ASC
-                 LIMIT ?`,
-          )
-          .all(...(slug ? [matchQuery, slug, maxHits * 2] : [matchQuery, maxHits * 2])) as MemoryFtsRow[]
+        if (matchQuery) {
+          const rows = db
+            .prepare(
+              slug
+                ? `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
+                   FROM memory_chunks_fts
+                   JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
+                   WHERE memory_chunks_fts MATCH ?
+                     AND (c.workspace_slug = '' OR c.workspace_slug = ?)
+                   ORDER BY rank ASC
+                   LIMIT ?`
+                : `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
+                   FROM memory_chunks_fts
+                   JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
+                   WHERE memory_chunks_fts MATCH ?
+                     AND c.workspace_slug = ''
+                   ORDER BY rank ASC
+                   LIMIT ?`,
+            )
+            .all(...(slug ? [matchQuery, slug, maxHits * 2] : [matchQuery, maxHits * 2])) as MemoryFtsRow[]
 
-        for (const row of rows) {
-          let linkedTargets: string[] = []
-          try {
-            const parsed = JSON.parse(row.linked_targets) as unknown
-            if (Array.isArray(parsed)) {
-              linkedTargets = parsed.filter((item): item is string => typeof item === 'string')
+          for (const row of rows) {
+            let linkedTargets: string[] = []
+            try {
+              const parsed = JSON.parse(row.linked_targets) as unknown
+              if (Array.isArray(parsed)) {
+                linkedTargets = parsed.filter((item): item is string => typeof item === 'string')
+              }
+            } catch {
+              // ignore malformed JSON
             }
-          } catch {
-            // ignore malformed JSON
+            const located = locateMatchingLine(row.content, queryLower, queryTokens)
+            const line = (Number(row.start_line) || 1) + located.offset
+            ftsHits.push({
+              workspaceSlug: row.workspace_slug,
+              target: row.target,
+              heading: row.heading,
+              line,
+              text: (located.text || row.heading).slice(0, 300),
+              linkedTargets,
+            })
           }
-          const located = locateMatchingLine(row.content, queryLower, queryTokens)
-          const line = (Number(row.start_line) || 1) + located.offset
-          ftsHits.push({
-            workspaceSlug: row.workspace_slug,
-            target: row.target,
-            heading: row.heading,
-            line,
-            text: (located.text || row.heading).slice(0, 300),
-            linkedTargets,
-          })
+        }
+
+        if (hasSemanticScorer) {
+          semanticChunkRows = db
+            .prepare(
+              slug
+                ? `SELECT id, workspace_slug, target, heading, start_line, content, linked_targets
+                   FROM memory_chunks
+                   WHERE workspace_slug = '' OR workspace_slug = ?
+                   ORDER BY target ASC, start_line ASC`
+                : `SELECT id, workspace_slug, target, heading, start_line, content, linked_targets
+                   FROM memory_chunks
+                   WHERE workspace_slug = ''
+                   ORDER BY target ASC, start_line ASC`,
+            )
+            .all(...(slug ? [slug] : [])) as MemoryGraphChunkRow[]
         }
 
         if (shouldDiffuse && slug) {
-          graphChunkRows = db
-            .prepare(
-              `SELECT id, workspace_slug, target, heading, start_line, content, linked_targets
-               FROM memory_chunks
-               WHERE workspace_slug = ?
-               ORDER BY target ASC, start_line ASC`,
-            )
-            .all(slug) as MemoryGraphChunkRow[]
+          graphChunkRows = hasSemanticScorer
+            ? semanticChunkRows.filter((row) => row.workspace_slug === slug)
+            : (db
+                .prepare(
+                  `SELECT id, workspace_slug, target, heading, start_line, content, linked_targets
+                   FROM memory_chunks
+                   WHERE workspace_slug = ?
+                   ORDER BY target ASC, start_line ASC`,
+                )
+                .all(slug) as MemoryGraphChunkRow[])
           graphEdgeRows = db
             .prepare(
               `SELECT source_chunk_id, target_file, edge_kind, weight
@@ -725,6 +760,7 @@ export function searchMemoryHybrid(
         // 索引损坏/被外部删除时重置初始化标记，下次调用重新探测并建表。
         initializedIndexDbPaths.delete(dbPath)
         graphChunkRows = []
+        semanticChunkRows = []
         graphEdgeRows = []
         console.warn('[MemoryIndex] FTS5 小节检索异常，自动降级为词法检索:', error)
       } finally {
@@ -734,7 +770,7 @@ export function searchMemoryHybrid(
   }
 
   // 1-hop 双向链接映射（确保降级路径同样支持关联主题提示）；无命中时跳过读取全部主题文件。
-  const linkMap = (lexicalHits.length > 0 || ftsHits.length > 0)
+  const linkMap = (lexicalHits.length > 0 || ftsHits.length > 0 || hasSemanticScorer)
     ? buildTargetLinkMap(slug)
     : new Map<string, string[]>()
 
@@ -784,26 +820,104 @@ export function searchMemoryHybrid(
     }
   })
 
-  // 路 3：可选语义打分器（默认不触发）
-  if (options?.semanticScorer && ftsHits.length > 0) {
+  // 路 3：可选本地 Embedding 语义打分器（默认不触发；支持零词法重叠语义召回并作为图扩散种子）
+  if (options?.semanticScorer) {
     try {
-      const semanticScores = options.semanticScorer({
-        query: trimmed,
-        chunks: ftsHits.map((h) => ({
-          workspaceSlug: h.workspaceSlug,
-          target: h.target,
-          heading: h.heading,
-          startLine: h.line,
-          content: h.text,
-        })),
-      })
-      semanticScores
-        .sort((a, b) => b.score - a.score)
-        .forEach((item, idx) => {
-          const key = makeKey(item.workspaceSlug || undefined, item.target, item.startLine)
-          const existing = fused.get(key)
-          if (existing) existing.rrf += 1 / (RRF_K + idx + 1)
+      const candidateLookup = new Map<string, {
+        workspaceSlug: string
+        target: string
+        heading: string
+        startLine: number
+        content: string
+        linkedTargets: string[]
+      }>()
+      const semanticCandidates: MemoryIndexEmbeddingChunk[] = []
+      const sourceRows = semanticChunkRows.length > 0 ? semanticChunkRows : []
+      for (const row of sourceRows) {
+        const startLine = Number(row.start_line) || 1
+        const key = makeKey(row.workspace_slug || undefined, row.target, startLine)
+        if (candidateLookup.has(key)) continue
+        let linkedTargets: string[] = []
+        try {
+          const parsed = JSON.parse(row.linked_targets) as unknown
+          if (Array.isArray(parsed)) {
+            linkedTargets = parsed.filter((item): item is string => typeof item === 'string')
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+        candidateLookup.set(key, {
+          workspaceSlug: row.workspace_slug,
+          target: row.target,
+          heading: row.heading,
+          startLine,
+          content: row.content,
+          linkedTargets,
         })
+        semanticCandidates.push({
+          workspaceSlug: row.workspace_slug,
+          target: row.target,
+          heading: row.heading,
+          startLine,
+          content: row.content,
+        })
+      }
+      if (semanticCandidates.length === 0 && ftsHits.length > 0) {
+        for (const h of ftsHits) {
+          const key = makeKey(h.workspaceSlug || undefined, h.target, h.line)
+          if (candidateLookup.has(key)) continue
+          candidateLookup.set(key, {
+            workspaceSlug: h.workspaceSlug,
+            target: h.target,
+            heading: h.heading,
+            startLine: h.line,
+            content: h.text,
+            linkedTargets: h.linkedTargets,
+          })
+          semanticCandidates.push({
+            workspaceSlug: h.workspaceSlug,
+            target: h.target,
+            heading: h.heading,
+            startLine: h.line,
+            content: h.text,
+          })
+        }
+      }
+      if (semanticCandidates.length > 0) {
+        const semanticScores = options.semanticScorer({
+          query: trimmed,
+          chunks: semanticCandidates,
+        })
+        semanticScores
+          .filter((item) => Number.isFinite(item.score) && item.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, maxHits * 2)
+          .forEach((item, idx) => {
+            const ws = item.workspaceSlug || undefined
+            const key = makeKey(ws, item.target, item.startLine)
+            const rrfDelta = 1 / (RRF_K + idx + 1)
+            const existing = fused.get(key)
+            if (existing) {
+              existing.rrf += rrfDelta
+              return
+            }
+            const candidate = candidateLookup.get(key)
+            if (!candidate) return
+            const links = candidate.linkedTargets.length > 0 ? candidate.linkedTargets : linkMap.get(candidate.target)
+            fused.set(key, {
+              source: ws ? `项目记忆/${candidate.target}` : '全局画像',
+              target: candidate.target,
+              line: candidate.startLine,
+              text: candidate.content.replace(/\s*\n+\s*/g, ' ').trim().slice(0, 300),
+              score: Number((rrfDelta * 100).toFixed(4)),
+              ...(ws ? { workspaceSlug: ws } : {}),
+              ...(ws && workspaceProjectName ? { projectName: workspaceProjectName } : {}),
+              ...(candidate.heading ? { heading: candidate.heading } : {}),
+              ...(links?.length ? { linkedTargets: links } : {}),
+              rrf: rrfDelta,
+            })
+          })
+      }
     } catch (error) {
       console.warn('[MemoryIndex] 可选语义检索异常，已忽略该路:', error)
     }
@@ -1033,5 +1147,135 @@ export function clearMemoryIndex(dbPath?: string): void {
     const file = `${targetPath}${suffix}`
     if (!existsSync(file)) continue
     try { rmSync(file, { force: true }) } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 同步并返回当前作用域内的全部已分块记忆小节，供可选本地 Embedding 语义路计算向量。
+ */
+export function listMemoryChunksForEmbedding(
+  workspaceSlug?: string,
+  options?: { dbPath?: string; openDatabase?: (dbPath: string) => TranscriptSqliteDatabase },
+): MemoryIndexEmbeddingChunk[] {
+  const slug = workspaceSlug?.trim() || undefined
+  const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
+  const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
+  if (!db) return []
+  try {
+    syncScopedFilesWithDb(db, slug)
+    const rows = db
+      .prepare(
+        slug
+          ? `SELECT workspace_slug, target, heading, start_line, content
+             FROM memory_chunks
+             WHERE workspace_slug = '' OR workspace_slug = ?
+             ORDER BY target ASC, start_line ASC`
+          : `SELECT workspace_slug, target, heading, start_line, content
+             FROM memory_chunks
+             WHERE workspace_slug = ''
+             ORDER BY target ASC, start_line ASC`,
+      )
+      .all(...(slug ? [slug] : [])) as Array<{
+        workspace_slug: string
+        target: string
+        heading: string
+        start_line: number
+        content: string
+      }>
+    return rows.map((row) => ({
+      workspaceSlug: row.workspace_slug,
+      target: row.target,
+      heading: row.heading,
+      startLine: Number(row.start_line) || 1,
+      content: row.content,
+    }))
+  } catch (error) {
+    console.warn('[MemoryIndex] 读取待嵌入小节失败:', error)
+    return []
+  } finally {
+    try { db.close?.() } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 从派生 SQLite 缓存中批量读取指定模型与内容指纹的已有向量。
+ */
+export function loadCachedChunkEmbeddings(
+  modelId: string,
+  contentHashes: string[],
+  options?: { dbPath?: string; openDatabase?: (dbPath: string) => TranscriptSqliteDatabase },
+): Map<string, number[]> {
+  const result = new Map<string, number[]>()
+  const uniqueHashes = [...new Set(contentHashes.filter((h) => h.length > 0))]
+  if (!modelId.trim() || uniqueHashes.length === 0) return result
+
+  const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
+  const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
+  if (!db) return result
+  try {
+    const placeholders = uniqueHashes.map(() => '?').join(', ')
+    const rows = db
+      .prepare(
+        `SELECT content_hash, vector_json
+         FROM memory_chunk_embeddings
+         WHERE model_id = ? AND content_hash IN (${placeholders})`,
+      )
+      .all(modelId, ...uniqueHashes) as Array<{ content_hash: string; vector_json: string }>
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.vector_json) as unknown
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+          result.set(row.content_hash, parsed)
+        }
+      } catch {
+        // ignore corrupted cache row
+      }
+    }
+    return result
+  } catch (error) {
+    console.warn('[MemoryIndex] 读取向量缓存失败:', error)
+    return result
+  } finally {
+    try { db.close?.() } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 将新计算出的小节向量批量写入派生 SQLite 缓存。
+ */
+export function saveCachedChunkEmbeddings(
+  modelId: string,
+  entries: Array<{ contentHash: string; vector: number[] }>,
+  options?: { dbPath?: string; openDatabase?: (dbPath: string) => TranscriptSqliteDatabase },
+): void {
+  if (!modelId.trim() || entries.length === 0) return
+  const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
+  const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
+  if (!db) return
+  try {
+    const now = Date.now()
+    const upsertStmt = db.prepare(
+      `INSERT INTO memory_chunk_embeddings (model_id, content_hash, dimensions, vector_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(model_id, content_hash) DO UPDATE SET
+         dimensions = excluded.dimensions,
+         vector_json = excluded.vector_json,
+         updated_at = excluded.updated_at`,
+    )
+    db.exec('BEGIN')
+    try {
+      for (const entry of entries) {
+        if (!entry.contentHash || entry.vector.length === 0) continue
+        upsertStmt.run(modelId, entry.contentHash, entry.vector.length, JSON.stringify(entry.vector), now)
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  } catch (error) {
+    console.warn('[MemoryIndex] 写入向量缓存失败:', error)
+  } finally {
+    try { db.close?.() } catch { /* ignore */ }
   }
 }

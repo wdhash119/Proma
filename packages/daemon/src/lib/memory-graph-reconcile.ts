@@ -21,36 +21,17 @@ import {
   readMemoryDocument,
   readMemoryFileAt,
 } from './memory-service'
+import type {
+  MemoryGraphHubWarning,
+  MemoryGraphLinkSuggestion,
+  MemoryGraphReconciliationReport,
+} from '@proma/shared'
 import type { SubmitDreamProposalItemInput } from './memory-dream-service'
 
-export interface MemoryGraphLinkSuggestion {
-  kind: 'missing-cross-link' | 'asymmetric-wikilink'
-  /** 建议补充链接的源文件。 */
-  sourceTarget: string
-  /** 建议指向的目标主题文件。 */
-  targetFile: string
-  /** 触发该建议的共享稀疏技术符号（asymmetric-wikilink 时可能为空数组）。 */
-  sharedSymbols: string[]
-  /** 源文件中命中最相关的二级/三级小节标题（若有）。 */
-  sourceHeading?: string
-  /** 可直接作为 `- ` 事实条目追加的显式补链文本示例。 */
-  suggestedEntry: string
-  /** 排序分（越高越优先）。 */
-  score: number
-}
-
-export interface MemoryGraphHubWarning {
-  target: string
-  degree: number
-  linkedTargets: string[]
-}
-
-export interface MemoryGraphReconciliationReport {
-  workspaceSlug: string
-  scannedThemes: number
-  missingLinkSuggestions: MemoryGraphLinkSuggestion[]
-  asymmetricLinkSuggestions: MemoryGraphLinkSuggestion[]
-  hubWarnings: MemoryGraphHubWarning[]
+export type {
+  MemoryGraphHubWarning,
+  MemoryGraphLinkSuggestion,
+  MemoryGraphReconciliationReport,
 }
 
 export interface AnalyzeMemoryGraphOptions {

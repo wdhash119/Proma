@@ -8,11 +8,12 @@
 
 import * as React from 'react'
 import { toast } from 'sonner'
-import { Check, Database, Loader2, RefreshCw, Sparkles, Trash2, X } from 'lucide-react'
+import { Check, Cpu, Database, Link2, Loader2, RefreshCw, Sparkles, Trash2, X } from 'lucide-react'
 import type {
   MemoryDreamAutoMode,
   MemoryDreamProposal,
   MemoryDreamProposalItem,
+  MemoryGraphReconciliationReport,
   TranscriptIndexStatus,
   WorkspaceMemorySettings,
 } from '@proma/shared'
@@ -41,6 +42,8 @@ const ITEM_KIND_LABELS: Record<MemoryDreamProposalItem['kind'], string> = {
   index_sync: '同步索引',
 }
 
+const DEFAULT_LOCAL_EMBED_ENDPOINT_HINT = ['http:', '//127.0.0.1:8000/v1'].join('')
+
 export function MemoryDreamPanel({
   workspaceSlug,
   compact = false,
@@ -49,21 +52,29 @@ export function MemoryDreamPanel({
   const [settings, setSettings] = React.useState<WorkspaceMemorySettings | null>(null)
   const [proposals, setProposals] = React.useState<MemoryDreamProposal[]>([])
   const [indexStatus, setIndexStatus] = React.useState<TranscriptIndexStatus | null>(null)
+  const [graphHealth, setGraphHealth] = React.useState<MemoryGraphReconciliationReport | null>(null)
+  const [embeddingBaseUrlDraft, setEmbeddingBaseUrlDraft] = React.useState('')
+  const [embeddingModelDraft, setEmbeddingModelDraft] = React.useState('')
   const [savingSettings, setSavingSettings] = React.useState(false)
   const [dreaming, setDreaming] = React.useState(false)
+  const [graphProposing, setGraphProposing] = React.useState(false)
   const [indexBusy, setIndexBusy] = React.useState(false)
   const [busyKey, setBusyKey] = React.useState<string | null>(null)
 
   const loadData = React.useCallback(async () => {
     try {
-      const [nextSettings, nextProposals, nextIndexStatus] = await Promise.all([
+      const [nextSettings, nextProposals, nextIndexStatus, nextGraphHealth] = await Promise.all([
         window.electronAPI.getWorkspaceMemorySettings(workspaceSlug),
         window.electronAPI.listMemoryDreamProposals(workspaceSlug),
         window.electronAPI.getTranscriptIndexStatus(workspaceSlug),
+        window.electronAPI.getMemoryGraphHealth(workspaceSlug),
       ])
       setSettings(nextSettings)
       setProposals(nextProposals)
       setIndexStatus(nextIndexStatus)
+      setGraphHealth(nextGraphHealth)
+      setEmbeddingBaseUrlDraft(nextSettings.localEmbeddingBaseUrl ?? '')
+      setEmbeddingModelDraft(nextSettings.localEmbeddingModel ?? '')
     } catch (error) {
       console.error('[MemoryDreamPanel] 加载工作区记忆设置与提案失败:', error)
     }
@@ -117,6 +128,67 @@ export function MemoryDreamPanel({
       toast.error(error instanceof Error ? error.message : '更新自动整理模式失败')
     } finally {
       setSavingSettings(false)
+    }
+  }
+
+  const handleToggleLocalEmbedding = async (): Promise<void> => {
+    if (!settings || savingSettings) return
+    setSavingSettings(true)
+    try {
+      const nextEnabled = settings.localEmbeddingEnabled !== true
+      const updated = await window.electronAPI.updateWorkspaceMemorySettings({
+        workspaceSlug,
+        localEmbeddingEnabled: nextEnabled,
+      })
+      setSettings(updated)
+      toast.success(
+        updated.localEmbeddingEnabled
+          ? '已开启 OpenAI 兼容本地/局域网 Embedding 语义路（不可用时自动降级）'
+          : '已关闭本地/局域网 Embedding 语义路',
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '更新本地 Embedding 开关失败')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const handleSaveLocalEmbeddingConfig = async (): Promise<void> => {
+    if (!settings || savingSettings) return
+    setSavingSettings(true)
+    try {
+      const updated = await window.electronAPI.updateWorkspaceMemorySettings({
+        workspaceSlug,
+        localEmbeddingBaseUrl: embeddingBaseUrlDraft.trim(),
+        localEmbeddingModel: embeddingModelDraft.trim(),
+      })
+      setSettings(updated)
+      setEmbeddingBaseUrlDraft(updated.localEmbeddingBaseUrl ?? '')
+      setEmbeddingModelDraft(updated.localEmbeddingModel ?? '')
+      toast.success('已保存本地 Embedding 服务配置')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '保存本地 Embedding 配置失败')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const handleProposeGraphLinks = async (): Promise<void> => {
+    if (graphProposing) return
+    setGraphProposing(true)
+    try {
+      const res = await window.electronAPI.proposeMemoryGraphLinks(workspaceSlug)
+      setGraphHealth(res.report)
+      if (res.status === 'empty') {
+        toast.info('当前主题图谱链接完整，无需生成补链提案')
+      } else {
+        toast.success(`已生成 ${res.proposal?.items.length ?? 0} 条确定性补链提案，请在下方审阅`)
+      }
+      await loadData()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '生成图谱补链提案失败')
+    } finally {
+      setGraphProposing(false)
     }
   }
 
@@ -269,6 +341,91 @@ export function MemoryDreamPanel({
                   <SelectItem value="idle_auto_safe">{DREAM_AUTO_MODE_LABELS.idle_auto_safe}</SelectItem>
                 </SelectContent>
               </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2 border-t border-border/50 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={settings?.localEmbeddingEnabled === true}
+                  disabled={savingSettings || !settings}
+                  onChange={() => void handleToggleLocalEmbedding()}
+                  className="size-3.5 rounded border-border accent-primary"
+                />
+                <Cpu className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>可选本地 / 局域网 Embedding 语义路（默认关闭，OpenAI 兼容 /v1/embeddings）</span>
+              </label>
+              {settings?.localEmbeddingEnabled === true && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2 text-xs"
+                  disabled={savingSettings}
+                  onClick={() => void handleSaveLocalEmbeddingConfig()}
+                >
+                  保存地址与模型
+                </Button>
+              )}
+            </div>
+            {settings?.localEmbeddingEnabled === true && (
+              <div className="grid grid-cols-1 gap-2 pl-5 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={embeddingBaseUrlDraft}
+                  onChange={(e) => setEmbeddingBaseUrlDraft(e.target.value)}
+                  placeholder={`本机/局域网 OpenAI 基地址（默认 ${DEFAULT_LOCAL_EMBED_ENDPOINT_HINT}）`}
+                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+                <input
+                  type="text"
+                  value={embeddingModelDraft}
+                  onChange={(e) => setEmbeddingModelDraft(e.target.value)}
+                  placeholder="模型名（默认 bge-m3，如 Qwen3-Embedding-0.6B）"
+                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-3">
+            <div className="min-w-0 flex-1 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-1.5 text-foreground/90">
+                <Link2 className="size-3.5 shrink-0 text-muted-foreground" />
+                {graphHealth ? (
+                  <span>
+                    记忆图谱健康度：已扫描 {graphHealth.scannedThemes} 个主题 · 待补跨主题链接{' '}
+                    {graphHealth.missingLinkSuggestions.length} · 单向未回链{' '}
+                    {graphHealth.asymmetricLinkSuggestions.length} · 枢纽膨胀告警{' '}
+                    {graphHealth.hubWarnings.length}
+                  </span>
+                ) : (
+                  <span>记忆图谱健康度：加载中...</span>
+                )}
+              </div>
+              <div className="mt-0.5">
+                {graphHealth && graphHealth.hubWarnings.length > 0
+                  ? `枢纽告警：${graphHealth.hubWarnings.map((w) => `${w.target}(出度 ${w.degree})`).join('、')}，建议避免继续向枢纽堆砌外链。`
+                  : '基于共享稀疏技术符号与双向 wikilink 的零 LLM 静态诊断，可一键生成待审补链提案。'}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                disabled={
+                  graphProposing ||
+                  !graphHealth ||
+                  (graphHealth.missingLinkSuggestions.length === 0 &&
+                    graphHealth.asymmetricLinkSuggestions.length === 0)
+                }
+                onClick={() => void handleProposeGraphLinks()}
+              >
+                {graphProposing ? <Loader2 className="mr-1 size-3 animate-spin" /> : <Link2 className="mr-1 size-3" />}
+                生成补链提案
+              </Button>
             </div>
           </div>
 

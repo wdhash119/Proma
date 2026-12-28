@@ -15,9 +15,8 @@
  *    - 融合：`score = Σ 1 / (60 + rank_i)`，命中附带 1-hop `linkedTargets`。
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import type { MemorySearchResultItem } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { extractLinkTargetsByKind, extractWikiLinks } from './memory-audit'
@@ -38,10 +37,13 @@ import {
   searchMemory,
 } from './memory-service'
 import {
-  buildCjkBigrams,
-  buildFts5MatchQuery,
-  type TranscriptSqliteDatabase,
-} from './transcript-index-service'
+  acquireSearchFtsConnection,
+  buildCjkTokens,
+  buildGradedFtsQuery,
+  invalidateSearchFtsConnection,
+  removeSqliteDatabaseFiles,
+  type FtsSqliteDatabase as TranscriptSqliteDatabase,
+} from './search-fts-core'
 
 const RRF_K = 60
 const MAX_SECTION_CHUNK_CHARS = 3000
@@ -128,70 +130,32 @@ interface MemoryGraphEdgeRow {
   weight: number
 }
 
-// Electron 主进程打包为 CJS 时 import.meta.url 为 undefined；优先使用 CJS 的 __filename，
-// 仅在 Bun/ESM 测试环境回退到 import.meta.url。
-const nodeRequire = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
 const pendingReindexTimers = new Map<string, ReturnType<typeof setTimeout>>()
-/** 已成功探测 FTS5 并建表的 dbPath；后续检索跳过重复探测与 DDL。 */
-const initializedIndexDbPaths = new Set<string>()
 
 function defaultMemoryIndexDbPath(): string {
   return join(getConfigDir(), 'cache', 'memory-index.sqlite')
 }
 
-function openDefaultSqliteDatabase(dbPath: string): TranscriptSqliteDatabase {
-  mkdirSync(dirname(dbPath), { recursive: true })
+/** 记忆索引 schema 版本：v1 起 tokens_cjk 同时写入 2-gram 与去重 1-gram */
+const MEMORY_INDEX_SCHEMA_VERSION = 1
 
-  let nodeError: unknown
-  try {
-    const mod = nodeRequire('node:sqlite') as {
-      DatabaseSync: new (path: string) => TranscriptSqliteDatabase
-    }
-    if (mod && typeof mod.DatabaseSync === 'function') {
-      return new mod.DatabaseSync(dbPath)
-    }
-  } catch (error) {
-    nodeError = error
-  }
-
-  try {
-    const bunMod = nodeRequire('bun:sqlite') as {
-      Database: new (path: string) => {
-        exec(sql: string): void
-        query(sql: string): { all(...p: unknown[]): unknown[]; get(...p: unknown[]): unknown; run(...p: unknown[]): unknown }
-        close?(): void
-      }
-    }
-    if (bunMod && typeof bunMod.Database === 'function') {
-      const db = new bunMod.Database(dbPath)
-      return {
-        exec: (sql: string) => db.exec(sql),
-        prepare: (sql: string) => db.query(sql),
-        close: () => db.close?.(),
-      }
-    }
-  } catch {
-    // ignore bun fallback failure in Node/Electron
-  }
-
-  const reason = nodeError instanceof Error ? nodeError.message : String(nodeError ?? 'sqlite unavailable')
-  throw new Error(`node:sqlite 不可用: ${reason}`)
+/** 旧版本缓存（例如仅含 2-gram 的索引）清空重建 */
+function resetMemoryIndexSchema(db: TranscriptSqliteDatabase): void {
+  db.exec(`
+    DROP TRIGGER IF EXISTS memory_chunks_ai;
+    DROP TRIGGER IF EXISTS memory_chunks_ad;
+    DROP TRIGGER IF EXISTS memory_chunks_au;
+    DROP TABLE IF EXISTS memory_chunks_fts;
+    DROP TABLE IF EXISTS memory_chunks;
+    DROP TABLE IF EXISTS indexed_memory_files;
+    DROP TABLE IF EXISTS memory_graph_edges;
+    DROP TABLE IF EXISTS memory_chunk_embeddings;
+  `)
 }
 
-function openReadyMemoryIndexDb(
-  dbPath: string,
-  openDatabase: (path: string) => TranscriptSqliteDatabase = openDefaultSqliteDatabase,
-): TranscriptSqliteDatabase | null {
-  let db: TranscriptSqliteDatabase | null = null
-  try {
-    db = openDatabase(dbPath)
-    if (initializedIndexDbPaths.has(dbPath)) return db
-    db.exec('CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(x);')
-    db.exec('DROP TABLE temp._fts5_probe;')
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-
+/** 记忆索引业务表初始化（连接打开、FTS5 探测与连接池由 search-fts-core 统一管理） */
+function initializeMemoryIndexSchema(db: TranscriptSqliteDatabase): void {
+  db.exec(`
       CREATE TABLE IF NOT EXISTS indexed_memory_files (
         file_key TEXT PRIMARY KEY,
         workspace_slug TEXT NOT NULL,
@@ -269,14 +233,29 @@ function openReadyMemoryIndexDb(
       CREATE INDEX IF NOT EXISTS idx_memory_chunk_embeddings_model
         ON memory_chunk_embeddings(model_id);
     `)
-    initializedIndexDbPaths.add(dbPath)
-    return db
-  } catch (error) {
-    initializedIndexDbPaths.delete(dbPath)
-    try { db?.close?.() } catch { /* ignore */ }
-    console.warn('[MemoryIndex] 派生 FTS5 记忆索引不可用，自动降级为词法检索:', error)
+}
+
+interface MemoryIndexDbHandle {
+  db: TranscriptSqliteDatabase
+  release: () => void
+}
+
+function acquireReadyMemoryIndexDb(
+  dbPath: string,
+  openDatabase?: (path: string) => TranscriptSqliteDatabase,
+): MemoryIndexDbHandle | null {
+  const lease = acquireSearchFtsConnection({
+    dbPath,
+    ...(openDatabase ? { openDatabase } : {}),
+    initialize: initializeMemoryIndexSchema,
+    schemaVersion: MEMORY_INDEX_SCHEMA_VERSION,
+    resetSchema: resetMemoryIndexSchema,
+  })
+  if (!lease.db) {
+    console.warn('[MemoryIndex] 派生 FTS5 记忆索引不可用，自动降级为词法检索:', lease.unavailableReason)
     return null
   }
+  return { db: lease.db, release: lease.release }
 }
 
 /**
@@ -534,7 +513,7 @@ function syncScopedFilesWithDb(
       deleteEdgesByFileStmt.run(file.fileKey)
       deleteChunksStmt.run(file.fileKey)
       for (const chunk of chunks) {
-        const cjk = buildCjkBigrams(`${chunk.heading} ${chunk.content}`)
+        const cjk = buildCjkTokens(`${chunk.heading} ${chunk.content}`)
         insertChunkStmt.run(
           file.fileKey,
           file.workspaceSlug,
@@ -669,37 +648,54 @@ export function searchMemoryHybrid(
   const shouldDiffuse = Boolean(slug) && options?.enableGraphDiffusion !== false
   const hasSemanticScorer = typeof options?.semanticScorer === 'function'
 
-  const matchQuery = buildFts5MatchQuery(trimmed)
-  const queryLower = trimmed.toLowerCase()
+  const graded = buildGradedFtsQuery(trimmed)
+  const hasMatchQuery = Boolean(graded.strict || graded.loose)
+  const normalizedQuery = [...graded.parsed.terms, ...graded.parsed.phrases].join(' ').trim() || trimmed
+  const queryLower = normalizedQuery.toLowerCase()
   const queryTokens = queryLower.split(/[\s,，。；;、]+/).filter((token) => token.length > 0)
   const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
-  if (matchQuery || hasSemanticScorer) {
-    const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
-    if (db) {
+  if (hasMatchQuery || hasSemanticScorer) {
+    const handle = acquireReadyMemoryIndexDb(dbPath, options?.openDatabase)
+    if (handle) {
+      const db = handle.db
       try {
         syncScopedFilesWithDb(db, slug)
-        if (matchQuery) {
-          const rows = db
-            .prepare(
-              slug
-                ? `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
-                   FROM memory_chunks_fts
-                   JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
-                   WHERE memory_chunks_fts MATCH ?
-                     AND (c.workspace_slug = '' OR c.workspace_slug = ?)
-                   ORDER BY rank ASC
-                   LIMIT ?`
-                : `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
-                   FROM memory_chunks_fts
-                   JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
-                   WHERE memory_chunks_fts MATCH ?
-                     AND c.workspace_slug = ''
-                   ORDER BY rank ASC
-                   LIMIT ?`,
-            )
-            .all(...(slug ? [matchQuery, slug, maxHits * 2] : [matchQuery, maxHits * 2])) as MemoryFtsRow[]
+        if (hasMatchQuery) {
+          const selectSql = slug
+            ? `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
+               FROM memory_chunks_fts
+               JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
+               WHERE memory_chunks_fts MATCH ?
+                 AND (c.workspace_slug = '' OR c.workspace_slug = ?)
+               ORDER BY rank ASC
+               LIMIT ?`
+            : `SELECT c.workspace_slug, c.target, c.heading, c.start_line, c.content, c.linked_targets, bm25(memory_chunks_fts) AS rank
+               FROM memory_chunks_fts
+               JOIN memory_chunks c ON c.id = memory_chunks_fts.rowid
+               WHERE memory_chunks_fts MATCH ?
+                 AND c.workspace_slug = ''
+               ORDER BY rank ASC
+               LIMIT ?`
+          const ftsRows: MemoryFtsRow[] = []
+          const seenChunkKeys = new Set<string>()
+          const runFtsQuery = (matchQuery: string): void => {
+            const rows = db
+              .prepare(selectSql)
+              .all(...(slug ? [matchQuery, slug, maxHits * 2] : [matchQuery, maxHits * 2])) as MemoryFtsRow[]
+            for (const row of rows) {
+              const key = `${row.workspace_slug}\u0000${row.target}\u0000${row.start_line}\u0000${row.heading}`
+              if (seenChunkKeys.has(key)) continue
+              seenChunkKeys.add(key)
+              ftsRows.push(row)
+            }
+          }
+          // 先严格 AND，命中不足时补宽松 OR，保持与 Transcript 底座一致的分级策略
+          if (graded.strict) runFtsQuery(graded.strict)
+          if (ftsRows.length < maxHits * 2 && graded.loose && graded.loose !== graded.strict) {
+            runFtsQuery(graded.loose)
+          }
 
-          for (const row of rows) {
+          for (const row of ftsRows) {
             let linkedTargets: string[] = []
             try {
               const parsed = JSON.parse(row.linked_targets) as unknown
@@ -758,14 +754,14 @@ export function searchMemoryHybrid(
             .all(slug) as MemoryGraphEdgeRow[]
         }
       } catch (error) {
-        // 索引损坏/被外部删除时重置初始化标记，下次调用重新探测并建表。
-        initializedIndexDbPaths.delete(dbPath)
+        // 索引损坏/被外部删除时失效池化连接，下次调用重新探测并建表。
+        if (!options?.openDatabase) invalidateSearchFtsConnection(dbPath)
         graphChunkRows = []
         semanticChunkRows = []
         graphEdgeRows = []
         console.warn('[MemoryIndex] FTS5 小节检索异常，自动降级为词法检索:', error)
       } finally {
-        try { db.close?.() } catch { /* ignore */ }
+        handle.release()
       }
     }
   }
@@ -1124,14 +1120,14 @@ export function scheduleWorkspaceMemoryReindex(workspaceSlug: string, dbPath?: s
   if (prev) clearTimeout(prev)
   const timer = setTimeout(() => {
     pendingReindexTimers.delete(slug)
-    const db = openReadyMemoryIndexDb(dbPath ?? defaultMemoryIndexDbPath())
-    if (!db) return
+    const handle = acquireReadyMemoryIndexDb(dbPath ?? defaultMemoryIndexDbPath())
+    if (!handle) return
     try {
-      syncScopedFilesWithDb(db, slug)
+      syncScopedFilesWithDb(handle.db, slug)
     } catch (error) {
       console.warn(`[MemoryIndex] 工作区 ${slug} 后台增量重索引失败:`, error)
     } finally {
-      try { db.close?.() } catch { /* ignore */ }
+      handle.release()
     }
   }, WATCHER_REINDEX_DEBOUNCE_MS)
   timer.unref?.()
@@ -1143,12 +1139,7 @@ export function scheduleWorkspaceMemoryReindex(workspaceSlug: string, dbPath?: s
  */
 export function clearMemoryIndex(dbPath?: string): void {
   const targetPath = dbPath ?? defaultMemoryIndexDbPath()
-  initializedIndexDbPaths.delete(targetPath)
-  for (const suffix of ['', '-wal', '-shm']) {
-    const file = `${targetPath}${suffix}`
-    if (!existsSync(file)) continue
-    try { rmSync(file, { force: true }) } catch { /* ignore */ }
-  }
+  removeSqliteDatabaseFiles(targetPath)
 }
 
 /**
@@ -1160,8 +1151,9 @@ export function listMemoryChunksForEmbedding(
 ): MemoryIndexEmbeddingChunk[] {
   const slug = workspaceSlug?.trim() || undefined
   const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
-  const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
-  if (!db) return []
+  const handle = acquireReadyMemoryIndexDb(dbPath, options?.openDatabase)
+  if (!handle) return []
+  const db = handle.db
   try {
     syncScopedFilesWithDb(db, slug)
     const rows = db
@@ -1194,7 +1186,7 @@ export function listMemoryChunksForEmbedding(
     console.warn('[MemoryIndex] 读取待嵌入小节失败:', error)
     return []
   } finally {
-    try { db.close?.() } catch { /* ignore */ }
+    handle.release()
   }
 }
 
@@ -1211,8 +1203,9 @@ export function loadCachedChunkEmbeddings(
   if (!modelId.trim() || uniqueHashes.length === 0) return result
 
   const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
-  const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
-  if (!db) return result
+  const handle = acquireReadyMemoryIndexDb(dbPath, options?.openDatabase)
+  if (!handle) return result
+  const db = handle.db
   try {
     for (let offset = 0; offset < uniqueHashes.length; offset += EMBEDDING_CACHE_QUERY_BATCH) {
       const batch = uniqueHashes.slice(offset, offset + EMBEDDING_CACHE_QUERY_BATCH)
@@ -1241,7 +1234,7 @@ export function loadCachedChunkEmbeddings(
     }
     return result
   } finally {
-    try { db.close?.() } catch { /* ignore */ }
+    handle.release()
   }
 }
 
@@ -1255,8 +1248,9 @@ export function saveCachedChunkEmbeddings(
 ): void {
   if (!modelId.trim() || entries.length === 0) return
   const dbPath = options?.dbPath ?? defaultMemoryIndexDbPath()
-  const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
-  if (!db) return
+  const handle = acquireReadyMemoryIndexDb(dbPath, options?.openDatabase)
+  if (!handle) return
+  const db = handle.db
   try {
     const now = Date.now()
     const upsertStmt = db.prepare(
@@ -1290,6 +1284,6 @@ export function saveCachedChunkEmbeddings(
   } catch (error) {
     console.warn('[MemoryIndex] 写入向量缓存失败:', error)
   } finally {
-    try { db.close?.() } catch { /* ignore */ }
+    handle.release()
   }
 }

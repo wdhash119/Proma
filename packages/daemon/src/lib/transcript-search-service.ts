@@ -139,11 +139,16 @@ export function parseTranscriptBoundaryMs(value?: string | number): number | und
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
+/** 剥离内嵌 base64 数据并修剪首尾空白，不做长度截断。 */
+export function stripTranscriptBase64(raw: string): string {
+  return raw.replace(BASE64_DATA_URI_RE, '[base64-omitted]').trim()
+}
+
 /**
  * 清理文本中的 base64 内嵌数据并按上限截断。
  */
 export function sanitizeTranscriptText(raw: string, maxChars = MAX_MESSAGE_TEXT_CHARS): string {
-  const stripped = raw.replace(BASE64_DATA_URI_RE, '[base64-omitted]').trim()
+  const stripped = stripTranscriptBase64(raw)
   if (stripped.length <= maxChars) return stripped
   return `${stripped.slice(0, Math.max(0, maxChars - 1))}…`
 }
@@ -181,6 +186,7 @@ function extractTextFromContent(content: unknown): string {
 function extractTranscriptMessage(
   parsed: RawJsonlRecord,
   fallbackCreatedAt: number,
+  maxChars?: number,
 ): WorkspaceTranscriptMessage | null {
   let role: 'user' | 'assistant' | null = null
   let rawText = ''
@@ -200,7 +206,8 @@ function extractTranscriptMessage(
     return null
   }
 
-  const text = sanitizeTranscriptText(rawText, MAX_MESSAGE_TEXT_CHARS)
+  // 未传 maxChars 时保留完整文本（供派生 FTS5 索引做滑窗分块），传值时保持截断语义
+  const text = maxChars === undefined ? stripTranscriptBase64(rawText) : sanitizeTranscriptText(rawText, maxChars)
   if (!text) return null
 
   const messageId = (typeof parsed.uuid === 'string' && parsed.uuid.trim())
@@ -261,10 +268,12 @@ export function scoreTranscriptSnippet(text: string, queryLower: string, tokens:
 
 /**
  * 解析单个 JSONL 会话文件并按 messageId 去重（保留最新一条），供 P1-a 上下文读取与 P1-b FTS5 索引共用。
+ * 默认不做长度截断，索引侧通过滑窗分块处理长消息；需要限制上下文时通过 maxMessageChars 指定。
  */
 export function parseTranscriptMessagesFromFile(
   filePath: string,
   fallbackCreatedAt: number,
+  options?: { maxMessageChars?: number },
 ): WorkspaceTranscriptMessage[] {
   if (!existsSync(filePath)) return []
   const raw = readFileSync(filePath, 'utf-8')
@@ -279,7 +288,7 @@ export function parseTranscriptMessagesFromFile(
     } catch {
       continue
     }
-    const msg = extractTranscriptMessage(parsed, fallbackCreatedAt)
+    const msg = extractTranscriptMessage(parsed, fallbackCreatedAt, options?.maxMessageChars)
     if (!msg) continue
     const existingIndex = seenIds.get(msg.messageId)
     if (existingIndex !== undefined) {
@@ -459,7 +468,7 @@ export function readWorkspaceTranscriptWindow(
     } catch {
       continue
     }
-    const msg = extractTranscriptMessage(parsed, session.updatedAt)
+    const msg = extractTranscriptMessage(parsed, session.updatedAt, MAX_MESSAGE_TEXT_CHARS)
     if (!msg) continue
     const existingIndex = seenIds.get(msg.messageId)
     if (existingIndex !== undefined) {

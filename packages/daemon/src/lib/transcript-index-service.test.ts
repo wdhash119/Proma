@@ -7,12 +7,17 @@ import {
   buildCjkBigrams,
   buildFts5MatchQuery,
   clearTranscriptIndex,
+  flushTranscriptDirtySessionsNow,
   getTranscriptIndexStatus,
+  markTranscriptSessionDirty,
   rebuildWorkspaceTranscriptIndex,
+  resetTranscriptDirtyQueueForTesting,
   searchWorkspaceTranscriptIndex,
+  setTranscriptDirtySyncDepsForTesting,
   type TranscriptIndexDeps,
   type TranscriptSqliteDatabase,
 } from './transcript-index-service'
+import { resetSearchFtsPoolForTesting } from './search-fts-core'
 import { searchWorkspaceTranscripts } from './transcript-search-service'
 
 describe('transcript-index-service (Memory v2 P1-b)', () => {
@@ -150,7 +155,17 @@ describe('transcript-index-service (Memory v2 P1-b)', () => {
     ])
   })
 
+  const flushDirtySession = (sessionId: string, deps: TranscriptIndexDeps): void => {
+    setTranscriptDirtySyncDepsForTesting(deps)
+    markTranscriptSessionDirty(sessionId)
+    flushTranscriptDirtySessionsNow()
+    setTranscriptDirtySyncDepsForTesting(null)
+  }
+
   afterEach(() => {
+    resetTranscriptDirtyQueueForTesting()
+    setTranscriptDirtySyncDepsForTesting(null)
+    resetSearchFtsPoolForTesting()
     rmSync(tempDir, { recursive: true, force: true })
   })
 
@@ -214,6 +229,8 @@ describe('transcript-index-service (Memory v2 P1-b)', () => {
         message: { role: 'user', content: '已改为使用新端口 8848，旧端口彻底弃用，补足长度确保文件体积变化' },
       },
     ])
+    // 写时增量队列：会话管理侧标记脏会话后仅同步该会话
+    flushDirtySession('sess-alpha-2', deps)
 
     const oldHits = searchWorkspaceTranscriptIndex({ workspaceSlug: 'alpha', query: '9421' }, deps)
     expect(oldHits).toHaveLength(0)
@@ -328,6 +345,7 @@ describe('transcript-index-service (Memory v2 P1-b)', () => {
     sessions = sessions.map((session) =>
       session.id === 'sess-alpha-2' ? { ...session, workspaceId: 'ws-beta-id' } : session,
     )
+    flushDirtySession('sess-alpha-2', deps)
     const betaHits = searchWorkspaceTranscriptIndex({ workspaceSlug: 'beta', query: '我们决定将主控端口' }, deps)
     expect(betaHits).toHaveLength(1)
     expect(betaHits![0]!.sessionId).toBe('sess-alpha-2')

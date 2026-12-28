@@ -167,6 +167,9 @@ afterAll(async () => {
   // 先恢复环境再重置缓存，避免本文件的 tempHome 反向污染后续文件的 fixture。
   const { resetConfigDirCacheForTests } = await import('./config-paths')
   resetConfigDirCacheForTests()
+  // FTS5 索引连接池可能仍持有临时目录内的 SQLite 文件句柄（Windows 下会阻塞删除）。
+  const { resetSearchFtsPoolForTesting } = await import('./search-fts-core')
+  resetSearchFtsPoolForTesting()
   rmSync(tempHome, { recursive: true, force: true })
   // 复位共享行为句柄，避免 appDataDir / 分叉产物目录指向已删除的临时目录泄漏给同进程后续文件。
   resetEnvMocks()

@@ -39,7 +39,7 @@ import {
   searchMemory,
   setMemoryRootsForTesting,
 } from '@proma/daemon/lib/memory-service'
-import { searchWorkspaceTranscriptIndex } from '@proma/daemon/lib/transcript-index-service'
+import { closeSearchFtsConnections, searchWorkspaceTranscriptIndex } from '@proma/daemon/lib/transcript-index-service'
 
 export interface EvalConfigMetrics {
   config: 'Baseline' | 'P0' | 'P0+P1+P2'
@@ -658,6 +658,8 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
     }
   } finally {
     clearMemoryIndex(memoryIndexDbPath)
+    // 关闭共享 FTS 连接池，避免 Windows 上残留句柄使临时目录删除失败（EBUSY）
+    closeSearchFtsConnections()
     setMemoryRootsForTesting(undefined)
     rmSync(tempRoot, { recursive: true, force: true })
   }

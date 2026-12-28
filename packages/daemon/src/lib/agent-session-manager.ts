@@ -57,6 +57,7 @@ import type {
 import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
 // 旧格式 → SDKMessage 的转换逻辑下沉到 @proma/session-core 作为唯一真源，避免主进程与渲染层各存一份。
 import { convertLegacyMessage } from '@proma/session-core'
+import { markTranscriptSessionDirty } from './transcript-index-dirty-queue'
 import { assertEnabledModelForChannel } from './agent-model-selection'
 import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
 import { clearCollaborationBoard } from './agent-collaboration-board'
@@ -765,6 +766,8 @@ export function appendSDKMessages(id: string, messages: SDKMessage[]): void {
       payload += serializeSDKMessageForStorage(message) + '\n'
     }
     appendFileSync(filePath, payload, 'utf-8')
+    // 写时增量索引：标记脏会话，后台 500ms 防抖后只同步该会话
+    markTranscriptSessionDirty(id)
     // 追加只扩展文件尾部：保留缓存里已解析的前缀，下一次读取在 size 增大且前缀指纹
     // 一致时只解析新增尾部完整行并合并；截断/回写/外部改写/末行不完整会自动回退全量解析。
     // 不能在这里硬失效：每轮对话结束都会追加，硬失效会让长会话每轮都重解析整份 JSONL。
@@ -1183,6 +1186,11 @@ export function updateAgentSessionMeta(
   index.sessions[idx] = updated
   writeIndex(index)
 
+  // 标题、归档状态或归属工作区变更时同步刷新全文索引，不触发查询期 stat 风暴
+  if (updateKeys.some((key) => key === 'title' || key === 'archived' || key === 'workspaceId')) {
+    markTranscriptSessionDirty(id)
+  }
+
   console.log(`[Agent 会话] 已更新会话: ${updated.title} (${updated.id})`)
   return updated
 }
@@ -1204,6 +1212,8 @@ export function deleteAgentSession(id: string, options?: DeleteAgentSessionOptio
 
   const removed = index.sessions.splice(idx, 1)[0]!
   writeIndex(index)
+  // 标记脏会话，让派生全文索引在后台移除已删除会话的片段
+  markTranscriptSessionDirty(id)
 
   // 删除消息文件
   const filePath = getAgentSessionMessagesPath(id)
@@ -1809,6 +1819,7 @@ export function removeSDKErrorMessage(id: string, errorUuid: string): boolean {
   const content = kept.map((message) => JSON.stringify(message)).join('\n') + (kept.length > 0 ? '\n' : '')
   writeTextFileAtomic(filePath, content)
   invalidateSdkMessagesCache(filePath)
+  markTranscriptSessionDirty(id)
   console.log(`[Agent 会话] 已删除重试前错误: sessionId=${id}, uuid=${errorUuid}`)
   return true
 }
@@ -1845,6 +1856,7 @@ export function updateSDKUserMessageSkillActivations(
   const content = messages.map((message) => JSON.stringify(message)).join('\n') + '\n'
   writeTextFileAtomic(filePath, content)
   invalidateSdkMessagesCache(filePath)
+  markTranscriptSessionDirty(id)
   return true
 }
 
@@ -1865,6 +1877,7 @@ export function autoArchiveAgentSessions(daysThreshold: number): number {
     // 草稿没有侧栏入口；自动归档后无法由 Welcome 恢复，会变成不可达记录。
     if (!session.isDraft && !session.pinned && !session.archived && session.updatedAt < threshold) {
       session.archived = true
+      markTranscriptSessionDirty(session.id)
       count++
     }
   }

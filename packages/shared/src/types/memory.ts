@@ -411,6 +411,8 @@ export interface TranscriptIndexStatus {
   indexedChunks: number
   workspaceIndexedSessions?: number
   workspaceIndexedChunks?: number
+  /** 磁盘缓存的实际 schema 版本（PRAGMA user_version）；缓存未建立时省略。 */
+  schemaVersion?: number
   lastUpdatedAt?: number
   unavailableReason?: string
 }

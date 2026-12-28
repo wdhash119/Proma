@@ -8,7 +8,13 @@ describe('useOpenSession 设置 Guard 依赖', () => {
     const hook = readAppFile(HOOK_PATH)
 
     expect(hook).toContain('memoryPageDirty')
-    expect(hook).toContain('setPendingSessionNavigation({ type, sessionId, title, onOpened: options?.onOpened })')
+    // P2 搜索跳转：待导航回调保留原 onOpened，并在实际打开后补发滚动目标
+    expect(hook).toContain('setPendingSessionNavigation({')
+    expect(hook).toContain('type,')
+    expect(hook).toContain('sessionId,')
+    expect(hook).toContain('title,')
+    expect(hook).toContain('if (pendingTarget) setPendingScrollToMessage(pendingTarget)')
+    expect(hook).toContain('options?.onOpened?.()')
   })
 
   test('Given memoryPageDirty 参与判断 When 检查 useCallback 依赖 Then 已被声明', () => {

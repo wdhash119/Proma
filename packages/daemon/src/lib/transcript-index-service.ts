@@ -82,6 +82,8 @@ export const TRANSCRIPT_INDEX_SCHEMA_VERSION = 2
 
 const DEFAULT_SEARCH_LIMIT = 10
 const MAX_SEARCH_LIMIT = 30
+/** 跨工作区全局面板一次最多取回的命中数（需覆盖 100 会话 × 每会话 3 命中） */
+const MAX_GLOBAL_SEARCH_LIMIT = 500
 const MAX_HITS_PER_SESSION = 3
 const MAX_SNIPPET_CHARS = 1000
 /** 查询期全量校验的最小间隔（5 分钟） */
@@ -701,6 +703,40 @@ function clampSearchLimit(value: number | undefined, maxLimit = MAX_SEARCH_LIMIT
   return Math.max(1, Math.min(Math.floor(value ?? DEFAULT_SEARCH_LIMIT), maxLimit))
 }
 
+/** 当前会话索引中应被 Transcript 索引覆盖的会话 ID 集合 */
+function collectCurrentEligibleSessionIds(deps: ResolvedIndexDeps): Set<string> {
+  const ids = new Set<string>()
+  for (const session of deps.listSessions()) {
+    if (!session.workspaceId) continue
+    const canonicalSlug = resolveSessionWorkspaceSlug(session, deps)
+    if (!canonicalSlug) continue
+    if (!isEligibleTranscriptSession(session, resolveMatchIdsForSlug(canonicalSlug, deps))) continue
+    ids.add(session.id)
+  }
+  return ids
+}
+
+/**
+ * 跨工作区查询前的轻量成员校验：只对比会话 ID 集合，不 statSync 文件。
+ * 发现索引缺少新会话或残留已删除会话时，仅增量同步差异会话。
+ */
+function reconcileGlobalIndexSessionSet(db: TranscriptSqliteDatabase, deps: ResolvedIndexDeps): void {
+  const indexedRows = db.prepare('SELECT session_id FROM indexed_sessions').all() as Array<{ session_id?: string }>
+  const indexedIds = new Set<string>()
+  for (const row of indexedRows) {
+    if (row.session_id) indexedIds.add(row.session_id)
+  }
+  const currentIds = collectCurrentEligibleSessionIds(deps)
+  const diffIds: string[] = []
+  for (const id of currentIds) {
+    if (!indexedIds.has(id)) diffIds.push(id)
+  }
+  for (const id of indexedIds) {
+    if (!currentIds.has(id)) diffIds.push(id)
+  }
+  if (diffIds.length > 0) syncDirtySessionsWithDb(db, diffIds, deps)
+}
+
 /**
  * 使用派生 FTS5 索引检索当前工作区历史会话。
  * 返回 `null` 表示 FTS5 不可用或索引异常，调用方应无缝降级至 P1-a 流式扫描。
@@ -887,7 +923,9 @@ export function searchAllTranscriptsIndex(
       syncAllWorkspacesWithDb(db, deps)
       markFullSyncDone(scopeKey)
     }
-    const limit = clampSearchLimit(input.limit)
+    reconcileGlobalIndexSessionSet(db, deps)
+
+    const limit = clampSearchLimit(input.limit, MAX_GLOBAL_SEARCH_LIMIT)
     const sinceMs = parseTranscriptBoundaryMs(input.since) ?? null
     const untilMs = parseTranscriptBoundaryMs(input.until) ?? null
     const candidateLimit = Math.max(limit * 8, 60)

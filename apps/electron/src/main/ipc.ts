@@ -2815,11 +2815,22 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // 搜索 Agent 会话消息内容
+  // 搜索 Agent 会话消息内容（兼容旧版单字符串入参与新版对象入参）
   ipcMain.handle(
     AGENT_IPC_CHANNELS.SEARCH_MESSAGES,
-    async (_, query: string) => {
-      return searchAgentSessionMessages(query)
+    async (_, input: unknown) => {
+      if (typeof input === 'string') return searchAgentSessionMessages(input)
+      if (!input || typeof input !== 'object') return []
+      const payload = input as Record<string, unknown>
+      return searchAgentSessionMessages({
+        query: typeof payload.query === 'string' ? payload.query : '',
+        ...(typeof payload.workspaceId === 'string' ? { workspaceId: payload.workspaceId } : {}),
+        ...(payload.includeArchived === true ? { includeArchived: true } : {}),
+        ...(payload.role === 'user' || payload.role === 'assistant' ? { role: payload.role } : {}),
+        ...(typeof payload.since === 'number' || typeof payload.since === 'string' ? { since: payload.since } : {}),
+        ...(typeof payload.until === 'number' || typeof payload.until === 'string' ? { until: payload.until } : {}),
+        ...(typeof payload.limit === 'number' ? { limit: payload.limit } : {}),
+      })
     }
   )
 

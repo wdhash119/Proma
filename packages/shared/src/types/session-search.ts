@@ -77,3 +77,37 @@ export interface TranscriptGlobalSearchInput {
   until?: string | number
   limit?: number
 }
+
+/**
+ * Agent 会话消息搜索入参（对象形式）。
+ * 旧版单字符串入参继续作为 query 简写兼容。
+ */
+export interface AgentMessageSearchInput {
+  query: string
+  /** 限定工作区（ID 或 slug） */
+  workspaceId?: string
+  /** 是否包含已归档会话，默认 false */
+  includeArchived?: boolean
+  /** 限定命中消息角色 */
+  role?: TranscriptSearchHitRole
+  since?: string | number
+  until?: string | number
+  /** 最大返回命中条数，默认 200 */
+  limit?: number
+}
+
+/** CJK 字符（含假名与谚文），用于单字查询放行判断 */
+const CJK_SINGLE_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/
+
+/**
+ * 搜索词是否达到触发阈值：
+ * - 至少 2 个字符（去除首尾空白后）；
+ * - CJK 单字例外放行，便于中文单字检索；ASCII 单字仍然拒绝以避免噪声。
+ */
+export function isSearchQueryLongEnough(query: string): boolean {
+  const trimmed = query.trim()
+  if (!trimmed) return false
+  const chars = Array.from(trimmed)
+  if (chars.length >= 2) return true
+  return CJK_SINGLE_CHAR_RE.test(chars[0] ?? '')
+}

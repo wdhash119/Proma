@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { SessionTreeStore } from '@proma/agent-kernel'
+import { normalizeSearchText } from '@proma/shared'
 import { electronMockState, reclaimEnvMocks, resetEnvMocks } from './test-support/env-mocks'
 
 type AgentSessionManager = typeof import('./agent-session-manager')
@@ -1864,5 +1865,139 @@ describe('Agent 会话索引写入合批与退出刷新', () => {
     const beforeQuitStart = mainSource.indexOf("app.on('before-quit'")
     expect(beforeQuitStart).toBeGreaterThanOrEqual(0)
     expect(mainSource.slice(beforeQuitStart)).toContain('flushAgentSessionIndexSync()')
+  })
+})
+
+describe('搜索能力优化 P2：Agent 会话搜索（对象入参 + FTS5 + 降级扫描）', () => {
+  const TOKEN = '对象入参检索令牌'
+
+  const seedP2Sessions = (): void => {
+    const now = Date.now()
+    writeAgentSessionsIndex([
+      {
+        id: 'p2-active-a',
+        title: '活跃会话 A',
+        workspaceId: 'workspace-p2-a',
+        createdAt: 100,
+        updatedAt: now,
+      },
+      {
+        id: 'p2-old-a',
+        title: '旧会话 A',
+        workspaceId: 'workspace-p2-a',
+        createdAt: 100,
+        updatedAt: 1_000,
+      },
+      {
+        id: 'p2-archived-a',
+        title: '归档会话 A',
+        workspaceId: 'workspace-p2-a',
+        createdAt: 100,
+        updatedAt: now,
+        archived: true,
+      },
+      {
+        id: 'p2-active-b',
+        title: '活跃会话 B',
+        workspaceId: 'workspace-p2-b',
+        createdAt: 100,
+        updatedAt: now,
+      },
+    ])
+    writeAgentSessionJsonl('p2-active-a', [
+      JSON.stringify({ type: 'user', uuid: 'p2-a-user', message: { content: [{ type: 'text', text: `用户消息 ${TOKEN}` }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'p2-a-assistant', message: { content: [{ type: 'text', text: `助手回复 ${TOKEN} 补充` }] } }),
+    ])
+    writeAgentSessionJsonl('p2-old-a', [
+      JSON.stringify({ type: 'user', uuid: 'p2-old-user', message: { content: [{ type: 'text', text: `旧消息 ${TOKEN}` }] } }),
+    ])
+    writeAgentSessionJsonl('p2-archived-a', [
+      JSON.stringify({ type: 'user', uuid: 'p2-archived-user', message: { content: [{ type: 'text', text: `归档消息 ${TOKEN}` }] } }),
+    ])
+    writeAgentSessionJsonl('p2-active-b', [
+      JSON.stringify({ type: 'user', uuid: 'p2-b-user', message: { content: [{ type: 'text', text: `另一个工作区 ${TOKEN}` }] } }),
+    ])
+  }
+
+  test('Given 旧版字符串入参 When 搜索 Then 命中 FTS5 索引且包含 messageId 与摘要', async () => {
+    seedP2Sessions()
+
+    const results = await manager.searchAgentSessionMessages(TOKEN)
+    const hit = results.find((item) => item.messageId === 'p2-a-user')
+
+    expect(results.length).toBeGreaterThan(0)
+    expect(hit).toBeDefined()
+    expect(hit!.sessionId).toBe('p2-active-a')
+    expect(hit!.snippet).toContain(TOKEN)
+    expect(hit!.matchLength).toBeGreaterThan(0)
+    expect(results.some((item) => item.sessionId === 'p2-archived-a')).toBe(false)
+  })
+
+  test('Given 对象入参 When 按工作区/归档/角色/时间/limit 筛选 Then 返回符合筛选的命中', async () => {
+    seedP2Sessions()
+
+    const workspaceA = await manager.searchAgentSessionMessages({
+      query: TOKEN,
+      workspaceId: 'workspace-p2-a',
+    })
+    expect(workspaceA.length).toBeGreaterThan(0)
+    expect(workspaceA.every((item) => item.sessionId === 'p2-active-a' || item.sessionId === 'p2-old-a')).toBe(true)
+    expect(workspaceA.some((item) => item.sessionId === 'p2-active-b')).toBe(false)
+
+    const withArchived = await manager.searchAgentSessionMessages({
+      query: TOKEN,
+      includeArchived: true,
+    })
+    expect(withArchived.some((item) => item.messageId === 'p2-archived-user')).toBe(true)
+
+    const userOnly = await manager.searchAgentSessionMessages({
+      query: TOKEN,
+      role: 'user',
+    })
+    expect(userOnly.length).toBeGreaterThan(0)
+    expect(userOnly.every((item) => item.role === 'user')).toBe(true)
+    expect(userOnly.some((item) => item.messageId === 'p2-a-assistant')).toBe(false)
+
+    const recentOnly = await manager.searchAgentSessionMessages({
+      query: TOKEN,
+      since: Date.now() - 24 * 60 * 60 * 1000,
+    })
+    expect(recentOnly.some((item) => item.sessionId === 'p2-old-a')).toBe(false)
+    expect(recentOnly.some((item) => item.sessionId === 'p2-active-a')).toBe(true)
+
+    const limited = await manager.searchAgentSessionMessages({ query: TOKEN, limit: 1 })
+    expect(limited).toHaveLength(1)
+  })
+
+  test('Given 中文单字与 ASCII 单字查询 When 搜索 Then 中文单字触发命中而 ASCII 单字被拒绝', async () => {
+    writeAgentSessionsIndex([{
+      id: 'p2-single-char',
+      title: '单字会话',
+      workspaceId: 'workspace-p2-single',
+      createdAt: 1,
+      updatedAt: Date.now(),
+    }])
+    writeAgentSessionJsonl('p2-single-char', [
+      JSON.stringify({ type: 'user', uuid: 'p2-single-user', message: { content: [{ type: 'text', text: '项目使用分布式锁协调' }] } }),
+    ])
+
+    const cjkResults = await manager.searchAgentSessionMessages('锁')
+    expect(cjkResults.some((item) => item.messageId === 'p2-single-user')).toBe(true)
+
+    const asciiResults = await manager.searchAgentSessionMessages('z')
+    expect(asciiResults).toEqual([])
+  })
+
+  test('Given 降级扫描匹配器 When 查询缺字或带空格多词 Then 无编辑距离误命中并按多词覆盖度打分', () => {
+    const exact = manager.findNormalizedAgentSearchMatch(normalizeSearchText('搜索优化方案'), '搜索优化方案')
+    expect(exact?.score).toBe(1000)
+    // 旧实现允许 1 个编辑距离命中「搜索优方案」，P2 明确移除该模糊匹配
+    expect(manager.findNormalizedAgentSearchMatch(normalizeSearchText('搜索优方案'), '搜索优化方案')).toBeNull()
+
+    const partial = manager.findNormalizedAgentSearchMatch(normalizeSearchText('electron build log'), 'electron error')
+    const full = manager.findNormalizedAgentSearchMatch(normalizeSearchText('electron build error log'), 'electron error')
+    expect(partial).not.toBeNull()
+    expect(full).not.toBeNull()
+    expect(full!.score).toBeGreaterThan(partial!.score)
   })
 })

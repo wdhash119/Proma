@@ -32,11 +32,17 @@ import {
   settingsPendingSessionNavigationAtom,
 } from '@/atoms/settings-tab'
 import { persistAgentWorkspaceSetting } from '@/lib/agent-workspace-setting'
+import { pendingScrollToMessageAtom } from '@/atoms/search-atoms'
+import { createPendingScrollToMessage } from '@/lib/search-jump-target'
 
 interface OpenSessionOptions {
   bypassSettingsGuard?: boolean
   /** 仅在导航实际执行后调用；设置 Guard 取消时不会调用。 */
   onOpened?: () => void
+  /** 打开会话后需要滚动并高亮的目标消息 ID（仅 Agent 会话生效） */
+  targetMessageId?: string
+  /** 原搜索词（随跳转目标记录） */
+  targetQuery?: string
 }
 
 type OpenSessionFn = (type: TabType, sessionId: string, title: string, options?: OpenSessionOptions) => void
@@ -57,11 +63,24 @@ export function useOpenSession(): OpenSessionFn {
   const memoryPageDirty = useAtomValue(memoryPageDirtyAtom)
   const setSettingsOpen = useSetAtom(settingsOpenAtom)
   const setPendingSessionNavigation = useSetAtom(settingsPendingSessionNavigationAtom)
+  const setPendingScrollToMessage = useSetAtom(pendingScrollToMessageAtom)
 
   return React.useCallback(
     (type: TabType, sessionId: string, title: string, options?: OpenSessionOptions): void => {
+      const targetMessageId = type === 'agent' ? options?.targetMessageId : undefined
+      const pendingTarget = targetMessageId
+        ? createPendingScrollToMessage(sessionId, targetMessageId, options?.targetQuery)
+        : null
       if (!options?.bypassSettingsGuard && settingsOpen && (channelFormDirty || memoryPageDirty)) {
-        setPendingSessionNavigation({ type, sessionId, title, onOpened: options?.onOpened })
+        setPendingSessionNavigation({
+          type,
+          sessionId,
+          title,
+          onOpened: () => {
+            if (pendingTarget) setPendingScrollToMessage(pendingTarget)
+            options?.onOpened?.()
+          },
+        })
         return
       }
       setSettingsOpen(false)
@@ -107,8 +126,9 @@ export function useOpenSession(): OpenSessionFn {
         }
       }
 
+      if (pendingTarget) setPendingScrollToMessage(pendingTarget)
       options?.onOpened?.()
     },
-    [tabs, setTabs, setActiveTabId, setAutomationForm, setActiveView, setCurrentAgentSessionId, agentSessions, agentWorkspaces, setCurrentAgentWorkspaceId, setUnviewedCompleted, settingsOpen, channelFormDirty, memoryPageDirty, setSettingsOpen, setPendingSessionNavigation],
+    [tabs, setTabs, setActiveTabId, setAutomationForm, setActiveView, setCurrentAgentSessionId, agentSessions, agentWorkspaces, setCurrentAgentWorkspaceId, setUnviewedCompleted, settingsOpen, channelFormDirty, memoryPageDirty, setSettingsOpen, setPendingSessionNavigation, setPendingScrollToMessage],
   )
 }

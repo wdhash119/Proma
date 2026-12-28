@@ -3079,3 +3079,33 @@ body {
   border: 1px solid hsl(var(--border) / 0.55);
   padding: 0.45em 0.7em;
 }
+
+/* ===== 搜索结果跳转目标消息高亮脉冲（P2） ===== */
+@keyframes search-jump-highlight-pulse {
+  0% {
+    background-color: hsl(var(--primary) / 0.18);
+    box-shadow: 0 0 0 3px hsl(var(--primary) / 0.32);
+  }
+  55% {
+    background-color: hsl(var(--primary) / 0.10);
+    box-shadow: 0 0 0 2px hsl(var(--primary) / 0.18);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 hsl(var(--primary) / 0);
+  }
+}
+
+.search-jump-highlight {
+  animation: search-jump-highlight-pulse 2s ease-out;
+  border-radius: 0.5rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-jump-highlight {
+    animation: none;
+    background-color: hsl(var(--primary) / 0.12);
+    outline: 2px solid hsl(var(--primary) / 0.45);
+    outline-offset: 2px;
+  }
+}

@@ -55,6 +55,15 @@ import type { AgentEventUsage, RetryAttempt, SDKAssistantMessage, SDKMessage, SD
 import { getSDKCompactStatus } from '@proma/shared'
 import { agentLiveMessagesAtomFamily, agentSessionMessagesStreamStateAtomFamily, liveCompactShowEventsAtom, type AgentStreamState } from '@/atoms/agent-atoms'
 import type { QuotedSelection } from '@/atoms/preview-atoms'
+import { pendingScrollToMessageAtom } from '@/atoms/search-atoms'
+import {
+  JUMP_HIGHLIGHT_CLASS,
+  JUMP_HIGHLIGHT_DURATION_MS,
+  JUMP_TARGET_MAX_RETRY_FRAMES,
+  clearPendingScrollToMessageIfCurrent,
+  findMessageElement,
+  shouldConsumePendingScrollToMessage,
+} from '@/lib/search-jump-target'
 
 function stableStringify(value: unknown): string {
   if (value == null || typeof value !== 'object') return JSON.stringify(value) ?? String(value)
@@ -1216,6 +1225,19 @@ export const AgentMessages = React.memo(function AgentMessages({
   const setMinimapCache = useSetAtom(tabMinimapCacheAtom)
   const historySelectionRootRef = React.useRef<HTMLDivElement>(null)
   const historyRef = React.useRef<AgentTranscriptHistoryHandle>(null)
+  const pendingScrollToMessage = useAtomValue(pendingScrollToMessageAtom)
+  const setPendingScrollToMessage = useSetAtom(pendingScrollToMessageAtom)
+  const jumpHighlightElementRef = React.useRef<HTMLElement | null>(null)
+  const jumpHighlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearJumpHighlight = React.useCallback((): void => {
+    if (jumpHighlightTimerRef.current) {
+      clearTimeout(jumpHighlightTimerRef.current)
+      jumpHighlightTimerRef.current = null
+    }
+    jumpHighlightElementRef.current?.classList.remove(JUMP_HIGHLIGHT_CLASS)
+    jumpHighlightElementRef.current = null
+  }, [])
+  React.useEffect(() => clearJumpHighlight, [clearJumpHighlight])
   const visibleGroupsRef = React.useRef<MessageGroup[]>([])
   // 四个派生缓存改为按 sessionId 索引的有界 LRU（跨挂载复用）：会话切走再切回时直接命中，
   // 组件实例复用但 sessionId 变化时也会取到对应会话的缓存条目。
@@ -1239,6 +1261,59 @@ export const AgentMessages = React.memo(function AgentMessages({
     setReadySessionId(sessionId)
   }, [messagesLoaded, sessionId])
   const ready = messagesLoaded !== false && readySessionId === sessionId
+
+  // 搜索面板跳转：等目标会话消息加载完成后滚动到命中消息并施加约 2s 高亮脉冲
+  React.useEffect(() => {
+    if (!shouldConsumePendingScrollToMessage(pendingScrollToMessage, sessionId, ready)) return
+    const pending = pendingScrollToMessage!
+    const messageId = pending.messageId
+    let cancelled = false
+    let frame = 0
+    let retryFrames = 0
+
+    const tryLocateTarget = (): void => {
+      if (cancelled) return
+      const root = historySelectionRootRef.current
+      const target = findMessageElement(root, messageId)
+      if (!target) {
+        retryFrames += 1
+        if (retryFrames < JUMP_TARGET_MAX_RETRY_FRAMES) {
+          frame = window.requestAnimationFrame(tryLocateTarget)
+          return
+        }
+        setPendingScrollToMessage((prev) => clearPendingScrollToMessageIfCurrent(prev, pending.ts))
+        return
+      }
+
+      const applyHighlight = (element: HTMLElement): void => {
+        clearJumpHighlight()
+        // 先移除再重排以重新触发 CSS 动画
+        element.classList.remove(JUMP_HIGHLIGHT_CLASS)
+        void element.offsetWidth
+        element.classList.add(JUMP_HIGHLIGHT_CLASS)
+        jumpHighlightElementRef.current = element
+        element.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+        jumpHighlightTimerRef.current = setTimeout(() => {
+          element.classList.remove(JUMP_HIGHLIGHT_CLASS)
+          if (jumpHighlightElementRef.current === element) jumpHighlightElementRef.current = null
+          jumpHighlightTimerRef.current = null
+        }, JUMP_HIGHLIGHT_DURATION_MS)
+      }
+
+      if (historyRef.current) {
+        historyRef.current.scrollToMessage(messageId, applyHighlight)
+      } else {
+        applyHighlight(target)
+      }
+      setPendingScrollToMessage((prev) => clearPendingScrollToMessageIfCurrent(prev, pending.ts))
+    }
+
+    frame = window.requestAnimationFrame(tryLocateTarget)
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(frame)
+    }
+  }, [pendingScrollToMessage, ready, sessionId, setPendingScrollToMessage, clearJumpHighlight])
 
   React.useEffect(() => {
     const root = historySelectionRootRef.current

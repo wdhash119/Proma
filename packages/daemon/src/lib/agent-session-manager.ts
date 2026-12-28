@@ -29,6 +29,7 @@ import {
 } from './config-paths'
 import {
   getAgentWorkspace,
+  getAgentWorkspaceBySlug,
   getProjectFilesPath,
   listAgentWorkspaces,
 } from './agent-workspace-manager'
@@ -43,6 +44,7 @@ import type {
   SkillActivation,
   AgentWorkspace,
   ForkSessionInput,
+  AgentMessageSearchInput,
   AgentMessageSearchResult,
   AgentSessionReferenceSearchInput,
   AgentSessionReferenceSearchResult,
@@ -53,12 +55,22 @@ import type {
   AgentSdkMessagesResponse,
   AgentSdkMessagesDelta,
   DeleteAgentSessionOptions,
+  NormalizedSearchText,
+  TranscriptGlobalSearchHit,
 } from '@proma/shared'
-import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
+import {
+  migratePermissionMode,
+  mergeSkillActivations,
+  createSearchSnippet,
+  insertTopSearchResult,
+  isSearchQueryLongEnough,
+  normalizeSearchText,
+} from '@proma/shared'
 // 旧格式 → SDKMessage 的转换逻辑下沉到 @proma/session-core 作为唯一真源，避免主进程与渲染层各存一份。
 import { convertLegacyMessage } from '@proma/session-core'
-import { markTranscriptSessionDirty } from './transcript-index-dirty-queue'
 import { assertEnabledModelForChannel } from './agent-model-selection'
+import { markTranscriptSessionDirty } from './transcript-index-dirty-queue'
+import { searchAllTranscriptsIndex } from './transcript-index-service'
 import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
 import { clearCollaborationBoard } from './agent-collaboration-board'
 import { removeTokensForDeletedSession } from './external-api-token-store'
@@ -1961,31 +1973,159 @@ export function cleanupStaleAttachedPaths(): number {
   return count
 }
 
+/** 全局搜索默认返回上限：100 个命中会话 × 每会话 2 条命中 */
+const DEFAULT_AGENT_SEARCH_LIMIT = MAX_SEARCH_SESSIONS * MAX_SEARCH_HITS_PER_SESSION
+/** 跨工作区 FTS5 预取上限：索引侧每会话最多返回 3 条，预取后裁剪到每会话 2 条 */
+const MAX_AGENT_SEARCH_FTS_PREFETCH = 500
+
+/** 将旧版单字符串入参与对象入参统一为规范化对象 */
+export function normalizeAgentMessageSearchInput(input: string | AgentMessageSearchInput): AgentMessageSearchInput {
+  if (typeof input === 'string') return { query: input }
+  const workspaceId = typeof input.workspaceId === 'string' ? input.workspaceId.trim() : ''
+  return {
+    query: typeof input.query === 'string' ? input.query : '',
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(input.includeArchived === true ? { includeArchived: true } : {}),
+    ...(input.role === 'user' || input.role === 'assistant' ? { role: input.role } : {}),
+    ...(input.since !== undefined ? { since: input.since } : {}),
+    ...(input.until !== undefined ? { until: input.until } : {}),
+    ...(typeof input.limit === 'number' && Number.isFinite(input.limit) ? { limit: Math.floor(input.limit) } : {}),
+  }
+}
+
+function clampAgentSearchLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit)) return DEFAULT_AGENT_SEARCH_LIMIT
+  return Math.max(1, Math.min(Math.floor(limit), DEFAULT_AGENT_SEARCH_LIMIT))
+}
+
 /**
  * 搜索 Agent 会话正文。
+ * 优先使用跨工作区派生 FTS5 索引；索引不可用（返回 null）时降级为 JSONL 流式扫描。
  * 每个会话最多返回 2 个用户/助手正文命中，最多返回 100 个命中会话。
  */
-export async function searchAgentSessionMessages(query: string): Promise<AgentMessageSearchResult[]> {
-  if (!query || query.length < 2) return []
+export async function searchAgentSessionMessages(
+  rawInput: string | AgentMessageSearchInput,
+): Promise<AgentMessageSearchResult[]> {
+  const input = normalizeAgentMessageSearchInput(rawInput)
+  const query = input.query.trim()
+  if (!isSearchQueryLongEnough(query)) return []
+  const normalizedInput: AgentMessageSearchInput = { ...input, query }
 
+  const indexedResults = searchAgentSessionMessagesViaIndex(normalizedInput)
+  if (indexedResults !== null) return indexedResults
+
+  return searchAgentSessionMessagesByScan(normalizedInput)
+}
+
+/** FTS5 索引检索；索引不可用或异常时返回 null 由调用方降级 */
+function searchAgentSessionMessagesViaIndex(input: AgentMessageSearchInput): AgentMessageSearchResult[] | null {
+  const limit = clampAgentSearchLimit(input.limit)
+  const prefetchLimit = Math.min(MAX_AGENT_SEARCH_FTS_PREFETCH, Math.max(limit * 2, 60))
+  const hits = searchAllTranscriptsIndex({
+    query: input.query,
+    ...(input.workspaceId ? { workspaceSlug: input.workspaceId } : {}),
+    ...(input.role ? { role: input.role } : {}),
+    ...(input.includeArchived ? { includeArchived: true } : {}),
+    ...(input.since !== undefined ? { since: input.since } : {}),
+    ...(input.until !== undefined ? { until: input.until } : {}),
+    limit: prefetchLimit,
+  })
+  if (hits === null) return null
+  return shapeIndexedAgentSearchHits(hits, input, limit)
+}
+
+interface AgentIndexedHitEntry {
+  hit: TranscriptGlobalSearchHit
+  order: number
+}
+
+/**
+ * 将跨工作区 FTS5 命中收口为 Agent 搜索契约：
+ * 会话按命中相关度顺序保留（最多 100 个会话、每会话最多 2 条），
+ * 同一会话同分命中优先展示用户消息。
+ */
+export function shapeIndexedAgentSearchHits(
+  hits: readonly TranscriptGlobalSearchHit[],
+  filters: Pick<AgentMessageSearchInput, 'includeArchived' | 'role'>,
+  maxResults = DEFAULT_AGENT_SEARCH_LIMIT,
+): AgentMessageSearchResult[] {
+  const sessionIndex = new Map<string, AgentSessionMeta>()
+  for (const session of readIndex().sessions) {
+    sessionIndex.set(session.id, session)
+  }
+
+  const grouped = new Map<string, { meta: AgentSessionMeta; entries: AgentIndexedHitEntry[] }>()
+  hits.forEach((hit, order) => {
+    const meta = sessionIndex.get(hit.sessionId)
+    if (!meta || meta.memoryDreamMode === true) return
+    const archived = meta.archived === true || hit.archived
+    if (!filters.includeArchived && archived) return
+    if (filters.role && hit.role !== filters.role) return
+    const existing = grouped.get(hit.sessionId)
+    if (existing) {
+      existing.entries.push({ hit, order })
+      return
+    }
+    grouped.set(hit.sessionId, { meta, entries: [{ hit, order }] })
+  })
+
+  const results: AgentMessageSearchResult[] = []
+  let matchedSessionCount = 0
+  for (const [sessionId, group] of grouped) {
+    if (matchedSessionCount >= MAX_SEARCH_SESSIONS || results.length >= maxResults) break
+    matchedSessionCount += 1
+    const entries = [...group.entries].sort((a, b) => {
+      if (b.hit.score !== a.hit.score) return b.hit.score - a.hit.score
+      const roleDelta = (a.hit.role === 'user' ? 0 : 1) - (b.hit.role === 'user' ? 0 : 1)
+      if (roleDelta !== 0) return roleDelta
+      return a.order - b.order
+    })
+    for (const entry of entries.slice(0, MAX_SEARCH_HITS_PER_SESSION)) {
+      if (results.length >= maxResults) return results
+      results.push({
+        sessionId,
+        sessionTitle: group.meta.title || entry.hit.sessionTitle || sessionId,
+        messageId: entry.hit.messageId,
+        role: entry.hit.role,
+        snippet: entry.hit.snippet,
+        matchStart: entry.hit.matchStart,
+        matchLength: entry.hit.matchLength,
+        archived: group.meta.archived ?? entry.hit.archived,
+      })
+    }
+  }
+  return results
+}
+
+/** 降级流式扫描：规范化子串 + 多词覆盖度打分，不再做字符级编辑距离模糊匹配 */
+async function searchAgentSessionMessagesByScan(input: AgentMessageSearchInput): Promise<AgentMessageSearchResult[]> {
   const index = readIndex()
+  const limit = clampAgentSearchLimit(input.limit)
+  const targetWorkspaceIds = buildWorkspaceMatchIds(input.workspaceId)
+  const sinceMs = parseAgentSearchBoundary(input.since)
+  const untilMs = parseAgentSearchBoundary(input.until)
   const results: AgentMessageSearchResult[] = []
   let matchedSessionCount = 0
 
   const sortedSessions = [...index.sessions]
     .filter((session) => session.memoryDreamMode !== true)
+    .filter((session) => (targetWorkspaceIds ? targetWorkspaceIds.has(session.workspaceId ?? '') : true))
+    .filter((session) => (input.includeArchived ? true : session.archived !== true))
+    .filter((session) => (sinceMs === undefined ? true : session.updatedAt >= sinceMs))
+    .filter((session) => (untilMs === undefined ? true : session.updatedAt <= untilMs))
     .sort((a, b) => b.updatedAt - a.updatedAt)
   for (const session of sortedSessions) {
-    if (matchedSessionCount >= MAX_SEARCH_SESSIONS) break
+    if (matchedSessionCount >= MAX_SEARCH_SESSIONS || results.length >= limit) break
 
     const filePath = getAgentSessionMessagesPath(session.id)
     if (!existsSync(filePath)) continue
 
-    const hits = await findMatchesInAgentJsonl(filePath, query)
+    const hits = await findMatchesInAgentJsonl(filePath, input.query, input.role)
     if (hits.length === 0) continue
     matchedSessionCount++
 
     for (const hit of hits.slice(0, MAX_SEARCH_HITS_PER_SESSION)) {
+      if (results.length >= limit) break
       results.push({
         sessionId: session.id,
         sessionTitle: session.title,
@@ -2002,6 +2142,28 @@ export async function searchAgentSessionMessages(query: string): Promise<AgentMe
   return results
 }
 
+function buildWorkspaceMatchIds(workspaceId: string | undefined): Set<string> | null {
+  if (!workspaceId) return null
+  const ids = new Set<string>([workspaceId])
+  const workspace = getAgentWorkspace(workspaceId) ?? getAgentWorkspaceBySlug(workspaceId)
+  if (workspace) {
+    ids.add(workspace.id)
+    ids.add(workspace.slug)
+  }
+  return ids
+}
+
+function parseAgentSearchBoundary(value: string | number | undefined): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  const numeric = Number(trimmed)
+  if (Number.isFinite(numeric) && /^\d+$/.test(trimmed)) return numeric
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
 interface AgentSearchHit {
   messageId: string
   role: Extract<AgentMessageSearchResult['role'], 'user' | 'assistant'>
@@ -2011,10 +2173,101 @@ interface AgentSearchHit {
   score: number
 }
 
+interface PreparedAgentSearchQuery {
+  normalizedFull: string
+  terms: string[]
+}
+
+/** 准备查询：整体规范化串用于连续子串精确命中，拆出的多词词项用于覆盖度打分 */
+function prepareAgentSearchQuery(query: string): PreparedAgentSearchQuery {
+  const normalizedFull = normalizeSearchText(query).chars.join('')
+  const rawTerms = query.split(/[\s,，。；;、!！?？:：()（）【】\[\]]+/u)
+  const terms: string[] = []
+  for (const raw of rawTerms) {
+    const term = normalizeSearchText(raw).chars.join('')
+    if (term && !terms.includes(term)) terms.push(term)
+  }
+  if (terms.length === 0 && normalizedFull) terms.push(normalizedFull)
+  return { normalizedFull, terms }
+}
+
+function findCharsSequence(haystack: readonly string[], needle: readonly string[]): number {
+  if (needle.length === 0 || haystack.length < needle.length) return -1
+  const lastStart = haystack.length - needle.length
+  for (let start = 0; start <= lastStart; start++) {
+    let matched = true
+    for (let offset = 0; offset < needle.length; offset++) {
+      if (haystack[start + offset] !== needle[offset]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return start
+  }
+  return -1
+}
+
+interface AgentFallbackMatch {
+  score: number
+  matchStart: number
+  matchLength: number
+}
+
+/**
+ * 在规范化文本中做精确子串与多词覆盖度打分：
+ * 连续全短语命中得最高分；多词按覆盖比例与最长词项加分，不做编辑距离模糊。
+ */
+export function findNormalizedAgentSearchMatch(
+  normalizedText: NormalizedSearchText,
+  query: string,
+): AgentFallbackMatch | null {
+  if (normalizedText.chars.length === 0) return null
+  const prepared = prepareAgentSearchQuery(query)
+  const toOriginalRange = (startCharIndex: number, charLength: number): { matchStart: number; matchLength: number } => {
+    const endCharIndex = startCharIndex + charLength - 1
+    const matchStart = normalizedText.starts[startCharIndex] ?? 0
+    const matchEnd = normalizedText.ends[endCharIndex] ?? matchStart
+    return { matchStart, matchLength: Math.max(0, matchEnd - matchStart) }
+  }
+
+  const fullChars = Array.from(prepared.normalizedFull)
+  if (fullChars.length > 0) {
+    const fullIndex = findCharsSequence(normalizedText.chars, fullChars)
+    if (fullIndex >= 0) {
+      return { score: 1000, ...toOriginalRange(fullIndex, fullChars.length) }
+    }
+  }
+
+  let matchedTerms = 0
+  let bestTermIndex = -1
+  let bestTermLength = 0
+  for (const term of prepared.terms) {
+    const termChars = Array.from(term)
+    const termIndex = findCharsSequence(normalizedText.chars, termChars)
+    if (termIndex < 0) continue
+    matchedTerms += 1
+    if (bestTermIndex < 0 || termChars.length > bestTermLength || (termChars.length === bestTermLength && termIndex < bestTermIndex)) {
+      bestTermIndex = termIndex
+      bestTermLength = termChars.length
+    }
+  }
+  if (matchedTerms === 0 || bestTermIndex < 0 || bestTermLength <= 0) return null
+
+  const totalTerms = Math.max(1, prepared.terms.length)
+  const coverageScore = Math.round(600 * (matchedTerms / totalTerms))
+  const lengthBonus = Math.min(120, bestTermLength * 4)
+  const allTermsBonus = matchedTerms === totalTerms ? 160 : 0
+  return {
+    score: coverageScore + lengthBonus + allTermsBonus,
+    ...toOriginalRange(bestTermIndex, bestTermLength),
+  }
+}
+
 /** 在单个 Agent JSONL 中收集用户文本和助手 text block 的命中。 */
 async function findMatchesInAgentJsonl(
   filePath: string,
   query: string,
+  roleFilter?: AgentMessageSearchInput['role'],
 ): Promise<AgentSearchHit[]> {
   const stream = createReadStream(filePath, { encoding: 'utf-8' })
   const rl = createInterface({ input: stream, crlfDelay: Infinity })
@@ -2062,16 +2315,19 @@ async function findMatchesInAgentJsonl(
       }
 
       if (!role || !textContent) continue
-      const match = findBestSearchMatch(textContent, query)
+      if (roleFilter && role !== roleFilter) continue
+      const match = findNormalizedAgentSearchMatch(normalizeSearchText(textContent), query)
       if (!match) continue
 
-      const snippetStart = Math.max(0, match.matchStart - 40)
-      const snippetEnd = Math.min(textContent.length, match.matchStart + match.matchLength + 40)
-      const snippet = (snippetStart > 0 ? '...' : '') +
-        textContent.slice(snippetStart, snippetEnd) +
-        (snippetEnd < textContent.length ? '...' : '')
-      const matchStart = match.matchStart - snippetStart + (snippetStart > 0 ? 3 : 0)
-      const hit = { messageId, role, snippet, matchStart, matchLength: match.matchLength, score: match.score }
+      const snippet = createSearchSnippet(textContent, match.matchStart, match.matchLength, 40)
+      const hit = {
+        messageId,
+        role,
+        snippet: snippet.snippet,
+        matchStart: snippet.matchStart,
+        matchLength: snippet.matchLength,
+        score: match.score,
+      }
       if (messageId) {
         const existingHit = hitsByMessageId.get(messageId)
         if (!existingHit) {

@@ -13,6 +13,7 @@ import type {
   MemoryDreamAutoMode,
   MemoryDreamProposal,
   MemoryDreamProposalItem,
+  MemoryEmbeddingSettings,
   MemoryGraphReconciliationReport,
   TranscriptIndexStatus,
   WorkspaceMemorySettings,
@@ -42,7 +43,7 @@ const ITEM_KIND_LABELS: Record<MemoryDreamProposalItem['kind'], string> = {
   index_sync: '同步索引',
 }
 
-const DEFAULT_LOCAL_EMBED_ENDPOINT_HINT = ['http:', '//127.0.0.1:8000/v1'].join('')
+const DEFAULT_LOCAL_EMBED_ENDPOINT_HINT = 'http://127.0.0.1:8000/v1'
 
 export function MemoryDreamPanel({
   workspaceSlug,
@@ -50,6 +51,7 @@ export function MemoryDreamPanel({
   onApplied,
 }: MemoryDreamPanelProps): React.ReactElement {
   const [settings, setSettings] = React.useState<WorkspaceMemorySettings | null>(null)
+  const [embeddingSettings, setEmbeddingSettings] = React.useState<MemoryEmbeddingSettings | null>(null)
   const [proposals, setProposals] = React.useState<MemoryDreamProposal[]>([])
   const [indexStatus, setIndexStatus] = React.useState<TranscriptIndexStatus | null>(null)
   const [graphHealth, setGraphHealth] = React.useState<MemoryGraphReconciliationReport | null>(null)
@@ -60,23 +62,46 @@ export function MemoryDreamPanel({
   const [graphProposing, setGraphProposing] = React.useState(false)
   const [indexBusy, setIndexBusy] = React.useState(false)
   const [busyKey, setBusyKey] = React.useState<string | null>(null)
+  // 记录最近一次从服务端同步的全局 Embedding 配置草稿快照，避免后台刷新覆盖用户尚未保存的输入
+  const savedEmbeddingDraftRef = React.useRef<{ baseUrl: string; model: string } | null>(null)
 
   const loadData = React.useCallback(async () => {
     try {
-      const [nextSettings, nextProposals, nextIndexStatus, nextGraphHealth] = await Promise.all([
+      const [nextSettings, nextProposals, nextIndexStatus] = await Promise.all([
         window.electronAPI.getWorkspaceMemorySettings(workspaceSlug),
         window.electronAPI.listMemoryDreamProposals(workspaceSlug),
         window.electronAPI.getTranscriptIndexStatus(workspaceSlug),
-        window.electronAPI.getMemoryGraphHealth(workspaceSlug),
       ])
       setSettings(nextSettings)
       setProposals(nextProposals)
       setIndexStatus(nextIndexStatus)
-      setGraphHealth(nextGraphHealth)
-      setEmbeddingBaseUrlDraft(nextSettings.localEmbeddingBaseUrl ?? '')
-      setEmbeddingModelDraft(nextSettings.localEmbeddingModel ?? '')
     } catch (error) {
       console.error('[MemoryDreamPanel] 加载工作区记忆设置与提案失败:', error)
+    }
+    // 全局 Embedding 设置独立容错：失败时不影响工作区设置与提案展示
+    try {
+      const nextEmbedding = await window.electronAPI.getMemoryEmbeddingSettings()
+      setEmbeddingSettings(nextEmbedding)
+      const savedBaseUrl = nextEmbedding.baseUrl ?? ''
+      const savedModel = nextEmbedding.model ?? ''
+      const prevSaved = savedEmbeddingDraftRef.current
+      // 用户正在编辑（当前输入与上次服务端快照不同）时不覆盖草稿；否则跟随服务端值同步
+      setEmbeddingBaseUrlDraft((prev) => (
+        !prevSaved || prev === prevSaved.baseUrl ? savedBaseUrl : prev
+      ))
+      setEmbeddingModelDraft((prev) => (
+        !prevSaved || prev === prevSaved.model ? savedModel : prev
+      ))
+      savedEmbeddingDraftRef.current = { baseUrl: savedBaseUrl, model: savedModel }
+    } catch (error) {
+      console.error('[MemoryDreamPanel] 加载全局 Embedding 设置失败:', error)
+    }
+    // 图谱健康诊断独立容错：失败时不影响设置、提案与索引状态展示
+    try {
+      const nextGraphHealth = await window.electronAPI.getMemoryGraphHealth(workspaceSlug)
+      setGraphHealth(nextGraphHealth)
+    } catch (error) {
+      console.error('[MemoryDreamPanel] 加载记忆图谱健康度失败:', error)
     }
   }, [workspaceSlug])
 
@@ -132,42 +157,61 @@ export function MemoryDreamPanel({
   }
 
   const handleToggleLocalEmbedding = async (): Promise<void> => {
-    if (!settings || savingSettings) return
+    if (!embeddingSettings || savingSettings) return
     setSavingSettings(true)
     try {
-      const nextEnabled = settings.localEmbeddingEnabled !== true
-      const updated = await window.electronAPI.updateWorkspaceMemorySettings({
-        workspaceSlug,
-        localEmbeddingEnabled: nextEnabled,
-      })
-      setSettings(updated)
+      const nextEnabled = embeddingSettings.enabled !== true
+      const updated = await window.electronAPI.updateMemoryEmbeddingSettings({ enabled: nextEnabled })
+      setEmbeddingSettings(updated)
       toast.success(
-        updated.localEmbeddingEnabled
-          ? '已开启 OpenAI 兼容本地/局域网 Embedding 语义路（不可用时自动降级）'
-          : '已关闭本地/局域网 Embedding 语义路',
+        updated.enabled
+          ? '已开启全局本地/局域网 Embedding 语义路（所有项目共用，不可用时自动降级）'
+          : '已关闭全局本地/局域网 Embedding 语义路',
       )
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新本地 Embedding 开关失败')
+      toast.error(error instanceof Error ? error.message : '更新全局 Embedding 开关失败')
     } finally {
       setSavingSettings(false)
     }
   }
 
   const handleSaveLocalEmbeddingConfig = async (): Promise<void> => {
-    if (!settings || savingSettings) return
+    if (!embeddingSettings || savingSettings) return
     setSavingSettings(true)
     try {
-      const updated = await window.electronAPI.updateWorkspaceMemorySettings({
-        workspaceSlug,
-        localEmbeddingBaseUrl: embeddingBaseUrlDraft.trim(),
-        localEmbeddingModel: embeddingModelDraft.trim(),
+      const updated = await window.electronAPI.updateMemoryEmbeddingSettings({
+        baseUrl: embeddingBaseUrlDraft.trim(),
+        model: embeddingModelDraft.trim(),
       })
-      setSettings(updated)
-      setEmbeddingBaseUrlDraft(updated.localEmbeddingBaseUrl ?? '')
-      setEmbeddingModelDraft(updated.localEmbeddingModel ?? '')
-      toast.success('已保存本地 Embedding 服务配置')
+      setEmbeddingSettings(updated)
+      const savedBaseUrl = updated.baseUrl ?? ''
+      const savedModel = updated.model ?? ''
+      setEmbeddingBaseUrlDraft(savedBaseUrl)
+      setEmbeddingModelDraft(savedModel)
+      savedEmbeddingDraftRef.current = { baseUrl: savedBaseUrl, model: savedModel }
+      toast.success('已保存全局 Embedding 服务配置（对所有项目生效）')
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '保存本地 Embedding 配置失败')
+      toast.error(error instanceof Error ? error.message : '保存全局 Embedding 配置失败')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const handleToggleOllamaFallback = async (): Promise<void> => {
+    if (!embeddingSettings || savingSettings) return
+    setSavingSettings(true)
+    try {
+      const updated = await window.electronAPI.updateMemoryEmbeddingSettings({
+        ollamaFallbackEnabled: embeddingSettings.ollamaFallbackEnabled !== true,
+      })
+      setEmbeddingSettings(updated)
+      toast.success(
+        updated.ollamaFallbackEnabled
+          ? '已开启 OpenAI 兼容端点失败时回退 Ollama /api/embed'
+          : '已关闭 Ollama 回退（仅请求 OpenAI 兼容 /v1/embeddings）',
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '更新 Ollama 回退开关失败')
     } finally {
       setSavingSettings(false)
     }
@@ -181,6 +225,8 @@ export function MemoryDreamPanel({
       setGraphHealth(res.report)
       if (res.status === 'empty') {
         toast.info('当前主题图谱链接完整，无需生成补链提案')
+      } else if (res.status === 'existing') {
+        toast.info('已有相同内容的待审补链提案，请在下方审阅')
       } else {
         toast.success(`已生成 ${res.proposal?.items.length ?? 0} 条确定性补链提案，请在下方审阅`)
       }
@@ -349,15 +395,15 @@ export function MemoryDreamPanel({
               <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
                 <input
                   type="checkbox"
-                  checked={settings?.localEmbeddingEnabled === true}
-                  disabled={savingSettings || !settings}
+                  checked={embeddingSettings?.enabled === true}
+                  disabled={savingSettings || !embeddingSettings}
                   onChange={() => void handleToggleLocalEmbedding()}
                   className="size-3.5 rounded border-border accent-primary"
                 />
                 <Cpu className="size-3.5 shrink-0 text-muted-foreground" />
-                <span>可选本地 / 局域网 Embedding 语义路（默认关闭，OpenAI 兼容 /v1/embeddings）</span>
+                <span>全局 Embedding 语义路（所有项目共用，默认关闭，OpenAI 兼容 /v1/embeddings）</span>
               </label>
-              {settings?.localEmbeddingEnabled === true && (
+              {embeddingSettings?.enabled === true && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -369,22 +415,32 @@ export function MemoryDreamPanel({
                 </Button>
               )}
             </div>
-            {settings?.localEmbeddingEnabled === true && (
+            {embeddingSettings?.enabled === true && (
               <div className="grid grid-cols-1 gap-2 pl-5 sm:grid-cols-2">
                 <input
                   type="text"
                   value={embeddingBaseUrlDraft}
                   onChange={(e) => setEmbeddingBaseUrlDraft(e.target.value)}
-                  placeholder={`本机/局域网 OpenAI 基地址（默认 ${DEFAULT_LOCAL_EMBED_ENDPOINT_HINT}）`}
+                  placeholder={`全局本机/局域网 OpenAI 基地址（默认 ${DEFAULT_LOCAL_EMBED_ENDPOINT_HINT}）`}
                   className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
                 />
                 <input
                   type="text"
                   value={embeddingModelDraft}
                   onChange={(e) => setEmbeddingModelDraft(e.target.value)}
-                  placeholder="模型名（默认 bge-m3，如 Qwen3-Embedding-0.6B）"
+                  placeholder="全局模型名（默认 bge-m3，如 Qwen3-Embedding-0.6B）"
                   className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
                 />
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={embeddingSettings?.ollamaFallbackEnabled === true}
+                    disabled={savingSettings || !embeddingSettings}
+                    onChange={() => void handleToggleOllamaFallback()}
+                    className="size-3.5 rounded border-border accent-primary"
+                  />
+                  <span>OpenAI 兼容端点失败时回退 Ollama /api/embed（默认关闭，不自动回退）</span>
+                </label>
               </div>
             )}
           </div>

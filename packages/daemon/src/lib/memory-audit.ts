@@ -306,6 +306,8 @@ interface RouteRecord {
   line: number
   /** 路由原文（链接目标），用于在 dangling-route 里展示。 */
   raw: string
+  /** 链接书写形式：README 索引路由（Markdown 链接）或 Obsidian 双向链接。 */
+  kind: 'markdown' | 'wikilink'
   /** 归一化后的目标文件名；为 undefined 表示不是本目录内的 Markdown 主题。 */
   themeName?: string
 }
@@ -374,13 +376,13 @@ function collectRoutes(content: string): RouteRecord[] {
       const raw = match[1]
       const matchIndex = match.index ?? 0
       if (raw === undefined || isEscapedLink(line, matchIndex)) continue
-      routes.push({ line: index + 1, raw, themeName: parseIndexRoute(raw) })
+      routes.push({ line: index + 1, raw, kind: 'markdown', themeName: parseIndexRoute(raw) })
     }
     for (const match of line.matchAll(WIKILINK_PATTERN)) {
       const raw = match[1]
       const matchIndex = match.index ?? 0
       if (raw === undefined || isEscapedLink(line, matchIndex)) continue
-      routes.push({ line: index + 1, raw: `[[${raw}]]`, themeName: parseWikiLinkTarget(raw) })
+      routes.push({ line: index + 1, raw: `[[${raw}]]`, kind: 'wikilink', themeName: parseWikiLinkTarget(raw) })
     }
   }
 
@@ -416,6 +418,36 @@ export function extractWikiLinks(content: string): string[] {
     targets.push(route.themeName)
   }
   return targets
+}
+
+/**
+ * 按书写形式分别提取去重后的本地主题链接目标：
+ * - wikilinks：`[[target]]` 双向链接；
+ * - markdownLinks：`[文本](target.md)` 索引路由式 Markdown 链接。
+ * 供派生图谱边表按 `wikilink=1.0 / mdlink=0.85` 区分边类型与权重。
+ */
+export function extractLinkTargetsByKind(content: string): {
+  wikilinks: string[]
+  markdownLinks: string[]
+} {
+  const seenWiki = new Set<string>()
+  const seenMarkdown = new Set<string>()
+  const wikilinks: string[] = []
+  const markdownLinks: string[] = []
+  for (const route of collectRoutes(content)) {
+    if (!route.themeName) continue
+    const key = routeKey(route.themeName)
+    if (route.kind === 'wikilink') {
+      if (seenWiki.has(key)) continue
+      seenWiki.add(key)
+      wikilinks.push(route.themeName)
+    } else {
+      if (seenMarkdown.has(key)) continue
+      seenMarkdown.add(key)
+      markdownLinks.push(route.themeName)
+    }
+  }
+  return { wikilinks, markdownLinks }
 }
 
 /** 收集单个目标内的重复二级/三级小节标题（用于结构化经验块去重审计）。 */

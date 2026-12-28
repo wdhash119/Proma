@@ -383,7 +383,7 @@ describe('ExternalApiServer', () => {
           indexTruncated: false,
           themeCount: workspaceSlug === 'alpha' ? 1 : 0,
         }),
-        searchWorkspace: (query, workspaceSlug, limit) => ([
+        searchWorkspace: async (query, workspaceSlug, limit) => ([
           {
             source: workspaceSlug ? `项目记忆/arch.md` : '全局画像',
             target: workspaceSlug ? 'arch.md' : 'global-profile',

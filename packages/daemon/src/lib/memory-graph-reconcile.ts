@@ -27,11 +27,39 @@ import type {
   MemoryGraphReconciliationReport,
 } from '@proma/shared'
 import type { SubmitDreamProposalItemInput } from './memory-dream-service'
+import type { MemoryDreamProposalItem } from '@proma/shared'
 
 export type {
   MemoryGraphHubWarning,
   MemoryGraphLinkSuggestion,
   MemoryGraphReconciliationReport,
+}
+
+/** 确定性补链提案 summary 的固定前缀，用于识别已有待审补链提案并去重。 */
+export const GRAPH_LINK_PROPOSAL_SUMMARY_PREFIX = '记忆图谱补链提案'
+
+/** 生成确定性补链提案 summary。 */
+export function buildGraphLinkProposalSummary(itemCount: number): string {
+  return `${GRAPH_LINK_PROPOSAL_SUMMARY_PREFIX}（${itemCount} 条跨主题缺失链接建议，待人工审阅）`
+}
+
+function graphItemSignature(item: { target: string; operations?: Array<{ op: string; entry?: string }> }): string {
+  const ops = (item.operations ?? [])
+    .map((op) => `${op.op}:${op.entry ?? ''}`)
+    .sort()
+  return `${item.target.toLowerCase()}\u0000${ops.join('\u0001')}`
+}
+
+/** 判断已有提案项与新计算的补链项集合是否完全等价（用于避免重复生成同内容 pending 提案）。 */
+export function isSameGraphLinkProposalItemSet(
+  existingItems: ReadonlyArray<Pick<MemoryDreamProposalItem, 'target' | 'operations' | 'status'>>,
+  candidateItems: ReadonlyArray<Pick<SubmitDreamProposalItemInput, 'target' | 'operations'>>,
+): boolean {
+  const pendingExisting = existingItems.filter((item) => item.status === 'pending')
+  if (pendingExisting.length !== candidateItems.length) return false
+  const left = pendingExisting.map((item) => graphItemSignature(item)).sort()
+  const right = candidateItems.map((item) => graphItemSignature(item)).sort()
+  return left.every((sig, idx) => sig === right[idx])
 }
 
 export interface AnalyzeMemoryGraphOptions {
@@ -296,8 +324,9 @@ export function formatGraphReconciliationForDreamPrompt(
 export function buildDeterministicGraphLinkProposalItems(
   workspaceSlug: string,
   options?: AnalyzeMemoryGraphOptions,
+  precomputedReport?: MemoryGraphReconciliationReport,
 ): SubmitDreamProposalItemInput[] {
-  const report = analyzeWorkspaceMemoryGraph(workspaceSlug, options)
+  const report = precomputedReport ?? analyzeWorkspaceMemoryGraph(workspaceSlug, options)
   if (report.missingLinkSuggestions.length === 0) return []
 
   const items: SubmitDreamProposalItemInput[] = []

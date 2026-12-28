@@ -20,7 +20,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import type { MemorySearchResultItem } from '@proma/shared'
 import { getConfigDir } from './config-paths'
-import { extractWikiLinks } from './memory-audit'
+import { extractLinkTargetsByKind, extractWikiLinks } from './memory-audit'
 import {
   buildSymbolAnchorEdges,
   runLocalGraphDiffusion,
@@ -47,7 +47,10 @@ const RRF_K = 60
 const MAX_SECTION_CHUNK_CHARS = 3000
 const WATCHER_REINDEX_DEBOUNCE_MS = 300
 const SECTION_HEADING_RE = /^(#{2,3})\s+(.+?)\s*$/
-const MARKDOWN_LINK_RE = /\[[^\]]+\]\(([^)#\s]+)\)/g
+/** 向量缓存 IN 查询的分批大小，避免超过 SQLite 绑定参数上限。 */
+const EMBEDDING_CACHE_QUERY_BATCH = 400
+/** 派生向量缓存最多保留的行数，超出后按最近更新时间淘汰最旧记录。 */
+export const MEMORY_EMBEDDING_CACHE_MAX_ROWS = 20000
 
 interface MemorySectionChunk {
   heading: string
@@ -317,29 +320,6 @@ function locateMatchingLine(content: string, queryLower: string, tokens: string[
   }
 }
 
-/** 提取小节中指向同工作区记忆文件的相对 Markdown 链接（忽略代码块、外链与路径穿越）。 */
-function extractMarkdownRelativeLinks(content: string): string[] {
-  const stripped = content
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`]*`/g, ' ')
-  const seen = new Set<string>()
-  const results: string[] = []
-  MARKDOWN_LINK_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = MARKDOWN_LINK_RE.exec(stripped)) !== null) {
-    const raw = (match[1] ?? '').trim()
-    if (!raw || /^(?:https?:|mailto:|#)/i.test(raw)) continue
-    const normalized = raw.replace(/^\.\//, '')
-    if (normalized.includes('/') || normalized.includes('\\') || normalized.includes('..')) continue
-    if (!normalized.toLowerCase().endsWith('.md')) continue
-    const key = normalized.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    results.push(normalized)
-  }
-  return results
-}
-
 export function splitMarkdownSections(content: string): MemorySectionChunk[] {
   const normalized = content.replace(/\r\n/g, '\n')
   const lines = normalized.split('\n')
@@ -489,14 +469,16 @@ function syncScopedFilesWithDb(
   const insertChunkEdges = (ws: string, sourceChunkId: number, selfTarget: string, chunkContent: string): void => {
     if (!ws) return
     const selfLower = selfTarget.toLowerCase()
+    const { wikilinks, markdownLinks } = extractLinkTargetsByKind(chunkContent)
     const seenTargets = new Set<string>()
-    for (const targetFile of extractWikiLinks(chunkContent)) {
+    // 显式双向链接优先，权重高于普通 Markdown 索引式链接。
+    for (const targetFile of wikilinks) {
       const key = targetFile.toLowerCase()
       if (key === selfLower || seenTargets.has(key)) continue
       seenTargets.add(key)
       insertEdgeStmt.run(ws, sourceChunkId, targetFile, 'wikilink', 1.0)
     }
-    for (const targetFile of extractMarkdownRelativeLinks(chunkContent)) {
+    for (const targetFile of markdownLinks) {
       const key = targetFile.toLowerCase()
       if (key === selfLower || seenTargets.has(key)) continue
       seenTargets.add(key)
@@ -611,6 +593,25 @@ function syncScopedFilesWithDb(
           throw error
         }
       }
+    }
+    // 清理由已删除/改名目标文件或已移除源小节造成的残留边，避免图谱噪声累积
+    try {
+      db.prepare(
+        `DELETE FROM memory_graph_edges
+         WHERE workspace_slug = ?
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM memory_chunks c
+               WHERE c.workspace_slug = memory_graph_edges.workspace_slug
+                 AND lower(c.target) = lower(memory_graph_edges.target_file)
+             )
+             OR NOT EXISTS (
+               SELECT 1 FROM memory_chunks c WHERE c.id = memory_graph_edges.source_chunk_id
+             )
+           )`,
+      ).run(slug)
+    } catch {
+      // 派生边表清理失败不影响主检索流程
     }
   }
 }
@@ -1213,27 +1214,31 @@ export function loadCachedChunkEmbeddings(
   const db = openReadyMemoryIndexDb(dbPath, options?.openDatabase)
   if (!db) return result
   try {
-    const placeholders = uniqueHashes.map(() => '?').join(', ')
-    const rows = db
-      .prepare(
-        `SELECT content_hash, vector_json
-         FROM memory_chunk_embeddings
-         WHERE model_id = ? AND content_hash IN (${placeholders})`,
-      )
-      .all(modelId, ...uniqueHashes) as Array<{ content_hash: string; vector_json: string }>
-    for (const row of rows) {
+    for (let offset = 0; offset < uniqueHashes.length; offset += EMBEDDING_CACHE_QUERY_BATCH) {
+      const batch = uniqueHashes.slice(offset, offset + EMBEDDING_CACHE_QUERY_BATCH)
+      const placeholders = batch.map(() => '?').join(', ')
       try {
-        const parsed = JSON.parse(row.vector_json) as unknown
-        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((n) => typeof n === 'number' && Number.isFinite(n))) {
-          result.set(row.content_hash, parsed)
+        const rows = db
+          .prepare(
+            `SELECT content_hash, vector_json
+             FROM memory_chunk_embeddings
+             WHERE model_id = ? AND content_hash IN (${placeholders})`,
+          )
+          .all(modelId, ...batch) as Array<{ content_hash: string; vector_json: string }>
+        for (const row of rows) {
+          try {
+            const parsed = JSON.parse(row.vector_json) as unknown
+            if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+              result.set(row.content_hash, parsed)
+            }
+          } catch {
+            // ignore corrupted cache row
+          }
         }
-      } catch {
-        // ignore corrupted cache row
+      } catch (batchError) {
+        console.warn('[MemoryIndex] 读取向量缓存分批查询异常，跳过该批:', batchError)
       }
     }
-    return result
-  } catch (error) {
-    console.warn('[MemoryIndex] 读取向量缓存失败:', error)
     return result
   } finally {
     try { db.close?.() } catch { /* ignore */ }
@@ -1268,6 +1273,15 @@ export function saveCachedChunkEmbeddings(
         if (!entry.contentHash || entry.vector.length === 0) continue
         upsertStmt.run(modelId, entry.contentHash, entry.vector.length, JSON.stringify(entry.vector), now)
       }
+      // 派生缓存有界化：超过上限后淘汰最旧的向量行
+      db.prepare(
+        `DELETE FROM memory_chunk_embeddings
+         WHERE rowid IN (
+           SELECT rowid FROM memory_chunk_embeddings
+           ORDER BY updated_at DESC, rowid DESC
+           LIMIT -1 OFFSET ?
+         )`,
+      ).run(MEMORY_EMBEDDING_CACHE_MAX_ROWS)
       db.exec('COMMIT')
     } catch (error) {
       db.exec('ROLLBACK')

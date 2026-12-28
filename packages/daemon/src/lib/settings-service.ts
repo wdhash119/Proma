@@ -5,10 +5,12 @@
  * 存储在 ~/.proma/settings.json
  */
 
-import { readFileSync, existsSync } from 'node:fs'
-import { getSettingsPath } from './config-paths'
+import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { getSettingsPath, getAgentWorkspacesDir } from './config-paths'
 import { writeJsonFileAtomic } from './safe-file'
 import { DEFAULT_THEME_MODE, normalizeDisabledUserSkillSlugs, normalizeProductivityToolsSettings } from '@proma/shared'
+import { assertLocalEmbeddingUrl } from './memory-embedding-url'
 import type {
   AppSettings,
   AppSettingsPatch,
@@ -17,6 +19,8 @@ import type {
   LiveCompactPenroPreset,
   LiveCompactSettings,
   LiveCompactSettingsPatch,
+  MemoryEmbeddingSettings,
+  MemoryEmbeddingSettingsPatch,
 } from '@proma/shared'
 import { getTerminalProfilesForPlatform, isTerminalProfile } from '@proma/shared'
 import { normalizeVisionRelaySettings } from './vision-relay-policy'
@@ -89,6 +93,98 @@ function sanitizeWindowsTerminalProfile(input: unknown): AppSettings['lastWindow
 }
 
 /**
+ * 归一化全局本地/局域网 Embedding 设置：
+ * - enabled 仅显式 true 才开启；
+ * - baseUrl 非法或公网地址会被丢弃（回落到默认本地地址），不会向公网发送请求；
+ * - 空字符串/非字符串字段一律忽略。
+ */
+export function normalizeMemoryEmbeddingSettings(input: unknown): MemoryEmbeddingSettings {
+  const raw = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+  let baseUrl: string | undefined
+  if (typeof raw.baseUrl === 'string' && raw.baseUrl.trim()) {
+    try {
+      baseUrl = assertLocalEmbeddingUrl(raw.baseUrl.trim())
+    } catch {
+      baseUrl = undefined
+    }
+  }
+  const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined
+  return {
+    enabled: raw.enabled === true,
+    ollamaFallbackEnabled: raw.ollamaFallbackEnabled === true,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(model ? { model } : {}),
+  }
+}
+
+/** 获取全局（所有项目共用）Embedding 设置。 */
+export function getMemoryEmbeddingSettings(): MemoryEmbeddingSettings {
+  return normalizeMemoryEmbeddingSettings(getSettings().memoryEmbedding)
+}
+
+/**
+ * 更新全局 Embedding 设置（部分更新；省略字段保留现有值）。
+ * 传入非法/公网 baseUrl 会直接报错，而不是静默回落到默认地址；空字符串用于清空回默认。
+ */
+export function updateMemoryEmbeddingSettings(patch: MemoryEmbeddingSettingsPatch): MemoryEmbeddingSettings {
+  const current = getMemoryEmbeddingSettings()
+  const next: MemoryEmbeddingSettings = {
+    enabled: patch.enabled === undefined ? current.enabled : patch.enabled === true,
+    ollamaFallbackEnabled: patch.ollamaFallbackEnabled === undefined
+      ? current.ollamaFallbackEnabled
+      : patch.ollamaFallbackEnabled === true,
+    ...(current.baseUrl ? { baseUrl: current.baseUrl } : {}),
+    ...(current.model ? { model: current.model } : {}),
+  }
+  if (patch.baseUrl !== undefined) {
+    const trimmed = patch.baseUrl.trim()
+    if (trimmed) next.baseUrl = assertLocalEmbeddingUrl(trimmed)
+    else delete next.baseUrl
+  }
+  if (patch.model !== undefined) {
+    const trimmed = patch.model.trim()
+    if (trimmed) next.model = trimmed
+    else delete next.model
+  }
+  updateSettings({ memoryEmbedding: normalizeMemoryEmbeddingSettings(next) })
+  return getMemoryEmbeddingSettings()
+}
+
+let legacyEmbeddingMigrationAttempted = false
+
+/**
+ * 从旧版工作区配置（agent-workspaces/<slug>/config.json 的 memoryLocalEmbedding）
+ * 迁移最近修改的一条 Embedding 配置到全局设置。仅在全局尚未配置 memoryEmbedding 时执行一次。
+ */
+function readLegacyWorkspaceEmbeddingSettings(): MemoryEmbeddingSettings | undefined {
+  try {
+    const root = getAgentWorkspacesDir()
+    let best: { mtimeMs: number; settings: MemoryEmbeddingSettings } | undefined
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const configPath = join(root, entry.name, 'config.json')
+      if (!existsSync(configPath)) continue
+      let legacy: unknown
+      try {
+        const parsed = JSON.parse(readFileSync(configPath, 'utf-8')) as { memoryLocalEmbedding?: unknown }
+        legacy = parsed.memoryLocalEmbedding
+      } catch {
+        continue
+      }
+      if (!legacy || typeof legacy !== 'object') continue
+      const normalized = normalizeMemoryEmbeddingSettings(legacy)
+      if (!normalized.enabled && !normalized.baseUrl && !normalized.model) continue
+      let mtimeMs = 0
+      try { mtimeMs = statSync(configPath).mtimeMs } catch { /* ignore */ }
+      if (!best || mtimeMs > best.mtimeMs) best = { mtimeMs, settings: normalized }
+    }
+    return best?.settings
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * 获取应用设置
  *
  * 如果文件不存在，返回默认设置。
@@ -97,7 +193,7 @@ export function getSettings(): AppSettings {
   const filePath = getSettingsPath()
 
   if (!existsSync(filePath)) {
-    return {
+    const defaults: AppSettings = {
       themeMode: DEFAULT_THEME_MODE,
       onboardingCompleted: false,
       environmentCheckSkipped: false,
@@ -107,12 +203,27 @@ export function getSettings(): AppSettings {
       feishuSessionMirror: { mode: 'off' },
       visionRelay: normalizeVisionRelaySettings(undefined),
       liveCompact: { enabled: false },
+      memoryEmbedding: normalizeMemoryEmbeddingSettings(undefined),
       windowsShellPreference: 'auto',
       agentThinking: { type: 'adaptive' },
       gitAttributionEnabled: true,
       productivityTools: normalizeProductivityToolsSettings(undefined),
       disabledUserSkillSlugs: [],
     }
+    if (!legacyEmbeddingMigrationAttempted) {
+      legacyEmbeddingMigrationAttempted = true
+      const migratedEmbedding = readLegacyWorkspaceEmbeddingSettings()
+      if (migratedEmbedding) {
+        defaults.memoryEmbedding = migratedEmbedding
+        try {
+          writeJsonFileAtomic(filePath, defaults)
+        } catch (error) {
+          console.warn('[设置] 迁移旧版工作区 Embedding 配置到全局设置失败:', error)
+          legacyEmbeddingMigrationAttempted = false
+        }
+      }
+    }
+    return defaults
   }
 
   try {
@@ -136,7 +247,14 @@ export function getSettings(): AppSettings {
       lastTerminalProfile: legacyLastTerminalProfile,
       ...settings
     } = data
-    return {
+    // 若全局尚未保存过 memoryEmbedding，则一次性从旧版工作区配置迁移（选最近修改的一条）。
+    const migratedEmbedding = data.memoryEmbedding === undefined && !legacyEmbeddingMigrationAttempted
+      ? (() => {
+          legacyEmbeddingMigrationAttempted = true
+          return readLegacyWorkspaceEmbeddingSettings()
+        })()
+      : undefined
+    const normalized: AppSettings = {
       ...settings,
       themeMode: data.themeMode || DEFAULT_THEME_MODE,
       onboardingCompleted: data.onboardingCompleted ?? false,
@@ -149,6 +267,7 @@ export function getSettings(): AppSettings {
       visionRelay: normalizeVisionRelaySettings(data.visionRelay),
       // 缺省关闭：老配置文件没有该字段时，Live Compact 不参与任何会话。
       liveCompact: normalizeLiveCompactSettings(data.liveCompact),
+      memoryEmbedding: migratedEmbedding ?? normalizeMemoryEmbeddingSettings(data.memoryEmbedding),
       windowsShellPreference: settings.windowsShellPreference ?? 'auto',
       lastWindowsTerminalProfile: process.platform === 'win32'
         ? sanitizeWindowsTerminalProfile(settings.lastWindowsTerminalProfile ?? legacyLastTerminalProfile)
@@ -162,6 +281,15 @@ export function getSettings(): AppSettings {
       disabledUserSkillSlugs: normalizeDisabledUserSkillSlugs(data.disabledUserSkillSlugs),
       // 仅保留 macOS 原生 Island 开关；清理旧非原生 surface 的持久化残留字段。
     }
+    if (migratedEmbedding) {
+      try {
+        writeJsonFileAtomic(filePath, normalized)
+      } catch (error) {
+        console.warn('[设置] 迁移旧版工作区 Embedding 配置到全局设置失败:', error)
+        legacyEmbeddingMigrationAttempted = false
+      }
+    }
+    return normalized
   } catch (error) {
     console.error('[设置] 读取失败:', error)
     return {
@@ -174,6 +302,7 @@ export function getSettings(): AppSettings {
       feishuSessionMirror: { mode: 'off' },
       visionRelay: normalizeVisionRelaySettings(undefined),
       liveCompact: { enabled: false },
+      memoryEmbedding: normalizeMemoryEmbeddingSettings(undefined),
       windowsShellPreference: 'auto',
       agentThinking: { type: 'adaptive' },
       gitAttributionEnabled: true,
@@ -206,6 +335,11 @@ export function updateSettings(updates: AppSettingsPatch): AppSettings {
     visionRelay: updates.visionRelay === undefined
       ? normalizeVisionRelaySettings(current.visionRelay)
       : normalizeVisionRelaySettings({ ...current.visionRelay, ...updates.visionRelay }),
+    // 全局 Embedding 设置：省略字段保留磁盘现值；部分更新语义由 updateMemoryEmbeddingSettings 负责，
+    // 此处不再与现值合并（否则无法用空字符串清空 baseUrl/model）。
+    memoryEmbedding: normalizeMemoryEmbeddingSettings(
+      updates.memoryEmbedding === undefined ? current.memoryEmbedding : updates.memoryEmbedding,
+    ),
   }
   const filePath = getSettingsPath()
 

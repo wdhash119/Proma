@@ -2148,12 +2148,6 @@ interface WorkspaceConfig {
     lastFailedAt?: number
     lastDreamedSessionCursor?: string
   }
-  /** Optional local-only embedding semantic retrieval configuration (default off). */
-  memoryLocalEmbedding?: {
-    enabled?: boolean
-    baseUrl?: string
-    model?: string
-  }
 }
 
 function getWorkspaceConfigPath(workspaceSlug: string): string {
@@ -2217,20 +2211,6 @@ function readWorkspaceConfig(workspaceSlug: string): WorkspaceConfig {
           ...(lastDreamedAt !== undefined ? { lastDreamedAt } : {}),
           ...(lastFailedAt !== undefined ? { lastFailedAt } : {}),
           ...(lastDreamedSessionCursor ? { lastDreamedSessionCursor } : {}),
-        }
-      })(),
-      memoryLocalEmbedding: (() => {
-        const raw = data.memoryLocalEmbedding
-        if (!raw || typeof raw !== 'object') return undefined
-        const state = raw as { enabled?: unknown; baseUrl?: unknown; model?: unknown }
-        const enabled = state.enabled === true ? true : undefined
-        const baseUrl = typeof state.baseUrl === 'string' && state.baseUrl.trim() ? state.baseUrl.trim() : undefined
-        const model = typeof state.model === 'string' && state.model.trim() ? state.model.trim() : undefined
-        if (!enabled && !baseUrl && !model) return undefined
-        return {
-          ...(enabled ? { enabled } : {}),
-          ...(baseUrl ? { baseUrl } : {}),
-          ...(model ? { model } : {}),
         }
       })(),
     }
@@ -2342,13 +2322,10 @@ export function getWorkspaceMemorySettings(workspaceSlug: string): import('@prom
     ...(config.memoryDreamState?.lastDreamedAt !== undefined
       ? { lastDreamedAt: config.memoryDreamState.lastDreamedAt }
       : {}),
-    localEmbeddingEnabled: config.memoryLocalEmbedding?.enabled === true,
-    ...(config.memoryLocalEmbedding?.baseUrl ? { localEmbeddingBaseUrl: config.memoryLocalEmbedding.baseUrl } : {}),
-    ...(config.memoryLocalEmbedding?.model ? { localEmbeddingModel: config.memoryLocalEmbedding.model } : {}),
   }
 }
 
-/** Update workspace-level memory settings (TranscriptSearch opt-in, Dreaming autoMode, optional local embedding). */
+/** Update workspace-level memory settings (TranscriptSearch opt-in and Dreaming autoMode). */
 export function updateWorkspaceMemorySettings(
   input: import('@proma/shared').UpdateWorkspaceMemorySettingsInput,
 ): import('@proma/shared').WorkspaceMemorySettings {
@@ -2357,16 +2334,6 @@ export function updateWorkspaceMemorySettings(
     ? input.transcriptSearchEnabled === true
     : config.transcriptSearchEnabled === true
   const nextAutoMode = input.dreamAutoMode ?? config.memoryDreamState?.autoMode ?? 'off'
-  const nextEmbeddingEnabled = input.localEmbeddingEnabled !== undefined
-    ? input.localEmbeddingEnabled === true
-    : config.memoryLocalEmbedding?.enabled === true
-  const nextEmbeddingBaseUrl = input.localEmbeddingBaseUrl !== undefined
-    ? (input.localEmbeddingBaseUrl.trim() || undefined)
-    : config.memoryLocalEmbedding?.baseUrl
-  const nextEmbeddingModel = input.localEmbeddingModel !== undefined
-    ? (input.localEmbeddingModel.trim() || undefined)
-    : config.memoryLocalEmbedding?.model
-  const hasEmbeddingConfig = nextEmbeddingEnabled || Boolean(nextEmbeddingBaseUrl) || Boolean(nextEmbeddingModel)
   const nextConfig: WorkspaceConfig = {
     ...config,
     transcriptSearchEnabled: nextTranscriptSearchEnabled ? true : undefined,
@@ -2374,13 +2341,6 @@ export function updateWorkspaceMemorySettings(
       ...(config.memoryDreamState ?? {}),
       autoMode: nextAutoMode,
     },
-    memoryLocalEmbedding: hasEmbeddingConfig
-      ? {
-          ...(nextEmbeddingEnabled ? { enabled: true } : {}),
-          ...(nextEmbeddingBaseUrl ? { baseUrl: nextEmbeddingBaseUrl } : {}),
-          ...(nextEmbeddingModel ? { model: nextEmbeddingModel } : {}),
-        }
-      : undefined,
   }
   writeWorkspaceConfig(input.workspaceSlug, nextConfig)
   return getWorkspaceMemorySettings(input.workspaceSlug)

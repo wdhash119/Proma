@@ -11,7 +11,9 @@ import {
 import {
   analyzeWorkspaceMemoryGraph,
   buildDeterministicGraphLinkProposalItems,
+  buildGraphLinkProposalSummary,
   formatGraphReconciliationForDreamPrompt,
+  isSameGraphLinkProposalItemSet,
 } from './memory-graph-reconcile'
 import * as memoryService from './memory-service'
 
@@ -155,5 +157,24 @@ describe('memory-graph-reconcile (Dreaming 离线图谱对齐与自动补链建�
     // 补链落盘后再次离线分析，该缺失链接候选自动清零
     const afterReport = analyzeWorkspaceMemoryGraph(workspaceSlug)
     expect(afterReport.missingLinkSuggestions).toHaveLength(0)
+  })
+
+  test('补链提案去重：同一内容集合可被识别为重复，复用预计算报告不改变结果', () => {
+    writeFileSync(join(memoryDir, 'preload-security.md'), '# 预加载安全\n\n- 握手携带 `ipc-channel-token`\n', 'utf-8')
+    writeFileSync(join(memoryDir, 'sandbox-bridge.md'), '# 沙箱桥接\n\n- 校验 `ipc-channel-token`\n', 'utf-8')
+
+    const report = analyzeWorkspaceMemoryGraph(workspaceSlug)
+    const itemsFromReport = buildDeterministicGraphLinkProposalItems(workspaceSlug, undefined, report)
+    const itemsDirect = buildDeterministicGraphLinkProposalItems(workspaceSlug)
+    expect(itemsFromReport).toHaveLength(1)
+    expect(itemsFromReport[0]!.operations).toEqual(itemsDirect[0]!.operations)
+
+    const proposal = submitDreamProposal(workspaceSlug, {
+      summary: buildGraphLinkProposalSummary(itemsFromReport.length),
+      items: itemsFromReport,
+    }, { projectMemoryDir: memoryDir })
+
+    expect(isSameGraphLinkProposalItemSet(proposal.items, itemsFromReport)).toBe(true)
+    expect(isSameGraphLinkProposalItemSet(proposal.items, [])).toBe(false)
   })
 })

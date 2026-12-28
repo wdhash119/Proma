@@ -21,7 +21,7 @@
     },
     "apps/cli": {
       "name": "@proma/cli",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "bin": {
         "proma": "./src/index.ts",
       },
@@ -36,7 +36,7 @@
     },
     "apps/electron": {
       "name": "@proma/electron",
-      "version": "0.19.335",
+      "version": "0.19.339",
       "dependencies": {
         "@earendil-works/pi-ai": "1.12.0",
         "node-pty": "^1.1.0",
@@ -169,7 +169,7 @@
     },
     "packages/daemon": {
       "name": "@proma/daemon",
-      "version": "0.1.1",
+      "version": "0.1.4",
       "bin": {
         "proma-daemon": "./src/bin/proma-daemon.ts",
       },
@@ -242,7 +242,7 @@
     },
     "packages/shared": {
       "name": "@proma/shared",
-      "version": "0.1.142",
+      "version": "0.1.145",
       "devDependencies": {
         "typescript": "^5.0.0",
       },

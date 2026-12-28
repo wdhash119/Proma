@@ -253,6 +253,8 @@ import type {
   MemoryMcpSetupInfo,
   MemoryGraphReconciliationReport,
   MemoryGraphProposeLinksResult,
+  MemoryEmbeddingSettings,
+  MemoryEmbeddingSettingsPatch,
 } from '@proma/shared'
 
 /**
@@ -1385,6 +1387,8 @@ export interface ElectronAPI {
   importMemory: (input: MemoryImportApplyInput) => Promise<MemoryImportApplyResult>
   getWorkspaceMemorySettings: (workspaceSlug: string) => Promise<WorkspaceMemorySettings>
   updateWorkspaceMemorySettings: (input: UpdateWorkspaceMemorySettingsInput) => Promise<WorkspaceMemorySettings>
+  getMemoryEmbeddingSettings: () => Promise<MemoryEmbeddingSettings>
+  updateMemoryEmbeddingSettings: (input: MemoryEmbeddingSettingsPatch) => Promise<MemoryEmbeddingSettings>
   triggerMemoryDream: (input: MemoryDreamTriggerInput) => Promise<MemoryDreamTriggerResult>
   listMemoryDreamProposals: (workspaceSlug: string) => Promise<MemoryDreamProposal[]>
   applyMemoryDreamItems: (input: MemoryDreamApplyInput) => Promise<MemoryDreamApplyResult>
@@ -3025,6 +3029,10 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GET_WORKSPACE_SETTINGS, workspaceSlug),
   updateWorkspaceMemorySettings: (input: UpdateWorkspaceMemorySettingsInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.UPDATE_WORKSPACE_SETTINGS, input),
+  getMemoryEmbeddingSettings: () =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.GET_EMBEDDING_SETTINGS),
+  updateMemoryEmbeddingSettings: (input: MemoryEmbeddingSettingsPatch) =>
+    ipcRenderer.invoke(MEMORY_IPC_CHANNELS.UPDATE_EMBEDDING_SETTINGS, input),
   triggerMemoryDream: (input: MemoryDreamTriggerInput) =>
     ipcRenderer.invoke(MEMORY_IPC_CHANNELS.DREAM_TRIGGER, input),
   listMemoryDreamProposals: (workspaceSlug: string) =>

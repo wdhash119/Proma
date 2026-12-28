@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { readAppFile } from './test-support/read-app-file'
 
 describe('记忆工具契约', () => {
@@ -21,14 +23,16 @@ describe('记忆工具契约', () => {
     expect(prompt).toContain('不要用 Edit/Write 直接覆盖记忆文件')
   })
 
-  test('Given MemorySearch 工具 When 检查描述 Then 与词法检索实现一致且不承诺语义联想', () => {
+  test('Given MemorySearch 工具 When 检查描述 Then 与词法检索实现一致且仅声明工作区可选的本地 Embedding 语义路', () => {
     const adapter = readAppFile('src/main/lib/adapters/proma-product-tools.ts')
     const block = adapter.slice(adapter.indexOf("name: 'MemorySearch'"))
 
     expect(block).toContain('2-gram')
     expect(block).toContain('完整 token')
     expect(block).toContain('覆盖率')
-    expect(block).toContain('不做同义词与语义联想')
+    expect(block).toContain('默认不做同义词与语义联想')
+    expect(block).toContain('本地/局域网 Embedding 语义路')
+    expect(block).toContain('全部项目范围的检索仍仅走词法')
     // 旧描述把检索说成「关键词按子串匹配」，与 2-gram/子段分词不一致。
     expect(block).not.toContain('多个词用空格分隔，按子串匹配')
   })
@@ -103,6 +107,8 @@ describe('记忆工具契约', () => {
       'importMemory',
       'getWorkspaceMemorySettings',
       'updateWorkspaceMemorySettings',
+      'getMemoryEmbeddingSettings',
+      'updateMemoryEmbeddingSettings',
       'triggerMemoryDream',
       'listMemoryDreamProposals',
       'applyMemoryDreamItems',
@@ -111,6 +117,8 @@ describe('记忆工具契约', () => {
       'getTranscriptIndexStatus',
       'rebuildTranscriptIndex',
       'clearTranscriptIndex',
+      'getMemoryGraphHealth',
+      'proposeMemoryGraphLinks',
     ]) {
       expect(preload).toContain(api)
     }
@@ -120,6 +128,38 @@ describe('记忆工具契约', () => {
     // 主进程 listMemoryTargets 服务函数仍被 Agent 记忆工具链使用。
     expect(preload).not.toContain('listMemoryTargets')
     expect(preload).toContain('MEMORY_IPC_CHANNELS')
+  })
+
+  test('Given 图谱健康与补链 IPC When 检查 Then shared 常量与 preload/ipc 两层均已接线', () => {
+    const ipc = readAppFile('src/main/ipc.ts')
+    const preload = readAppFile('src/preload/index.ts')
+    const shared = readFileSync(join(process.cwd(), 'packages/shared/src/types/memory.ts'), 'utf-8')
+
+    expect(shared).toContain("GRAPH_HEALTH: 'memory:graph-health'")
+    expect(shared).toContain("GRAPH_PROPOSE_LINKS: 'memory:graph-propose-links'")
+    expect(shared).toContain("status: 'created' | 'existing' | 'empty'")
+    expect(preload).toContain('MEMORY_IPC_CHANNELS.GRAPH_HEALTH')
+    expect(preload).toContain('MEMORY_IPC_CHANNELS.GRAPH_PROPOSE_LINKS')
+    expect(ipc).toContain('MEMORY_IPC_CHANNELS.GRAPH_HEALTH')
+    expect(ipc).toContain('MEMORY_IPC_CHANNELS.GRAPH_PROPOSE_LINKS')
+    expect(ipc).toContain('isSameGraphLinkProposalItemSet')
+  })
+
+  test('Given 全局 Embedding 记忆设置 IPC When 检查 Then shared/preload/ipc 接入的是全局通道而非工作区设置', () => {
+    const ipc = readAppFile('src/main/ipc.ts')
+    const preload = readAppFile('src/preload/index.ts')
+    const shared = readFileSync(join(process.cwd(), 'packages/shared/src/types/memory.ts'), 'utf-8')
+
+    expect(shared).toContain("GET_EMBEDDING_SETTINGS: 'memory:get-embedding-settings'")
+    expect(shared).toContain("UPDATE_EMBEDDING_SETTINGS: 'memory:update-embedding-settings'")
+    // 工作区设置不再携带 embedding 字段，避免再次退回每项目各配一套
+    expect(shared).not.toContain('localEmbeddingEnabled')
+    expect(preload).toContain('MEMORY_IPC_CHANNELS.GET_EMBEDDING_SETTINGS')
+    expect(preload).toContain('MEMORY_IPC_CHANNELS.UPDATE_EMBEDDING_SETTINGS')
+    expect(ipc).toContain('MEMORY_IPC_CHANNELS.GET_EMBEDDING_SETTINGS')
+    expect(ipc).toContain('MEMORY_IPC_CHANNELS.UPDATE_EMBEDDING_SETTINGS')
+    expect(ipc).toContain('getMemoryEmbeddingSettings')
+    expect(ipc).toContain('updateMemoryEmbeddingSettings')
   })
 
   test('Given 记忆管理页 When 检查 Then 设置页写入仍带 revision 并复用服务层', () => {

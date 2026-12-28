@@ -250,7 +250,7 @@ import {
   openFileOrFolderDialog,
 } from './lib/attachment-service'
 import { getUserProfile, updateUserProfile } from '@proma/daemon/lib/user-profile-service'
-import { getSettings, updateSettings } from '@proma/daemon/lib/settings-service'
+import { getSettings, updateSettings, getMemoryEmbeddingSettings, updateMemoryEmbeddingSettings } from '@proma/daemon/lib/settings-service'
 import { promaSelfController } from '@proma/daemon/lib/proma-self-controller'
 import { appendCheckoutEntry, checkoutFromActiveWorktree } from '@proma/daemon/lib/session-checkout'
 import { handleChangeRequestsAction } from '@proma/daemon/lib/change-request-service'
@@ -272,12 +272,14 @@ import {
   updateMemory,
 } from '@proma/daemon/lib/memory-service'
 import {
-  assertLocalEmbeddingUrl,
   searchMemoryHybridAsync,
 } from '@proma/daemon/lib/memory-local-embedding'
 import {
+  GRAPH_LINK_PROPOSAL_SUMMARY_PREFIX,
   analyzeWorkspaceMemoryGraph,
   buildDeterministicGraphLinkProposalItems,
+  buildGraphLinkProposalSummary,
+  isSameGraphLinkProposalItemSet,
 } from '@proma/daemon/lib/memory-graph-reconcile'
 import {
   applyDreamProposalItems,
@@ -6312,24 +6314,24 @@ export function registerIpcHandlers(): void {
       payload.dreamAutoMode === 'off' || payload.dreamAutoMode === 'idle_propose' || payload.dreamAutoMode === 'idle_auto_safe'
         ? payload.dreamAutoMode
         : undefined
-    const localEmbeddingEnabled = typeof payload.localEmbeddingEnabled === 'boolean'
-      ? payload.localEmbeddingEnabled
-      : undefined
-    let localEmbeddingBaseUrl: string | undefined
-    if (typeof payload.localEmbeddingBaseUrl === 'string') {
-      const trimmedUrl = payload.localEmbeddingBaseUrl.trim()
-      localEmbeddingBaseUrl = trimmedUrl ? assertLocalEmbeddingUrl(trimmedUrl) : ''
-    }
-    const localEmbeddingModel = typeof payload.localEmbeddingModel === 'string'
-      ? payload.localEmbeddingModel.trim()
-      : undefined
     return updateWorkspaceMemorySettings({
       workspaceSlug: slug,
       ...(transcriptSearchEnabled !== undefined ? { transcriptSearchEnabled } : {}),
       ...(dreamAutoMode !== undefined ? { dreamAutoMode } : {}),
-      ...(localEmbeddingEnabled !== undefined ? { localEmbeddingEnabled } : {}),
-      ...(localEmbeddingBaseUrl !== undefined ? { localEmbeddingBaseUrl } : {}),
-      ...(localEmbeddingModel !== undefined ? { localEmbeddingModel } : {}),
+    })
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.GET_EMBEDDING_SETTINGS, async () => {
+    return getMemoryEmbeddingSettings()
+  })
+
+  ipcMain.handle(MEMORY_IPC_CHANNELS.UPDATE_EMBEDDING_SETTINGS, async (_, input: unknown) => {
+    const payload = input && typeof input === 'object' ? input as Record<string, unknown> : {}
+    return updateMemoryEmbeddingSettings({
+      ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
+      ...(typeof payload.ollamaFallbackEnabled === 'boolean' ? { ollamaFallbackEnabled: payload.ollamaFallbackEnabled } : {}),
+      ...(typeof payload.baseUrl === 'string' ? { baseUrl: payload.baseUrl } : {}),
+      ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
     })
   })
 
@@ -6384,13 +6386,23 @@ export function registerIpcHandlers(): void {
     const slug = readOptionalSlug(workspaceSlug)
     if (!slug) throw new Error('workspaceSlug 必填')
     const report = analyzeWorkspaceMemoryGraph(slug)
-    const items = buildDeterministicGraphLinkProposalItems(slug)
+    // 复用同一次分析结果，避免重复扫描全部主题文件
+    const items = buildDeterministicGraphLinkProposalItems(slug, undefined, report)
     if (items.length === 0) {
       return { status: 'empty' as const, report }
     }
+    const summary = buildGraphLinkProposalSummary(items.length)
+    const existing = listDreamProposals(slug).find(
+      (proposal) => proposal.status === 'pending'
+        && proposal.summary.startsWith(GRAPH_LINK_PROPOSAL_SUMMARY_PREFIX)
+        && isSameGraphLinkProposalItemSet(proposal.items, items),
+    )
+    if (existing) {
+      return { status: 'existing' as const, proposal: existing, report }
+    }
     const proposal = submitDreamProposal(slug, {
       trigger: 'manual',
-      summary: `记忆图谱自动补链提案（${items.length} 条跨主题/双向链接建议）`,
+      summary,
       items,
     })
     return { status: 'created' as const, proposal, report }

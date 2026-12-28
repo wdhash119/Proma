@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyMemoryOperations, MemoryError } from './memory-entry-metadata'
-import { auditMemory, extractWikiLinks } from './memory-audit'
+import { auditMemory, extractLinkTargetsByKind, extractWikiLinks } from './memory-audit'
 import {
   clearMemoryIndex,
   searchMemoryHybrid,
@@ -297,5 +297,21 @@ describe('Memory v2 P2: 块级操作 + Wiki 审计 + 混合检索 + 单写者候
     expect(adapterSource).toContain("name: 'MemoryPropose'")
     expect(adapterSource).toContain("name: 'ConsumeMemoryCandidates'")
     expect(builtinSource).toContain("if (ctx.triggeredBy !== 'delegation')")
+  })
+
+  test('§6.2 图谱边类型提取：双向链接与 Markdown 路由按 kind 拆分，注水链接与代码块被忽略', () => {
+    const content = [
+      '- 依赖 [[alpha.md]] 与 [[alpha|别名]]',
+      '- 参见 [Beta](beta.md) 与 [外链](https://example.com/x.md)',
+      '- 反引号内的 `[[ignored.md]]` 与 `[x](ignored.md)` 不算链接',
+      '```',
+      '[[fenced.md]]',
+      '```',
+    ].join('\n')
+    const { wikilinks, markdownLinks } = extractLinkTargetsByKind(content)
+    expect(wikilinks).toEqual(['alpha.md'])
+    expect(markdownLinks).toEqual(['beta.md'])
+    // 兼容入口仍同时包含两类链接
+    expect(extractWikiLinks(content).sort()).toEqual(['alpha.md', 'beta.md'])
   })
 })

@@ -60,7 +60,7 @@ import {
   type InjectedMemorySnapshot,
   type InjectedMemoryTier,
 } from './memory-service'
-import { searchMemoryHybrid } from './memory-index-service'
+import { searchMemoryHybridAsync } from './memory-local-embedding'
 import { proposeMemoryCandidate } from './memory-candidate-service'
 import { withMemoryWriteLock } from './project-memory-scaffold'
 import { agentEventBus, isAgentSessionBusy, runAgentHeadless, stopAgent } from './agent-service'
@@ -230,7 +230,7 @@ export interface ExternalApiServerDeps {
     }>
     getWorkspaceById: (workspaceId: string) => { id: string; slug: string; name: string } | undefined
     buildContext: (workspaceSlug: string | undefined, tier: Exclude<InjectedMemoryTier, 'none'>) => InjectedMemorySnapshot
-    searchWorkspace: (query: string, workspaceSlug: string | undefined, limit: number) => MemorySearchResultItem[]
+    searchWorkspace: (query: string, workspaceSlug: string | undefined, limit: number) => Promise<MemorySearchResultItem[]>
     searchAll: (query: string, limit: number) => MemorySearchResultItem[]
     inspect: (target: string, workspaceSlug?: string) => MemoryDocumentPayload
     propose: (input: {
@@ -629,7 +629,7 @@ function createDefaultDeps(): ExternalApiServerDeps {
         return ws ? { id: ws.id, slug: ws.slug, name: ws.name } : undefined
       },
       buildContext: (workspaceSlug, tier) => buildInjectedMemorySnapshot(workspaceSlug, tier),
-      searchWorkspace: (query, workspaceSlug, limit) => searchMemoryHybrid(query, workspaceSlug, limit),
+      searchWorkspace: (query, workspaceSlug, limit) => searchMemoryHybridAsync(query, workspaceSlug, limit),
       searchAll: (query, limit) => searchAllMemory(query, limit),
       inspect: (target, workspaceSlug) => readMemoryDocument(target, workspaceSlug),
       propose: (input) => proposeMemoryCandidate(input),
@@ -2058,11 +2058,9 @@ export class ExternalApiServer {
       if (!enforceWorkspaceAccess(requestedSlug)) return
 
       const effectiveSlug = requestedSlug ?? (scope.isGlobal ? undefined : scope.allowedSlug)
-      const results = effectiveSlug
-        ? this.deps.memory.searchWorkspace(q, effectiveSlug, limit)
-        : (scope.isGlobal
-          ? this.deps.memory.searchAll(q, limit)
-          : this.deps.memory.searchWorkspace(q, undefined, limit))
+      const results = effectiveSlug || !scope.isGlobal
+        ? await this.deps.memory.searchWorkspace(q, effectiveSlug, limit)
+        : this.deps.memory.searchAll(q, limit)
 
       sendJson(res, 200, {
         query: q,

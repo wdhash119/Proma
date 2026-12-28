@@ -71,9 +71,9 @@ import {
   listMemoryOverview,
   readMemoryDocument,
   searchAllMemory,
-  searchMemory,
   updateMemory,
 } from '@proma/daemon/lib/memory-service'
+import { searchMemoryHybridAsync } from '@proma/daemon/lib/memory-local-embedding'
 import { proposeMemoryCandidate } from '@proma/daemon/lib/memory-candidate-service'
 import { runMemoryDream } from '@proma/daemon/lib/memory-dream-service'
 import { getRuntimeStatus, reinitializeRuntime } from '@proma/daemon/lib/runtime-init'
@@ -474,12 +474,12 @@ export function registerCoreControlRpcHandlers(server: LocalControlServer): stri
 
   // ===== Memory 域 =====
   register('memory.overview', () => listMemoryOverview())
-  register('memory.search', (params) => {
+  register('memory.search', async (params) => {
     const obj = requireRecord(params, 'memory.search')
     const query = requireString(obj, 'query', 'memory.search')
     const workspaceSlug = optionalString(obj, 'workspaceSlug')
     const limit = typeof obj.limit === 'number' && Number.isFinite(obj.limit) ? obj.limit : 20
-    return workspaceSlug ? searchMemory(query, workspaceSlug, limit) : searchAllMemory(query, limit)
+    return workspaceSlug ? searchMemoryHybridAsync(query, workspaceSlug, limit) : searchAllMemory(query, limit)
   })
   register('memory.read', (params) => {
     const obj = requireRecord(params, 'memory.read')

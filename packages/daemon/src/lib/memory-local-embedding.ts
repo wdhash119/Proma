@@ -5,15 +5,24 @@
  * 1. 隐私边界：仅允许本机回环（localhost / 127.0.0.1 / [::1]）或同局域网私有地址
  *    （RFC 1918 10.x / 172.16-31.x / 192.168.x、Link-Local 169.254.x、IPv6 ULA/LLA、.local/.lan 或无点内网主机名），
  *    严格拦截公网域名与公网 IP，绝不向外部公网服务外发记忆正文。
- * 2. 协议优先：默认调用 OpenAI 兼容 `/v1/embeddings`（自动规范化末尾 `/v1` 或 `/v1/embeddings`），
- *    仅在返回 404 或结构不兼容时回退尝试 Ollama `/api/embed`。
- * 3. 纯派生缓存：小节向量按 `(model_id, sha256(heading + content))` 缓存于 `cache/memory-index.sqlite`
+ * 2. 协议优先：默认只调用 OpenAI 兼容 `/v1/embeddings`（自动规范化末尾 `/v1` 或 `/v1/embeddings`）；
+ *    仅当用户显式开启 `ollamaFallbackEnabled` 时，失败或结构不兼容才回退尝试 Ollama `/api/embed`。
+ * 3. 纯派生缓存：小节向量按 `(model@端点, sha256(heading + content))` 缓存于 `cache/memory-index.sqlite`
  *    的 `memory_chunk_embeddings` 表，可随时删除重建，不承载真相。
  * 4. 自动降级：服务未启动、超时（默认 5s）或接口异常时，静默回退至标准 `searchMemoryHybrid`（词法 + FTS5 + 局部图扩散）。
+ * 5. 外发硬化：请求禁止重定向（`redirect: 'error'`），避免局域网端点通过 307/308 把含记忆正文的 POST 转送到公网；
+ *    响应体限制最大字节数；主机名白名单依赖本地 DNS 可信，不做解析后 IP 复核。
  */
 
 import { createHash } from 'node:crypto'
-import { getWorkspaceMemorySettings } from './agent-workspace-manager'
+import { getSettings } from './settings-service'
+import {
+  DEFAULT_LOCAL_EMBEDDING_BASE_URL,
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  assertLocalEmbeddingUrl,
+  resolveOllamaEmbedEndpoint,
+  resolveOpenAiEmbeddingsEndpoint,
+} from './memory-embedding-url'
 import {
   listMemoryChunksForEmbedding,
   loadCachedChunkEmbeddings,
@@ -24,123 +33,35 @@ import {
   type MemorySemanticScore,
 } from './memory-index-service'
 
-const DEFAULT_SCHEME = 'http:'
-const DEFAULT_HOST = '127.0.0.1'
-const DEFAULT_OPENAI_COMPAT_PORT = 8000
-
-export const DEFAULT_LOCAL_EMBEDDING_BASE_URL = `${DEFAULT_SCHEME}//${DEFAULT_HOST}:${DEFAULT_OPENAI_COMPAT_PORT}/v1`
-export const DEFAULT_LOCAL_EMBEDDING_MODEL = 'bge-m3'
+export {
+  DEFAULT_LOCAL_EMBEDDING_BASE_URL,
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  assertLocalEmbeddingUrl,
+  resolveOllamaEmbedEndpoint,
+  resolveOpenAiEmbeddingsEndpoint,
+}
 export const LOCAL_EMBEDDING_TIMEOUT_MS = 5000
 export const LOCAL_EMBEDDING_MIN_COSINE = 0.25
-
-const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
-const LAN_HOSTNAME_SUFFIXES = ['.local', '.lan', '.internal', '.home.arpa']
+/** 单次 Embedding 请求最多携带的小节文本条数（每批独立超时）。 */
+export const LOCAL_EMBEDDING_BATCH_SIZE = 16
+const LOCAL_EMBEDDING_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 export interface LocalEmbeddingRuntimeConfig {
   enabled: boolean
   baseUrl?: string
   model?: string
+  /** 是否显式允许 OpenAI 兼容端点失败时回退 Ollama `/api/embed`（默认 false）。 */
+  ollamaFallbackEnabled?: boolean
   timeoutMs?: number
   minCosineSimilarity?: number
+  /** 单批最多嵌入的小节文本数（默认 LOCAL_EMBEDDING_BATCH_SIZE）。 */
+  batchSize?: number
   fetchImpl?: typeof fetch
 }
 
 export interface SearchMemoryHybridAsyncOptions extends MemoryHybridSearchOptions {
-  /** 显式覆盖工作区本地/局域网 Embedding 配置（测试或调用方直传用）。 */
+  /** 显式覆盖全局本地/局域网 Embedding 配置（测试或调用方直传用）。 */
   localEmbedding?: LocalEmbeddingRuntimeConfig
-}
-
-function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
-  const parts = hostname.split('.')
-  if (parts.length !== 4) return null
-  const octets: number[] = []
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null
-    const value = Number(part)
-    if (!Number.isInteger(value) || value < 0 || value > 255) return null
-    octets.push(value)
-  }
-  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!]
-}
-
-function isPrivateOrLanHostname(rawHostname: string): boolean {
-  const hostname = rawHostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (!hostname) return false
-  if (ALLOWED_LOOPBACK_HOSTS.has(rawHostname.toLowerCase()) || ALLOWED_LOOPBACK_HOSTS.has(hostname)) {
-    return true
-  }
-
-  // IPv4 私有网段与链路本地网段：127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16
-  const ipv4 = parseIpv4Octets(hostname)
-  if (ipv4) {
-    const [a, b] = ipv4
-    if (a === 127 || a === 10) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 192 && b === 168) return true
-    if (a === 169 && b === 254) return true
-    return false
-  }
-
-  // IPv6 回环、ULA（fc00::/7）与链路本地（fe80::/10）
-  if (hostname.includes(':')) {
-    return (
-      hostname === '::1' ||
-      hostname.startsWith('fc') ||
-      hostname.startsWith('fd') ||
-      hostname.startsWith('fe80:')
-    )
-  }
-
-  // 局域网 mDNS / 内网后缀或无点单段主机名（如 ws-devguet）
-  if (LAN_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix))) {
-    return true
-  }
-  if (!hostname.includes('.') && /^[a-z0-9-]+$/i.test(hostname)) {
-    return true
-  }
-
-  return false
-}
-
-/**
- * 校验并规范化本地 / 同局域网 Embedding 服务地址：
- * 仅允许本机回环或局域网私有地址，禁止公网地址。
- */
-export function assertLocalEmbeddingUrl(rawUrl?: string): string {
-  const trimmed = (rawUrl ?? '').trim()
-  if (!trimmed) return DEFAULT_LOCAL_EMBEDDING_BASE_URL
-
-  let parsed: URL
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    throw new Error('本地/局域网 Embedding 服务地址格式无效，请提供合法的本机或局域网地址')
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Embedding 服务地址仅支持 http 或 https 协议')
-  }
-
-  if (!isPrivateOrLanHostname(parsed.hostname)) {
-    throw new Error('Embedding 语义路仅允许本机回环或同局域网私有地址（如 localhost / 127.0.0.1 / 192.168.x.x / 10.x.x.x），禁止向公网发送记忆正文')
-  }
-
-  const normalizedPath = parsed.pathname.replace(/\/+$/, '')
-  return `${parsed.origin}${normalizedPath}`
-}
-
-/** 根据用户配置的基地址解析 OpenAI 兼容 `/v1/embeddings` 完整端点（避免重复拼接 `/v1`）。 */
-export function resolveOpenAiEmbeddingsEndpoint(normalizedBaseUrl: string): string {
-  const lower = normalizedBaseUrl.toLowerCase()
-  if (lower.endsWith('/embeddings')) return normalizedBaseUrl
-  if (lower.endsWith('/v1')) return `${normalizedBaseUrl}/embeddings`
-  return `${normalizedBaseUrl}/v1/embeddings`
-}
-
-/** 根据用户配置的基地址解析 Ollama `/api/embed` 回退端点。 */
-export function resolveOllamaEmbedEndpoint(normalizedBaseUrl: string): string {
-  const stripped = normalizedBaseUrl.replace(/\/v1(\/embeddings)?$/i, '')
-  return `${stripped}/api/embed`
 }
 
 /** 计算两个等长向量的余弦相似度；维度不匹配或零向量返回 0。 */
@@ -221,11 +142,24 @@ async function fetchJsonWithTimeout(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
+      // 禁止跟随重定向：防止局域网端点用 307/308 把含记忆正文的 POST 转送到公网
+      redirect: 'error',
     })
+    const declaredLength = Number(response.headers?.get?.('content-length') ?? '')
+    if (Number.isFinite(declaredLength) && declaredLength > LOCAL_EMBEDDING_MAX_RESPONSE_BYTES) {
+      throw new Error('本地/局域网 Embedding 响应体过大，已拒绝读取')
+    }
     let payload: unknown = null
     try {
-      payload = await response.json()
-    } catch {
+      const rawBody = await response.text()
+      if (rawBody.length > LOCAL_EMBEDDING_MAX_RESPONSE_BYTES) {
+        throw new Error('本地/局域网 Embedding 响应体过大，已拒绝读取')
+      }
+      payload = rawBody ? JSON.parse(rawBody) : null
+    } catch (parseOrSizeError) {
+      if (parseOrSizeError instanceof Error && parseOrSizeError.message.includes('响应体过大')) {
+        throw parseOrSizeError
+      }
       payload = null
     }
     return { status: response.status, ok: response.ok, payload }
@@ -236,7 +170,8 @@ async function fetchJsonWithTimeout(
 
 /**
  * 调用本机或同局域网 Embedding 服务批量生成文本向量。
- * 默认优先请求 OpenAI 兼容 `/v1/embeddings`；若端点不存在（404）或结构不匹配，则自动回退尝试 Ollama `/api/embed`。
+ * 默认仅请求 OpenAI 兼容 `/v1/embeddings`；只有显式开启 `ollamaFallbackEnabled` 时，
+ * 才会在非 2xx、结构不兼容或网络异常时回退尝试 Ollama `/api/embed`。
  */
 export async function requestLocalEmbeddings(
   texts: string[],
@@ -244,6 +179,7 @@ export async function requestLocalEmbeddings(
     baseUrl?: string
     model?: string
     timeoutMs?: number
+    ollamaFallbackEnabled?: boolean
     fetchImpl?: typeof fetch
   } = {},
 ): Promise<number[][]> {
@@ -255,48 +191,64 @@ export async function requestLocalEmbeddings(
     : LOCAL_EMBEDDING_TIMEOUT_MS
   const fetchImpl = config.fetchImpl ?? fetch
 
-  const openAiUrl = resolveOpenAiEmbeddingsEndpoint(baseUrl)
-  const openAiRes = await fetchJsonWithTimeout(
-    openAiUrl,
-    { model, input: texts },
-    timeoutMs,
-    fetchImpl,
-  )
-  if (openAiRes.ok) {
-    const vectors = parseOpenAiEmbedResponse(openAiRes.payload, texts.length)
-    if (vectors) return vectors
+  let openAiStatus = 0
+  let openAiError: string | undefined
+  try {
+    const openAiRes = await fetchJsonWithTimeout(
+      resolveOpenAiEmbeddingsEndpoint(baseUrl),
+      { model, input: texts },
+      timeoutMs,
+      fetchImpl,
+    )
+    openAiStatus = openAiRes.status
+    if (openAiRes.ok) {
+      const vectors = parseOpenAiEmbedResponse(openAiRes.payload, texts.length)
+      if (vectors) return vectors
+    }
+  } catch (error) {
+    openAiError = error instanceof Error ? error.message : String(error)
   }
 
-  const ollamaUrl = resolveOllamaEmbedEndpoint(baseUrl)
-  const ollamaRes = await fetchJsonWithTimeout(
-    ollamaUrl,
-    { model, input: texts },
-    timeoutMs,
-    fetchImpl,
-  )
-  if (ollamaRes.ok) {
-    const vectors = parseOllamaEmbedResponse(ollamaRes.payload, texts.length)
-    if (vectors) return vectors
+  const openAiDetail = openAiError ?? `状态 ${openAiStatus}`
+  if (config.ollamaFallbackEnabled !== true) {
+    throw new Error(`本地/局域网 Embedding 请求失败（OpenAI 兼容 ${openAiDetail}；Ollama 回退未开启）`)
   }
 
+  let ollamaStatus = 0
+  let ollamaError: string | undefined
+  try {
+    const ollamaRes = await fetchJsonWithTimeout(
+      resolveOllamaEmbedEndpoint(baseUrl),
+      { model, input: texts },
+      timeoutMs,
+      fetchImpl,
+    )
+    ollamaStatus = ollamaRes.status
+    if (ollamaRes.ok) {
+      const vectors = parseOllamaEmbedResponse(ollamaRes.payload, texts.length)
+      if (vectors) return vectors
+    }
+  } catch (error) {
+    ollamaError = error instanceof Error ? error.message : String(error)
+  }
+
+  const ollamaDetail = ollamaError ?? `状态 ${ollamaStatus}`
   throw new Error(
-    `本地/局域网 Embedding 请求失败（OpenAI 兼容状态 ${openAiRes.status}，Ollama 回退状态 ${ollamaRes.status}）`,
+    `本地/局域网 Embedding 请求失败（OpenAI 兼容 ${openAiDetail}，Ollama 回退 ${ollamaDetail}）`,
   )
 }
 
-function resolveWorkspaceEmbeddingConfig(
-  workspaceSlug: string | undefined,
+function resolveGlobalEmbeddingConfig(
   override?: LocalEmbeddingRuntimeConfig,
 ): LocalEmbeddingRuntimeConfig {
   if (override) return override
-  const slug = workspaceSlug?.trim()
-  if (!slug) return { enabled: false }
   try {
-    const settings = getWorkspaceMemorySettings(slug)
+    const settings = getSettings().memoryEmbedding
     return {
-      enabled: settings.localEmbeddingEnabled === true,
-      baseUrl: settings.localEmbeddingBaseUrl,
-      model: settings.localEmbeddingModel,
+      enabled: settings?.enabled === true,
+      ollamaFallbackEnabled: settings?.ollamaFallbackEnabled === true,
+      baseUrl: settings?.baseUrl,
+      model: settings?.model,
     }
   } catch {
     return { enabled: false }
@@ -305,7 +257,7 @@ function resolveWorkspaceEmbeddingConfig(
 
 /**
  * 异步混合记忆检索：
- * - 当工作区未开启本地/局域网 Embedding（默认）时，零开销直接委托 `searchMemoryHybrid`。
+ * - 当全局未开启本地/局域网 Embedding（默认）时，零开销直接委托 `searchMemoryHybrid`。
  * - 开启后，通过 OpenAI 兼容本地/局域网服务计算查询向量与未缓存小节向量，命中 SQLite 向量缓存后注入第 3 路 `semanticScorer`，
  *   与词法 + FTS5 + 局部图扩散无缝融合；任何网络/超时/服务未启动异常均自动降级。
  */
@@ -318,13 +270,19 @@ export async function searchMemoryHybridAsync(
   const trimmed = query.trim()
   if (!trimmed) return []
 
-  const runtimeConfig = resolveWorkspaceEmbeddingConfig(workspaceSlug, options?.localEmbedding)
+  const runtimeConfig = resolveGlobalEmbeddingConfig(options?.localEmbedding)
   if (!runtimeConfig.enabled) {
     return searchMemoryHybrid(trimmed, workspaceSlug, limit, options)
   }
 
   try {
     const model = (runtimeConfig.model ?? '').trim() || DEFAULT_LOCAL_EMBEDDING_MODEL
+    const baseUrl = assertLocalEmbeddingUrl(runtimeConfig.baseUrl)
+    // 缓存键带上端点标识：同名模型换服务地址后不复用旧服务产生的向量
+    const cacheModelId = `${model}@${baseUrl}`
+    const batchSize = typeof runtimeConfig.batchSize === 'number' && runtimeConfig.batchSize > 0
+      ? Math.max(1, Math.floor(runtimeConfig.batchSize))
+      : LOCAL_EMBEDDING_BATCH_SIZE
     const dbOptions = {
       ...(options?.dbPath ? { dbPath: options.dbPath } : {}),
       ...(options?.openDatabase ? { openDatabase: options.openDatabase } : {}),
@@ -336,45 +294,70 @@ export async function searchMemoryHybridAsync(
     }
 
     const chunkHashes = chunks.map((chunk) => computeChunkContentHash(chunk))
-    const cachedMap = loadCachedChunkEmbeddings(model, chunkHashes, dbOptions)
+    const cachedMap = loadCachedChunkEmbeddings(cacheModelId, chunkHashes, dbOptions)
 
     const missingIndices: number[] = []
     const missingTexts: string[] = []
-    const seenMissingHash = new Map<string, number>()
+    const seenMissingHash = new Set<string>()
     for (let i = 0; i < chunks.length; i += 1) {
       const hash = chunkHashes[i]!
       if (cachedMap.has(hash) || seenMissingHash.has(hash)) continue
-      seenMissingHash.set(hash, missingIndices.length)
+      seenMissingHash.add(hash)
       missingIndices.push(i)
       const chunk = chunks[i]!
       const text = chunk.heading ? `${chunk.heading}\n${chunk.content}` : chunk.content
       missingTexts.push(text.slice(0, 2000))
     }
 
-    const batchInputs = [trimmed, ...missingTexts]
-    const vectors = await requestLocalEmbeddings(batchInputs, {
-      baseUrl: runtimeConfig.baseUrl,
+    // 分批请求：每批独立超时并即时落盘缓存，避免大工作区单请求超时导致永久降级
+    let queryVector: number[] | undefined
+    const requestConfig = {
+      baseUrl,
       model,
       timeoutMs: runtimeConfig.timeoutMs,
+      ollamaFallbackEnabled: runtimeConfig.ollamaFallbackEnabled === true,
       fetchImpl: runtimeConfig.fetchImpl,
-    })
+    }
+    const pendingEntries: Array<{ contentHash: string; vector: number[] }> = []
+    let batchStart = 0
+    let firstBatch = true
+    while (firstBatch || batchStart < missingTexts.length) {
+      firstBatch = false
+      const batchIndices = missingIndices.slice(batchStart, batchStart + batchSize)
+      const batchTexts = missingTexts.slice(batchStart, batchStart + batchSize)
+      batchStart += batchSize
+      const includeQuery = queryVector === undefined
+      const inputs = includeQuery ? [trimmed, ...batchTexts] : batchTexts
+      try {
+        const vectors = await requestLocalEmbeddings(inputs, requestConfig)
+        const offset = includeQuery ? 1 : 0
+        if (includeQuery) {
+          const firstVector = vectors[0]
+          if (!firstVector || firstVector.length === 0) break
+          queryVector = firstVector
+        }
+        for (let j = 0; j < batchIndices.length; j += 1) {
+          const chunkIdx = batchIndices[j]!
+          const vec = vectors[offset + j]
+          if (!vec || vec.length === 0) continue
+          const hash = chunkHashes[chunkIdx]!
+          cachedMap.set(hash, vec)
+          pendingEntries.push({ contentHash: hash, vector: vec })
+        }
+        if (pendingEntries.length > 0) {
+          saveCachedChunkEmbeddings(cacheModelId, pendingEntries, dbOptions)
+          pendingEntries.length = 0
+        }
+      } catch (batchError) {
+        if (queryVector === undefined) throw batchError
+        // 后续批次失败：保留已成功批次的向量缓存，本次用已有缓存尽量召回
+        console.warn('[MemoryEmbedding] 本地/局域网 Embedding 后续批次失败，已使用已缓存向量:', batchError)
+        break
+      }
+    }
 
-    const queryVector = vectors[0]
     if (!queryVector || queryVector.length === 0) {
       return searchMemoryHybrid(trimmed, workspaceSlug, limit, options)
-    }
-
-    const newlyComputed: Array<{ contentHash: string; vector: number[] }> = []
-    for (let j = 0; j < missingIndices.length; j += 1) {
-      const chunkIdx = missingIndices[j]!
-      const hash = chunkHashes[chunkIdx]!
-      const vec = vectors[j + 1]
-      if (!vec || vec.length === 0) continue
-      cachedMap.set(hash, vec)
-      newlyComputed.push({ contentHash: hash, vector: vec })
-    }
-    if (newlyComputed.length > 0) {
-      saveCachedChunkEmbeddings(model, newlyComputed, dbOptions)
     }
 
     const minCosine = typeof runtimeConfig.minCosineSimilarity === 'number'
@@ -385,7 +368,7 @@ export async function searchMemoryHybridAsync(
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i]!
       const vec = cachedMap.get(chunkHashes[i]!)
-      if (!vec) continue
+      if (!vec || vec.length !== queryVector.length) continue
       const sim = cosineSimilarity(queryVector, vec)
       if (sim >= minCosine) {
         semanticScores.push({

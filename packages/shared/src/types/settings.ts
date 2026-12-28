@@ -9,6 +9,7 @@ import type { EnvironmentCheckResult } from './environment'
 import type { FeishuSessionMirrorSettings } from './feishu'
 import type { TerminalProfile } from './terminal'
 import type { WindowsShellPreference } from './runtime'
+import type { MemoryEmbeddingSettings } from './memory'
 
 export type { LiveCompactMode, LiveCompactPenroPreset, LiveCompactAppendOnlyGuard }
 
@@ -456,6 +457,8 @@ export interface AppSettings {
   browserRiskDisclaimerVersion?: number
   /** Todo、日程与 Obsidian 的可见性和 Agent 工具注入开关，默认全部开启。 */
   productivityTools: ProductivityToolsSettings
+  /** 全局（所有项目共用）可选本地/局域网 Embedding 语义路设置；缺省关闭。 */
+  memoryEmbedding?: MemoryEmbeddingSettings
   /**
    * 全局禁用的用户级 Skills（~/.AGENTS/skills）slug 名单，跨工作区生效。
    * 只影响 Agent 运行时的 Skill 注入，不改动用户目录磁盘内容。

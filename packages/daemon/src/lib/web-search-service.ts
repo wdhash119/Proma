@@ -1,192 +1,217 @@
 /**
- * WebSearch：无密钥的公开网页检索。
+ * WebSearch：多引擎联网检索的兼容 facade。
  *
- * 不使用任何 Proma 服务，也不要求用户配置 API Key：默认走 DuckDuckGo 的
- * HTML 端点（服务端渲染、无 JS 依赖），解析出标题/链接/摘要。
+ * 真实实现位于 ./web-search/（多引擎适配器 + 降级链 + 熔断 + 缓存 + 代理策略）；
+ * 本文件保留历史导出（searchWeb / formatWebSearchOutcome / parseDuckDuckGoHtml /
+ * resolveDuckDuckGoHref / defaultFetcher），避免调用方与既有测试失效。
  *
  * 取舍说明：
- * - 结果质量与稳定性不如付费搜索 API，命中差时应改用受管浏览器打开来源页核对；
- * - 端点被限流或结构变化时返回可读错误，而不是静默返回空结果；
- * - 详情要留在来源页上，因此不做二次抓取（那是 WebFetch 的职责）。
+ * - 零配置默认可用：未配置任何 API Key 时按降级链走 DuckDuckGo → Bing（均为公开端点）；
+ * - 配置 API Key / SearXNG 后优先使用更稳定的引擎，失败自动降级并记录 triedProviders；
+ * - 端点被限流或结构变化时返回可读错误与替代建议，不再静默返回空结果；
+ * - 详情留在来源页上，不做二次抓取（那是 WebFetch 的职责）。
  */
 
-import { decodeHtmlEntities } from './html-entities'
-import { readBoundedBody } from './response-body-reader'
-import { onAbort as attachAbort } from './abort-utils'
-import { normalizeFetchUrl } from './web-fetch-service'
+import {
+  WEB_SEARCH_ERROR_CODE_LABELS,
+  WEB_SEARCH_PROVIDER_IDS,
+  WEB_SEARCH_PROVIDER_LABELS,
+  type WebSearchErrorCode,
+  type WebSearchOutcome,
+  type WebSearchProviderId,
+  type WebSearchTestResult,
+  type WebSearchTimeRange,
+  type WebSearchTopic,
+  type WebSearchTriedProvider,
+} from '@proma/shared'
+import { getEffectiveProxyUrl } from './proxy-settings-service'
+import { getWebSearchRuntimeConfig } from './web-search-settings-service'
+import { normalizeWebSearchRequest, validateWebSearchQuery } from './web-search/normalize'
+import { describeTriedProvider, runWebSearch } from './web-search/router'
+import { defaultFetcher, parseDuckDuckGoHtml, resolveDuckDuckGoHref } from './web-search/providers/duckduckgo'
+import type { NormalizedWebSearchRequest, WebSearchRuntimeConfig } from './web-search/types'
 
-const SEARCH_TIMEOUT_MS = 15_000
-const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-const DEFAULT_COUNT = 10
-const MAX_COUNT = 50
-const USER_AGENT = 'Mozilla/5.0 (compatible; Proma/1.0; +https://proma.cool) WebSearch'
+export { defaultFetcher, parseDuckDuckGoHtml, resolveDuckDuckGoHref }
+export type {
+  WebSearchItem,
+  WebSearchOutcome,
+  WebSearchOutcomeFailure,
+  WebSearchOutcomeSuccess,
+  WebSearchProviderId,
+  WebSearchRequest,
+  WebSearchTimeRange,
+  WebSearchTriedProvider,
+} from '@proma/shared'
 
-interface WebSearchItem {
-  title: string
-  url: string
-  snippet?: string
-}
-
-interface WebSearchSuccess {
-  ok: true
-  query: string
-  resultCount: number
-  results: WebSearchItem[]
-  note?: string
-}
-
-interface WebSearchFailure {
-  ok: false
-  query: string
-  error: string
-  hint?: string
-}
-
-type WebSearchOutcome = WebSearchSuccess | WebSearchFailure
-
-interface WebSearchOptions {
+export interface WebSearchOptions {
   count?: number
   signal?: AbortSignal
-  /** 仅供测试：替换底层抓取实现。 */
+  /** 仅供测试：替换 DuckDuckGo 的 HTML 抓取实现（此时只走 DuckDuckGo、不读缓存） */
   fetcher?: (url: string, signal?: AbortSignal) => Promise<string>
+  /** 时间范围：day / week / month / year */
+  timeRange?: WebSearchTimeRange
+  /** 内容类型：general / news / docs */
+  topic?: WebSearchTopic
+  /** 只在这些域名内搜索 */
+  includeDomains?: string[]
+  /** 排除这些域名 */
+  excludeDomains?: string[]
+  language?: string
+  /** 指定引擎（单引擎，不走降级链） */
+  provider?: WebSearchProviderId
+  /** 跳过进程内查询缓存（连通性诊断用） */
+  bypassCache?: boolean
 }
 
-function decodeEntities(input: string): string {
-  return decodeHtmlEntities(input)
-}
-
-function stripTags(input: string): string {
-  return input.replace(/<[^>]+>/g, '')
-}
-
-function cleanText(input: string): string {
-  return decodeEntities(stripTags(input)).replace(/\s+/g, ' ').trim()
+/** 兼容旧版单 fetcher 注入：只启用 DuckDuckGo，且直连（不触碰真实网络与代理）。 */
+function createLegacyDuckDuckGoConfig(): WebSearchRuntimeConfig {
+  const providers = {} as WebSearchRuntimeConfig['providers']
+  for (const id of WEB_SEARCH_PROVIDER_IDS) {
+    providers[id] = {
+      enabled: id === 'duckduckgo',
+      credentials: {},
+      proxyMode: id === 'duckduckgo' ? 'direct' : 'inherit',
+    }
+  }
+  return {
+    primaryProvider: 'auto',
+    fallbackOrder: ['duckduckgo'],
+    providers,
+  }
 }
 
 /**
- * DuckDuckGo 的跳转链接形如 `//duckduckgo.com/l/?uddg=<encoded>&rut=...`，
- * 需要解出真实地址；直链原样返回。
+ * 执行一次检索；`note` 用于说明「确实没有结果」而不是报错。
  */
-export function resolveDuckDuckGoHref(href: string): string | null {
-  const value = decodeEntities(href.trim())
-  if (!value) return null
-  const absolute = value.startsWith('//') ? `https:${value}` : value
-  try {
-    const url = new URL(absolute, 'https://duckduckgo.com')
-    if (url.pathname === '/l/' || url.pathname === '/l') {
-      const target = url.searchParams.get('uddg')
-      return target ? normalizeFetchUrl(target)?.toString() ?? null : null
-    }
-    return normalizeFetchUrl(url.toString())?.toString() ?? null
-  } catch {
-    return null
-  }
-}
-
-/** 解析 DuckDuckGo HTML 结果页。结构变化时返回空数组，由调用方转成可读提示。 */
-export function parseDuckDuckGoHtml(html: string, count: number): WebSearchItem[] {
-  const results: WebSearchItem[] = []
-  const seen = new Set<string>()
-
-  const blockPattern = /<div\b[^>]*class="[^"]*\bresult\b[^"]*"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/gi
-  const blocks = html.match(blockPattern) ?? [html]
-
-  for (const block of blocks) {
-    const link = /<a\b([^>]*)>([\s\S]*?)<\/a\s*>/i.exec(block)
-    if (!link) continue
-    const hrefMatch = /\bhref\s*=\s*("([^"]*)"|'([^']*)')/i.exec(link[1] ?? '')
-    const href = hrefMatch?.[2] ?? hrefMatch?.[3] ?? ''
-    const url = resolveDuckDuckGoHref(href)
-    if (!url || seen.has(url)) continue
-
-    const title = cleanText(link[2] ?? '')
-    if (!title) continue
-
-    const snippetMatch = /class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i.exec(block)
-    const snippet = snippetMatch?.[1] ? cleanText(snippetMatch[1]) : undefined
-
-    seen.add(url)
-    results.push({ title, url, ...(snippet ? { snippet } : {}) })
-    if (results.length >= count) break
-  }
-
-  return results
-}
-
-/** 默认抓取实现；导出供测试注入已取消 signal 与大体积流。 */
-export async function defaultFetcher(url: string, signal?: AbortSignal): Promise<string> {
-  // 调用方传入的 signal 可能已经 aborted，此时 addEventListener 不会再触发，
-  // 必须在发起 fetch 前直接早退，避免搜索照常下载。
-  if (signal?.aborted) throw new Error('检索已取消')
-
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS)
-  const onAbort = (): void => controller.abort()
-  if (signal) attachAbort(signal, onAbort)
-
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'user-agent': USER_AGENT,
-        accept: 'text/html,application/xhtml+xml',
-        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      },
-    })
-    if (!response.ok) {
-      throw new Error(`搜索服务返回 HTTP ${response.status}`)
-    }
-    // 边读边停：超过 2 MiB 立即切尾并取消 reader，不再完整缓冲整页。
-    const body = await readBoundedBody(response, MAX_RESPONSE_BYTES)
-    return new TextDecoder('utf-8').decode(body.bytes)
-  } finally {
-    clearTimeout(timeout)
-    signal?.removeEventListener('abort', onAbort)
-  }
-}
-
-/** 执行一次检索；`note` 用于说明「确实没有结果」而不是报错。 */
 export async function searchWeb(query: string, options: WebSearchOptions = {}): Promise<WebSearchOutcome> {
-  const trimmed = query.trim()
-  if (!trimmed) return { ok: false, query, error: 'query 不能为空。' }
-  if (trimmed.length > 128) return { ok: false, query, error: 'query 最多 128 个字符。' }
-
-  const count = Math.min(Math.max(1, Math.round(options.count ?? DEFAULT_COUNT)), MAX_COUNT)
-  const fetcher = options.fetcher ?? defaultFetcher
-  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(trimmed)}`
-
-  try {
-    const html = await fetcher(url, options.signal)
-    const results = parseDuckDuckGoHtml(html, count)
-    if (results.length === 0) {
-      return {
-        ok: true,
-        query: trimmed,
-        resultCount: 0,
-        results: [],
-        note: '没有解析到结果。可以换更宽的查询词、去掉过严的运算符，或改用受管浏览器打开来源页。',
-      }
-    }
-    return { ok: true, query: trimmed, resultCount: results.length, results }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+  const trimmed = typeof query === 'string' ? query.trim() : ''
+  const validationError = validateWebSearchQuery(trimmed)
+  if (validationError) {
     return {
       ok: false,
       query: trimmed,
-      error: `检索失败：${message}`,
-      hint: '公开搜索端点可能被限流或不可达；改用受管浏览器打开搜索引擎或来源页核对。',
+      errorCode: 'invalid_query',
+      error: validationError,
+      triedProviders: [],
     }
   }
+
+  const baseRequest = normalizeWebSearchRequest({
+    query: trimmed,
+    count: options.count,
+    timeRange: options.timeRange,
+    topic: options.topic,
+    includeDomains: options.includeDomains,
+    excludeDomains: options.excludeDomains,
+    language: options.language,
+    provider: options.provider,
+  })
+  const request: NormalizedWebSearchRequest = options.signal
+    ? { ...baseRequest, signal: options.signal }
+    : baseRequest
+
+  // 旧版注入路径：只走 DuckDuckGo，不读磁盘设置也不查询全局代理。
+  if (options.fetcher) {
+    return runWebSearch(request, {
+      runtimeConfig: createLegacyDuckDuckGoConfig(),
+      legacyDuckDuckGoFetcher: options.fetcher,
+      bypassCache: true,
+    })
+  }
+
+  const runtimeConfig = getWebSearchRuntimeConfig()
+  let globalProxyUrl: string | undefined
+  try {
+    globalProxyUrl = await getEffectiveProxyUrl()
+  } catch {
+    globalProxyUrl = undefined
+  }
+
+  return runWebSearch(request, {
+    runtimeConfig,
+    ...(globalProxyUrl ? { globalProxyUrl } : {}),
+    ...(options.bypassCache ? { bypassCache: true } : {}),
+  })
 }
 
-/** 给模型看的文本形式；成功时是逐条编号的列表。 */
+function formatTriedEntries(tried: WebSearchTriedProvider[]): string {
+  return tried.map((entry) => describeTriedProvider(entry)).join('；')
+}
+
+/** 给模型看的文本形式；成功时附带来源引擎/耗时/降级说明，失败时列出尝试过的引擎与原因。 */
 export function formatWebSearchOutcome(outcome: WebSearchOutcome): string {
-  if (!outcome.ok) return `${outcome.error}${outcome.hint ? `\n${outcome.hint}` : ''}`
-  if (outcome.results.length === 0) return outcome.note ?? '没有结果。'
+  if (!outcome.ok) {
+    const lines = [outcome.error]
+    if (outcome.triedProviders.length > 0) {
+      lines.push(`[尝试引擎] ${formatTriedEntries(outcome.triedProviders)}`)
+    }
+    if (outcome.hint) lines.push(outcome.hint)
+    return lines.join('\n')
+  }
+
+  if (outcome.results.length === 0) {
+    return outcome.note ?? '没有结果。'
+  }
+
+  const providerLabel = WEB_SEARCH_PROVIDER_LABELS[outcome.provider] ?? outcome.provider
+  const okEntry = [...outcome.triedProviders].reverse().find((entry) => entry.status === 'ok')
+  const meta: string[] = [
+    `[来源引擎: ${providerLabel}${okEntry ? ` · 耗时 ${okEntry.durationMs}ms` : ''}${outcome.cached ? ' · 缓存命中' : ''}]`,
+  ]
+  if (outcome.fallbackUsed) {
+    const previous = outcome.triedProviders.filter((entry) => entry.status !== 'ok')
+    if (previous.length > 0) meta.push(`[降级说明] 已跳过 ${formatTriedEntries(previous)}`)
+  }
+
   const lines = outcome.results.map((item, index) => {
     const parts = [`${index + 1}. ${item.title}`, `   ${item.url}`]
     if (item.snippet) parts.push(`   ${item.snippet}`)
+    const extra: string[] = []
+    if (item.source) extra.push(`来源: ${item.source}`)
+    if (item.publishedAt) extra.push(`发布: ${item.publishedAt}`)
+    if (extra.length > 0) parts.push(`   ${extra.join(' · ')}`)
     return parts.join('\n')
   })
-  return lines.join('\n\n')
+
+  return `${meta.join('\n')}\n\n${lines.join('\n\n')}`
+}
+
+/** 设置页「测试搜索」：走完整降级链并跳过缓存，返回耗时、命中条数与是否降级。 */
+export async function testWebSearchConnection(query?: string): Promise<WebSearchTestResult> {
+  const trimmed = typeof query === 'string' && query.trim() ? query.trim() : 'Proma 桌面 Agent'
+  const startedAt = Date.now()
+  const outcome = await searchWeb(trimmed, { count: 3, bypassCache: true })
+  const triedDuration = outcome.triedProviders.reduce((sum, entry) => sum + entry.durationMs, 0)
+  const durationMs = triedDuration > 0 ? triedDuration : Math.max(0, Date.now() - startedAt)
+
+  if (outcome.ok) {
+    return {
+      ok: true,
+      query: outcome.query,
+      provider: outcome.provider,
+      durationMs,
+      resultCount: outcome.resultCount,
+      fallbackUsed: outcome.fallbackUsed === true,
+      ...(outcome.cached ? { cached: true } : {}),
+      triedProviders: outcome.triedProviders,
+      sampleResults: outcome.results.slice(0, 3),
+    }
+  }
+
+  return {
+    ok: false,
+    query: outcome.query,
+    durationMs,
+    resultCount: 0,
+    fallbackUsed: outcome.triedProviders.length > 1,
+    triedProviders: outcome.triedProviders,
+    errorCode: outcome.errorCode,
+    error: outcome.error,
+    sampleResults: [],
+  }
+}
+
+/** 供设置页与测试引用的错误码中文标签。 */
+export function describeWebSearchErrorCode(code: WebSearchErrorCode): string {
+  return WEB_SEARCH_ERROR_CODE_LABELS[code] ?? code
 }

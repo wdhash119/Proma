@@ -36,6 +36,12 @@ import { release as osRelease } from 'node:os'
 import { createHash } from 'node:crypto'
 import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, normalizeDelegationPolicy, COMPUTER_USE_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, MEMORY_IPC_CHANNELS, PLANNING_CONFLICT_ERROR, MAX_ATTACHMENT_SIZE, normalizePathForCompare, removeMcpServerFromConfig, TERMINAL_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS, EXTERNAL_API_IPC_CHANNELS, DIAGNOSTICS_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, QUICK_TASK_IPC_CHANNELS, VOICE_DICTATION_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS, DATA_ROOT_IPC_CHANNELS } from '../types'
+import { WEB_SEARCH_IPC_CHANNELS } from '@proma/shared'
+import type {
+  WebSearchSettingsUpdate,
+  WebSearchSettingsView,
+  WebSearchTestResult,
+} from '@proma/shared'
 import type {
   QuickTaskSubmitInput,
   VoiceDictationAudioChunkInput,
@@ -5491,6 +5497,33 @@ export function registerIpcHandlers(): void {
     async (): Promise<Record<string, boolean>> => {
       const { getGlobalShortcutRegistrationStatus } = await import('./lib/global-shortcut-service')
       return getGlobalShortcutRegistrationStatus()
+    }
+  )
+
+  // ===== 联网搜索 =====
+
+  ipcMain.handle(
+    WEB_SEARCH_IPC_CHANNELS.GET_SETTINGS,
+    async (): Promise<WebSearchSettingsView> => {
+      const { getWebSearchSettings } = await import('@proma/daemon/lib/web-search-settings-service')
+      // 只返回视图（hasApiKey + 脱敏后缀），绝不向渲染进程暴露明文密钥。
+      return getWebSearchSettings()
+    }
+  )
+
+  ipcMain.handle(
+    WEB_SEARCH_IPC_CHANNELS.UPDATE_SETTINGS,
+    async (_, updates: WebSearchSettingsUpdate): Promise<WebSearchSettingsView> => {
+      const { updateWebSearchSettings } = await import('@proma/daemon/lib/web-search-settings-service')
+      return updateWebSearchSettings(updates ?? {})
+    }
+  )
+
+  ipcMain.handle(
+    WEB_SEARCH_IPC_CHANNELS.TEST_SEARCH,
+    async (_, query?: string): Promise<WebSearchTestResult> => {
+      const { testWebSearchConnection } = await import('@proma/daemon/lib/web-search-service')
+      return testWebSearchConnection(typeof query === 'string' ? query : undefined)
     }
   )
 

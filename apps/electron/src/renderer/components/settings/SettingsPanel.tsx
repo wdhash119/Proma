@@ -26,6 +26,7 @@ import {
   Brain,
   Monitor,
   Layers,
+  Search,
 } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ShortcutKeycaps } from "@/components/shortcuts/ShortcutKeycaps";
@@ -68,6 +69,7 @@ const PersonaSettings = lazyNamed(() => import('./PersonaSettings'), 'PersonaSet
 const BotHubSettings = lazyNamed(() => import('./BotHubSettings'), 'BotHubSettings')
 const ShortcutSettings = lazyNamed(() => import('./ShortcutSettings'), 'ShortcutSettings')
 const VoiceInputSettings = lazyNamed(() => import('./VoiceInputSettings'), 'VoiceInputSettings')
+const SearchSettings = lazyNamed(() => import('./SearchSettings'), 'SearchSettings')
 const DataManagementSettings = lazyNamed(() => import('./DataManagementSettings'), 'DataManagementSettings')
 const OnboardingSettings = lazyNamed(() => import('./OnboardingSettings'), 'OnboardingSettings')
 const MemorySettings = lazyNamed(() => import('./MemorySettings'), 'MemorySettings')
@@ -87,6 +89,7 @@ const TAB_PRELOADERS: Partial<Record<SettingsTab, () => Promise<unknown>>> = {
   bots: () => import('./BotHubSettings'),
   shortcuts: () => import('./ShortcutSettings'),
   'voice-input': () => import('./VoiceInputSettings'),
+  search: () => import('./SearchSettings'),
   storage: () => import('./DataManagementSettings'),
   onboarding: () => import('./OnboardingSettings'),
 }
@@ -148,6 +151,12 @@ const VOICE_INPUT_TAB: TabItem = {
   label: "语音输入",
   icon: <Mic size={16} />,
 };
+/** 联网搜索设置：多引擎、密钥、代理策略与连通性诊断 */
+const SEARCH_TAB: TabItem = {
+  id: "search",
+  label: "联网搜索",
+  icon: <Search size={16} />,
+};
 /** 尾部 Tabs */
 const TAIL_TABS: TabItem[] = [
   { id: "storage", label: "数据管理", icon: <Database size={16} /> },
@@ -185,6 +194,8 @@ function renderTabContent(tab: SettingsTab): React.ReactElement {
       return <ShortcutSettings />;
     case "voice-input":
       return <VoiceInputSettings />;
+    case "search":
+      return <SearchSettings />;
     case "storage":
       return <DataManagementSettings />;
     case "onboarding":
@@ -309,6 +320,7 @@ export function SettingsPanel({
     return [
       ...BASE_TABS,
       VOICE_INPUT_TAB,
+      SEARCH_TAB,
       BOTS_TAB,
       SHORTCUTS_TAB,
       ...TAIL_TABS,

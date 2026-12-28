@@ -48,6 +48,8 @@ export interface ToolResultData {
   isError?: boolean
   /** 输出截断且完整输出未能落盘时的原因；仅当该消息只携带一个 tool_result 时才归属于它 */
   fullOutputError?: string
+  /** 工具结果的结构化 details（来自 tool_use_result）；仅当消息只携带一个 tool_result 时透传 */
+  details?: unknown
 }
 
 interface SubAgentMeta {
@@ -94,9 +96,11 @@ function buildMessageToolLookupContribution(msg: SDKMessage): MessageToolLookupC
 
     const toolResultBlocks = contentBlocks.filter((block) => block.type === 'tool_result')
     // 一条消息里带多个 tool_result 时，tool_use_result 无法确定属于哪一个，宁可不猜。
-    const fullOutputError = toolResultBlocks.length === 1
+    const singleToolResult = toolResultBlocks.length === 1
+    const fullOutputError = singleToolResult
       ? readBashFullOutputError(userMsg.tool_use_result)
       : undefined
+    const details = singleToolResult ? userMsg.tool_use_result : undefined
     for (const block of toolResultBlocks) {
       const resultBlock = block as SDKToolResultBlock
       if (!resultBlock.tool_use_id) continue
@@ -106,6 +110,7 @@ function buildMessageToolLookupContribution(msg: SDKMessage): MessageToolLookupC
           result: extractToolResultText(resultBlock.content),
           isError: resultBlock.is_error,
           fullOutputError,
+          ...(details !== undefined ? { details } : {}),
         },
       })
     }
@@ -718,6 +723,7 @@ const ToolUseBlock = React.memo(function ToolUseBlock({
               input={block.input}
               result={resultText}
               isError={isError}
+              details={toolResult?.details}
               basePath={basePath}
               onExpandedChange={setResultFullyExpanded}
             />

@@ -50,6 +50,8 @@ describe('工具查找索引（增量缓存入口）', () => {
       result: 'line1\nline2',
       isError: false,
       fullOutputError: 'disk full',
+      // 单条 tool_result 时透传结构化 tool_use_result，供工具渲染器展示 details
+      details: { fullOutputError: 'disk full' },
     })
     expect(toolResults.get('call-multi-a')).toEqual({
       result: 'part A\npart B',

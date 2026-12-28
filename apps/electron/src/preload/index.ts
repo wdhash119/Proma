@@ -6,7 +6,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS, EXTERNAL_API_IPC_CHANNELS, DIAGNOSTICS_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, AGENT_IPC_CHANNELS, STEWARD_IPC_CHANNELS, STEWARD_PROJECT_IPC_CHANNELS, STEWARD_RELAY_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, PERSONA_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, TERMINAL_IPC_CHANNELS, MEMORY_IPC_CHANNELS, COMPUTER_USE_IPC_CHANNELS, CHANGE_REQUESTS_IPC_CHANNELS, SSH_IPC_CHANNELS, EXTERNAL_API_IPC_CHANNELS, DIAGNOSTICS_IPC_CHANNELS, WEB_SEARCH_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS } from '../types'
 import type {
   RuntimeStatus,
@@ -255,6 +255,9 @@ import type {
   MemoryGraphProposeLinksResult,
   MemoryEmbeddingSettings,
   MemoryEmbeddingSettingsPatch,
+  WebSearchSettingsUpdate,
+  WebSearchSettingsView,
+  WebSearchTestResult,
 } from '@proma/shared'
 
 /**
@@ -1215,6 +1218,15 @@ export interface ElectronAPI {
   onQuickTaskFocus: (callback: () => void) => () => void
   /** 订阅快速任务打开会话事件（主窗口接收，由渲染进程负责创建会话） */
   onQuickTaskOpenSession: (callback: (data: QuickTaskOpenSessionData) => void) => () => void
+
+  // ===== 联网搜索 =====
+
+  /** 获取联网搜索设置（不含明文密钥，只暴露 hasApiKey 与脱敏后缀） */
+  getWebSearchSettings: () => Promise<WebSearchSettingsView>
+  /** 更新联网搜索设置 */
+  updateWebSearchSettings: (updates: WebSearchSettingsUpdate) => Promise<WebSearchSettingsView>
+  /** 一键测试搜索连通性（走完整降级链） */
+  testWebSearchConnection: (query?: string) => Promise<WebSearchTestResult>
 
   // ===== 语音输入 =====
 
@@ -2768,6 +2780,20 @@ const electronAPI: ElectronAPI = {
     const listener = (_: unknown, data: QuickTaskOpenSessionData): void => callback(data)
     ipcRenderer.on('quick-task:open-session', listener)
     return () => { ipcRenderer.removeListener('quick-task:open-session', listener) }
+  },
+
+  // ===== 联网搜索 =====
+
+  getWebSearchSettings: () => {
+    return ipcRenderer.invoke(WEB_SEARCH_IPC_CHANNELS.GET_SETTINGS)
+  },
+
+  updateWebSearchSettings: (updates: WebSearchSettingsUpdate) => {
+    return ipcRenderer.invoke(WEB_SEARCH_IPC_CHANNELS.UPDATE_SETTINGS, updates)
+  },
+
+  testWebSearchConnection: (query?: string) => {
+    return ipcRenderer.invoke(WEB_SEARCH_IPC_CHANNELS.TEST_SEARCH, query)
   },
 
   // ===== 语音输入 =====

@@ -299,6 +299,15 @@ export function getProxySettingsPath(): string {
 }
 
 /**
+ * 获取联网搜索配置文件路径
+ *
+ * @returns ~/.proma/web-search-settings.json
+ */
+export function getWebSearchSettingsPath(): string {
+  return join(getConfigDir(), 'web-search-settings.json')
+}
+
+/**
  * 获取系统提示词配置文件路径
  *
  * @returns ~/.proma/system-prompts.json

@@ -4,6 +4,7 @@
  * 完全本地实现，不经过任何 Proma 服务，也不引入额外依赖：
  * - 只接受 http/https 且不带账号密码的 URL；
  * - 跟随有限次重定向，整体有超时与体积上限；
+ * - 继承 Proma 全局代理（getEffectiveProxyUrl + createManagedProxyFetch，finally 中 close）；
  * - HTML 走 htmlToMarkdown，纯文本与 Markdown 原样返回；
  * - 其它类型（二进制、PDF 等）返回可读错误，交给浏览器或本地工具处理。
  */
@@ -11,6 +12,8 @@
 import { extractHtmlTitle, htmlToMarkdown } from './html-to-markdown'
 import { decodeResponseBody, readBoundedBody } from './response-body-reader'
 import { onAbort as attachAbort } from './abort-utils'
+import { createManagedProxyFetch, type ManagedProxyFetch } from './proxy-fetch'
+import { getEffectiveProxyUrl } from './proxy-settings-service'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 const MAX_BYTES = 3 * 1024 * 1024
@@ -80,12 +83,23 @@ export async function fetchPageAsMarkdown(input: string, options: WebFetchOption
   const onAbort = (): void => controller.abort()
   if (options.signal) attachAbort(options.signal, onAbort)
 
+  let managed: ManagedProxyFetch | undefined
   try {
+    // 与 WebSearch 一致：继承 Proma 全局代理；未启用代理时等价于直连全局 fetch。
+    let proxyUrl: string | undefined
+    try {
+      proxyUrl = await getEffectiveProxyUrl()
+    } catch {
+      proxyUrl = undefined
+    }
+    managed = createManagedProxyFetch(proxyUrl)
+    const fetchImpl = managed.fetch
+
     let current = url
     let response: Response | undefined
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      response = await fetch(current, {
+      response = await fetchImpl(current, {
         redirect: 'manual',
         signal: controller.signal,
         headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5' },
@@ -169,6 +183,7 @@ export async function fetchPageAsMarkdown(input: string, options: WebFetchOption
   } finally {
     clearTimeout(timeout)
     options.signal?.removeEventListener('abort', onAbort)
+    if (managed) await managed.close().catch(() => undefined)
   }
 }
 

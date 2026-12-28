@@ -95,3 +95,4 @@ export * from './external-api'
 // 应用设置与用户档案（M5 从 apps/electron/src/types 迁入）
 export * from './settings'
 export * from './user-profile'
+export * from './web-search'

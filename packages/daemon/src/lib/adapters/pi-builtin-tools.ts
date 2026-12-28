@@ -44,6 +44,12 @@ import { getMainRepoRoot, listWorktrees, normalizeGitRoot } from '../git-diff-se
 import { isAgentWorktreeBindingAuthorized } from '../worktree-authorization'
 import { fetchPageAsMarkdown, formatWebFetchOutcome } from '../web-fetch-service'
 import { formatWebSearchOutcome, searchWeb } from '../web-search-service'
+import {
+  normalizeDomainList,
+  normalizeProviderId,
+  normalizeTimeRange,
+  normalizeTopic,
+} from '../web-search/normalize'
 import { buildPromaSelfTools } from './pi-proma-self-tools'
 import { buildMemoryExtraTools } from './pi-memory-extra-tools'
 import { buildPiCollaborationBoardTools } from '../agent-collaboration-tools'
@@ -1618,18 +1624,36 @@ function buildWebResearchTools(_ctx: PiBuiltinToolsContext): KernelToolDefinitio
     defineKernelTool({
       name: 'WebSearch',
       label: '联网搜索',
-      description: '搜索公开网页并返回标题、链接与摘要。适合需要时效性、准确性或训练数据之外的信息（新闻、版本、价格、发布说明、人物与产品细节）。查询无状态，可并行发两到四条不同角度的查询，不要重复同一条。结果质量依赖公开搜索引擎，命中差或与已知事实冲突时应改用受管浏览器打开来源页核对；需要登录、交互或依赖 JS 渲染的页面也属于浏览器。',
-      promptSnippet: 'WebSearch: 一次聚焦查询返回网页结果（标题、链接、摘要）；可并行多条不同角度的查询。命中差、过时或与已知事实冲突时改用受管浏览器核对原文。',
+      description: '搜索公开网页并返回标题、链接与摘要。适合需要时效性、准确性或训练数据之外的信息（新闻、版本、价格、发布说明、人物与产品细节）。query 支持 1-512 个字符；可用 timeRange 限定时间、domains / excludeDomains 限定网站、topic 选 news/docs、provider 指定引擎（一般无需指定，默认按设置里的降级链自动选择）。查询无状态，可并行发两到四条不同角度的查询，不要重复同一条。返回文本会标注来源引擎与是否发生降级；结果质量依赖公开搜索引擎，命中差或与已知事实冲突时应改用受管浏览器打开来源页核对；需要登录、交互或依赖 JS 渲染的页面也属于浏览器。',
+      promptSnippet: 'WebSearch: 一次聚焦查询返回网页结果（标题、链接、摘要、来源引擎与耗时）；query 最长 512 字符，可按时间/站点过滤，可并行多条不同角度的查询。降级或限流提示说明引擎已切换；命中差、过时或与已知事实冲突时改用受管浏览器核对原文。',
       parameters: Type.Object({
-        query: Type.String({ description: '搜索查询，1-128 个字符。' }),
+        query: Type.String({ description: '搜索查询，1-512 个字符。可以是一句聚焦的问题或关键词组合。' }),
         count: Type.Optional(Type.Number({ description: '返回条数，默认 10，最多 50。' })),
+        timeRange: Type.Optional(Type.String({ description: '时间范围：day / week / month / year；不传表示不限时间。' })),
+        domains: Type.Optional(Type.Array(Type.String(), { description: '只在这些域名内搜索（最多 10 个），例如 ["github.com", "docs.python.org"]。' })),
+        excludeDomains: Type.Optional(Type.Array(Type.String(), { description: '排除这些域名（最多 10 个）。' })),
+        topic: Type.Optional(Type.String({ description: '内容类型：general（默认）/ news（时效新闻）/ docs（技术文档）。' })),
+        provider: Type.Optional(Type.String({ description: '指定引擎：tavily / brave / exa / serper / bocha / searxng / duckduckgo / bing_html；一般无需指定，默认按设置里的降级链自动选择。' })),
       }),
       async execute(params, context) {
         const signal = context.signal
         const input = params as Record<string, unknown>
         const query = typeof input.query === 'string' ? input.query : ''
         const count = typeof input.count === 'number' ? input.count : undefined
-        const outcome = await searchWeb(query, { ...(count !== undefined ? { count } : {}), signal })
+        const timeRange = normalizeTimeRange(input.timeRange)
+        const topic = normalizeTopic(input.topic)
+        const includeDomains = normalizeDomainList(input.domains)
+        const excludeDomains = normalizeDomainList(input.excludeDomains)
+        const provider = normalizeProviderId(input.provider)
+        const outcome = await searchWeb(query, {
+          ...(count !== undefined ? { count } : {}),
+          ...(timeRange ? { timeRange } : {}),
+          ...(topic ? { topic } : {}),
+          ...(includeDomains.length > 0 ? { includeDomains } : {}),
+          ...(excludeDomains.length > 0 ? { excludeDomains } : {}),
+          ...(provider ? { provider } : {}),
+          signal,
+        })
         return {
           content: [{ type: 'text', text: formatWebSearchOutcome(outcome) }],
           details: outcome,

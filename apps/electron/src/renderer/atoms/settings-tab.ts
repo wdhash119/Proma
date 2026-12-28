@@ -27,6 +27,7 @@ const SETTINGS_TAB_IDS = [
   'bots',
   'shortcuts',
   'voice-input',
+  'search',
   'storage',
   'memory',
 ] as const

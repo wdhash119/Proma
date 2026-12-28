@@ -12,8 +12,9 @@ describe('联网工具契约', () => {
     expect(tools).toContain('tools.push(...buildWebResearchTools(ctx))')
   })
 
-  test('Given 联网实现 When 检查 Then 不依赖 Proma Cloud 或用户密钥', () => {
+  test('Given 联网实现 When 检查 Then 不依赖 Proma Cloud 且保留零密钥公开端点兑底', () => {
     const search = readAppFile('src/main/lib/web-search-service.ts')
+    const duckduckgo = readAppFile('src/main/lib/web-search/providers/duckduckgo.ts')
     const fetchService = readAppFile('src/main/lib/web-fetch-service.ts')
 
     for (const source of [search, fetchService]) {
@@ -21,10 +22,12 @@ describe('联网工具契约', () => {
       expect(source).not.toContain('/api/v1/tools')
       expect(source).not.toContain('PROMA_API_KEY')
     }
-    // 搜索走公开 HTML 端点，抓取走本地 fetch。
-    expect(search).toContain('html.duckduckgo.com')
-    expect(fetchService).toContain('await fetch(current')
+    // 搜索走公开 HTML 端点（DuckDuckGo 适配器已拆到 web-search/providers/），
+    // 拓取走本地 fetch（无代理时等价直连全局 fetch，但须经托管通道以继承全局代理）。
+    expect(duckduckgo).toContain('html.duckduckgo.com')
+    expect(fetchService).toContain('await fetchImpl(current')
     expect(fetchService).toContain("redirect: 'manual'")
+    expect(fetchService).toContain('createManagedProxyFetch')
   })
 
   test('Given 抓取实现 When 检查 Then 有超时、体积上限与协议限制', () => {

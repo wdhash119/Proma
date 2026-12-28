@@ -21,11 +21,13 @@ interface ToolResultRendererProps {
   input: Record<string, unknown>
   result: string
   isError: boolean
+  /** 工具结果的结构化 details（如 WebSearch outcome），未提供时由渲染器回退解析文本 */
+  details?: unknown
   basePath?: string
   onExpandedChange?: (expanded: boolean) => void
 }
 
-export function ToolResultRenderer({ toolName, input, result, isError, basePath, onExpandedChange }: ToolResultRendererProps): React.ReactElement {
+export function ToolResultRenderer({ toolName, input, result, isError, details, basePath, onExpandedChange }: ToolResultRendererProps): React.ReactElement {
   switch (toolName) {
     case 'Bash':
       return <BashResultRenderer result={result} isError={isError} input={input} onExpandedChange={onExpandedChange} />
@@ -40,7 +42,7 @@ export function ToolResultRenderer({ toolName, input, result, isError, basePath,
     case 'Glob':
       return <GlobResultRenderer result={result} isError={isError} />
     case 'WebSearch':
-      return <WebSearchResultRenderer result={result} isError={isError} />
+      return <WebSearchResultRenderer result={result} isError={isError} details={details} />
     case 'WebFetch':
       return <WebFetchResultRenderer result={result} isError={isError} />
     default:

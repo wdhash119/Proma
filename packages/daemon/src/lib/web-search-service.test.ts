@@ -114,7 +114,7 @@ describe('检索编排', () => {
 
   test('Given 空查询或超长查询 When 检索 Then 直接拒绝', async () => {
     expect((await searchWeb('   ')).ok).toBe(false)
-    expect((await searchWeb('x'.repeat(129))).ok).toBe(false)
+    expect((await searchWeb('x'.repeat(513))).ok).toBe(false)
   })
 })
 
@@ -176,17 +176,28 @@ describe('文本输出', () => {
     const text = formatWebSearchOutcome({
       ok: true,
       query: 'q',
+      provider: 'duckduckgo',
+      triedProviders: [{ provider: 'duckduckgo', status: 'ok', durationMs: 120 }],
       resultCount: 1,
       results: [{ title: '标题', url: 'https://example.com', snippet: '摘要' }],
     })
 
+    expect(text).toContain('[来源引擎: DuckDuckGo · 耗时 120ms]')
     expect(text).toContain('1. 标题')
     expect(text).toContain('https://example.com')
     expect(text).toContain('摘要')
   })
 
-  test('Given 失败 When 格式化 Then 拼上替代建议', () => {
-    expect(formatWebSearchOutcome({ ok: false, query: 'q', error: '失败', hint: '换浏览器' }))
-      .toBe('失败\n换浏览器')
+  test('Given 失败 When 格式化 Then 列出尝试过的引擎并拼上替代建议', () => {
+    expect(formatWebSearchOutcome({
+      ok: false,
+      query: 'q',
+      errorCode: 'provider_error',
+      error: '失败',
+      triedProviders: [
+        { provider: 'duckduckgo', status: 'provider_error', detail: '连接被重置', durationMs: 12 },
+      ],
+      hint: '换浏览器',
+    })).toBe('失败\n[尝试引擎] DuckDuckGo 服务异常（provider_error）：连接被重置 · 12ms\n换浏览器')
   })
 })

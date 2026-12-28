@@ -118,3 +118,33 @@ export function getFilePathDisplayPath({ originalPath, resolvedPath, lineColSuff
 export function isAsyncResultCurrent(requestGeneration: number, currentGeneration: number, mounted: boolean): boolean {
   return mounted && requestGeneration === currentGeneration
 }
+
+/**
+ * 观察元素首次进入视口后触发一次回调。
+ * - 元素缺失或环境不支持 IntersectionObserver 时立即触发，回退到即时解析
+ * - 触发或卸载清理时都会断开 observer，避免重复触发与泄漏
+ * 返回清理函数，组件卸载时应调用。
+ */
+export function observeIntersectionOnce(
+  element: Element | null,
+  onIntersect: () => void,
+  threshold = 0,
+): () => void {
+  if (!element || typeof IntersectionObserver === 'undefined') {
+    onIntersect()
+    return () => {}
+  }
+  let settled = false
+  const observer = new IntersectionObserver((entries) => {
+    if (settled) return
+    if (!entries.some((entry) => entry.isIntersecting)) return
+    settled = true
+    observer.disconnect()
+    onIntersect()
+  }, { threshold })
+  observer.observe(element)
+  return () => {
+    settled = true
+    observer.disconnect()
+  }
+}

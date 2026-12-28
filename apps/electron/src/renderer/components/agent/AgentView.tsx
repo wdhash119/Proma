@@ -330,10 +330,18 @@ interface AgentViewProps {
   sessionId: string
   /** 右侧临时 Agent Tab：保留完整对话与输入能力，但不重复渲染全局会话标题栏。 */
   embedded?: boolean
+  /**
+   * 主内容区保活语义：false 表示该实例被隐藏保留在后台（非当前会话）。
+   * 默认 true，兼容不传该属性的现有调用方；隐藏实例不得响应全局快捷键/窗口事件或抢焦点。
+   */
+  active?: boolean
 }
 
-export function AgentView({ sessionId, embedded = false }: AgentViewProps): React.ReactElement {
+export function AgentView({ sessionId, embedded = false, active = true }: AgentViewProps): React.ReactElement {
   const store = useStore()
+  // 全局监听在事件发生时读取最新 active，隐藏实例一律 no-op；渲染期赋值确保切换当帧即生效。
+  const activeRef = React.useRef(active)
+  activeRef.current = active
   const stopShortcutTarget = React.useMemo(() => ({ kind: 'agent' as const, sessionId }), [sessionId])
   const markStopShortcutTarget = React.useCallback(() => {
     rememberStopGenerationTarget(stopShortcutTarget)
@@ -342,6 +350,13 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   React.useEffect(() => {
     return () => clearStopGenerationTarget(stopShortcutTarget)
   }, [stopShortcutTarget])
+
+  // 被隐藏为非激活保活槽位时，同样清掉本实例记住的停止目标（与卸载时一致），
+  // 否则全局停止快捷键仍可能指向后台会话而不是当前激活会话。
+  React.useEffect(() => {
+    if (active) return
+    clearStopGenerationTarget(stopShortcutTarget)
+  }, [active, stopShortcutTarget])
 
   // 右侧工作区内嵌视图按 sessionId 引用计数上报可见性，卸载/切换时自动清理。
   React.useEffect(() => {
@@ -385,12 +400,16 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const [todoSourceText, setTodoSourceText] = React.useState('')
   const [todoGroupId, setTodoGroupId] = React.useState('__none__')
   const [creatingTodo, setCreatingTodo] = React.useState(false)
-  React.useEffect(() => window.electronAPI.onPlanningAgentOperation((operation) => {
-    if (operation.sessionId !== sessionId) return
-    const target = operation.target === 'todo' ? 'Todo' : '日程'
-    const action = operation.action === 'created' ? '创建' : operation.action === 'updated' ? '更新' : '删除'
-    toast.success(`已${action}${target}`, { description: `「${operation.title}」` })
-  }), [sessionId])
+  React.useEffect(() => {
+    // 隐藏保活实例不订阅操作通知，避免为后台会话重复弹 toast。
+    if (!active) return undefined
+    return window.electronAPI.onPlanningAgentOperation((operation) => {
+      if (!activeRef.current || operation.sessionId !== sessionId) return
+      const target = operation.target === 'todo' ? 'Todo' : '日程'
+      const action = operation.action === 'created' ? '创建' : operation.action === 'updated' ? '更新' : '删除'
+      toast.success(`已${action}${target}`, { description: `「${operation.title}」` })
+    })
+  }, [active, sessionId])
   const sessionMetaChannelId = sessionMeta?.channelId
   const sessionMetaModelId = sessionMeta?.modelId
   // 委派策略：历史数据可能带脏字段，统一经 normalize 规范化；null = 默认模式。
@@ -614,8 +633,24 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const handleAddHistoryQuote = React.useCallback((quote: QuotedSelection): boolean => {
     return richTextInputRef.current?.insertAgentHistoryQuoteMention(quote) ?? false
   }, [])
+  // 从隐藏保活状态恢复为当前会话时，延续“切回会话自动聚焦输入框”的原有行为（原先靠重建挂载触发）；
+  // 只有页面当前没有可编辑焦点时才聚焦，避免抢占用户正在别处输入的内容。
+  const wasActiveRef = React.useRef(active)
+  React.useEffect(() => {
+    const wasActive = wasActiveRef.current
+    wasActiveRef.current = active
+    if (!active || wasActive) return undefined
+    const timer = setTimeout(() => {
+      if (!activeRef.current) return
+      const activeElement = document.activeElement as HTMLElement | null
+      if (activeElement?.matches('input, textarea, [contenteditable="true"]')) return
+      inputContainerRef.current?.querySelector<HTMLElement>('.ProseMirror')?.focus()
+    }, 100)
+    return () => clearTimeout(timer)
+  }, [active])
   React.useEffect(() => {
     const handleInsertQuote = (event: Event): void => {
+      if (!activeRef.current) return
       const detail = (event as CustomEvent<InsertAgentInputQuoteDetail>).detail
       if (!detail || detail.sessionId !== sessionId) return
       detail.inserted = richTextInputRef.current?.insertQuotedSelectionMention(detail.quote) ?? false
@@ -625,6 +660,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   }, [sessionId])
   React.useEffect(() => {
     const handleInsertSessionReference = (event: Event): void => {
+      if (!activeRef.current) return
       const detail = (event as CustomEvent<InsertSessionReferenceMentionDetail>).detail
       if (!detail || detail.targetSessionId !== sessionId) return
       if (!canReferenceDraggedSession(detail.item, sessionId)) return
@@ -2623,6 +2659,14 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   /** 快照回退：同一会话内回退到指定消息点，截断后续对话；若来自用户消息则回填原提问与附件 */
   const [pendingRewind, setPendingRewind] = React.useState<PendingRewindTarget | null>(null)
 
+  // 隐藏保活时收起本实例自己的模态框，避免 Radix portal 悬挂在 body 上遮挡当前会话；恢复可见后不自动弹回。
+  React.useEffect(() => {
+    if (active) return
+    setTodoDialogOpen(false)
+    setPendingRewind(null)
+    setRestoreProjectRootDialogOpen(false)
+  }, [active])
+
   const handleRewindRequest = React.useCallback((assistantMessageUuid: string): void => {
     setPendingRewind({ assistantMessageUuid })
   }, [])
@@ -2717,8 +2761,10 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   }, [pendingRewind, sessionId, setInputContent, setInputHtmlContent, setSessionPendingFiles, store])
 
   // 仅处理全局快捷键明确指向本会话的停止事件；父/子会话可同时挂载。
+  // 隐藏保活实例不响应，避免后台实例误触发停止/抢占当前会话。
   React.useEffect(() => {
     const handler = (event: Event): void => {
+      if (!activeRef.current) return
       const target = getStopGenerationTarget(event)
       if (target?.kind === 'agent' && target.sessionId === sessionId && streaming) handleStop()
     }
@@ -2729,6 +2775,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   // 主会话与右侧嵌入会话可同时挂载；只响应目标 session 的聚焦请求。
   React.useEffect(() => {
     const handler = (event: Event): void => {
+      if (!activeRef.current) return
       const targetSessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId
       if (targetSessionId ? targetSessionId !== sessionId : store.get(currentAgentSessionIdAtom) !== sessionId) return
       const proseMirror = inputContainerRef.current?.querySelector<HTMLElement>('.ProseMirror')
@@ -2741,6 +2788,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   // 监听文件面板三点菜单「引用到 Agent」事件：在输入框插入 @file 引用
   React.useEffect(() => {
     const handler = (event: Event): void => {
+      if (!activeRef.current) return
       const items = (event as CustomEvent<FilePanelDragItem[]>).detail
       if (!items || items.length === 0) return
       richTextInputRef.current?.insertFileMentions(items)
@@ -2864,6 +2912,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
   const setPreviewOpenMap = useSetAtom(previewPanelOpenMapAtom)
 
   const togglePreviewPanel = React.useCallback(() => {
+    if (!activeRef.current) return
     const nextOpen = !(store.get(previewPanelOpenMapAtom).get(sessionId) ?? false)
     const currentPreviewFile = store.get(previewFileMapAtom).get(sessionId) ?? null
     if (nextOpen && currentPreviewFile) {
@@ -2883,9 +2932,11 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
     })
   }, [openPreview, sessionId, setPreviewOpenMap, setSidePanelTabMap, store])
 
+  // 仅当前可见实例注册全局快捷键；隐藏保活实例不得抢占切换预览面板。
   React.useEffect(() => {
+    if (!active) return undefined
     return registerShortcut('toggle-preview-panel', togglePreviewPanel)
-  }, [togglePreviewPanel])
+  }, [active, togglePreviewPanel])
 
   const [inputHasContent, setInputHasContent] = React.useState(
     () => (store.get(agentSessionDraftsAtom).get(sessionId) ?? '').trim().length > 0,
@@ -3058,7 +3109,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
           showChannelInTrigger
           // 全局打开状态只供主会话的“选择模型”引导使用；右侧嵌入会话必须保持独立，
           // 否则任一触发器打开时会同时挂载两侧的 Popover，遮挡并阻断模型切换。
-          useSharedOpenState={!embedded}
+          useSharedOpenState={!embedded && active}
           searchRowEnd={
             <AdvancedModeToggle
               checked={advancedModeOpen}
@@ -3311,7 +3362,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
         </div>
       </div>
 
-    <Dialog open={todoDialogOpen} onOpenChange={setTodoDialogOpen}>
+    <Dialog open={active && todoDialogOpen} onOpenChange={setTodoDialogOpen}>
       <DialogContent className="max-w-lg">
         <DialogHeader><DialogTitle>标记为 Todo</DialogTitle></DialogHeader>
         <div className="space-y-4">
@@ -3328,7 +3379,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
 
     {/* 回退确认弹窗 */}
     <AlertDialog
-      open={pendingRewind !== null}
+      open={active && pendingRewind !== null}
       onOpenChange={(v) => { if (!v) setPendingRewind(null) }}
     >
       <AlertDialogContent>
@@ -3352,7 +3403,7 @@ export function AgentView({ sessionId, embedded = false }: AgentViewProps): Reac
       </AlertDialogContent>
     </AlertDialog>
 
-    <AlertDialog open={restoreProjectRootDialogOpen} onOpenChange={setRestoreProjectRootDialogOpen}>
+    <AlertDialog open={active && restoreProjectRootDialogOpen} onOpenChange={setRestoreProjectRootDialogOpen}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>在原路径新建空文件夹？</AlertDialogTitle>

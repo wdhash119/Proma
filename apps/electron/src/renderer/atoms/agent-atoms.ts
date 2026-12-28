@@ -1541,17 +1541,70 @@ export const agentMessageRefreshVersionAtomFamily = atomFamily((sessionId: strin
  * 用于消除「切换会话时先清空 → 等待 IPC 全量读盘」的可见空窗：
  * 命中缓存可立即填充消息区，IPC 返回后再覆盖为最新数据。
  *
- * 内存安全：缓存条目随会话数增长会无限膨胀（长会话的消息数组很大），
- * 因此通过 setSessionMessagesCache 做 LRU 淘汰，仅保留最近访问的
- * AGENT_MSG_CACHE_MAX 个会话；会话删除时也需主动剔除对应条目。
+ * 内存安全：缓存条目随会话数增长会无限膨胀（长会话的消息数组很大，单条消息还可能携带
+ * 数十 MB 的 base64 图片），因此 setSessionMessagesCache 同时受两道约束：
+ * - 会话条数上限 AGENT_MSG_CACHE_MAX；
+ * - 总字节预算 AGENT_MSG_CACHE_MAX_BYTES（按消息内容字符串长度估算）。
+ * 超出时按 LRU 淘汰最久的会话；单条会话自身超出预算时只保留刚写入的那一条。
+ * 会话删除时也需主动剔除对应条目。
  */
 const AGENT_MSG_CACHE_MAX = 20
+/** 消息缓存的总字节预算（估算值，非精确内存占用）。 */
+export const AGENT_MSG_CACHE_MAX_BYTES = 64 * 1024 * 1024
+/** 每条消息的固定开销估算，补偿未计入的字段名与对象头。 */
+const AGENT_MSG_FIXED_BYTES = 256
+/** 估算时下钻的 content 层级上限，避免异常深层结构拖慢遍历。 */
+const AGENT_MSG_CONTENT_MAX_DEPTH = 5
+
 export const agentSDKMessagesCacheAtom = atom<Map<string, SDKMessage[]>>(new Map())
 
+/** 消息数组 → 估算字节数；数组引用不变时直接复用估算结果（快照不可变）。 */
+const agentMessagesBytesCache = new WeakMap<readonly SDKMessage[], number>()
+
+/** 累加 content 子树中字符串的长度（遍历而非 JSON.stringify，避免重复分配整份序列化串）。 */
+function accumulateContentStringBytes(value: unknown, depth: number, state: { bytes: number }): void {
+  if (value == null || depth > AGENT_MSG_CONTENT_MAX_DEPTH) return
+  if (typeof value === 'string') {
+    state.bytes += value.length
+    return
+  }
+  if (typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const item of value) accumulateContentStringBytes(item, depth + 1, state)
+    return
+  }
+  for (const entry of Object.values(value as Record<string, unknown>)) {
+    accumulateContentStringBytes(entry, depth + 1, state)
+  }
+}
+
+/** 估算单条消息的字节数：固定开销 + content 内文本/图片 base64 等字符串长度。 */
+function estimateMessageBytes(message: SDKMessage): number {
+  const state = { bytes: AGENT_MSG_FIXED_BYTES }
+  accumulateContentStringBytes((message as { message?: { content?: unknown } }).message?.content, 0, state)
+  return state.bytes
+}
+
 /**
- * 写入会话消息缓存并执行 LRU 淘汰。
+ * 估算一组消息占用的字节数。复杂度 O(messages)，字符串取 .length 为 O(1)，
+ * 不复制也不序列化消息内容。
+ */
+export function estimateAgentMessagesBytes(messages: readonly SDKMessage[]): number {
+  const cached = agentMessagesBytesCache.get(messages)
+  if (cached !== undefined) return cached
+  let bytes = 0
+  for (const message of messages) bytes += estimateMessageBytes(message)
+  agentMessagesBytesCache.set(messages, bytes)
+  return bytes
+}
+
+/**
+ * 写入会话消息缓存并执行 LRU 淘汰（条数上限 + 字节预算）。
  * 利用 JS Map 的插入顺序：删除已存在的 key 再重新 set，使其移到「最新」位置；
- * 超出上限时从头部（最旧）删除，直到回到上限内。返回新的 Map（不可变更新）。
+ * 超出条数上限或字节预算时从头部（最旧）删除，直到回到上限内。
+ * 刚写入的会话始终保留：即使它单独超出字节预算也不自我淘汰，
+ * 否则缓存刚写入就丢失，切回该会话仍会回到「清空 → 等 IPC」的空窗。
+ * 返回新的 Map（不可变更新）。
  */
 export function setSessionMessagesCache(
   prev: Map<string, SDKMessage[]>,
@@ -1565,6 +1618,16 @@ export function setSessionMessagesCache(
     const oldest = next.keys().next().value
     if (oldest === undefined) break
     next.delete(oldest)
+  }
+
+  let totalBytes = 0
+  for (const cached of next.values()) totalBytes += estimateAgentMessagesBytes(cached)
+  while (totalBytes > AGENT_MSG_CACHE_MAX_BYTES && next.size > 1) {
+    const oldest = next.keys().next().value
+    if (oldest === undefined || oldest === sessionId) break
+    const evicted = next.get(oldest)
+    next.delete(oldest)
+    if (evicted) totalBytes -= estimateAgentMessagesBytes(evicted)
   }
   return next
 }

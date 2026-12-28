@@ -2001,3 +2001,225 @@ describe('搜索能力优化 P2：Agent 会话搜索（对象入参 + FTS5 + 降
     expect(full!.score).toBeGreaterThan(partial!.score)
   })
 })
+
+describe('Agent 会话消息持久化裁剪（sanitizeOversizedMessage）', () => {
+  type SanitizedMessageShape = {
+    message?: { content?: Array<Record<string, unknown>> }
+    error?: { message?: string }
+  }
+  const asShape = (value: unknown): SanitizedMessageShape => value as SanitizedMessageShape
+  const asContentArray = (value: unknown): Array<Record<string, unknown>> => value as Array<Record<string, unknown>>
+
+  test('Given Pi 形状图片块（顶层 data）When 消息超限裁剪 Then 图片剥离为占位且保留原长度与 MIME', () => {
+    const dataLength = 280_000
+    const msg = {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tool-pi-image',
+          content: [
+            { type: 'image', data: 'A'.repeat(dataLength), mimeType: 'image/png' },
+            { type: 'text', text: '截图已完成' },
+          ],
+        }],
+      },
+    }
+
+    const result = manager.sanitizeOversizedMessage(msg as never, 400_000)
+    const toolResult = asShape(result).message?.content?.[0]
+    const items = asContentArray(toolResult?.content)
+
+    expect(items[0]).toEqual({
+      type: 'image',
+      _truncated: true,
+      _originalLength: dataLength,
+      mimeType: 'image/png',
+    })
+    expect(items[1]).toEqual({ type: 'text', text: '截图已完成' })
+    expect(JSON.stringify(result)).not.toContain('A'.repeat(100))
+  })
+
+  test('Given Anthropic 形状图片块（source.data）When 消息超限裁剪 Then 图片剥离并记录 source.data 长度', () => {
+    const dataLength = 260_000
+    const msg = {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tool-anthropic-image',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'B'.repeat(dataLength) } },
+          ],
+        }],
+      },
+    }
+
+    const result = manager.sanitizeOversizedMessage(msg as never, 380_000)
+    const items = asContentArray(asShape(result).message?.content?.[0]?.content)
+
+    expect(items[0]).toEqual({
+      type: 'image',
+      _truncated: true,
+      _originalLength: dataLength,
+      mimeType: 'image/jpeg',
+    })
+    expect(JSON.stringify(result)).not.toContain('B'.repeat(100))
+  })
+
+  test('Given 顶层 image 块与超长 text 与 error.message When 消息超限裁剪 Then 图片剥离、文本与错误各截断为预览', () => {
+    const dataLength = 200_000
+    const msg = {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'image', data: 'C'.repeat(dataLength), mimeType: 'image/png' },
+          { type: 'text', text: '长'.repeat(200_000) },
+        ],
+      },
+      error: { message: 'E'.repeat(200_000) },
+    }
+
+    const result = manager.sanitizeOversizedMessage(msg as never, 500_000)
+    const content = asContentArray(asShape(result).message?.content)
+
+    expect(content[0]).toEqual({
+      type: 'image',
+      _truncated: true,
+      _originalLength: dataLength,
+      mimeType: 'image/png',
+    })
+    const truncatedText = content[1]?.text as string
+    expect(truncatedText.startsWith('长'.repeat(2000))).toBe(true)
+    expect(truncatedText).toContain('[内容已截断: 原始 488K chars 超出存储限制]')
+    expect(truncatedText.length).toBeLessThan(3000)
+    const errorMessage = asShape(result).error?.message ?? ''
+    expect(errorMessage.startsWith('E'.repeat(2000))).toBe(true)
+    expect(errorMessage).toContain('[内容已截断: 原始 488K chars 超出存储限制]')
+    expect(errorMessage.length).toBeLessThan(3000)
+  })
+
+  test('Given tool_result 数组内含超长与短文本 When 消息超限裁剪 Then 仅超阈值文本被截断为预览', () => {
+    const msg = {
+      type: 'user',
+      message: {
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tool-long-text',
+          content: [
+            { type: 'text', text: 'T'.repeat(150_000) },
+            { type: 'text', text: '短文本保持原样' },
+          ],
+        }],
+      },
+    }
+
+    const result = manager.sanitizeOversizedMessage(msg as never, 300_000)
+    const items = asContentArray(asShape(result).message?.content?.[0]?.content)
+
+    const longItem = items[0]?.text as string
+    expect(longItem.startsWith('T'.repeat(2000))).toBe(true)
+    expect(longItem).toContain('[内容已截断: 原始 293K chars 超出存储限制]')
+    expect(longItem.length).toBeLessThan(3000)
+    expect(items[1]).toEqual({ type: 'text', text: '短文本保持原样' })
+  })
+
+  test('Given 未超限的图片消息 When serializeSDKMessageForStorage Then 原样序列化不剥离图片', () => {
+    const msg = {
+      type: 'user',
+      message: {
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tool-small-image',
+          content: [
+            { type: 'image', data: 'QUJDRA==', mimeType: 'image/png' },
+            { type: 'text', text: '小图' },
+          ],
+        }],
+      },
+    }
+
+    const serialized = manager.serializeSDKMessageForStorage(msg as never)
+
+    expect(serialized).toBe(JSON.stringify(msg))
+    expect(serialized).toContain('"data":"QUJDRA=="')
+    expect(serialized).not.toContain('_truncated')
+  })
+
+  test('Given 超限的 Pi 图片消息 When serializeSDKMessageForStorage Then 输出被裁剪且图片替换为占位', () => {
+    const dataLength = 300_000
+    const msg = {
+      type: 'user',
+      message: {
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tool-oversized-image',
+          content: [{ type: 'image', data: 'D'.repeat(dataLength), mimeType: 'image/png' }],
+        }],
+      },
+    }
+
+    const serialized = manager.serializeSDKMessageForStorage(msg as never)
+
+    expect(serialized.length).toBeLessThan(10_000)
+    expect(serialized).toContain('"_truncated":true')
+    expect(serialized).toContain(`"_originalLength":${dataLength}`)
+    expect(serialized).not.toContain('D'.repeat(100))
+  })
+
+  test('Given 超限图片消息 When appendSDKMessages 落盘 Then JSONL 不含 base64 且读取端仍可解析占位', () => {
+    const id = 'sdk-messages-oversized-image'
+    writeAgentSessionsIndex([{ id, title: '超限图片会话', workspaceId: 'workspace-a', createdAt: 1, updatedAt: 1 }])
+    const dataLength = 300_000
+
+    manager.appendSDKMessages(id, [{
+      type: 'user',
+      message: {
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tool-append-image',
+          content: [{ type: 'image', data: 'F'.repeat(dataLength), mimeType: 'image/png' }],
+        }],
+      },
+    } as never])
+
+    const raw = readFileSync(join(tempHome, '.proma', 'agent-sessions', `${id}.jsonl`), 'utf-8')
+    expect(raw).toContain('"_truncated":true')
+    expect(raw).not.toContain('F'.repeat(100))
+
+    const messages = manager.getAgentSessionSDKMessages(id)
+    expect(messages).toHaveLength(1)
+    const toolResult = asShape(messages[0]).message?.content?.[0]
+    expect(toolResult?.type).toBe('tool_result')
+    const items = asContentArray(toolResult?.content)
+    expect(items[0]).toEqual({
+      type: 'image',
+      _truncated: true,
+      _originalLength: dataLength,
+      mimeType: 'image/png',
+    })
+  })
+})
+
+describe('Agent 会话 SDKMessage 异步 worker 解析一致性', () => {
+  test('Given 旧格式与损坏行混合 When 同步与异步读取 Then 归一结果一致', async () => {
+    const rows = [
+      JSON.stringify({ role: 'user', content: '旧格式内容', createdAt: 1 }),
+      '{ 这不是合法 JSON',
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '新格式回复' }] } }),
+    ]
+    const syncId = 'sdk-messages-async-parity-sync'
+    const asyncId = 'sdk-messages-async-parity-async'
+    writeAgentSessionJsonl(syncId, rows)
+    writeAgentSessionJsonl(asyncId, rows)
+
+    const syncMessages = manager.getAgentSessionSDKMessages(syncId)
+    const asyncMessages = await manager.getAgentSessionSDKMessagesAsync(asyncId)
+
+    expect(syncMessages.map((message) => message.type)).toEqual(['user', 'assistant'])
+    expect(asyncMessages).toEqual(syncMessages)
+    expect(manager.extractSdkMessageText(asyncMessages[0]!)).toBe('旧格式内容')
+  })
+})

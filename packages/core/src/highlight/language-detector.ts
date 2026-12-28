@@ -32,6 +32,7 @@ import swift from 'highlight.js/lib/languages/swift'
 import typescript from 'highlight.js/lib/languages/typescript'
 import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
+import { createBoundedLruCache } from './bounded-lru.ts'
 
 /** 注册检测候选语言（只注册一次） */
 let registered = false
@@ -71,6 +72,54 @@ const DETECT_LANGS = [
 /** highlightAuto 置信度门槛：低于此值视为无法识别 */
 const RELEVANCE_THRESHOLD = 5
 
+/** 检测结果缓存：条数 + 字符预算双重约束 */
+const DETECT_CACHE_MAX_ENTRIES = 200
+const DETECT_CACHE_MAX_WEIGHT = 2 * 1024 * 1024
+
+interface DetectCacheEntry {
+  code: string
+  language: string
+}
+
+const detectCache = createBoundedLruCache<DetectCacheEntry>({
+  maxEntries: DETECT_CACHE_MAX_ENTRIES,
+  maxWeight: DETECT_CACHE_MAX_WEIGHT,
+  weightOf: (entry) => entry.code.length + entry.language.length + 64,
+})
+let detectCacheHits = 0
+let detectCacheMisses = 0
+
+/** FNV-1a 32 位哈希，用于缩短缓存 key，避免长代码片段重复占位 */
+function hashDetectCode(code: string): number {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < code.length; i += 1) {
+    hash ^= code.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return hash >>> 0
+}
+
+function detectCacheKey(code: string): string {
+  return `${code.length}:${hashDetectCode(code)}`
+}
+
+/** 清空语言检测缓存（测试辅助） */
+export function resetDetectLanguageCache(): void {
+  detectCache.clear()
+  detectCacheHits = 0
+  detectCacheMisses = 0
+}
+
+/** 读取语言检测缓存统计（测试辅助） */
+export function getDetectLanguageCacheStats(): { size: number; weight: number; hits: number; misses: number } {
+  return {
+    size: detectCache.size,
+    weight: detectCache.weight,
+    hits: detectCacheHits,
+    misses: detectCacheMisses,
+  }
+}
+
 /**
  * 自动检测代码语言
  * - 走 highlight.js highlightAuto + 置信度门槛
@@ -83,14 +132,24 @@ export function detectLanguage(code: string): string {
   const trimmed = code.trim()
   if (!trimmed) return 'text'
 
+  const key = detectCacheKey(trimmed)
+  const cached = detectCache.get(key)
+  if (cached && cached.code === trimmed) {
+    detectCacheHits += 1
+    return cached.language
+  }
+  detectCacheMisses += 1
+
   ensureRegistered()
+  let language = 'text'
   try {
     const result = hljs.highlightAuto(trimmed, DETECT_LANGS)
     if (result.relevance >= RELEVANCE_THRESHOLD && result.language) {
-      return result.language
+      language = result.language
     }
   } catch {
     // hljs 解析异常时静默回退
   }
-  return 'text'
+  detectCache.set(key, { code: trimmed, language })
+  return language
 }

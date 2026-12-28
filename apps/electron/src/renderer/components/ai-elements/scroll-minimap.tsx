@@ -38,6 +38,12 @@ interface ScrollMinimapProps {
   searchMessages?: SessionMessageSearch
   /** 搜索结果尚未渲染时，调用方可先补载历史 */
   onRevealSearchResult?: (messageId: string) => Promise<boolean | void> | boolean | void
+  /**
+   * 跳转前展开渲染窗口：目标消息被窗口化裁剪时由调用方扩展窗口。
+   * 返回 false 表示目标不可达（放弃跳转）；返回 void/true 时继续等待目标挂载后滚动。
+   * 未提供时保持旧行为。
+   */
+  onRevealMessage?: (messageId: string) => Promise<boolean | void> | boolean | void
 }
 
 interface SearchListItem extends MinimapItem {
@@ -87,7 +93,7 @@ function escapeRegExp(str: string): string {
 
 // ── 主组件 ──
 
-export const ScrollMinimap = React.memo(function ScrollMinimap({ items, searchMessages, onRevealSearchResult }: ScrollMinimapProps): React.ReactElement | null {
+export const ScrollMinimap = React.memo(function ScrollMinimap({ items, searchMessages, onRevealSearchResult, onRevealMessage }: ScrollMinimapProps): React.ReactElement | null {
   const { scrollRef, stopScroll, state: stickyState } = useStickToBottomContext()
   const [hovered, setHovered] = React.useState(false)
   const [isLeaving, setIsLeaving] = React.useState(false)
@@ -446,6 +452,21 @@ export const ScrollMinimap = React.memo(function ScrollMinimap({ items, searchMe
     observer.observe(container, { childList: true, subtree: true })
   }, [scrollRef, scrollToMessage])
 
+  /** 列表项点击：先展开渲染窗口 / 补载历史，再等目标消息挂载后滚动到它 */
+  const revealAndScrollToMessage = React.useCallback((id: string): void => {
+    void Promise.resolve(onRevealMessage?.(id))
+      .then((revealed) => {
+        if (revealed === false) return
+        return Promise.resolve(onRevealSearchResult?.(id)).then((loaded) => {
+          if (loaded === false) return
+          scrollToMessageWhenRendered(id)
+        })
+      })
+      .catch((error: unknown) => {
+        console.warn('[消息导航] 跳转失败:', error)
+      })
+  }, [onRevealMessage, onRevealSearchResult, scrollToMessageWhenRendered])
+
   // ── 搜索：延迟请求，按请求序号丢弃陈旧结果 ──
 
   React.useEffect(() => {
@@ -668,11 +689,7 @@ export const ScrollMinimap = React.memo(function ScrollMinimap({ items, searchMe
                       'flex items-start gap-2 w-full rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent',
                       visibleIds.has(item.id) && 'bg-accent/50'
                     )}
-                    onClick={() => {
-                      void Promise.resolve(onRevealSearchResult?.(item.id)).then((revealed) => {
-                        if (revealed !== false) scrollToMessageWhenRendered(item.id)
-                      })
-                    }}
+                    onClick={() => revealAndScrollToMessage(item.id)}
                   >
                     <ItemIcon item={item} />
                     <div className="flex-1 min-w-0">

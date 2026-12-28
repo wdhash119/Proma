@@ -36,7 +36,6 @@ import {
   createLocalSearchRecords,
   searchLocalSessionMessages,
   type LocalSearchRecord,
-  type LocalSearchRecordInput,
   type SessionMessageSearch,
 } from '@/lib/session-message-search'
 import { toTranscript } from '@proma/session-core'
@@ -56,6 +55,18 @@ import { getSDKCompactStatus } from '@proma/shared'
 import { agentLiveMessagesAtomFamily, agentSessionMessagesStreamStateAtomFamily, liveCompactShowEventsAtom, type AgentStreamState } from '@/atoms/agent-atoms'
 import type { QuotedSelection } from '@/atoms/preview-atoms'
 import { pendingScrollToMessageAtom } from '@/atoms/search-atoms'
+import {
+  EARLIER_HISTORY_PRELOAD_MARGIN,
+  createMessageGroupWindowState,
+  findMessageGroupIndexByMessageId,
+  formatShowEarlierMessagesLabel,
+  reconcileMessageGroupWindowSession,
+  resolveDefaultWindowStart,
+  resolveExpandedWindowStart,
+  resolveMessageGroupWindow,
+  resolveWindowStartForGroupIndex,
+  type MessageGroupWindowState,
+} from '@/lib/agent-message-window'
 import {
   JUMP_HIGHLIGHT_CLASS,
   JUMP_HIGHLIGHT_DURATION_MS,
@@ -308,6 +319,27 @@ interface SessionGroupingInput {
 }
 
 /**
+ * 结构派生缓存的输入身份：结构快照（数组长度与全部元素引用）+ 用户头像 + 事件显隐。
+ * 任一输入变化都必须重算，只有全部一致时才复用上次派生结果。
+ */
+interface SessionStructureDerivedInput {
+  readonly groups: readonly MessageGroup[]
+  readonly avatar: string | undefined
+  readonly showEvents: boolean
+}
+
+/**
+ * 由结构快照派生的会话级结果：本地搜索记录（toTranscript + 规范化）、迷你地图条目
+ * （getGroupPreview）与 turn 编号表。三者只依赖结构快照，与流式 token 无关，
+ * 因此可以随会话缓存跨挂载复用，切回历史会话不必重新解析整段历史全文。
+ */
+export interface SessionStructureDerived {
+  readonly localSearchRecords: LocalSearchRecord[]
+  readonly minimapItems: MinimapItem[]
+  readonly groupHistoryTurns: Map<string, number>
+}
+
+/**
  * 单个会话在 AgentMessages 中复用的派生缓存集合。
  *
  * 四项缓存（消息合并、task_notification 签名、工具查找索引、消息分组）都只依赖
@@ -322,6 +354,8 @@ interface AgentMessagesSessionCache {
   messageGroupCache: MessageGroupRenderCacheValue
   groupingInput: SessionGroupingInput | null
   groupingResult: MessageGroup[]
+  structureInput: SessionStructureDerivedInput | null
+  structureDerived: SessionStructureDerived | null
 }
 
 /** 渲染缓存保留的会话数量上限：超出后淘汰最久未访问的会话。 */
@@ -346,6 +380,8 @@ export function getAgentMessagesSessionCache(sessionId: string): AgentMessagesSe
     messageGroupCache: createMessageGroupRenderCache(),
     groupingInput: null,
     groupingResult: [],
+    structureInput: null,
+    structureDerived: null,
   }))
 }
 
@@ -395,6 +431,76 @@ export function resolveSessionMessageGroups(
   sessionCache.groupingInput = { messages, sessionModelId, streaming }
   sessionCache.groupingResult = result.groups
   return result.groups
+}
+
+/** 结构派生缓存键比对：长度、全部元素引用、头像与事件显隐都必须一致。 */
+function haveSameStructureInput(
+  previous: SessionStructureDerivedInput,
+  groups: readonly MessageGroup[],
+  avatar: string | undefined,
+  showEvents: boolean,
+): boolean {
+  if (previous.avatar !== avatar || previous.showEvents !== showEvents) return false
+  if (previous.groups.length !== groups.length) return false
+  for (let index = 0; index < groups.length; index++) {
+    if (previous.groups[index] !== groups[index]) return false
+  }
+  return true
+}
+
+function buildStructureDerived(
+  groups: MessageGroup[],
+  avatar: string | undefined,
+): SessionStructureDerived {
+  const transcript = toTranscript(groups)
+  const localSearchRecords = createLocalSearchRecords(transcript.map((turn, index) => ({
+    messageId: getGroupId(groups[index]!),
+    role: turn.role,
+    text: turn.text,
+  })))
+  const minimapItems: MinimapItem[] = groups.map((group) => ({
+    id: getGroupId(group),
+    role: group.type === 'user' ? 'user' as const
+      : group.type === 'system' ? 'status' as const
+      : 'assistant' as const,
+    preview: getGroupPreview(group),
+    avatar: group.type === 'user' ? avatar : undefined,
+    model: group.type === 'assistant-turn' ? group.model : undefined,
+  }))
+  // turn 在消息渲染时一次性标注到 DOM；历史划选只需读取锚点属性，绝不回扫全部消息。
+  const groupHistoryTurns = new Map<string, number>()
+  let turn = 0
+  for (const group of groups) {
+    if (group.type === 'user') turn += 1
+    groupHistoryTurns.set(getGroupId(group), Math.max(turn, 1))
+  }
+  return { localSearchRecords, minimapItems, groupHistoryTurns }
+}
+
+/**
+ * 会话级结构派生：输入身份未变化时直接复用上次结果，结构快照、头像或事件显隐变化时重算。
+ * 与 resolveSessionMessageGroups 同样按会话缓存跨挂载保留，且不返回陈旧结果。
+ */
+export function resolveSessionStructureDerived(
+  sessionCache: AgentMessagesSessionCache,
+  structuralGroups: MessageGroup[],
+  avatar: string | undefined,
+  showEvents: boolean,
+): SessionStructureDerived {
+  const previousInput = sessionCache.structureInput
+  const previousDerived = sessionCache.structureDerived
+  if (
+    previousInput !== null
+    && previousDerived !== null
+    && haveSameStructureInput(previousInput, structuralGroups, avatar, showEvents)
+  ) {
+    return previousDerived
+  }
+
+  const derived = buildStructureDerived(structuralGroups, avatar)
+  sessionCache.structureInput = { groups: structuralGroups, avatar, showEvents }
+  sessionCache.structureDerived = derived
+  return derived
 }
 
 export function isCompactionControlHistoryGroup(group: MessageGroup): boolean {
@@ -507,6 +613,30 @@ export interface AgentHistoryQuoteNavigationRequest {
   sessionId: string
   quote: QuotedSelection
   requestId: number
+}
+
+/**
+ * 就绪态对应的会话：消息未加载完成时为空（隐藏）；加载完成后归属当前 sessionId。
+ * 初始 state 直接由它初始化，因此首次提交就能落到最终就绪态，不再先以 opacity-0 提交一帧。
+ */
+export function resolveReadySessionId(
+  sessionId: string,
+  messagesLoaded: boolean | undefined,
+): string | null {
+  return messagesLoaded === false ? null : sessionId
+}
+
+/**
+ * 是否已就绪：要求消息已加载完成，且就绪态归属当前会话。
+ * 切换会话的首个提交里 readySessionId 仍指向上一个会话，因此该帧保持隐藏，
+ * 避免短暂显示上一会话的消息；ScrollPositionManager 也在 ready 翻后才恢复位置。
+ */
+export function isAgentMessagesReady(
+  readySessionId: string | null,
+  sessionId: string,
+  messagesLoaded: boolean | undefined,
+): boolean {
+  return messagesLoaded !== false && readySessionId === sessionId
 }
 
 /** AgentMessages 属性接口 */
@@ -925,6 +1055,10 @@ interface AgentTranscriptHistoryProps {
   onCompact?: () => void
   /** 智能会话群聊中回复某条 Worker 消息对应的派出会话 */
   onReplyStewardWorker?: (worker: StewardWorkerMessagePayload) => void
+  /** 被窗口裁剪的更早可见组数量；> 0 时在顶部渲染展开按钮与顶部哨兵 */
+  hiddenEarlierCount?: number
+  /** 向前展开更早历史（按钮点击或滚动接近顶部时触发） */
+  onLoadEarlier?: () => void
 }
 
 const EMPTY_LIVE_GROUP_SET: ReadonlySet<MessageGroup> = new Set()
@@ -1072,8 +1206,28 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
   onRestoreProjectRoot,
   onCompact,
   onReplyStewardWorker,
+  hiddenEarlierCount = 0,
+  onLoadEarlier,
 }, ref): React.ReactElement {
   const { scrollRef, isAtBottom, stopScroll } = useStickToBottomContext()
+  const earlierSentinelRef = React.useRef<HTMLDivElement | null>(null)
+  const loadEarlierRef = React.useRef(onLoadEarlier)
+  loadEarlierRef.current = onLoadEarlier
+
+  // 顶部哨兵：滚动接近窗口顶部时自动增量展开更早历史。
+  // 依赖 hiddenEarlierCount 重建观察器：展开后若哨兵仍在视口附近（内容不足一屏）可继续补齐；
+  // 正常锚定后哨兵已移出视口，不会重复触发。
+  React.useEffect(() => {
+    if (hiddenEarlierCount <= 0) return
+    const sentinel = earlierSentinelRef.current
+    const root = scrollRef.current
+    if (!sentinel || !root || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) loadEarlierRef.current?.()
+    }, { root, rootMargin: `${EARLIER_HISTORY_PRELOAD_MARGIN}px 0px 0px 0px`, threshold: 0 })
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [hiddenEarlierCount, scrollRef])
   const previousLayoutRef = React.useRef<{
     count: number
     firstGroupId: string | undefined
@@ -1142,6 +1296,18 @@ const AgentTranscriptHistory = React.forwardRef<AgentTranscriptHistoryHandle, Ag
 
   return (
     <div className="w-full shrink-0">
+      {/* 窗口化：被裁剪的更早历史入口，同时作为滚动触发自动展开的哨兵 */}
+      {hiddenEarlierCount > 0 && (
+        <div ref={earlierSentinelRef} className="flex w-full justify-center pb-2">
+          <button
+            type="button"
+            className="rounded-full border border-border/60 bg-muted/30 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            onClick={() => loadEarlierRef.current?.()}
+          >
+            {formatShowEarlierMessagesLabel(hiddenEarlierCount)}
+          </button>
+        </div>
+      )}
       <AgentTranscriptRows
         groups={historyGroups}
         liveGroupSet={EMPTY_LIVE_GROUP_SET}
@@ -1252,15 +1418,57 @@ export const AgentMessages = React.memo(function AgentMessages({
   }, [])
   // 消息和布局恢复完成后才显示会话。隐藏期间不让用户看到 StickToBottom 初始化时
   // 可能出现的临时底部位置；显示前 ScrollPositionManager 已经直接设置了 scrollTop。
-  const [readySessionId, setReadySessionId] = React.useState<string | null>(null)
+  // 首次提交即落到最终就绪态：直接用初始 messagesLoaded 初始化，不再先隐藏再靠 effect 二次提交。
+  // 切换会话时 readySessionId 仍指向上一会话，因此切换帧保持隐藏，由 effect 跟随到新会话；
+  // messagesLoaded === false 时保持隐藏，保持与 ScrollPositionManager 的 ready 语义一致。
+  const [readySessionId, setReadySessionId] = React.useState<string | null>(
+    () => resolveReadySessionId(sessionId, messagesLoaded),
+  )
   React.useEffect(() => {
-    if (messagesLoaded === false) {
-      setReadySessionId(null)
-      return
-    }
-    setReadySessionId(sessionId)
+    const nextReadySessionId = resolveReadySessionId(sessionId, messagesLoaded)
+    setReadySessionId((previous) => (previous === nextReadySessionId ? previous : nextReadySessionId))
   }, [messagesLoaded, sessionId])
-  const ready = messagesLoaded !== false && readySessionId === sessionId
+  const ready = isAgentMessagesReady(readySessionId, sessionId, messagesLoaded)
+
+  // ── 长会话窗口化渲染状态：只决定挂载哪些历史组，不影响 turn 编号、迷你地图与本地搜索 ──
+  // 状态按 sessionId 归属：切换会话时在渲染阶段同步重置，不额外提交一帧旧窗口。
+  const [windowState, setWindowState] = React.useState<MessageGroupWindowState>(
+    () => createMessageGroupWindowState(sessionId),
+  )
+  const activeWindowState = reconcileMessageGroupWindowSession(windowState, sessionId)
+  if (activeWindowState !== windowState) setWindowState(activeWindowState)
+  const firstLiveGroupIndexRef = React.useRef(-1)
+
+  /** 顶部按钮 / 顶部哨兵：向前展开 M 个更早的可见组 */
+  const expandEarlierMessageGroups = React.useCallback((): void => {
+    setWindowState((previous) => {
+      const state = reconcileMessageGroupWindowSession(previous, sessionId)
+      const nextStart = resolveExpandedWindowStart(visibleGroupsRef.current.length, state.windowStart)
+      return nextStart === state.windowStart ? state : { ...state, windowStart: nextStart }
+    })
+  }, [sessionId])
+
+  /**
+   * 跳转前把目标消息所属 group 纳入渲染窗口（仅当它被窗口裁剪时）。
+   * 返回 false 表示目标不在当前可见组内（消息不可达）；返回 true 时仅触发了窗口状态更新，
+   * 调用方需等待下一帧渲染后再定位 DOM。
+   */
+  const revealMessageGroup = React.useCallback((messageId: string): boolean => {
+    const groups = visibleGroupsRef.current
+    const targetIndex = findMessageGroupIndexByMessageId(groups, messageId)
+    if (targetIndex < 0) return false
+    setWindowState((previous) => {
+      const state = reconcileMessageGroupWindowSession(previous, sessionId)
+      const nextStart = resolveWindowStartForGroupIndex(
+        groups.length,
+        state.windowStart,
+        targetIndex,
+        firstLiveGroupIndexRef.current,
+      )
+      return nextStart === state.windowStart ? state : { ...state, windowStart: nextStart }
+    })
+    return true
+  }, [sessionId])
 
   // 搜索面板跳转：等目标会话消息加载完成后滚动到命中消息并施加约 2s 高亮脉冲
   React.useEffect(() => {
@@ -1276,6 +1484,8 @@ export const AgentMessages = React.memo(function AgentMessages({
       const root = historySelectionRootRef.current
       const target = findMessageElement(root, messageId)
       if (!target) {
+        // 目标位于被窗口裁剪的更早历史时先扩展窗口，后续帧会找到刚挂载的 DOM。
+        revealMessageGroup(messageId)
         retryFrames += 1
         if (retryFrames < JUMP_TARGET_MAX_RETRY_FRAMES) {
           frame = window.requestAnimationFrame(tryLocateTarget)
@@ -1313,7 +1523,7 @@ export const AgentMessages = React.memo(function AgentMessages({
       cancelled = true
       window.cancelAnimationFrame(frame)
     }
-  }, [pendingScrollToMessage, ready, sessionId, setPendingScrollToMessage, clearJumpHighlight])
+  }, [pendingScrollToMessage, ready, sessionId, setPendingScrollToMessage, clearJumpHighlight, revealMessageGroup])
 
   React.useEffect(() => {
     const root = historySelectionRootRef.current
@@ -1344,7 +1554,10 @@ export const AgentMessages = React.memo(function AgentMessages({
     const navigation = historyQuoteNavigation
     const messageId = navigation.quote.messageId
     if (!messageId) return
-    const frame = window.requestAnimationFrame(() => {
+    let frame = 0
+    let retryFrames = 0
+
+    const tryNavigate = (): void => {
       const root = historySelectionRootRef.current
       if (!root) return
 
@@ -1355,20 +1568,31 @@ export const AgentMessages = React.memo(function AgentMessages({
         selectionHighlightUsesBrowserSelectionRef.current = applyAgentHistoryQuoteHighlight(range)
       }
 
-      const targetIndex = visibleGroupsRef.current.findIndex((group) => getGroupId(group) === messageId)
-      if (targetIndex >= 0) {
-        historyRef.current?.scrollToMessage(messageId, applyNavigation)
+      const targetIndex = findMessageGroupIndexByMessageId(visibleGroupsRef.current, messageId)
+      // 目标被窗口裁剪时先展开窗口，等下一帧挂载后再定位并施加选区高亮。
+      if (targetIndex >= 0) revealMessageGroup(messageId)
+
+      const target = findMessageElement(root, messageId)
+      if (!target) {
+        retryFrames += 1
+        if (retryFrames < JUMP_TARGET_MAX_RETRY_FRAMES) {
+          frame = window.requestAnimationFrame(tryNavigate)
+        }
         return
       }
 
-      const target = Array.from(root.querySelectorAll<HTMLElement>('[data-message-id]')).find(
-        (element) => element.dataset.messageId === messageId,
-      )
-      if (target) applyNavigation(target)
-    })
+      // 目标属于可见组且历史句柄可用时走句柄路径（兼容原有定位与 stopScroll 语义）
+      if (targetIndex >= 0 && historyRef.current) {
+        historyRef.current.scrollToMessage(messageId, applyNavigation)
+        return
+      }
+      applyNavigation(target)
+    }
+
+    frame = window.requestAnimationFrame(tryNavigate)
 
     return () => window.cancelAnimationFrame(frame)
-  }, [clearHistoryQuoteHighlight, historyQuoteNavigation, sessionId])
+  }, [clearHistoryQuoteHighlight, historyQuoteNavigation, revealMessageGroup, sessionId])
 
   // 实时文本仅从 liveMessages 读取。AgentStreamState 只保留运行/控制状态，
   // 避免每个 sdk_delta 同时更新 transcript 和 legacy content 两条路径。
@@ -1440,6 +1664,38 @@ export const AgentMessages = React.memo(function AgentMessages({
   )
   visibleGroupsRef.current = visibleGroups
 
+  // ── 窗口化渲染：只影响挂载范围（renderedGroups），下方的结构派生仍基于完整 visibleGroups ──
+  // 第一个 live 组始终渲染（窗口上沿不会越过它）。
+  const firstLiveGroupIndex = React.useMemo(
+    () => visibleGroups.findIndex((group) => liveGroupSet.has(group)),
+    [visibleGroups, liveGroupSet],
+  )
+  firstLiveGroupIndexRef.current = firstLiveGroupIndex
+
+  // 首次超出默认窗口时把窗口上沿固定在当前位置：后续追加到尾部的新消息只向下扩展，
+  // 不会把顶部已渲染的历史挤掉造成视口跳动。
+  React.useLayoutEffect(() => {
+    if (activeWindowState.windowStart !== null) return
+    const defaultStart = resolveDefaultWindowStart(visibleGroups.length)
+    if (defaultStart <= 0) return
+    setWindowState((previous) => (
+      previous.windowStart !== null || previous.sessionId !== sessionId
+        ? previous
+        : { ...previous, windowStart: defaultStart }
+    ))
+  }, [activeWindowState.windowStart, sessionId, visibleGroups.length])
+
+  const messageGroupWindow = resolveMessageGroupWindow(
+    visibleGroups.length,
+    activeWindowState.windowStart,
+    firstLiveGroupIndex,
+  )
+  // start 为 0（未超出默认窗口）时直接复用原数组，与未窗口化时行为、引用完全一致。
+  const renderedGroups = React.useMemo(
+    () => (messageGroupWindow.start > 0 ? visibleGroups.slice(messageGroupWindow.start) : visibleGroups),
+    [messageGroupWindow.start, visibleGroups],
+  )
+
   // 结构派生（迷你地图、用户锚点、turn 编号、sticky 布局）只关心 group 身份，不关心流式 token。
   // 流式期间活跃 group 每帧都是新引用；若直接依赖 visibleGroups，getGroupPreview 与
   // parseAttachedFiles 的正则会按 partial 帧率重跑整段历史。此处在身份未变时保持旧数组引用，
@@ -1457,36 +1713,18 @@ export const AgentMessages = React.memo(function AgentMessages({
   }
   const structuralGroups = structuralGroupsRef.current
 
-  // 搜索记录与迷你地图一样只依赖结构快照，流式 token 不触发全文重建。
-  const localSearchRecordInputs = React.useMemo<LocalSearchRecordInput[]>(
-    () => toTranscript(structuralGroups).map((turn, index) => ({
-      messageId: getGroupId(structuralGroups[index]!),
-      role: turn.role,
-      text: turn.text,
-    })),
-    [structuralGroups],
-  )
-  const localSearchRecords = React.useMemo<LocalSearchRecord[]>(
-    () => createLocalSearchRecords(localSearchRecordInputs),
-    [localSearchRecordInputs],
+  // 搜索记录、迷你地图与 turn 编号都只依赖结构快照：并入会话级缓存后，切回历史会话
+  // （或 StrictMode 二次渲染）直接复用上次派生结果，不再重跑 toTranscript / 全文规范化 /
+  // getGroupPreview 正则；结构快照、头像或事件显隐变化时缓存键不命中而重算。
+  const { localSearchRecords, minimapItems, groupHistoryTurns } = resolveSessionStructureDerived(
+    sessionCache,
+    structuralGroups,
+    userProfile.avatar,
+    showEvents,
   )
   const searchMessages = React.useCallback<SessionMessageSearch>(
     async (query) => searchLocalSessionMessages(localSearchRecords, query),
     [localSearchRecords],
-  )
-
-  // 迷你地图数据 — 只依赖结构快照，流式 token 不触发 getGroupPreview 正则
-  const minimapItems: MinimapItem[] = React.useMemo(
-    () => structuralGroups.map((group) => ({
-      id: getGroupId(group),
-      role: group.type === 'user' ? 'user' as const
-        : group.type === 'system' ? 'status' as const
-        : 'assistant' as const,
-      preview: getGroupPreview(group),
-      avatar: group.type === 'user' ? userProfile.avatar : undefined,
-      model: group.type === 'assistant-turn' ? group.model : undefined,
-    })),
-    [structuralGroups, userProfile.avatar]
   )
 
   // 同步 minimap 缓存到 Tab 级别（供 Tab hover 预览使用）。
@@ -1515,15 +1753,7 @@ export const AgentMessages = React.memo(function AgentMessages({
   )
 
   // turn 在消息渲染时一次性标注到 DOM；历史划选只需读取锚点属性，绝不回扫全部消息。
-  const groupHistoryTurns = React.useMemo(() => {
-    let turn = 0
-    const turns = new Map<string, number>()
-    for (const group of structuralGroups) {
-      if (group.type === 'user') turn += 1
-      turns.set(getGroupId(group), Math.max(turn, 1))
-    }
-    return turns
-  }, [structuralGroups])
+  // （groupHistoryTurns 已随结构派生并入会话级缓存，此处不再重复遍历。）
 
   return (
     <BasePathsProvider basePaths={messageBasePaths} sessionId={sessionId}>
@@ -1544,7 +1774,7 @@ export const AgentMessages = React.memo(function AgentMessages({
               {/* 统一消息渲染（持久化 + 实时合并为一个列表，确保 system 消息位置正确） */}
               <AgentTranscriptHistory
                 ref={historyRef}
-                groups={visibleGroups}
+                groups={renderedGroups}
                 liveGroupSet={liveGroupSet}
                 allMessages={allSDKMessages}
                 taskNotificationSignature={taskNotificationSignature}
@@ -1564,6 +1794,8 @@ export const AgentMessages = React.memo(function AgentMessages({
                 onRestoreProjectRoot={onRestoreProjectRoot}
                 onCompact={onCompact}
                 onReplyStewardWorker={onReplyStewardWorker}
+                hiddenEarlierCount={messageGroupWindow.hiddenCount}
+                onLoadEarlier={expandEarlierMessageGroups}
               />
 
               {/* 上下文压缩进度：以对话内单行纯文本呈现，不再占用输入框上方的浮层。 */}
@@ -1601,7 +1833,11 @@ export const AgentMessages = React.memo(function AgentMessages({
               不依赖 fixed，也不会被输入框盖住。 */}
           <ConversationFollowButton />
         </ConversationContent>
-        <ScrollMinimap items={minimapItems} searchMessages={searchMessages} />
+        <ScrollMinimap
+          items={minimapItems}
+          searchMessages={searchMessages}
+          onRevealMessage={revealMessageGroup}
+        />
             </ConversationFollowProvider>
           </Conversation>
           <AgentHistorySelectionLayer

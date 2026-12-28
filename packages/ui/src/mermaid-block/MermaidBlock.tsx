@@ -18,6 +18,7 @@
 
 import * as React from 'react'
 import type { DiagramColors, RenderOptions } from 'beautiful-mermaid'
+import { getCachedMermaidSvg, setCachedMermaidSvg } from './mermaid-svg-cache.ts'
 
 interface MermaidBlockProps {
   /** mermaid 源码 */
@@ -39,8 +40,8 @@ function isDarkMode(): boolean {
   return document.documentElement.classList.contains('dark')
 }
 
-function getThemeOptions(themes: Record<string, DiagramColors>): RenderOptions {
-  const colors = isDarkMode() ? themes['github-dark'] : themes['github-light']
+function getThemeOptions(themes: Record<string, DiagramColors>, dark: boolean): RenderOptions {
+  const colors = dark ? themes['github-dark'] : themes['github-light']
   return colors ? { ...colors } : {}
 }
 
@@ -53,9 +54,8 @@ function isUsableSvg(svg: unknown): svg is string {
   return true
 }
 
-async function renderWithOfficialMermaid(code: string): Promise<string> {
+async function renderWithOfficialMermaid(code: string, dark: boolean): Promise<string> {
   const { default: mermaid } = await import('mermaid')
-  const dark = isDarkMode()
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
@@ -80,16 +80,16 @@ async function renderWithOfficialMermaid(code: string): Promise<string> {
   return svg
 }
 
-async function renderMermaidSvg(code: string): Promise<string> {
+async function renderMermaidSvg(code: string, dark: boolean): Promise<string> {
   try {
     const { renderMermaidSVGAsync, THEMES } = await import('beautiful-mermaid')
-    const svg = await renderMermaidSVGAsync(code, getThemeOptions(THEMES))
+    const svg = await renderMermaidSVGAsync(code, getThemeOptions(THEMES, dark))
     if (isUsableSvg(svg)) return svg
   } catch {
     // beautiful-mermaid 只覆盖部分图型，不支持时交给官方 mermaid 兜底。
   }
 
-  return renderWithOfficialMermaid(code)
+  return renderWithOfficialMermaid(code, dark)
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -141,8 +141,18 @@ export function MermaidBlock({ code, onCopy }: MermaidBlockProps): React.ReactEl
   codeRef.current = code
 
   const renderCurrentCode = React.useCallback(async (generation: number) => {
+    const currentCode = codeRef.current
+    const dark = isDarkMode()
+    // 缓存命中直接复用已生成 SVG，仍由调用方（防抖 / generation）控制生效时机
+    const cachedSvg = getCachedMermaidSvg(currentCode, dark)
+    if (cachedSvg) {
+      if (generationRef.current === generation) setRenderedSvg(cachedSvg)
+      return
+    }
     try {
-      const svg = await renderMermaidSvg(codeRef.current)
+      const svg = await renderMermaidSvg(currentCode, dark)
+      // 成功且通过可用性校验才写入缓存；失败结果不缓存，便于用户修正后重试
+      if (isUsableSvg(svg)) setCachedMermaidSvg(currentCode, dark, svg)
       if (generationRef.current !== generation) return
       setRenderedSvg(svg)
     } catch {

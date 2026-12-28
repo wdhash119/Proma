@@ -6,10 +6,13 @@ import {
   computeTaskNotificationSignature,
   getAgentMessagesSessionCache,
   getAgentMessagesSessionCacheSize,
+  isAgentMessagesReady,
   mergePersistedAndLiveSDKMessages,
   peekAgentMessagesSessionCache,
   removeAgentMessagesSessionCache,
   resolveSessionMessageGroups,
+  resolveSessionStructureDerived,
+  resolveReadySessionId,
 } from './AgentMessages'
 import { assistantMessage, taskNotification, userMessage } from './test-support/messages'
 
@@ -121,6 +124,149 @@ describe('AgentMessages 会话级渲染缓存：跨挂载复用', () => {
     expect(mergedSecond).toBe(mergedFirst)
     expect(lookupSecond).toBe(lookupFirst)
     expect(groupsSecond).toBe(groupsFirst)
+  })
+})
+
+describe('AgentMessages 会话级渲染缓存：结构派生（搜索记录/迷你地图/turn 编号）', () => {
+  function groupsOf(
+    sessionCache: ReturnType<typeof getAgentMessagesSessionCache>,
+    persisted: SDKMessage[],
+  ) {
+    const merged = mergePersistedAndLiveSDKMessages(persisted, [], sessionCache.mergeCache)
+    return resolveSessionMessageGroups(sessionCache, merged, undefined, false)
+  }
+
+  test('Given 相同结构快照与头像 When 重复解析（含重挂载）Then 返回同一份派生结果', () => {
+    const cache = getAgentMessagesSessionCache('session-structure')
+    const persisted = [userMessage('u1', '第一个问题'), assistantMessage('a1', '回答一')]
+    const groups = groupsOf(cache, persisted)
+
+    const first = resolveSessionStructureDerived(cache, groups, 'avatar-a', false)
+    const second = resolveSessionStructureDerived(cache, groups, 'avatar-a', false)
+    // 模拟卸载后重新挂载：按 sessionId 重新取缓存，结构快照引用保持稳定。
+    const remounted = getAgentMessagesSessionCache('session-structure')
+    const third = resolveSessionStructureDerived(remounted, groups, 'avatar-a', false)
+
+    expect(second).toBe(first)
+    expect(third).toBe(first)
+    expect(first.minimapItems).toHaveLength(2)
+    expect(first.minimapItems[0]).toMatchObject({ role: 'user', preview: '第一个问题', avatar: 'avatar-a' })
+    expect(first.minimapItems[1]?.role).toBe('assistant')
+    expect(first.localSearchRecords.map((record) => record.text)).toEqual(['第一个问题', '回答一'])
+    expect(first.localSearchRecords.map((record) => record.messageId)).toEqual(
+      first.minimapItems.map((item) => item.id),
+    )
+    expect(first.groupHistoryTurns.get(first.minimapItems[0]!.id)).toBe(1)
+    expect(first.groupHistoryTurns.get(first.minimapItems[1]!.id)).toBe(1)
+  })
+
+  test('Given 数组引用不同但元素引用相同 When 解析 Then 仍复用上次派生结果', () => {
+    const cache = getAgentMessagesSessionCache('session-structure-shallow')
+    const groups = groupsOf(cache, [userMessage('u1', '问题'), assistantMessage('a1', '回答')])
+
+    const first = resolveSessionStructureDerived(cache, groups, undefined, false)
+    const copied = resolveSessionStructureDerived(cache, [...groups], undefined, false)
+
+    expect(copied).toBe(first)
+  })
+
+  test('Given 结构快照变化 When 重新解析 Then 重算搜索记录、迷你地图与 turn 编号', () => {
+    const cache = getAgentMessagesSessionCache('session-structure-change')
+    const persisted = [userMessage('u1', '问题一'), assistantMessage('a1', '回答一')]
+    const groups = groupsOf(cache, persisted)
+    const first = resolveSessionStructureDerived(cache, groups, undefined, false)
+
+    const nextGroups = groupsOf(cache, [...persisted, userMessage('u2', '问题二'), assistantMessage('a2', '回答二')])
+    const second = resolveSessionStructureDerived(cache, nextGroups, undefined, false)
+
+    expect(second).not.toBe(first)
+    expect(second.minimapItems).toHaveLength(4)
+    expect(second.localSearchRecords.map((record) => record.text)).toEqual(['问题一', '回答一', '问题二', '回答二'])
+    // 第二个用户消息属于第 2 轮，turn 编号必须重新标注。
+    expect(second.groupHistoryTurns.get(second.minimapItems[2]!.id)).toBe(2)
+    expect(second.groupHistoryTurns.get(second.minimapItems[3]!.id)).toBe(2)
+    // 相同输入再次解析仍命中缓存。
+    expect(resolveSessionStructureDerived(cache, nextGroups, undefined, false)).toBe(second)
+  })
+
+  test('Given 长度相同但元素被替换 When 解析 Then 不返回陈旧结果', () => {
+    const cache = getAgentMessagesSessionCache('session-structure-element')
+    const base = [userMessage('u1', '旧问题'), assistantMessage('a1', '回答')]
+    const groups = groupsOf(cache, base)
+    const first = resolveSessionStructureDerived(cache, groups, undefined, false)
+
+    const replaced = groupsOf(cache, [userMessage('u1', '新问题'), assistantMessage('a1', '回答')])
+    expect(replaced).toHaveLength(groups.length)
+    const second = resolveSessionStructureDerived(cache, replaced, undefined, false)
+
+    expect(second).not.toBe(first)
+    expect(second.localSearchRecords.map((record) => record.text)).toEqual(['新问题', '回答'])
+  })
+
+  test('Given 头像变化 When 解析 Then 迷你地图重算但搜索记录与结构快照无关项保持一致语义', () => {
+    const cache = getAgentMessagesSessionCache('session-structure-avatar')
+    const groups = groupsOf(cache, [userMessage('u1', '问题'), assistantMessage('a1', '回答')])
+
+    const before = resolveSessionStructureDerived(cache, groups, 'avatar-a', false)
+    const after = resolveSessionStructureDerived(cache, groups, 'avatar-b', false)
+
+    expect(after).not.toBe(before)
+    expect(before.minimapItems[0]?.avatar).toBe('avatar-a')
+    expect(after.minimapItems[0]?.avatar).toBe('avatar-b')
+    expect(after.minimapItems[1]?.avatar).toBeUndefined()
+    expect(after.localSearchRecords.map((record) => record.text)).toEqual(['问题', '回答'])
+    expect(resolveSessionStructureDerived(cache, groups, 'avatar-b', false)).toBe(after)
+  })
+
+  test('Given showEvents 变化 When 结构快照相同 Then 不命中旧派生结果', () => {
+    const cache = getAgentMessagesSessionCache('session-structure-show-events')
+    const groups = groupsOf(cache, [userMessage('u1', '问题'), assistantMessage('a1', '回答')])
+
+    const hidden = resolveSessionStructureDerived(cache, groups, undefined, false)
+    const shown = resolveSessionStructureDerived(cache, groups, undefined, true)
+
+    expect(shown).not.toBe(hidden)
+    expect(shown.minimapItems).toHaveLength(hidden.minimapItems.length)
+  })
+
+  test('Given 会话缓存被淘汰 When 重新获取并解析 Then 重建缓存并重新计算结构派生', () => {
+    const cache = getAgentMessagesSessionCache('session-structure-evicted')
+    const groups = groupsOf(cache, [userMessage('u1', '问题'), assistantMessage('a1', '回答')])
+    const first = resolveSessionStructureDerived(cache, groups, undefined, false)
+
+    expect(removeAgentMessagesSessionCache('session-structure-evicted')).toBe(true)
+    const rebuilt = getAgentMessagesSessionCache('session-structure-evicted')
+    const second = resolveSessionStructureDerived(rebuilt, groups, undefined, false)
+
+    expect(second).not.toBe(first)
+    expect(second.minimapItems.map((item) => item.preview)).toEqual(first.minimapItems.map((item) => item.preview))
+  })
+})
+
+describe('AgentMessages 就绪态（ready）生命周期', () => {
+  test('Given 首次挂载且消息已加载 When 取初始就绪态 Then 首次提交即就绪而不需 effect 二次提交', () => {
+    const initialReadySessionId = resolveReadySessionId('session-a', true)
+    expect(initialReadySessionId).toBe('session-a')
+    expect(isAgentMessagesReady(initialReadySessionId, 'session-a', true)).toBe(true)
+    // messagesLoaded 未传（undefined）等同于已加载。
+    expect(isAgentMessagesReady(resolveReadySessionId('session-a', undefined), 'session-a', undefined)).toBe(true)
+  })
+
+  test('Given 消息尚未加载完成 When 计算就绪态 Then 保持隐藏', () => {
+    const readySessionId = resolveReadySessionId('session-a', false)
+    expect(readySessionId).toBeNull()
+    expect(isAgentMessagesReady(readySessionId, 'session-a', false)).toBe(false)
+    // 即使旧就绪态仍指到该会话，messagesLoaded===false 也不得就绪。
+    expect(isAgentMessagesReady('session-a', 'session-a', false)).toBe(false)
+  })
+
+  test('Given 组件实例复用但 sessionId 切换 When 首帧渲染 Then 保持隐藏直到 effect 跟随到新会话', () => {
+    const previousReadySessionId = resolveReadySessionId('session-a', true)
+    // 切换帧：就绪态仍属于 session-a，对新会话 session-b 必须隐藏。
+    expect(isAgentMessagesReady(previousReadySessionId, 'session-b', true)).toBe(false)
+    // effect 将就绪态跟随到新会话后才显示。
+    const followed = resolveReadySessionId('session-b', true)
+    expect(isAgentMessagesReady(followed, 'session-b', true)).toBe(true)
   })
 })
 

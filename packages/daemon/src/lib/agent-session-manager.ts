@@ -75,6 +75,7 @@ import { copyForkWorkspaceFiles } from './agent-fork-workspace-copy'
 import { clearCollaborationBoard } from './agent-collaboration-board'
 import { removeTokensForDeletedSession } from './external-api-token-store'
 import { SdkMessagesJsonlCache, buildSdkMessagesFileRevision, type SdkMessagesJsonlGeneration } from './sdk-messages-jsonl-cache'
+import { parseJsonlBytesLenientAsync } from './sdk-messages-jsonl-parse-async'
 
 /**
  * 会话索引文件格式
@@ -751,7 +752,7 @@ export function getAgentSessionMessages(id: string): AgentMessage[] {
 
 
 /** 单条 SDKMessage 序列化后最大长度（UTF-16 code units，超出则截断内容） */
-const MAX_SDK_MESSAGE_LENGTH = 256 * 1024 // ~256K chars
+export const MAX_SDK_MESSAGE_LENGTH = 256 * 1024 // ~256K chars
 /** 截断后保留的预览文本长度 */
 const TRUNCATED_PREVIEW_LENGTH = 2000
 
@@ -791,38 +792,95 @@ export function appendSDKMessages(id: string, messages: SDKMessage[]): void {
   }
 }
 
+/** 可遍历的 JSON 对象形状（sanitize 内部只按字段名读写，不依赖具体 SDK 类型） */
+type JsonRecord = Record<string, unknown>
+
+function isJsonRecord(value: unknown): value is JsonRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 读取 image 块内嵌的 base64 数据长度。
+ * Pi 运行时把 base64 直接写在块顶层 `data`；Anthropic 形状放在 `source.data`。
+ * 两种形状都不含数据时返回 undefined（视为无需剥离）。
+ */
+function getImageDataLength(block: JsonRecord): number | undefined {
+  if (typeof block.data === 'string') return block.data.length
+  if (isJsonRecord(block.source) && typeof block.source.data === 'string') {
+    return block.source.data.length
+  }
+  return undefined
+}
+
+/** 把 image 块替换为紧凑占位，只保留原始长度与 MIME 类型等非 base64 元数据。 */
+function createTruncatedImagePlaceholder(block: JsonRecord, originalLength: number): JsonRecord {
+  const mimeType = typeof block.mimeType === 'string'
+    ? block.mimeType
+    : isJsonRecord(block.source) && typeof block.source.media_type === 'string'
+      ? block.source.media_type
+      : undefined
+  return {
+    type: 'image',
+    _truncated: true,
+    _originalLength: originalLength,
+    ...(mimeType ? { mimeType } : {}),
+  }
+}
+
+/** 超长文本截断为预览；未超过阈值时原样返回。 */
+function truncateOversizedText(text: string, threshold: number, truncationNote: string): string {
+  if (text.length <= threshold) return text
+  return text.slice(0, TRUNCATED_PREVIEW_LENGTH) + truncationNote
+}
+
 /**
  * 截断超大 SDKMessage 的内容，保留元数据结构。
  * 处理三类膨胀源：超长 text block、超大 tool_result、内嵌 base64 图片。
+ *
+ * 导出供单测与一次性迁移脚本复用；调用方必须保持「序列化长度 > MAX_SDK_MESSAGE_LENGTH
+ * 才裁剪」的触发语义（见 serializeSDKMessageForStorage）。
  */
-function sanitizeOversizedMessage(msg: SDKMessage, originalLength: number): SDKMessage {
+export function sanitizeOversizedMessage(msg: SDKMessage, originalLength: number): SDKMessage {
   const truncationNote = `\n[内容已截断: 原始 ${(originalLength / 1024).toFixed(0)}K chars 超出存储限制]`
   const truncationThreshold = MAX_SDK_MESSAGE_LENGTH / 2
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const clone: any = JSON.parse(JSON.stringify(msg))
-  const content = clone.message?.content
+  const clone = JSON.parse(JSON.stringify(msg)) as JsonRecord
+  const content: unknown = isJsonRecord(clone.message) ? clone.message.content : undefined
   if (Array.isArray(content)) {
     for (let i = 0; i < content.length; i++) {
-      const block = content[i]
-      if (!block || typeof block !== 'object') continue
+      const block: unknown = content[i]
+      if (!isJsonRecord(block)) continue
+
+      // 顶层 image 块（如用户附图）：剥离 base64，保留占位
+      if (block.type === 'image') {
+        const dataLength = getImageDataLength(block)
+        if (dataLength !== undefined) {
+          content[i] = createTruncatedImagePlaceholder(block, dataLength)
+        }
+        continue
+      }
 
       // 截断超长 text block
-      if (block.type === 'text' && typeof block.text === 'string' && block.text.length > truncationThreshold) {
-        block.text = block.text.slice(0, TRUNCATED_PREVIEW_LENGTH) + truncationNote
+      if (block.type === 'text' && typeof block.text === 'string') {
+        block.text = truncateOversizedText(block.text, truncationThreshold, truncationNote)
+        continue
       }
 
       // 截断超大 tool_result
       if (block.type === 'tool_result') {
-        if (typeof block.content === 'string' && block.content.length > truncationThreshold) {
-          block.content = block.content.slice(0, TRUNCATED_PREVIEW_LENGTH) + truncationNote
-        }
-        // 剥离 base64 图片数据
-        if (Array.isArray(block.content)) {
-          block.content = block.content.map((item: Record<string, unknown>) => {
-            if (item?.type === 'image' && (item.source as Record<string, unknown>)?.data) {
-              const dataLen = String((item.source as Record<string, unknown>).data).length
-              return { type: 'image', _truncated: true, _originalLength: dataLen }
+        if (typeof block.content === 'string') {
+          block.content = truncateOversizedText(block.content, truncationThreshold, truncationNote)
+        } else if (Array.isArray(block.content)) {
+          block.content = block.content.map((item: unknown) => {
+            if (!isJsonRecord(item)) return item
+            // 剥离数组项里的 base64 图片（Pi 写在同一 tool_result 的 content 数组内）
+            if (item.type === 'image') {
+              const dataLength = getImageDataLength(item)
+              return dataLength === undefined ? item : createTruncatedImagePlaceholder(item, dataLength)
+            }
+            // 截断数组项里超长的 text 内容
+            if (item.type === 'text' && typeof item.text === 'string') {
+              return { ...item, text: truncateOversizedText(item.text, truncationThreshold, truncationNote) }
             }
             return item
           })
@@ -832,11 +890,11 @@ function sanitizeOversizedMessage(msg: SDKMessage, originalLength: number): SDKM
   }
 
   // 截断 error.message
-  if (clone.error && typeof clone.error === 'object' && typeof clone.error.message === 'string' && clone.error.message.length > truncationThreshold) {
-    clone.error.message = clone.error.message.slice(0, TRUNCATED_PREVIEW_LENGTH) + truncationNote
+  if (isJsonRecord(clone.error) && typeof clone.error.message === 'string') {
+    clone.error.message = truncateOversizedText(clone.error.message, truncationThreshold, truncationNote)
   }
 
-  return clone as SDKMessage
+  return clone as unknown as SDKMessage
 }
 
 /**
@@ -844,7 +902,7 @@ function sanitizeOversizedMessage(msg: SDKMessage, originalLength: number): SDKM
  * 每个条目可能持有长会话的完整消息数组，必须有界避免主进程内存无限增长。
  */
 const SDK_MESSAGES_CACHE_MAX = 16
-/** 缓存总字节预算（以消息文件大小为代理指标），防止长会话数组累计占用数百 MB。 */
+/** 缓存总字节预算（按解析后消息体积估算记账），防止长会话数组累计占用数百 MB。 */
 const SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 
 /** 文件不存在时的稳定 revision；文件出现后 revision 会变化并触发重新读取。 */
@@ -895,10 +953,24 @@ function parseStoredSdkMessageLines(lines: string[], id: string): SDKMessage[] {
   return parseJsonlLenient<unknown>(lines, `读取 SDKMessage (${id})`).map(normalizePersistedSDKMessage)
 }
 
+/**
+ * 异步按字节解析会话 JSONL：切行与容错 JSON.parse 在 worker_threads 中执行，
+ * 主线程仅复用同一份 normalizePersistedSDKMessage/convertLegacyMessage 做归一，
+ * 保证 worker 路径与同步路径的解析规则一致。
+ */
+async function parseStoredSdkMessageBytesAsync(bytes: Buffer, id: string): Promise<SDKMessage[]> {
+  const { records, errors } = await parseJsonlBytesLenientAsync(bytes)
+  for (const error of errors) {
+    console.warn(`[Agent 会话] 读取 SDKMessage (${id}) — JSONL 第 ${error.lineNumber} 行解析失败，已跳过:`, error.message)
+  }
+  return records.map(normalizePersistedSDKMessage)
+}
+
 const sdkMessagesCache = new SdkMessagesJsonlCache({
   maxEntries: SDK_MESSAGES_CACHE_MAX,
   maxTotalBytes: SDK_MESSAGES_CACHE_MAX_TOTAL_BYTES,
   parseLines: parseStoredSdkMessageLines,
+  parseBytesAsync: parseStoredSdkMessageBytesAsync,
 })
 
 /** 会话消息文件被本进程改写或删除后调用，确保下一次读取不会命中旧缓存。 */
@@ -1745,7 +1817,11 @@ function getStoredMessageUuid(msg: SDKMessage): string | undefined {
   return 'uuid' in msg ? (msg as { uuid?: string }).uuid : undefined
 }
 
-function serializeSDKMessageForStorage(
+/**
+ * 把单条 SDKMessage 序列化为 JSONL 行内容；仅当序列化长度超过 MAX_SDK_MESSAGE_LENGTH
+ * 时调用 sanitizeOversizedMessage 裁剪。导出供一次性迁移脚本复用同一判定。
+ */
+export function serializeSDKMessageForStorage(
   msg: SDKMessage,
   sourceDir?: string,
   destDir?: string,

@@ -29,6 +29,7 @@ import {
   isImageFilePath,
   isLocalFileReference,
   isRelativeFilePath,
+  observeIntersectionOnce,
   stripLineCol,
 } from './file-path-chip-utils'
 
@@ -42,6 +43,22 @@ const fileExistsCache = new Map<string, FileResolutionCacheEntry>()
 const fileResolutionRequests = new Map<string, Promise<FileResolutionCacheEntry>>()
 function existsCacheKey(filePath: string, bases: string[], sessionId?: string): string {
   return `${sessionId ?? ''}\0${filePath}\0${bases.join('\0')}`
+}
+
+/** 清空文件解析缓存（测试辅助） */
+export function resetFilePathResolutionCacheForTest(): void {
+  fileExistsCache.clear()
+  fileResolutionRequests.clear()
+}
+
+/** 直接写入文件解析缓存（测试辅助，供 SSR 等不跑 effect 的场景验证缓存命中） */
+export function seedFilePathResolutionCacheForTest(
+  filePath: string,
+  bases: string[],
+  sessionId: string | undefined,
+  entry: FileResolutionCacheEntry,
+): void {
+  fileExistsCache.set(existsCacheKey(filePath, bases, sessionId), entry)
 }
 
 function resolveFilePathEntry(filePath: string, bases: string[], sessionId?: string): Promise<FileResolutionCacheEntry> {
@@ -266,27 +283,38 @@ export function ResolvableFilePathChip({ fallback, filePath, basePath, basePaths
     const cached = fileExistsCache.get(resolutionKey)
     return cached?.exists ? resolutionKey : null
   })
+  /** 未升级为 Chip 时承接 fallback 的内联容器，用作 IntersectionObserver 观察目标 */
+  const fallbackRef = React.useRef<HTMLSpanElement>(null)
 
   React.useEffect(() => {
     let cancelled = false
-    // 已解析过的路径直接保持 Chip，避免每帧先回到 fallback 再升级。
+    // 已解析过的路径（无论存在与否）直接用缓存结果，不走 observer 也不发 IPC。
     const cached = fileExistsCache.get(resolutionKey)
     if (cached) {
       setResolvedKey(cached.exists ? resolutionKey : null)
-      return
+      return () => { cancelled = true }
     }
     setResolvedKey(null)
-    void resolveFilePathEntry(cleanPath, candidateBases, resolvedSessionId)
-      .then((entry) => {
-        if (!cancelled && entry.exists) setResolvedKey(resolutionKey)
-      })
-      .catch(() => {
-        if (!cancelled) setResolvedKey(null)
-      })
-    return () => { cancelled = true }
+    // 首次进入视口才发 resolveFilePath IPC，避免长消息里大量候选路径挂载即闪烁/并发请求。
+    const stopObserving = observeIntersectionOnce(fallbackRef.current, () => {
+      void resolveFilePathEntry(cleanPath, candidateBases, resolvedSessionId)
+        .then((entry) => {
+          if (!cancelled && entry.exists) setResolvedKey(resolutionKey)
+        })
+        .catch(() => {
+          if (!cancelled) setResolvedKey(null)
+        })
+    })
+    return () => {
+      cancelled = true
+      stopObserving()
+    }
   }, [candidateBases, cleanPath, resolvedSessionId, resolutionKey])
 
-  if (resolvedKey !== resolutionKey) return fallback
+  if (resolvedKey !== resolutionKey) {
+    // 内联 span 不改变排版，同时给 IntersectionObserver 提供可观察的盒模型。
+    return <span ref={fallbackRef}>{fallback}</span>
+  }
   return <FilePathChip filePath={filePath} basePath={basePath} basePaths={basePaths} sessionId={sessionId} className={className} />
 }
 

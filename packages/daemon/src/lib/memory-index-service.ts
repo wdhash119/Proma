@@ -22,6 +22,13 @@ import type { MemorySearchResultItem } from '@proma/shared'
 import { getConfigDir } from './config-paths'
 import { extractWikiLinks } from './memory-audit'
 import {
+  runLocalGraphDiffusion,
+  type GraphDiffusionConfig,
+  type GraphDiffusionSeed,
+  type MemoryGraphChunkNode,
+  type MemoryGraphEdge,
+} from './memory-graph-diffusion'
+import {
   GLOBAL_PROFILE_TARGET,
   PROJECT_INDEX_TARGET,
   getGlobalMemoryFilePath,
@@ -39,6 +46,7 @@ const RRF_K = 60
 const MAX_SECTION_CHUNK_CHARS = 3000
 const WATCHER_REINDEX_DEBOUNCE_MS = 300
 const SECTION_HEADING_RE = /^(#{2,3})\s+(.+?)\s*$/
+const MARKDOWN_LINK_RE = /\[[^\]]+\]\(([^)#\s]+)\)/g
 
 interface MemorySectionChunk {
   heading: string
@@ -75,6 +83,10 @@ interface MemoryHybridSearchOptions {
   openDatabase?: (dbPath: string) => TranscriptSqliteDatabase
   /** 可选语义打分器（默认关闭，仅在用户显式启用且已校验通道支持 Embedding 时注入）。 */
   semanticScorer?: (input: MemorySemanticScorerInput) => MemorySemanticScore[]
+  /** 是否启用局部图扩散重排与二跳桥接物化（默认 true）。 */
+  enableGraphDiffusion?: boolean
+  /** 局部图扩散与 Hub 惩罚参数覆盖。 */
+  diffusionConfig?: GraphDiffusionConfig
 }
 
 interface IndexedMemoryFileRow {
@@ -91,6 +103,23 @@ interface MemoryFtsRow {
   content: string
   linked_targets: string
   rank: number
+}
+
+interface MemoryGraphChunkRow {
+  id: number
+  workspace_slug: string
+  target: string
+  heading: string
+  start_line: number
+  content: string
+  linked_targets: string
+}
+
+interface MemoryGraphEdgeRow {
+  source_chunk_id: number
+  target_file: string
+  edge_kind: string
+  weight: number
 }
 
 // Electron 主进程打包为 CJS 时 import.meta.url 为 undefined；优先使用 CJS 的 __filename，
@@ -210,6 +239,18 @@ function openReadyMemoryIndexDb(
         INSERT INTO memory_chunks_fts(rowid, heading, content, tokens_cjk)
         VALUES (new.id, new.heading, new.content, new.tokens_cjk);
       END;
+
+      CREATE TABLE IF NOT EXISTS memory_graph_edges (
+        workspace_slug TEXT NOT NULL,
+        source_chunk_id INTEGER NOT NULL,
+        target_file TEXT NOT NULL,
+        edge_kind TEXT NOT NULL,
+        weight REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_graph_edges_ws
+        ON memory_graph_edges(workspace_slug);
+      CREATE INDEX IF NOT EXISTS idx_memory_graph_edges_src
+        ON memory_graph_edges(source_chunk_id);
     `)
     initializedIndexDbPaths.add(dbPath)
     return db
@@ -224,19 +265,65 @@ function openReadyMemoryIndexDb(
 /**
  * 按 Markdown 二级/三级标题将记忆文件切分为结构化小节块，并提取 1-hop 双向链接目标。
  */
-/** 在小节内容中定位与查询匹配的行，使 FTS 命中的行号与词法命中的行号尽量对齐、便于融合去重。 */
+/** 在小节内容中定位与查询匹配度最高的行（优先正文事实行而非标题行），使 FTS 命中与词法命中对齐并便于 RRF 融合。 */
 function locateMatchingLine(content: string, queryLower: string, tokens: string[]): { offset: number; text: string } {
   const lines = content.split('\n')
+  let bestOffset = -1
+  let bestText = ''
+  let bestScore = -1
+
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? ''
-    const lower = line.toLowerCase()
-    if (lower.includes(queryLower) || tokens.some((token) => lower.includes(token))) {
-      const text = line.trim()
-      if (text) return { offset: i, text }
+    const text = (lines[i] ?? '').trim()
+    if (!text) continue
+    const lower = text.toLowerCase()
+    let matchedTokens = 0
+    for (const token of tokens) {
+      if (lower.includes(token)) matchedTokens += 1
+    }
+    const exactPhrase = queryLower.length > 0 && lower.includes(queryLower)
+    if (!exactPhrase && matchedTokens === 0) continue
+
+    const isHeading = /^#{1,6}\s/.test(text)
+    // 精确短语匹配加权最高，其次按命中词元数，同分时优先具体事实正文行而非标题行
+    const score = (exactPhrase ? 100 : 0) + matchedTokens * 10 + (isHeading ? 0 : 1)
+    if (score > bestScore) {
+      bestScore = score
+      bestOffset = i
+      bestText = text
     }
   }
-  const first = lines.find((line) => line.trim())?.trim() ?? ''
-  return { offset: 0, text: first }
+
+  if (bestOffset >= 0) {
+    return { offset: bestOffset, text: bestText }
+  }
+  const firstIdx = lines.findIndex((line) => line.trim().length > 0)
+  return {
+    offset: firstIdx >= 0 ? firstIdx : 0,
+    text: firstIdx >= 0 ? (lines[firstIdx] ?? '').trim() : '',
+  }
+}
+
+/** 提取小节中指向同工作区记忆文件的相对 Markdown 链接（忽略代码块、外链与路径穿越）。 */
+function extractMarkdownRelativeLinks(content: string): string[] {
+  const stripped = content
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+  const seen = new Set<string>()
+  const results: string[] = []
+  MARKDOWN_LINK_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = MARKDOWN_LINK_RE.exec(stripped)) !== null) {
+    const raw = (match[1] ?? '').trim()
+    if (!raw || /^(?:https?:|mailto:|#)/i.test(raw)) continue
+    const normalized = raw.replace(/^\.\//, '')
+    if (normalized.includes('/') || normalized.includes('\\') || normalized.includes('..')) continue
+    if (!normalized.toLowerCase().endsWith('.md')) continue
+    const key = normalized.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    results.push(normalized)
+  }
+  return results
 }
 
 export function splitMarkdownSections(content: string): MemorySectionChunk[] {
@@ -357,12 +444,23 @@ function syncScopedFilesWithDb(
   const existingMap = new Map<string, IndexedMemoryFileRow>()
   for (const row of existingRows) existingMap.set(row.file_key, row)
 
+  const deleteEdgesByFileStmt = db.prepare(
+    'DELETE FROM memory_graph_edges WHERE source_chunk_id IN (SELECT id FROM memory_chunks WHERE file_key = ?)',
+  )
   const deleteChunksStmt = db.prepare('DELETE FROM memory_chunks WHERE file_key = ?')
   const deleteFileStmt = db.prepare('DELETE FROM indexed_memory_files WHERE file_key = ?')
   const insertChunkStmt = db.prepare(
     `INSERT INTO memory_chunks
       (file_key, workspace_slug, target, heading, start_line, content, tokens_cjk, linked_targets)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+  const selectFileChunksStmt = db.prepare(
+    'SELECT id, target, content FROM memory_chunks WHERE file_key = ?',
+  )
+  const insertEdgeStmt = db.prepare(
+    `INSERT INTO memory_graph_edges
+      (workspace_slug, source_chunk_id, target_file, edge_kind, weight)
+     VALUES (?, ?, ?, ?, ?)`,
   )
   const upsertFileStmt = db.prepare(
     `INSERT INTO indexed_memory_files
@@ -374,11 +472,30 @@ function syncScopedFilesWithDb(
       updated_at = excluded.updated_at`,
   )
 
+  const insertChunkEdges = (ws: string, sourceChunkId: number, selfTarget: string, chunkContent: string): void => {
+    if (!ws) return
+    const selfLower = selfTarget.toLowerCase()
+    const seenTargets = new Set<string>()
+    for (const targetFile of extractWikiLinks(chunkContent)) {
+      const key = targetFile.toLowerCase()
+      if (key === selfLower || seenTargets.has(key)) continue
+      seenTargets.add(key)
+      insertEdgeStmt.run(ws, sourceChunkId, targetFile, 'wikilink', 1.0)
+    }
+    for (const targetFile of extractMarkdownRelativeLinks(chunkContent)) {
+      const key = targetFile.toLowerCase()
+      if (key === selfLower || seenTargets.has(key)) continue
+      seenTargets.add(key)
+      insertEdgeStmt.run(ws, sourceChunkId, targetFile, 'mdlink', 0.85)
+    }
+  }
+
   // 清理已删除或已归档的文件索引
   for (const existing of existingRows) {
     if (!activeKeys.has(existing.file_key)) {
       db.exec('BEGIN')
       try {
+        deleteEdgesByFileStmt.run(existing.file_key)
         deleteChunksStmt.run(existing.file_key)
         deleteFileStmt.run(existing.file_key)
         db.exec('COMMIT')
@@ -418,6 +535,7 @@ function syncScopedFilesWithDb(
 
     db.exec('BEGIN')
     try {
+      deleteEdgesByFileStmt.run(file.fileKey)
       deleteChunksStmt.run(file.fileKey)
       for (const chunk of chunks) {
         const cjk = buildCjkBigrams(`${chunk.heading} ${chunk.content}`)
@@ -432,6 +550,16 @@ function syncScopedFilesWithDb(
           JSON.stringify(chunk.linkedTargets),
         )
       }
+      if (file.workspaceSlug) {
+        const insertedChunks = selectFileChunksStmt.all(file.fileKey) as Array<{
+          id: number
+          target: string
+          content: string
+        }>
+        for (const row of insertedChunks) {
+          insertChunkEdges(file.workspaceSlug, Number(row.id), row.target, row.content)
+        }
+      }
       upsertFileStmt.run(
         file.fileKey,
         file.workspaceSlug,
@@ -445,6 +573,30 @@ function syncScopedFilesWithDb(
     } catch (error) {
       try { db.exec('ROLLBACK') } catch { /* ignore */ }
       throw error
+    }
+  }
+
+  // 兼容旧版缓存平滑升级：若工作区已有分块但尚无图谱边记录，则一次性回填边表
+  if (slug) {
+    const edgeCountRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM memory_graph_edges WHERE workspace_slug = ?')
+      .get(slug) as { cnt?: number } | undefined
+    if (Number(edgeCountRow?.cnt ?? 0) === 0) {
+      const wsChunks = db
+        .prepare('SELECT id, target, content FROM memory_chunks WHERE workspace_slug = ?')
+        .all(slug) as Array<{ id: number; target: string; content: string }>
+      if (wsChunks.length > 0) {
+        db.exec('BEGIN')
+        try {
+          for (const row of wsChunks) {
+            insertChunkEdges(slug, Number(row.id), row.target, row.content)
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          try { db.exec('ROLLBACK') } catch { /* ignore */ }
+          throw error
+        }
+      }
     }
   }
 }
@@ -487,7 +639,7 @@ export function searchMemoryHybrid(
   // 路 1：精确词法检索（保留版本号、路径、符号的高精度命中）
   const lexicalHits = searchMemory(trimmed, slug, maxHits * 2)
 
-  // 路 2：FTS5 小节检索（自动惰性比对 mtime/size；失败则自动降级为空数组）
+  // 路 2：FTS5 小节检索 + 局部图谱快照读取（自动惰性比对 mtime/size；失败则自动降级为空数组）
   const ftsHits: Array<{
     workspaceSlug: string
     target: string
@@ -496,6 +648,9 @@ export function searchMemoryHybrid(
     text: string
     linkedTargets: string[]
   }> = []
+  let graphChunkRows: MemoryGraphChunkRow[] = []
+  let graphEdgeRows: MemoryGraphEdgeRow[] = []
+  const shouldDiffuse = Boolean(slug) && options?.enableGraphDiffusion !== false
 
   const matchQuery = buildFts5MatchQuery(trimmed)
   const queryLower = trimmed.toLowerCase()
@@ -547,9 +702,29 @@ export function searchMemoryHybrid(
             linkedTargets,
           })
         }
+
+        if (shouldDiffuse && slug) {
+          graphChunkRows = db
+            .prepare(
+              `SELECT id, workspace_slug, target, heading, start_line, content, linked_targets
+               FROM memory_chunks
+               WHERE workspace_slug = ?
+               ORDER BY target ASC, start_line ASC`,
+            )
+            .all(slug) as MemoryGraphChunkRow[]
+          graphEdgeRows = db
+            .prepare(
+              `SELECT source_chunk_id, target_file, edge_kind, weight
+               FROM memory_graph_edges
+               WHERE workspace_slug = ?`,
+            )
+            .all(slug) as MemoryGraphEdgeRow[]
+        }
       } catch (error) {
         // 索引损坏/被外部删除时重置初始化标记，下次调用重新探测并建表。
         initializedIndexDbPaths.delete(dbPath)
+        graphChunkRows = []
+        graphEdgeRows = []
         console.warn('[MemoryIndex] FTS5 小节检索异常，自动降级为词法检索:', error)
       } finally {
         try { db.close?.() } catch { /* ignore */ }
@@ -625,6 +800,180 @@ export function searchMemoryHybrid(
         })
     } catch (error) {
       console.warn('[MemoryIndex] 可选语义检索异常，已忽略该路:', error)
+    }
+  }
+
+  // 局部图扩散重排 + Hub 惩罚二跳桥接物化（仅在工作区派生图谱可用时触发，异常自动回退纯 RRF）
+  if (shouldDiffuse && slug && graphChunkRows.length > 0 && fused.size > 0) {
+    try {
+      const nodes: MemoryGraphChunkNode[] = []
+      const chunksByTarget = new Map<string, MemoryGraphChunkNode[]>()
+      const nodeById = new Map<number, MemoryGraphChunkNode>()
+
+      for (const row of graphChunkRows) {
+        let linkedTargets: string[] = []
+        try {
+          const parsed = JSON.parse(row.linked_targets) as unknown
+          if (Array.isArray(parsed)) {
+            linkedTargets = parsed.filter((item): item is string => typeof item === 'string')
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+        const node: MemoryGraphChunkNode = {
+          id: Number(row.id),
+          workspaceSlug: row.workspace_slug,
+          target: row.target,
+          heading: row.heading,
+          startLine: Number(row.start_line) || 1,
+          content: row.content,
+          linkedTargets,
+        }
+        nodes.push(node)
+        nodeById.set(node.id, node)
+        const key = node.target.toLowerCase()
+        const list = chunksByTarget.get(key) ?? []
+        list.push(node)
+        chunksByTarget.set(key, list)
+      }
+
+      const graphEdges: MemoryGraphEdge[] = []
+      for (const edgeRow of graphEdgeRows) {
+        const targetNodes = chunksByTarget.get(edgeRow.target_file.toLowerCase())
+        if (!targetNodes || targetNodes.length === 0) continue
+        const edgeKind: MemoryGraphEdge['kind'] = edgeRow.edge_kind === 'mdlink' ? 'mdlink' : 'wikilink'
+        for (const dst of targetNodes) {
+          graphEdges.push({
+            sourceChunkId: Number(edgeRow.source_chunk_id),
+            targetChunkId: dst.id,
+            weight: Number(edgeRow.weight) || 1.0,
+            kind: edgeKind,
+          })
+        }
+      }
+      for (const list of chunksByTarget.values()) {
+        for (let i = 0; i + 1 < list.length; i += 1) {
+          graphEdges.push({
+            sourceChunkId: list[i]!.id,
+            targetChunkId: list[i + 1]!.id,
+            weight: 0.45,
+            kind: 'same_file',
+          })
+        }
+      }
+
+      const resolveChunkId = (hit: MemoryHybridSearchHit): number | undefined => {
+        if (hit.workspaceSlug !== slug) return undefined
+        const list = chunksByTarget.get(hit.target.toLowerCase())
+        if (!list || list.length === 0) return undefined
+        let matched = list[0]!
+        for (const chunk of list) {
+          if (chunk.startLine <= hit.line) matched = chunk
+          else break
+        }
+        return matched.id
+      }
+
+      const seedScoreByChunk = new Map<number, number>()
+      const hitChunkMap = new Map<string, number>()
+      let maxRrf = 0
+      for (const [key, hit] of fused.entries()) {
+        if (hit.rrf > maxRrf) maxRrf = hit.rrf
+        const chunkId = resolveChunkId(hit)
+        if (chunkId !== undefined) {
+          hitChunkMap.set(key, chunkId)
+          const prev = seedScoreByChunk.get(chunkId) ?? 0
+          if (hit.rrf > prev) seedScoreByChunk.set(chunkId, hit.rrf)
+        }
+      }
+
+      const seeds: GraphDiffusionSeed[] = [...seedScoreByChunk.entries()].map(([chunkId, seedScore]) => ({
+        chunkId,
+        seedScore,
+      }))
+
+      if (seeds.length > 0 && maxRrf > 0) {
+        const diffusion = runLocalGraphDiffusion(nodes, graphEdges, seeds, options?.diffusionConfig)
+        let maxPrimaryFinal = 0
+        for (const ps of diffusion.primaryScores.values()) {
+          if (ps.finalScore > maxPrimaryFinal) maxPrimaryFinal = ps.finalScore
+        }
+
+        // 同小节多行命中按 RRF 排序并做轻度多样性衰减，避免单一枢纽小节挤占 Top-3
+        const sortedEntries = [...fused.entries()].sort(
+          (a, b) => b[1].rrf - a[1].rrf || b[1].score - a[1].score || a[1].line - b[1].line,
+        )
+        const seenPerChunk = new Map<number, number>()
+        const chunkBestRankScore = new Map<number, number>()
+        const primaryTargets = new Set<string>()
+        const ranked: Array<{ item: MemoryHybridSearchHit; rankScore: number }> = []
+
+        for (const [key, entry] of sortedEntries) {
+          const { rrf, ...rest } = entry
+          const chunkId = hitChunkMap.get(key)
+          const normRrf = rrf / maxRrf
+          let rankScore = normRrf
+
+          if (chunkId !== undefined) {
+            const ps = diffusion.primaryScores.get(chunkId)
+            const dupIdx = seenPerChunk.get(chunkId) ?? 0
+            seenPerChunk.set(chunkId, dupIdx + 1)
+            const diversityDecay = Math.pow(0.7, dupIdx)
+            if (ps) {
+              const normDiffused = maxPrimaryFinal > 0 ? ps.finalScore / maxPrimaryFinal : 0
+              rankScore = (normRrf * 0.45 * ps.hubFactor * ps.indexFactor + normDiffused * 0.55) * diversityDecay
+            } else {
+              rankScore = normRrf * diversityDecay
+            }
+            const prevBest = chunkBestRankScore.get(chunkId) ?? 0
+            if (rankScore > prevBest) chunkBestRankScore.set(chunkId, rankScore)
+          }
+
+          primaryTargets.add(rest.target.toLowerCase())
+          ranked.push({
+            item: {
+              ...rest,
+              matchRole: 'primary',
+              score: Number((rankScore * 100).toFixed(4)),
+            },
+            rankScore,
+          })
+        }
+
+        // 物化 Hub 惩罚二跳桥接小节（仅补充尚未出现在主命中中的主题小节）
+        for (const bridge of diffusion.bridges) {
+          const node = nodeById.get(bridge.chunkId)
+          if (!node) continue
+          if (primaryTargets.has(node.target.toLowerCase())) continue
+          const [cA, cB] = bridge.bridgedChunkIds
+          const scoreA = chunkBestRankScore.get(cA) ?? 0.5
+          const scoreB = chunkBestRankScore.get(cB) ?? 0.5
+          const bridgeRankScore = Math.min(scoreA, scoreB) * 0.85
+          const links = node.linkedTargets.length > 0 ? node.linkedTargets : linkMap.get(node.target)
+          ranked.push({
+            item: {
+              source: `项目记忆/${node.target}`,
+              target: node.target,
+              line: node.startLine,
+              text: node.content.replace(/\s*\n+\s*/g, ' ').trim().slice(0, 300),
+              score: Number((bridgeRankScore * 100).toFixed(4)),
+              workspaceSlug: slug,
+              ...(node.heading ? { heading: node.heading } : {}),
+              ...(links?.length ? { linkedTargets: links } : {}),
+              matchRole: 'bridge',
+              bridgedTargets: bridge.bridgedTargets,
+            },
+            rankScore: bridgeRankScore,
+          })
+        }
+
+        return ranked
+          .sort((a, b) => b.rankScore - a.rankScore || a.item.line - b.item.line)
+          .slice(0, maxHits)
+          .map((entry) => entry.item)
+      }
+    } catch (error) {
+      console.warn('[MemoryIndex] 局部图扩散重排异常，自动回退纯 RRF 排序:', error)
     }
   }
 

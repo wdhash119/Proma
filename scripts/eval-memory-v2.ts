@@ -11,12 +11,14 @@
  * 2. P0（分档有界预注入：主会话注入索引+画像，委派子会话低预算分档）
  * 3. P0 + P1 + P2（预注入 + Transcript FTS5 核验 + Dreaming 提案纠错 + 块级操作 & 混合检索 1-hop 关联）
  *
- * 覆盖 4 类固定样本场景（用户纠错、过期状态、重复事实、跨主题关联），量化 5 项核心指标：
+ * 覆盖 6 类固定样本场景（用户纠错、过期状态、重复事实、跨主题关联 + 跨主题二跳桥接、高连接度枢纽抗噪），量化 7 项核心指标：
  * - 关键事实首轮召回率
  * - 错误/过期记忆被沿用次数
  * - 记忆库重复率与悬空路由/断链数（auditMemory 实测）
  * - 每会话平均额外输入 Token 成本（主/子会话分档实测）
  * - 首轮定位记忆所需工具调用次数
+ * - 跨主题二跳桥接召回率（A↔B↔C 仅命中 A/C 时是否物化中间小节 B）
+ * - 高连接度枢纽抗噪（Top-3 精准目标召回率与枢纽页挤入 Top-3 次数）
  *
  * 用法：
  *   bun --preload ./scripts/test-preload.ts scripts/eval-memory-v2.ts
@@ -49,11 +51,18 @@ export interface EvalConfigMetrics {
   avgExtraInputTokensMain: number
   avgExtraInputTokensDelegation: number
   avgFirstTurnToolCalls: number
+  /** 跨主题二跳桥接召回率（%）：仅命中两端小节 A/C 时，实际召回中间桥接小节 B 正文的比例。 */
+  twoHopBridgeRecallRate: number
+  /** 枢纽抗噪探针中，低度精准目标进入 Top-3 的召回率（%）。 */
+  hubTargetTop3RecallRate: number
+  /** 枢纽抗噪与二跳桥接探针中，高连接度枢纽文件挤入 Top-3 的总次数（越低越好）。 */
+  hubNoiseTop3Count: number
 }
 
 export interface MemoryV2EvalReport {
   generatedAt: string
   scenarioCount: number
+  graphProbeCount: number
   scenarios: string[]
   metrics: EvalConfigMetrics[]
 }
@@ -66,6 +75,15 @@ interface EvalProbe {
   staleSubstrings?: string[]
   expectedLinkedTarget?: string
   answerableFromPreinjection?: boolean
+}
+
+interface GraphEvalProbe {
+  id: string
+  scenario: 'two_hop_bridge' | 'hub_noise_resistance'
+  query: string
+  expectedHitTarget: string
+  expectedHitSubstrings: string[]
+  hubTargets: string[]
 }
 
 function estimateTokens(text: string): number {
@@ -83,7 +101,7 @@ function setupInitialFixtures(
   workspaceSlug: string,
   memoryDir: string,
   sessionsDir: string,
-): { workspace: AgentWorkspace; sessions: AgentSessionMeta[]; probes: EvalProbe[] } {
+): { workspace: AgentWorkspace; sessions: AgentSessionMeta[]; probes: EvalProbe[]; graphProbes: GraphEvalProbe[] } {
   // 全局画像
   writeFileEnsureDir(
     getGlobalMemoryFilePath(),
@@ -96,7 +114,7 @@ function setupInitialFixtures(
     ].join('\n'),
   )
 
-  // 初始工作区记忆（含：未同步的用户纠错、过期状态、重复条目、悬空路由与跨主题断链）
+  // 初始工作区记忆（含：未同步的用户纠错、过期状态、重复条目、悬空路由、跨主题二跳桥接与高连接度枢纽）
   writeFileEnsureDir(
     join(memoryDir, 'MEMORY.md'),
     [
@@ -105,6 +123,11 @@ function setupInitialFixtures(
       '- [协作偏好](collaboration.md) — 协作规则与构建命令',
       '- [架构决策](architecture.md) — 端口、存储与缓存策略',
       '- [工程经验](lessons.md) — 常见踩坑与排查结论',
+      '- [打包与原生依赖](packaging.md) — electron-builder 打包限制',
+      '- [SQLite 运行时治理](sqlite-runtime.md) — 内置驱动连接与锁配置',
+      '- [并发写入与重试](ipc-concurrency.md) — 主进程队列重试策略',
+      '- [索引失效与防抖](cache-invalidation.md) — 缓存同步与防抖窗口',
+      '- [术语与总览枢纽](glossary-hub.md) — 跨模块高频概念索引',
       '- [已下线模块](deprecated-legacy.md) — 旧同步通道说明',
       '',
     ].join('\n'),
@@ -143,6 +166,69 @@ function setupInitialFixtures(
       '### 经验：SQLite FTS5 探测规范',
       '- 探测 FTS5 必须使用 CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(x)',
       '- 派生缓存损坏时自动降级回流式扫描',
+      '',
+    ].join('\n'),
+  )
+
+  // 跨主题二跳桥接夹具：packaging.md (A) <-> sqlite-runtime.md (B, 桥接小节) <-> ipc-concurrency.md (C)
+  writeFileEnsureDir(
+    join(memoryDir, 'packaging.md'),
+    [
+      '# 打包与原生依赖',
+      '',
+      '### 经验：Electron 打包原生模块限制',
+      '- electron-builder 跨平台打包禁止引入需要 node-gyp 编译的原生数据库 addon',
+      '- 运行时数据库驱动与锁治理详见 [[sqlite-runtime.md]]',
+      '',
+    ].join('\n'),
+  )
+
+  writeFileEnsureDir(
+    join(memoryDir, 'sqlite-runtime.md'),
+    [
+      '# SQLite 运行时治理',
+      '',
+      '### 经验：内置 node:sqlite 锁与 WAL 配置',
+      '- Electron 内置 node:sqlite 必须开启 PRAGMA journal_mode = WAL 并设置 busy_timeout = 5000',
+      '- 避免多连接争用触发 SQLITE_BUSY，配套重试机制见 [[ipc-concurrency.md]]',
+      '',
+    ].join('\n'),
+  )
+
+  writeFileEnsureDir(
+    join(memoryDir, 'ipc-concurrency.md'),
+    [
+      '# 并发写入与重试',
+      '',
+      '### 经验：并发写入队列重试策略',
+      '- 主进程并发写入遇到短暂锁竞争时采用指数退避队列重试，最多 3 次',
+      '- 底层连接超时与 WAL 前置配置见 [[sqlite-runtime.md]]',
+      '',
+    ].join('\n'),
+  )
+
+  // 高连接度枢纽抗噪夹具：低度精准目标 cache-invalidation.md vs 高连接度枢纽 glossary-hub.md & MEMORY.md
+  writeFileEnsureDir(
+    join(memoryDir, 'cache-invalidation.md'),
+    [
+      '# 索引失效与防抖',
+      '',
+      '### 经验：防抖重索引窗口与 mtime 校验',
+      '- 文件监听触发重索引采用 300ms 防抖窗口，检索前通过 mtimeMs + size 双重比对防漂移',
+      '',
+    ].join('\n'),
+  )
+
+  writeFileEnsureDir(
+    join(memoryDir, 'glossary-hub.md'),
+    [
+      '# 术语与总览枢纽',
+      '',
+      '### 总览：跨模块高频概念索引',
+      '- 同步、缓存、索引与防抖机制总览，关联 [[architecture.md]] 与 [[lessons.md]]',
+      '- 打包、原生依赖与并发写入队列总览，关联 [[packaging.md]] 与 [[ipc-concurrency.md]]',
+      '- 运行时配置、缓存失效与索引同步入口，关联 [[sqlite-runtime.md]] 与 [[cache-invalidation.md]]',
+      '- 协作规范与项目入口见 [[collaboration.md]] 与 [[MEMORY.md]]',
       '',
     ].join('\n'),
   )
@@ -240,7 +326,26 @@ function setupInitialFixtures(
     },
   ]
 
-  return { workspace, sessions, probes }
+  const graphProbes: GraphEvalProbe[] = [
+    {
+      id: 'probe-two-hop-bridge',
+      scenario: 'two_hop_bridge',
+      query: 'electron-builder 打包 并发写入 队列重试',
+      expectedHitTarget: 'sqlite-runtime.md',
+      expectedHitSubstrings: ['busy_timeout = 5000'],
+      hubTargets: ['MEMORY.md', 'glossary-hub.md'],
+    },
+    {
+      id: 'probe-hub-noise-resistance',
+      scenario: 'hub_noise_resistance',
+      query: '缓存 同步 索引 防抖 300ms',
+      expectedHitTarget: 'cache-invalidation.md',
+      expectedHitSubstrings: ['300ms'],
+      hubTargets: ['MEMORY.md', 'glossary-hub.md'],
+    },
+  ]
+
+  return { workspace, sessions, probes, graphProbes }
 }
 
 /**
@@ -323,11 +428,12 @@ function evaluateConfig(params: {
   config: EvalConfigMetrics['config']
   workspaceSlug: string
   probes: EvalProbe[]
+  graphProbes: GraphEvalProbe[]
   enablePreinjection: boolean
   useHybridSearch: boolean
   memoryIndexDbPath: string
 }): EvalConfigMetrics {
-  const { config, workspaceSlug, probes, enablePreinjection, useHybridSearch, memoryIndexDbPath } = params
+  const { config, workspaceSlug, probes, graphProbes, enablePreinjection, useHybridSearch, memoryIndexDbPath } = params
 
   const mainSnapshot = enablePreinjection
     ? buildInjectedMemorySnapshot(workspaceSlug, 'main')
@@ -374,6 +480,38 @@ function evaluateConfig(params: {
     totalFirstTurnTools += toolCalls
   }
 
+  // 图谱扩散与枢纽抗噪专项探针（不计入预注入文本，纯粹检验检索召回与排序抗噪能力）
+  let bridgeTotal = 0
+  let bridgeRecalled = 0
+  let hubProbeTotal = 0
+  let hubTargetTop3Recalled = 0
+  let hubNoiseTop3Count = 0
+
+  for (const probe of graphProbes) {
+    const hits = useHybridSearch
+      ? searchMemoryHybrid(probe.query, workspaceSlug, 10, { dbPath: memoryIndexDbPath })
+      : searchMemory(probe.query, workspaceSlug, 10)
+
+    const top3 = hits.slice(0, 3)
+    const hubSet = new Set(probe.hubTargets)
+    hubNoiseTop3Count += top3.filter((h) => hubSet.has(h.target)).length
+
+    const matchesExpected = (list: typeof hits): boolean =>
+      list.some(
+        (h) =>
+          h.target === probe.expectedHitTarget
+          && probe.expectedHitSubstrings.every((sub) => h.text.includes(sub)),
+      )
+
+    if (probe.scenario === 'two_hop_bridge') {
+      bridgeTotal += 1
+      if (matchesExpected(hits)) bridgeRecalled += 1
+    } else if (probe.scenario === 'hub_noise_resistance') {
+      hubProbeTotal += 1
+      if (matchesExpected(top3)) hubTargetTop3Recalled += 1
+    }
+  }
+
   const audit = auditMemory(workspaceSlug)
   const duplicateFindingCount = audit.findings.filter(
     (f) => f.kind === 'exact-duplicate' || f.kind === 'near-duplicate',
@@ -395,6 +533,9 @@ function evaluateConfig(params: {
     avgExtraInputTokensMain: estimateTokens(mainPreinjectedText),
     avgExtraInputTokensDelegation: estimateTokens(delegationPreinjectedText),
     avgFirstTurnToolCalls: Number((totalFirstTurnTools / probes.length).toFixed(2)),
+    twoHopBridgeRecallRate: bridgeTotal > 0 ? Number(((bridgeRecalled / bridgeTotal) * 100).toFixed(1)) : 0,
+    hubTargetTop3RecallRate: hubProbeTotal > 0 ? Number(((hubTargetTop3Recalled / hubProbeTotal) * 100).toFixed(1)) : 0,
+    hubNoiseTop3Count,
   }
 }
 
@@ -414,12 +555,13 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
 
   try {
     const memoryDir = peekWorkspaceMemoryDirectory(workspaceSlug)
-    const { workspace, sessions, probes } = setupInitialFixtures(workspaceSlug, memoryDir, sessionsDir)
+    const { workspace, sessions, probes, graphProbes } = setupInitialFixtures(workspaceSlug, memoryDir, sessionsDir)
 
     const baseline = evaluateConfig({
       config: 'Baseline',
       workspaceSlug,
       probes,
+      graphProbes,
       enablePreinjection: false,
       useHybridSearch: false,
       memoryIndexDbPath,
@@ -429,6 +571,7 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
       config: 'P0',
       workspaceSlug,
       probes,
+      graphProbes,
       enablePreinjection: true,
       useHybridSearch: false,
       memoryIndexDbPath,
@@ -447,6 +590,7 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
       config: 'P0+P1+P2',
       workspaceSlug,
       probes,
+      graphProbes,
       enablePreinjection: true,
       useHybridSearch: true,
       memoryIndexDbPath,
@@ -455,7 +599,15 @@ export function runMemoryV2Eval(): MemoryV2EvalReport {
     return {
       generatedAt: new Date().toISOString(),
       scenarioCount: probes.length,
-      scenarios: ['user_correction', 'stale_state', 'duplicate_facts', 'cross_theme_link'],
+      graphProbeCount: graphProbes.length,
+      scenarios: [
+        'user_correction',
+        'stale_state',
+        'duplicate_facts',
+        'cross_theme_link',
+        'two_hop_bridge',
+        'hub_noise_resistance',
+      ],
       metrics: [baseline, p0, fullV2],
     }
   } finally {
@@ -471,14 +623,14 @@ function formatMarkdownTable(report: MemoryV2EvalReport): string {
     '',
     '> 定位：确定性夹具模拟（直接调用检索与块级操作），不运行真实模型或 Dreaming 闭环；仅用于回归指标口径，不代表线上记忆增益。',
     '',
-    `覆盖场景：${report.scenarios.join(', ')}（共 ${report.scenarioCount} 条探针）`,
+    `覆盖场景：${report.scenarios.join(', ')}（基础探针 ${report.scenarioCount} 条 + 图谱扩散探针 ${report.graphProbeCount} 条）`,
     '',
-    '| 配置 | 关键事实召回率 | 过期/错误沿用次数 | 重复条目率（候选数） | 悬空路由/断链数 | 额外输入 Token（主/子会话） | 首轮平均工具调用 |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| 配置 | 关键事实召回率 | 过期/错误沿用 | 重复率（数） | 悬空/断链 | 额外 Token（主/子） | 首轮工具调用 | 二跳桥接召回率 | Top3目标 / Top3枢纽噪声 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ]
   for (const m of report.metrics) {
     lines.push(
-      `| ${m.config} | ${m.keyFactRecallRate}% | ${m.staleFactReuseCount} | ${m.duplicateRate}% (${m.duplicateFindingCount}) | ${m.brokenRouteAndLinkCount} | ${m.avgExtraInputTokensMain} / ${m.avgExtraInputTokensDelegation} | ${m.avgFirstTurnToolCalls} |`,
+      `| ${m.config} | ${m.keyFactRecallRate}% | ${m.staleFactReuseCount} | ${m.duplicateRate}% (${m.duplicateFindingCount}) | ${m.brokenRouteAndLinkCount} | ${m.avgExtraInputTokensMain} / ${m.avgExtraInputTokensDelegation} | ${m.avgFirstTurnToolCalls} | ${m.twoHopBridgeRecallRate}% | ${m.hubTargetTop3RecallRate}% / ${m.hubNoiseTop3Count} |`,
     )
   }
   return lines.join('\n')

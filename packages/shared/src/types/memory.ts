@@ -48,6 +48,10 @@ export interface MemorySearchResultItem {
   heading?: string
   /** 1-hop 双向链接关联主题文件列表（P2 轻量 Wiki 图谱扩展）。 */
   linkedTargets?: string[]
+  /** 命中角色：primary 为直接检索/扩散重排主命中，bridge 为跨主题二跳桥接物化小节。 */
+  matchRole?: 'primary' | 'bridge'
+  /** 当 matchRole 为 bridge 时，记录该桥接小节所连接的两个主题文件。 */
+  bridgedTargets?: string[]
 }
 
 /** 单个项目的记忆概况，用于「记忆来自哪个项目」的来源列表。 */

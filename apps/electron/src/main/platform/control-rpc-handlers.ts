@@ -16,7 +16,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { LocalControlServer } from '@proma/daemon'
 import {
   archiveAgentWorkspace,
@@ -74,6 +74,7 @@ import {
   updateMemory,
 } from '@proma/daemon/lib/memory-service'
 import { searchMemoryHybridAsync } from '@proma/daemon/lib/memory-local-embedding'
+import { searchWorkspaceFiles } from '@proma/daemon/lib/workspace-file-index-service'
 import { proposeMemoryCandidate } from '@proma/daemon/lib/memory-candidate-service'
 import { runMemoryDream } from '@proma/daemon/lib/memory-dream-service'
 import { getRuntimeStatus, reinitializeRuntime } from '@proma/daemon/lib/runtime-init'
@@ -97,8 +98,6 @@ type TerminalInputParams = Parameters<typeof writeTerminal>[0]
 type TerminalResizeParams = Parameters<typeof resizeTerminal>[0]
 type TerminalAckParams = Parameters<typeof acknowledgeTerminalOutput>[0]
 
-const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.next', 'target'])
-
 function requireRecord(params: unknown, method: string): Record<string, unknown> {
   if (!params || typeof params !== 'object' || Array.isArray(params)) {
     throw new Error(`${method} 缺少对象参数`)
@@ -119,33 +118,14 @@ function optionalString(obj: Record<string, unknown>, key: string): string | und
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function searchFilesByName(rootDir: string, query: string, limit: number): Array<{ name: string; path: string; isDirectory: boolean }> {
-  const needle = query.toLowerCase()
-  const results: Array<{ name: string; path: string; isDirectory: boolean }> = []
-
-  const walk = (dir: string, depth: number): void => {
-    if (results.length >= limit || depth > 8) return
-    let entries
-    try {
-      entries = readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (results.length >= limit) break
-      if (entry.isDirectory() && SEARCH_SKIP_DIRS.has(entry.name)) continue
-      const fullPath = join(dir, entry.name)
-      if (entry.name.toLowerCase().includes(needle)) {
-        results.push({ name: entry.name, path: fullPath, isDirectory: entry.isDirectory() })
-      }
-      if (entry.isDirectory()) {
-        walk(fullPath, depth + 1)
-      }
-    }
-  }
-
-  walk(rootDir, 0)
-  return results
+/** 文件搜索：复用 daemon 工作区文件索引服务（异步 rg/降级扫描 + 路径模糊评分） */
+async function searchFilesByName(rootDir: string, query: string, limit: number): Promise<Array<{ name: string; path: string; isDirectory: boolean }>> {
+  const result = await searchWorkspaceFiles({ rootPath: rootDir, query, limit })
+  return result.entries.map((entry) => ({
+    name: entry.name,
+    path: isAbsolute(entry.path) ? entry.path : resolve(rootDir, entry.path),
+    isDirectory: entry.type === 'dir',
+  }))
 }
 
 /**
@@ -255,7 +235,7 @@ export function registerCoreControlRpcHandlers(server: LocalControlServer): stri
       birthtimeMs: st.birthtimeMs,
     }
   })
-  register('fs.search', (params) => {
+  register('fs.search', async (params) => {
     const obj = requireRecord(params, 'fs.search')
     const rootDir = requireString(obj, 'path', 'fs.search')
     const query = requireString(obj, 'query', 'fs.search')

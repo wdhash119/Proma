@@ -82,6 +82,7 @@ import type {
   WorkspaceMemorySummary,
   FileEntry,
   FileSearchResult,
+  FileContentSearchResult,
   EnvironmentCheckResult,
   InstallerManifest,
   InstallerDownloadRequest,
@@ -1032,6 +1033,9 @@ export interface ElectronAPI {
 
   /** 搜索工作区文件（用于 @ 引用，支持附加目录） */
   searchWorkspaceFiles: (rootPath: string, query: string, limit?: number, additionalPaths?: string[], sessionPaths?: string[]) => Promise<FileSearchResult>
+
+  /** 搜索工作区文件内容（Grep 模式，返回 file:line:snippet） */
+  searchWorkspaceFileContent: (rootPath: string, query: string, limit?: number, additionalPaths?: string[], sessionPaths?: string[]) => Promise<FileContentSearchResult>
 
   // ===== 人设管理 =====
 
@@ -2487,6 +2491,10 @@ const electronAPI: ElectronAPI = {
 
   searchWorkspaceFiles: (rootPath: string, query: string, limit = 20, additionalPaths?: string[], sessionPaths?: string[]) => {
     return ipcRenderer.invoke(AGENT_IPC_CHANNELS.SEARCH_WORKSPACE_FILES, rootPath, query, limit, additionalPaths, sessionPaths)
+  },
+
+  searchWorkspaceFileContent: (rootPath: string, query: string, limit = 50, additionalPaths?: string[], sessionPaths?: string[]) => {
+    return ipcRenderer.invoke(AGENT_IPC_CHANNELS.SEARCH_WORKSPACE_FILE_CONTENT, rootPath, query, limit, additionalPaths, sessionPaths)
   },
 
   // 人设管理

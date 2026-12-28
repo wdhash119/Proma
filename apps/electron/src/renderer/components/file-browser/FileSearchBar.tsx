@@ -2,7 +2,10 @@
  * FileSearchBar — 文件搜索栏
  *
  * 在一个连续列表中搜索当前会话可见的项目文件和会话文件。
- * 搜索结果使用相对路径，供 FileBrowser 自动定位。
+ * 支持两种模式：
+ * - 文件名模式：按路径模糊评分搜索结果，高亮命中字符；
+ * - 内容模式（点击右侧切换或在输入框输入 `grep:` 前缀）：搜索文件内容，返回 file:line:snippet，
+ *   点击结果打开文件预览并定位到对应行号。
  */
 
 import * as React from 'react'
@@ -12,8 +15,15 @@ import { cn } from '@/lib/utils'
 import { FileTypeIcon } from './FileTypeIcon'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { fileBrowserAutoRevealAtom } from '@/atoms/agent-atoms'
-import type { FileIndexEntry } from '@proma/shared'
+import type { FileContentSearchHit, FileIndexEntry } from '@proma/shared'
 import { hasMixedFileSources } from './file-search-sources'
+import {
+  buildHighlightSegments,
+  CONTENT_QUERY_PREFIX,
+  formatContentHitLabel,
+  parseQuery,
+  type FileSearchMode,
+} from './file-search-content'
 
 interface FileSearchBarProps {
   workspaceFilesPath: string | null
@@ -29,12 +39,16 @@ interface FileSearchBarProps {
   placeholder?: string
   /** 当前 session ID，用于文件自动定位 */
   sessionId?: string
-  onFilePreview?: (filePath: string) => void
+  /** 打开文件预览；内容模式命中时通过 options.line 传递目标行号（1 起始） */
+  onFilePreview?: (filePath: string, options?: { line?: number }) => void
 }
 
+/** 合并多个根目录的结果：优先按服务端评分排序，缺失评分时回退到旧排序规则 */
 function sortSearchResults(entries: FileIndexEntry[], query: string): FileIndexEntry[] {
   const normalizedQuery = query.toLowerCase()
   return [...entries].sort((a, b) => {
+    const byScore = (b.score ?? 0) - (a.score ?? 0)
+    if (byScore !== 0) return byScore
     const aStartsWith = a.name.toLowerCase().startsWith(normalizedQuery) ? 0 : 1
     const bStartsWith = b.name.toLowerCase().startsWith(normalizedQuery) ? 0 : 1
     if (aStartsWith !== bStartsWith) return aStartsWith - bStartsWith
@@ -46,6 +60,44 @@ function sortSearchResults(entries: FileIndexEntry[], query: string): FileIndexE
     if (byName !== 0) return byName
     return a.path.localeCompare(b.path)
   })
+}
+
+/** 将搜索结果的相对路径转为绝对路径，供 FileBrowser 自动定位与预览打开使用 */
+function resolveAbsolutePathFor(
+  entry: { path: string; source: 'session' | 'workspace' },
+  workspaceFilesPath: string | null,
+  sessionPath: string | null,
+): string {
+  if (entry.path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(entry.path)) return entry.path
+  const base = entry.source === 'workspace' ? workspaceFilesPath : sessionPath
+  if (!base) return entry.path
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/'
+  return `${base.replace(/[\\/]+$/, '')}${sep}${entry.path}`
+}
+
+/** 高亮命中字符的文本片段 */
+function HighlightedText({
+  text,
+  indices,
+  className,
+}: {
+  text: string
+  indices?: number[]
+  className?: string
+}): React.ReactElement {
+  const segments = buildHighlightSegments(text, indices)
+  if (segments.every((segment) => !segment.highlighted)) {
+    return <span className={className}>{text}</span>
+  }
+  return (
+    <span className={className}>
+      {segments.map((segment, index) => (
+        segment.highlighted
+          ? <mark key={index} className="bg-primary/25 text-foreground rounded-[2px]">{segment.text}</mark>
+          : <React.Fragment key={index}>{segment.text}</React.Fragment>
+      ))}
+    </span>
+  )
 }
 
 export function FileSearchBar({
@@ -61,7 +113,9 @@ export function FileSearchBar({
   onFilePreview,
 }: FileSearchBarProps): React.ReactElement | null {
   const [query, setQuery] = React.useState('')
+  const [mode, setMode] = React.useState<FileSearchMode>('filename')
   const [results, setResults] = React.useState<FileIndexEntry[]>([])
+  const [contentHits, setContentHits] = React.useState<FileContentSearchHit[]>([])
   const [isOpen, setIsOpen] = React.useState(false)
   const [selectedIndex, setSelectedIndex] = React.useState(0)
   const [searching, setSearching] = React.useState(false)
@@ -81,13 +135,16 @@ export function FileSearchBar({
   const hasAnyRoot = (sourceFilter !== 'session' && !!workspaceFilesPath)
     || (sourceFilter !== 'project' && !!sessionPath)
 
+  const { effectiveMode } = parseQuery(query, mode)
+  /** 输入框当前有效显示的占位符 */
+  const effectivePlaceholder = effectiveMode === 'content'
+    ? '搜索文件内容（grep）...'
+    : placeholder
+  const resultCount = effectiveMode === 'content' ? contentHits.length : results.length
+
   /** 将搜索结果的相对路径转为绝对路径，供 FileBrowser 自动定位使用 */
   const resolveAbsolutePath = React.useCallback((entry: FileIndexEntry): string => {
-    if (entry.path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(entry.path)) return entry.path
-    const base = entry.source === 'workspace' ? workspaceFilesPath : sessionPath
-    if (!base) return entry.path
-    const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/'
-    return `${base.replace(/[\\/]+$/, '')}${sep}${entry.path}`
+    return resolveAbsolutePathFor(entry, workspaceFilesPath, sessionPath)
   }, [workspaceFilesPath, sessionPath])
 
   // 防抖搜索 — 根据当前实例传入的根目录搜索对应文件区
@@ -95,15 +152,16 @@ export function FileSearchBar({
     if (debounceRef.current) clearTimeout(debounceRef.current)
     abortRef.current?.abort()
 
-    const trimmed = query.trim()
-    // 判断这次 effect 是不是"用户输入"导致的（query 变了）
+    const parsed = parseQuery(query, mode)
+    // 判断这次 effect 是不是"用户输入"导致的（query/mode 变了）
     // 否则是父组件 re-render 让 attachedDirs/wsAttachedDirs 等 prop 引用变化引发的 rerun，
     // 这种情况下不应该改变下拉的开/关状态。
-    const queryChanged = prevQueryRef.current !== query
-    prevQueryRef.current = query
+    const queryChanged = prevQueryRef.current !== `${mode}\u0000${query}`
+    prevQueryRef.current = `${mode}\u0000${query}`
 
-    if (!trimmed || !hasAnyRoot) {
+    if (!parsed.effectiveQuery || !hasAnyRoot) {
       setResults([])
+      setContentHits([])
       setIsOpen(false)
       pendingShowRef.current = false
       return
@@ -121,6 +179,45 @@ export function FileSearchBar({
     debounceRef.current = setTimeout(async () => {
       setSearching(true)
       try {
+        if (parsed.effectiveMode === 'content') {
+          const searches: Promise<FileContentSearchHit[]>[] = []
+          if (workspaceFilesPath && sourceFilter !== 'session') {
+            searches.push(
+              window.electronAPI.searchWorkspaceFileContent(
+                workspaceFilesPath,
+                parsed.effectiveQuery,
+                30,
+                workspaceAttachedDirs.length > 0 ? workspaceAttachedDirs : undefined,
+              ).then((r) => r.hits.map((hit) => ({ ...hit, source: 'workspace' as const })))
+              .catch(() => [] as FileContentSearchHit[]),
+            )
+          }
+          if (sessionPath && sourceFilter !== 'project') {
+            searches.push(
+              window.electronAPI.searchWorkspaceFileContent(
+                sessionPath,
+                parsed.effectiveQuery,
+                30,
+                sessionAttachedDirs.length > 0 ? sessionAttachedDirs : undefined,
+              ).then((r) => r.hits.map((hit) => ({ ...hit, source: 'session' as const })))
+              .catch(() => [] as FileContentSearchHit[]),
+            )
+          }
+          const groups = await Promise.all(searches)
+          if (ac.signal.aborted) return
+          const combinedHits = groups.flat().slice(0, 60)
+          setResults([])
+          setContentHits(combinedHits)
+          setSelectedIndex(0)
+          if (pendingShowRef.current && !dismissedRef.current) {
+            setIsOpen(combinedHits.length > 0)
+            pendingShowRef.current = false
+          } else if (combinedHits.length === 0) {
+            setIsOpen(false)
+          }
+          return
+        }
+
         const allResults: FileIndexEntry[] = []
 
         // 分别搜索项目文件和会话文件，确保两边都用相对路径
@@ -130,7 +227,7 @@ export function FileSearchBar({
           searches.push(
             window.electronAPI.searchWorkspaceFiles(
               workspaceFilesPath,
-              trimmed,
+              parsed.effectiveQuery,
               30,
               workspaceAttachedDirs.length > 0 ? workspaceAttachedDirs : undefined,
             ).then((r) => r.entries.map((e) => ({ ...e, source: 'workspace' as const })))
@@ -142,7 +239,7 @@ export function FileSearchBar({
           searches.push(
             window.electronAPI.searchWorkspaceFiles(
               sessionPath,
-              trimmed,
+              parsed.effectiveQuery,
               30,
               sessionAttachedDirs.length > 0 ? sessionAttachedDirs : undefined,
             ).then((r) => r.entries.map((e) => ({ ...e, source: 'session' as const })))
@@ -155,7 +252,8 @@ export function FileSearchBar({
 
         if (ac.signal.aborted) return
 
-        setResults(sortSearchResults(allResults, trimmed))
+        setContentHits([])
+        setResults(sortSearchResults(allResults, parsed.effectiveQuery))
         setSelectedIndex(0)
         // 只在"用户输入触发的待显示"且未被主动关闭时才打开下拉；
         // 父组件重渲染引发的 rerun 只静默更新 results，不动 isOpen。
@@ -169,6 +267,7 @@ export function FileSearchBar({
         console.error('[FileSearchBar] 搜索失败:', err)
         if (!ac.signal.aborted) {
           setResults([])
+          setContentHits([])
           setIsOpen(false)
         }
       } finally {
@@ -180,7 +279,7 @@ export function FileSearchBar({
       if (debounceRef.current) clearTimeout(debounceRef.current)
       abortRef.current?.abort()
     }
-  }, [query, workspaceFilesPath, sessionPath, sessionAttachedDirs, workspaceAttachedDirs, sourceFilter, hasAnyRoot])
+  }, [query, mode, workspaceFilesPath, sessionPath, sessionAttachedDirs, workspaceAttachedDirs, sourceFilter, hasAnyRoot])
 
   // 点击外部关闭
   React.useEffect(() => {
@@ -193,6 +292,27 @@ export function FileSearchBar({
     document.addEventListener('mousedown', handleClickOutside)
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [isOpen])
+
+  /** 打开文件名结果：定位文件树并预览文件 */
+  const openEntry = React.useCallback((entry: FileIndexEntry) => {
+    const absPath = resolveAbsolutePath(entry)
+    if (sessionId) setAutoReveal({ sessionId, path: absPath, ts: Date.now(), select: true })
+    // 文件才打开预览；文件夹仅在文件树中定位+选中
+    if (entry.type === 'file') onFilePreview?.(absPath)
+    setIsOpen(false)
+    dismissedRef.current = true
+    inputRef.current?.blur()
+  }, [onFilePreview, sessionId, setAutoReveal, resolveAbsolutePath])
+
+  /** 打开内容命中：定位文件树，打开预览并跳到命中行号 */
+  const openContentHit = React.useCallback((hit: FileContentSearchHit) => {
+    const absPath = resolveAbsolutePathFor(hit, workspaceFilesPath, sessionPath)
+    if (sessionId) setAutoReveal({ sessionId, path: absPath, ts: Date.now(), select: true })
+    onFilePreview?.(absPath, { line: hit.line })
+    setIsOpen(false)
+    dismissedRef.current = true
+    inputRef.current?.blur()
+  }, [onFilePreview, sessionId, setAutoReveal, workspaceFilesPath, sessionPath])
 
   const handleKeyDown = React.useCallback((e: React.KeyboardEvent) => {
     // 忽略 IME 组合输入期间的按键（如中文输入法敲回车确认候选词）
@@ -207,45 +327,47 @@ export function FileSearchBar({
     }
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      setSelectedIndex((prev) => (results.length > 0 ? (prev + 1) % results.length : 0))
+      setSelectedIndex((prev) => (resultCount > 0 ? (prev + 1) % resultCount : 0))
       return
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault()
-      setSelectedIndex((prev) => (results.length > 0 ? (prev - 1 + results.length) % results.length : 0))
+      setSelectedIndex((prev) => (resultCount > 0 ? (prev - 1 + resultCount) % resultCount : 0))
       return
     }
-    if (e.key === 'Enter' && isOpen && results.length > 0) {
+    if (e.key === 'Enter' && isOpen && resultCount > 0) {
       e.preventDefault()
-      const entry = results[selectedIndex]
-      if (entry) {
-        const absPath = resolveAbsolutePath(entry)
-        if (sessionId) setAutoReveal({ sessionId, path: absPath, ts: Date.now(), select: true })
-        // 文件才打开预览；文件夹仅在文件树中定位+选中
-        if (entry.type === 'file') onFilePreview?.(absPath)
-        setIsOpen(false)
-        dismissedRef.current = true
-        inputRef.current?.blur()
+      if (effectiveMode === 'content') {
+        const hit = contentHits[selectedIndex]
+        if (hit) openContentHit(hit)
+        return
       }
+      const entry = results[selectedIndex]
+      if (entry) openEntry(entry)
     }
-  }, [results, selectedIndex, isOpen, onFilePreview, sessionId, setAutoReveal, resolveAbsolutePath])
+  }, [results, contentHits, selectedIndex, isOpen, resultCount, effectiveMode, openEntry, openContentHit])
 
   const handleClick = React.useCallback((entry: FileIndexEntry) => {
-    const absPath = resolveAbsolutePath(entry)
-    if (sessionId) setAutoReveal({ sessionId, path: absPath, ts: Date.now(), select: true })
-    // 文件才打开预览；文件夹仅在文件树中定位+选中
-    if (entry.type === 'file') onFilePreview?.(absPath)
-    setIsOpen(false)
-    dismissedRef.current = true
-    inputRef.current?.blur()
-  }, [onFilePreview, sessionId, setAutoReveal, resolveAbsolutePath])
+    openEntry(entry)
+  }, [openEntry])
 
+  /** 切换搜索模式：若输入框带 grep: 前缀则同步去掉 */
+  const toggleMode = React.useCallback(() => {
+    const parsed = parseQuery(query, mode)
+    const nextMode: FileSearchMode = parsed.effectiveMode === 'content' ? 'filename' : 'content'
+    setMode(nextMode)
+    if (query.trim().toLowerCase().startsWith(CONTENT_QUERY_PREFIX)) {
+      setQuery(parseQuery(query, 'filename').effectiveQuery)
+    }
+  }, [mode, query])
 
   if (!hasAnyRoot) {
     return children ? <div className="mx-2 flex-shrink-0">{children}</div> : null
   }
 
-  const shouldShowSessionBadge = showSessionBadge && hasMixedFileSources(results)
+  const shouldShowSessionBadge = showSessionBadge && (
+    effectiveMode === 'content' ? hasMixedFileSources(contentHits) : hasMixedFileSources(results)
+  )
 
   return (
     <div ref={containerRef} className="relative mx-2 flex-shrink-0">
@@ -260,32 +382,65 @@ export function FileSearchBar({
           ref={inputRef}
           type="text"
           className="flex-1 bg-transparent text-[11px] outline-none placeholder:text-muted-foreground/40"
-          placeholder={placeholder}
+          placeholder={effectivePlaceholder}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onClick={() => {
             dismissedRef.current = false
-            if (results.length > 0 && !isOpen) setIsOpen(true)
+            if (resultCount > 0 && !isOpen) setIsOpen(true)
           }}
           onKeyDown={handleKeyDown}
         />
+        <Tooltip delayDuration={400}>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={effectiveMode === 'content' ? '切换到文件名搜索' : '切换到内容搜索'}
+              className={cn(
+                'flex-shrink-0 rounded px-1.5 py-0.5 text-[10px] leading-none transition-colors',
+                effectiveMode === 'content'
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground/70 hover:text-foreground hover:bg-muted',
+              )}
+              // 防止点击按钮时输入框失焦导致下拉被点击外部监听关闭
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleMode}
+            >
+              {effectiveMode === 'content' ? '内容' : '文件名'}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="max-w-[200px]">
+            <p>{effectiveMode === 'content' ? '当前为内容搜索模式，点击切回文件名搜索' : '当前为文件名搜索，点击切换到内容搜索（也可输入 grep: 前缀）'}</p>
+          </TooltipContent>
+        </Tooltip>
       </div>
       {children}
 
       {/* 结果浮层（绝对定位，不影响布局） */}
-      {isOpen && results.length > 0 && (
+      {isOpen && resultCount > 0 && (
         <div className="absolute left-0 right-0 top-full mt-1 z-50 rounded-lg border bg-popover shadow-lg overflow-hidden">
           <div className="max-h-[200px] overflow-y-auto scrollbar-thin">
-            {results.map((entry, index) => (
-              <ResultItem
-                key={`${entry.source}:${entry.path}`}
-                entry={entry}
-                isSelected={index === selectedIndex}
-                showSessionBadge={shouldShowSessionBadge}
-                onClick={handleClick}
-                onHover={() => setSelectedIndex(index)}
-              />
-            ))}
+            {effectiveMode === 'content'
+              ? contentHits.map((hit, index) => (
+                <ContentResultItem
+                  key={`${hit.source}:${hit.path}:${hit.line}:${index}`}
+                  hit={hit}
+                  isSelected={index === selectedIndex}
+                  showSessionBadge={shouldShowSessionBadge}
+                  onClick={openContentHit}
+                  onHover={() => setSelectedIndex(index)}
+                />
+              ))
+              : results.map((entry, index) => (
+                <ResultItem
+                  key={`${entry.source}:${entry.path}`}
+                  entry={entry}
+                  isSelected={index === selectedIndex}
+                  showSessionBadge={shouldShowSessionBadge}
+                  onClick={handleClick}
+                  onHover={() => setSelectedIndex(index)}
+                />
+              ))}
           </div>
         </div>
       )}
@@ -293,7 +448,7 @@ export function FileSearchBar({
   )
 }
 
-/** 单条搜索结果 */
+/** 单条文件名搜索结果 */
 function ResultItem({
   entry,
   isSelected,
@@ -318,6 +473,11 @@ function ResultItem({
     }
     return entry.path
   }, [entry.path, entry.name])
+  // pathMatchIndices 相对完整路径；目录前缀从下标 0 开始，直接截取落在目录段内的命中坐标
+  const dirMatchIndices = React.useMemo(() => {
+    if (!entry.pathMatchIndices || entry.pathMatchIndices.length === 0 || !dirPath) return undefined
+    return entry.pathMatchIndices.filter((index) => index < dirPath.length)
+  }, [entry.pathMatchIndices, dirPath])
 
   return (
     <Tooltip delayDuration={500}>
@@ -333,7 +493,7 @@ function ResultItem({
         >
           <FileTypeIcon name={entry.name} isDirectory={entry.type === 'dir'} size={12} />
           <span className="text-[11px] font-medium truncate max-w-[90px]">
-            {entry.name}
+            <HighlightedText text={entry.name} indices={entry.matchIndices} />
           </span>
           {showSessionBadge && entry.source === 'session' && (
             <span className="flex-shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">会话文件</span>
@@ -342,13 +502,58 @@ function ResultItem({
             <span
               className="text-[10px] text-muted-foreground/55 truncate flex-1 min-w-0"
             >
-              {dirPath}
+              <HighlightedText text={dirPath} indices={dirMatchIndices} />
             </span>
           )}
         </button>
       </TooltipTrigger>
       <TooltipContent side="left" className="z-[10000] max-w-xs break-all">
         <p>{entry.path}</p>
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** 单条内容搜索结果（file:line:snippet） */
+function ContentResultItem({
+  hit,
+  isSelected,
+  showSessionBadge,
+  onClick,
+  onHover,
+}: {
+  hit: FileContentSearchHit
+  isSelected: boolean
+  showSessionBadge: boolean
+  onClick: (hit: FileContentSearchHit) => void
+  onHover: () => void
+}): React.ReactElement {
+  return (
+    <Tooltip delayDuration={500}>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            'w-full flex items-center gap-2 px-3 py-1.5 text-left transition-colors',
+            isSelected ? 'bg-accent' : 'hover:bg-accent/40',
+          )}
+          onClick={() => onClick(hit)}
+          onMouseEnter={onHover}
+        >
+          <FileTypeIcon name={hit.name} isDirectory={false} size={12} />
+          <span className="flex-shrink-0 text-[11px] font-medium truncate max-w-[140px]">
+            {formatContentHitLabel(hit)}
+          </span>
+          {showSessionBadge && hit.source === 'session' && (
+            <span className="flex-shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">会话文件</span>
+          )}
+          <span className="text-[10px] text-muted-foreground/70 truncate flex-1 min-w-0 font-mono">
+            {hit.snippet}
+          </span>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="left" className="z-[10000] max-w-xs break-all">
+        <p>{hit.path}:{hit.line}</p>
       </TooltipContent>
     </Tooltip>
   )

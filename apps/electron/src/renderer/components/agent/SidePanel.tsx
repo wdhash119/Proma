@@ -530,7 +530,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
   // 用 ref 存 basePaths 相关值，避免声明顺序问题
   const basePathsRef = React.useRef<string[]>([])
 
-  const handleFilePreview = React.useCallback((filePath: string) => {
+  const handleFilePreview = React.useCallback((filePath: string, options?: { line?: number }) => {
     const bp = basePathsRef.current
     openPreview(sessionId, {
       filePath,
@@ -538,6 +538,7 @@ export function SidePanel({ sessionId, sessionPath, activeTab, onTabChange, widt
       // 文件面板是用户主动选择的入口，保留任意本地路径预览能力。
       unrestricted: true,
       basePaths: bp.length > 0 ? bp : undefined,
+      focusLine: options?.line,
     })
   }, [sessionId, openPreview])
 

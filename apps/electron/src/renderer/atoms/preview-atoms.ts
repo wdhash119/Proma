@@ -30,6 +30,8 @@ export interface PreviewFile {
   inDiffScope?: boolean
   /** 基准 ref（如 "origin/main"），用于 worktree vs main 模式的 diff 对比 */
   baseRef?: string
+  /** 打开预览后需要定位的行号（1 起始），用于文件内容搜索命中跳转 */
+  focusLine?: number
 }
 
 // ===== Atoms =====

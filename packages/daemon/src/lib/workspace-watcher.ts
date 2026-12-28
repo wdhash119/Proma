@@ -19,6 +19,7 @@ import { broadcastHostEvent } from './host-event-broadcast'
 import { getAgentWorkspacesDir } from './config-paths'
 import { listAgentSessions } from './agent-session-manager'
 import { invalidateGitDiffCache } from './git-diff-service'
+import { invalidateWorkspaceFileIndex } from './workspace-file-index-service'
 import { classifyWorkspaceWatchFilename, isHighNoisePath, normalizeWatchFilename, shouldNotifyForWatchFilename } from './workspace-watcher-utils'
 
 /** debounce 延迟（ms） */
@@ -69,6 +70,8 @@ function notifyWorkspaceFilesChanged(changedPath?: string): void {
     attachedChangedPaths.clear()
     attachedFilesTimer = null
     if (workspaceWatcherActive) {
+      // 文件变化后失效工作区文件索引缓存，避免 SWR 陈旧结果拉长到分钟级。
+      invalidateWorkspaceFileIndex()
       // 保留删除路径，使当前预览也能从旧缓存切换到“文件不存在”状态。
       broadcastHostEvent(AGENT_IPC_CHANNELS.WORKSPACE_FILES_CHANGED, changedPaths)
     }

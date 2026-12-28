@@ -126,6 +126,7 @@ export function PreviewTabContent({ sessionId }: PreviewTabContentProps): React.
             workspaceSkillSlug={currentFile.workspaceSkillSlug}
             legacySkillFilePath={currentFile.legacySkillFilePath}
             baseRef={currentFile.baseRef}
+            focusLine={currentFile.focusLine}
             toolbarActions={toolbarActions}
           />
         </PreviewContentErrorBoundary>

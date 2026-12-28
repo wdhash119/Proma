@@ -36,6 +36,7 @@ import { getPreviewCandidateBasePaths, isAbsoluteFilePath } from './preview-open
 import { DefaultAppOpenButton } from './DefaultAppOpenButton'
 import { UnsupportedFilePreview } from './UnsupportedFilePreview'
 import { PreviewFindBar } from './PreviewFindBar'
+import { scrollPreviewToLine } from './preview-line-scroll'
 import { MarkdownToc, MarkdownTocScrollTail } from './MarkdownToc'
 import {
   isCurrentMarkdownScrollRestore,
@@ -223,9 +224,11 @@ interface DiffTabContentProps {
   toolbarActions?: React.ReactNode
   /** 基准 ref（如 "origin/main"），用于 worktree vs main 模式 */
   baseRef?: string
+  /** 内容搜索命中跳转：预览加载后滚动到指定行号（1 起始） */
+  focusLine?: number
 }
 
-export function DiffTabContent({ filePath, dirPath, sessionId, gitRoot, previewOnly, readOnly, basePaths, unrestricted, workspaceSkillSlug, legacySkillFilePath, onEmptyDiff, toolbarActions, baseRef }: DiffTabContentProps): React.ReactElement {
+export function DiffTabContent({ filePath, dirPath, sessionId, gitRoot, previewOnly, readOnly, basePaths, unrestricted, workspaceSkillSlug, legacySkillFilePath, onEmptyDiff, toolbarActions, baseRef, focusLine }: DiffTabContentProps): React.ReactElement {
   const ext = getExtension(filePath)
   const isMarkdown = previewOnly && MD_EXTS.has(ext)
   const isHtml = previewOnly && HTML_EXTS.has(ext)
@@ -313,6 +316,27 @@ export function DiffTabContent({ filePath, dirPath, sessionId, gitRoot, previewO
   const markdownEditorRef = React.useRef<LiveMarkdownEditorHandle>(null)
   const [findOpen, setFindOpen] = React.useState(false)
   const [loading, setLoading] = React.useState(true)
+  // 内容搜索命中跳转：预览内容就绪后滚动到目标行并短暂高亮（PierreFile 渲染到 shadow DOM 内）
+  React.useEffect(() => {
+    if (!focusLine || loading || !previewOnly) return
+    const container = scrollContainerRef.current
+    if (!container) return
+    let cancelled = false
+    let retryTimer: number | null = null
+    const attempt = (retriesLeft: number): void => {
+      if (cancelled) return
+      if (scrollPreviewToLine(container, focusLine)) return
+      if (retriesLeft > 0) {
+        retryTimer = window.setTimeout(() => attempt(retriesLeft - 1), 120)
+      }
+    }
+    const timer = window.setTimeout(() => attempt(8), 60)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
+    }
+  }, [focusLine, loading, previewOnly, filePath, newContent.length])
   const [copied, setCopied] = React.useState(false)
   const setRefreshVersionMap = useSetAtom(agentDiffRefreshVersionAtom)
   const setPreviewContentRefreshVersionMap = useSetAtom(previewContentRefreshVersionAtom)

@@ -2008,6 +2008,12 @@ export interface FileIndexEntry {
   type: 'file' | 'dir'
   /** 来源：会话文件或工作区文件 */
   source: 'session' | 'workspace'
+  /** 路径模糊匹配命中字符在 name 中的下标（用于高亮命中字符） */
+  matchIndices?: number[]
+  /** 路径模糊匹配命中字符在 path 中的下标（路径分段匹配时有值） */
+  pathMatchIndices?: number[]
+  /** 路径模糊评分，数值越大越靠前 */
+  score?: number
 }
 
 /** 文件搜索结果 */
@@ -2018,6 +2024,45 @@ export interface FileSearchResult {
   sessionEntries: FileIndexEntry[]
   /** 工作区文件条目（来自 workspace files + 附加目录） */
   workspaceEntries: FileIndexEntry[]
+}
+
+/** 工作区文件索引缓存只读诊断状态（SWR 缓存，不承载文件真相）。 */
+export interface WorkspaceFileIndexCacheStatus {
+  /** 当前环境是否探测到 ripgrep；不可用时降级为异步目录扫描 */
+  rgAvailable: boolean
+  /** 探测到的 rg 可执行路径；不可用时省略 */
+  rgPath?: string
+  /** 缓存中的索引快照条目数（按根目录+附加路径维度计数） */
+  cacheEntries: number
+  /** 进行中的索引扫描数 */
+  activeScans: number
+  ttlMs: number
+  staleMaxAgeMs: number
+  lastScanDurationMs?: number
+  lastScanCompletedAt?: number
+  lastInvalidatedAt?: number
+}
+
+/** 文件内容搜索命中项（Grep 模式，file:line:snippet） */
+export interface FileContentSearchHit {
+  /** 文件名（含扩展名） */
+  name: string
+  /** 相对根目录路径或附加目录绝对路径 */
+  path: string
+  /** 1 起始的命中行号 */
+  line: number
+  /** 命中行摘要片段 */
+  snippet: string
+  /** 来源：会话文件或工作区文件 */
+  source: 'session' | 'workspace'
+}
+
+/** 文件内容搜索结果 */
+export interface FileContentSearchResult {
+  hits: FileContentSearchHit[]
+  total: number
+  /** 是否因达到上限被截断 */
+  truncated: boolean
 }
 
 // ===== Agent 附件 =====
@@ -2579,6 +2624,10 @@ export const AGENT_IPC_CHANNELS = {
   CHECK_PATHS_TYPE: 'agent:check-paths-type',
   /** 搜索工作区文件（用于 @ 引用） */
   SEARCH_WORKSPACE_FILES: 'agent:search-workspace-files',
+  /** 搜索工作区文件内容（Grep 模式，返回 file:line:snippet） */
+  SEARCH_WORKSPACE_FILE_CONTENT: 'agent:search-workspace-file-content',
+  /** 查询工作区文件索引缓存状态（只读诊断） */
+  WORKSPACE_FILE_INDEX_STATUS: 'agent:workspace-file-index-status',
   /** 将文本内容写入临时预览文件并返回绝对路径 */
   WRITE_CLIPBOARD_PREVIEW: 'agent:write-clipboard-preview',
 

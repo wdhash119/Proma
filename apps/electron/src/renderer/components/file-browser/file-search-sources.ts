@@ -1,6 +1,6 @@
 import type { FileIndexEntry } from '@proma/shared'
 
-export function hasMixedFileSources(entries: readonly FileIndexEntry[]): boolean {
+export function hasMixedFileSources(entries: readonly Pick<FileIndexEntry, 'source'>[]): boolean {
   let hasSession = false
   let hasWorkspace = false
   for (const entry of entries) {

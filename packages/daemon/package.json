@@ -1,6 +1,6 @@
 {
   "name": "@proma/daemon",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "license": "AGPL-3.0-only",
   "description": "Proma 无头后台守护进程（零 Electron 依赖）：提供 daemon.lock 单实例互斥锁、daemon-control.json 发现文件、LocalControlServer 控制面、proma-daemon 入口与 M5 迁入的后端业务库（lib/）。",
   "type": "module",

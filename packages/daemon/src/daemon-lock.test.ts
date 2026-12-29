@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resetHostPlatformForTests } from '@proma/host-platform'
+import { getDpapiKeyFilePath, getMasterKeyFilePath, resetHostPlatformForTests } from '@proma/host-platform'
 import {
   DaemonLockConflictError,
   acquireDaemonLock,
@@ -58,6 +58,30 @@ describe('@proma/daemon daemon.lock 单实例互斥锁', () => {
     expect(readDaemonLock(dir)?.pid).toBe(2002)
     lock.release()
   })
+
+  test('刚创建的 0 字节锁文件在宽限期内不被误判为损坏锁直接删除', () => {
+    const dir = makeTempConfigDir()
+    const lockPath = getDaemonLockPath(dir)
+    // 模拟竞争方刚建好 0 字节锁文件尚未写完（mtime 为当前时间）
+    writeFileSync(lockPath, '', 'utf8')
+    expect(() =>
+      acquireDaemonLock({ configDir: dir, mode: 'headless', pid: 3003, isAlive: () => true }),
+    ).toThrow('无法获取 Daemon 单实例锁')
+    // 0 字节活锁仍应保留，不能被误删
+    expect(existsSync(lockPath)).toBe(true)
+  })
+
+  test('超过宽限期的陈旧 0 字节损坏锁仍会被回收重建', () => {
+    const dir = makeTempConfigDir()
+    const lockPath = getDaemonLockPath(dir)
+    writeFileSync(lockPath, '', 'utf8')
+    const oldTime = new Date(Date.now() - 10_000)
+    utimesSync(lockPath, oldTime, oldTime)
+
+    const lock = acquireDaemonLock({ configDir: dir, mode: 'headless', pid: 3004, isAlive: () => true })
+    expect(readDaemonLock(dir)?.pid).toBe(3004)
+    lock.release()
+  })
 })
 
 describe('@proma/daemon startDaemonBootstrap 生命周期', () => {
@@ -79,7 +103,10 @@ describe('@proma/daemon startDaemonBootstrap 生命周期', () => {
     })
 
     expect(started).toBe(true)
+    // secrets.isAvailable() 为只读探测，不应触发主密钥落盘
     expect(ctx.platform.secrets.isAvailable()).toBe(true)
+    expect(existsSync(getMasterKeyFilePath(dir))).toBe(false)
+    expect(existsSync(getDpapiKeyFilePath(dir))).toBe(false)
     const discovered = readDaemonDiscovery(dir)
     expect(discovered).not.toBeNull()
     expect(discovered?.token.length).toBe(64)

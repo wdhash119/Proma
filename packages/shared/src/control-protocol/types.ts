@@ -180,6 +180,8 @@ export interface DaemonHealthResult {
   readonly mode: 'headless' | 'electron'
   readonly protocolVersion: number
   readonly currentSeq: number
+  /** 后台服务（工作区监听、Bridge、调度器等）是否已完成初始化 */
+  readonly backgroundReady?: boolean
 }
 
 export interface DaemonInfoResult {

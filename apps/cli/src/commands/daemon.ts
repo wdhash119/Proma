@@ -6,8 +6,8 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { basename, dirname, resolve, win32 } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { basename, dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DaemonControlClient, discoverDaemonControl } from '@proma/daemon-client'
 import type { DaemonHealthResult, DaemonInfoResult } from '@proma/shared'
@@ -29,6 +29,8 @@ export interface ResolveDaemonEntryOptions {
   cwd?: string
   /** Electron resources 目录；显式传空字符串可禁用安装包候选（测试用） */
   resourcesPath?: string
+  /** 环境变量覆盖（默认 process.env，支持 PROMA_DAEMON_ENTRY） */
+  env?: Record<string, string | undefined>
   exists?: (candidate: string) => boolean
 }
 
@@ -44,46 +46,55 @@ function processResourcesPath(): string | undefined {
 
 /**
  * 解析 Headless Daemon 入口，优先级：
- * 1. monorepo 源码相对路径（完整业务入口优先于最小 daemon 入口）；
- * 2. 当前工作目录下的源码路径；
- * 3. 安装包内 app.asar 的打包入口 `dist/proma-daemon.cjs`（与 main.cjs / agent-runtime.cjs 同目录）。
+ * 1. `PROMA_DAEMON_ENTRY` 显式环境变量覆盖；
+ * 2. 当前 CLI 所属布局自身的入口：
+ *    - 若 CLI 位于 monorepo 源码树，选同仓库源码入口（完整业务入口优先于最小入口）；
+ *    - 若 CLI 位于安装包（`resources/bin/proma-cli.mjs`），优先选同安装包 `app.asar/dist/proma-daemon.cjs`，
+ *      防止安装版 CLI 在源码仓库目录下运行时被 `cwd` 劫持到 `.ts` 源码；
+ * 3. 当前工作目录下的源码路径（纯开发回退）。
  */
 export function resolveDaemonEntry(options: ResolveDaemonEntryOptions = {}): DaemonEntry {
   const moduleDir = options.moduleDir ?? currentModuleDir()
   const cwd = options.cwd ?? process.cwd()
   const resourcesPath = options.resourcesPath === undefined ? processResourcesPath() : options.resourcesPath
+  const env = options.env ?? process.env
   const exists = options.exists ?? existsSync
 
-  const candidates: DaemonEntry[] = [
-    {
-      path: resolve(moduleDir, '../../../../apps/electron/src/headless/proma-daemon.ts'),
-      format: 'typescript',
-    },
-    {
-      path: resolve(moduleDir, '../../../../packages/daemon/src/bin/proma-daemon.ts'),
-      format: 'typescript',
-    },
-    { path: resolve(cwd, 'apps/electron/src/headless/proma-daemon.ts'), format: 'typescript' },
-    { path: resolve(cwd, 'packages/daemon/src/bin/proma-daemon.ts'), format: 'typescript' },
-  ]
+  const candidates: DaemonEntry[] = []
+  const seen = new Set<string>()
+  const pushCandidate = (candidatePath: string, format: DaemonEntryFormat): void => {
+    const normalized = resolve(candidatePath)
+    if (seen.has(normalized)) return
+    seen.add(normalized)
+    candidates.push({ path: normalized, format })
+  }
 
-  // 安装包布局：<install>/resources/bin/proma-cli.mjs 随 resources 一起分发，
+  // 1. 显式环境变量覆盖
+  const explicitOverride = env.PROMA_DAEMON_ENTRY?.trim()
+  if (explicitOverride) {
+    const lower = explicitOverride.toLowerCase()
+    if (lower.endsWith('.ts') || lower.endsWith('.cjs')) {
+      pushCandidate(explicitOverride, lower.endsWith('.cjs') ? 'bundled-cjs' : 'typescript')
+    }
+  }
+
+  // 2a. 当前模块处于源码树时的相对路径（安装版不会命中）
+  pushCandidate(resolve(moduleDir, '../../../../apps/electron/src/headless/proma-daemon.ts'), 'typescript')
+  pushCandidate(resolve(moduleDir, '../../../../packages/daemon/src/bin/proma-daemon.ts'), 'typescript')
+
+  // 2b. 安装包布局：<install>/resources/bin/proma-cli.mjs 随 resources 一起分发，
   // Headless 入口在 <install>/resources/app.asar/dist/proma-daemon.cjs。
-  const installedCandidates: string[] = []
+  // 必须排在 cwd 之前，否则用户在源码仓库目录执行安装版 `proma daemon start` 会误选 .ts 源码。
   if (resourcesPath) {
-    installedCandidates.push(resolve(resourcesPath, 'app.asar', 'dist', 'proma-daemon.cjs'))
+    pushCandidate(resolve(resourcesPath, 'app.asar', 'dist', 'proma-daemon.cjs'), 'bundled-cjs')
   }
-  installedCandidates.push(
-    resolve(moduleDir, '..', 'app.asar', 'dist', 'proma-daemon.cjs'),
-    resolve(moduleDir, 'resources', 'app.asar', 'dist', 'proma-daemon.cjs'),
-    resolve(moduleDir, '..', '..', 'resources', 'app.asar', 'dist', 'proma-daemon.cjs'),
-  )
-  const seen = new Set(candidates.map((candidate) => candidate.path))
-  for (const installedPath of installedCandidates) {
-    if (seen.has(installedPath)) continue
-    seen.add(installedPath)
-    candidates.push({ path: installedPath, format: 'bundled-cjs' })
-  }
+  pushCandidate(resolve(moduleDir, '..', 'app.asar', 'dist', 'proma-daemon.cjs'), 'bundled-cjs')
+  pushCandidate(resolve(moduleDir, 'resources', 'app.asar', 'dist', 'proma-daemon.cjs'), 'bundled-cjs')
+  pushCandidate(resolve(moduleDir, '..', '..', 'resources', 'app.asar', 'dist', 'proma-daemon.cjs'), 'bundled-cjs')
+
+  // 3. cwd 下的开发态源码回退
+  pushCandidate(resolve(cwd, 'apps/electron/src/headless/proma-daemon.ts'), 'typescript')
+  pushCandidate(resolve(cwd, 'packages/daemon/src/bin/proma-daemon.ts'), 'typescript')
 
   for (const candidate of candidates) {
     if (exists(candidate.path)) return candidate
@@ -96,6 +107,9 @@ export function resolveDaemonEntry(options: ResolveDaemonEntryOptions = {}): Dae
 /** 启动后等待发现文件就绪的最长时间与轮询间隔（完整 Headless 入口需加载业务模块，留足余量） */
 const DAEMON_START_TIMEOUT_MS = 10000
 const DAEMON_START_POLL_MS = 100
+/** 停机后等待进程退出与锁释放的最长时间与轮询间隔 */
+const DAEMON_STOP_TIMEOUT_MS = 10000
+const DAEMON_STOP_POLL_MS = 100
 
 export interface DaemonSpawnSpec {
   command: string
@@ -398,6 +412,75 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolveTimer) => setTimeout(resolveTimer, ms))
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function readDaemonLockPid(configDir: string): number | null {
+  const lockPath = join(configDir, 'daemon.lock')
+  if (!existsSync(lockPath)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown }
+    return typeof parsed.pid === 'number' ? parsed.pid : null
+  } catch {
+    return null
+  }
+}
+
+export interface WaitForDaemonStopOptions {
+  configDir: string
+  pid: number
+  token?: string
+  timeoutMs?: number
+  pollIntervalMs?: number
+  isAlive?: (pid: number) => boolean
+  readDiscovery?: (configDir: string) => ReturnType<typeof discoverDaemonControl>
+  readLockPid?: (configDir: string) => number | null
+}
+
+/**
+ * 轮询等待目标 Daemon 进程真正退出且不再持有 `daemon.lock` / `daemon-control.json`，
+ * 避免 `proma daemon stop && proma daemon start` 串行执行时触发锁冲突。
+ */
+export async function waitForDaemonStop(
+  options: WaitForDaemonStopOptions,
+): Promise<{ stopped: boolean; timedOut: boolean }> {
+  const {
+    configDir,
+    pid,
+    token,
+    timeoutMs = DAEMON_STOP_TIMEOUT_MS,
+    pollIntervalMs = DAEMON_STOP_POLL_MS,
+    isAlive = isProcessAlive,
+    readDiscovery = discoverDaemonControl,
+    readLockPid = readDaemonLockPid,
+  } = options
+
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    const alive = isAlive(pid)
+    const lockPid = readLockPid(configDir)
+    const discovery = readDiscovery(configDir)
+    const lockReleased = lockPid !== pid
+    const discoveryCleared =
+      discovery === null || discovery.pid !== pid || (token !== undefined && discovery.token !== token)
+
+    if (!alive && lockReleased && discoveryCleared) {
+      return { stopped: true, timedOut: false }
+    }
+    if (Date.now() >= deadline) {
+      return { stopped: false, timedOut: true }
+    }
+    await sleep(pollIntervalMs)
+  }
+}
+
 register({
   name: 'daemon',
   summary: '管理本机 Proma 后台控制面 / Headless Daemon（start | stop | status）',
@@ -456,12 +539,6 @@ register({
       const client = DaemonControlClient.fromDiscoveryRecord(discovery)
       try {
         await client.rpc('daemon.shutdown')
-        if (json) {
-          console.log(JSON.stringify({ stopped: true, pid: discovery.pid, mode: discovery.mode }, null, 2))
-        } else {
-          info(`已向 Proma ${discovery.mode === 'electron' ? '桌面端' : 'Headless Daemon'}（PID: ${discovery.pid}）发送停机请求`)
-        }
-        return EXIT_OK
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         if (json) {
@@ -473,6 +550,34 @@ register({
       } finally {
         client.close()
       }
+
+      const waitResult = await waitForDaemonStop({
+        configDir,
+        pid: discovery.pid,
+        token: discovery.token,
+      })
+      if (!waitResult.stopped) {
+        const message = `已发送停机请求，但进程（PID: ${discovery.pid}）在 ${DAEMON_STOP_TIMEOUT_MS}ms 内未完全退出`
+        if (json) {
+          console.log(
+            JSON.stringify(
+              { stopped: false, timedOut: true, pid: discovery.pid, mode: discovery.mode, error: message },
+              null,
+              2,
+            ),
+          )
+        } else {
+          errorLine(message)
+        }
+        return EXIT_ERROR
+      }
+
+      if (json) {
+        console.log(JSON.stringify({ stopped: true, pid: discovery.pid, mode: discovery.mode }, null, 2))
+      } else {
+        info(`Proma ${discovery.mode === 'electron' ? '桌面端' : 'Headless Daemon'}（PID: ${discovery.pid}）已停止`)
+      }
+      return EXIT_OK
     }
 
     if (action === 'start') {

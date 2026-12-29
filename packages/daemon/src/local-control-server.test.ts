@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { randomBytes } from 'node:crypto'
+import { createConnection } from 'node:net'
 import { createInMemoryEventSink } from '@proma/host-platform'
 import {
   AGENT_IPC_CHANNELS,
@@ -202,5 +204,89 @@ describe('@proma/daemon LocalControlServer', () => {
     const filteredMissed = activeServer.getEventsSince(0, ['channel.changed'])
     expect(filteredMissed).toHaveLength(2)
     expect(filteredMissed.map((e) => e.topic)).toEqual(['channel.changed', 'channel.changed'])
+  })
+
+  test('WS 服务端能解析随 HTTP Upgrade 合包发送的 head 帧及 RFC 6455 分片文本帧', async () => {
+    const eventSink = createInMemoryEventSink()
+    activeServer = new LocalControlServer({
+      transport: 'tcp-loopback',
+      endpoint: '127.0.0.1',
+      port: 0,
+      token: 'ws-head-frag-token',
+      mode: 'headless',
+      eventSink,
+      getBackgroundReady: () => true,
+    })
+    const baseUrl = await activeServer.start()
+    const port = Number(new URL(baseUrl).port)
+
+    const maskFrame = (fin: boolean, opcode: number, payload: Buffer): Buffer => {
+      const mask = randomBytes(4)
+      const header = Buffer.allocUnsafe(2 + 4)
+      header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
+      header[1] = 0x80 | payload.length
+      mask.copy(header, 2)
+      const masked = Buffer.allocUnsafe(payload.length)
+      for (let i = 0; i < payload.length; i += 1) {
+        masked[i] = payload[i]! ^ mask[i % 4]!
+      }
+      return Buffer.concat([header, masked])
+    }
+
+    // 把分片的 subscribe 帧（FIN=0 + opcode=0x00 FIN=1）与 HTTP Upgrade 合在同一次 TCP write 中发出
+    const subJson = JSON.stringify({ type: 'subscribe', topics: ['channel.changed'], lastSeq: 0 })
+    const half = Math.floor(subJson.length / 2)
+    const frag1 = maskFrame(false, 0x01, Buffer.from(subJson.slice(0, half), 'utf8'))
+    const frag2 = maskFrame(true, 0x00, Buffer.from(subJson.slice(half), 'utf8'))
+    const upgradeReq = Buffer.from(
+      [
+        'GET /control/v1/events HTTP/1.1',
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        'Sec-WebSocket-Version: 13',
+        `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+        'Authorization: Bearer ws-head-frag-token',
+        '\r\n',
+      ].join('\r\n'),
+      'utf8',
+    )
+
+    const receivedPayload = await new Promise<string>((resolveResult, rejectResult) => {
+      const socket = createConnection({ host: '127.0.0.1', port })
+      let buf = Buffer.alloc(0)
+      const timer = setTimeout(() => {
+        socket.destroy()
+        rejectResult(new Error('等待服务端 subscribed 响应超时'))
+      }, 3000)
+
+      socket.once('connect', () => {
+        socket.write(Buffer.concat([upgradeReq, frag1, frag2]))
+      })
+      socket.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        const headerEnd = buf.indexOf('\r\n\r\n')
+        if (headerEnd === -1) return
+        const wsPart = buf.subarray(headerEnd + 4)
+        if (wsPart.length < 2) return
+        const len = wsPart[1]! & 0x7f
+        if (wsPart.length < 2 + len) return
+        clearTimeout(timer)
+        socket.destroy()
+        resolveResult(wsPart.subarray(2, 2 + len).toString('utf8'))
+      })
+      socket.once('error', (err) => {
+        clearTimeout(timer)
+        rejectResult(err)
+      })
+    })
+
+    const msg = JSON.parse(receivedPayload) as { type: string; topics: string[] }
+    expect(msg.type).toBe('subscribed')
+    expect(msg.topics).toEqual(['channel.changed'])
+
+    // 同时确认 daemon.health 暴露了 backgroundReady
+    const health = await activeServer.dispatchRpc({ jsonrpc: '2.0', id: 99, method: 'daemon.health' })
+    expect('result' in health && (health.result as DaemonHealthResult).backgroundReady).toBe(true)
   })
 })

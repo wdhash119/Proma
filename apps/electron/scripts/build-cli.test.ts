@@ -84,12 +84,13 @@ describe('原生 launcher 契约', () => {
     expect(source).toContain('std::process::exit(exit_code(status))')
   })
 
-  test('按三平台安装布局定位 Electron 主程序', () => {
+  test('按三平台安装布局定位 Electron 主程序，并解引用符号链接', () => {
     const source = readFileSync(launcherSourcePath, 'utf8')
     expect(source).toContain('install_dir.join("Proma.exe")')
     expect(source).toContain('install_dir.join("MacOS").join("Proma")')
     expect(source).toContain('install_dir.join("proma"), install_dir.join("Proma")')
     expect(source).toContain('bin_dir.join(SCRIPT_FILE_NAME)')
+    expect(source).toContain('fs::canonicalize')
   })
 })
 

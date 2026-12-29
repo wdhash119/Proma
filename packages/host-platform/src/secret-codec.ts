@@ -24,6 +24,8 @@ export interface MasterKeyProvider {
   getOrCreateKey(): Buffer | null
   /** 仅读取已存在的 32 字节主密钥（解密时不主动创建） */
   getKey(): Buffer | null
+  /** 只读探测当前提供者是否可用（不得触发密钥生成或磁盘/钥匙串写入） */
+  isAvailable?(): boolean
 }
 
 /** 判断 base64 / UTF-8 文本是否为 proma-enc:v2 信封格式 */
@@ -128,9 +130,14 @@ export function createSecretCodec(options: SecretCodecOptions) {
     }
 
     const plain = legacyStore.decryptString(Buffer.from(encoded, 'base64'))
+    const canMigrateToV2 = Boolean(
+      preferV2Write
+      && masterKeyProvider
+      && (masterKeyProvider.isAvailable ? masterKeyProvider.isAvailable() : true),
+    )
     return {
       plain,
-      needsMigrationToV2: preferV2Write && Boolean(masterKeyProvider?.getKey()),
+      needsMigrationToV2: canMigrateToV2,
     }
   }
 
@@ -165,7 +172,26 @@ export function createFileMasterKeyProvider(keyFilePath: string): MasterKeyProvi
     }
   }
 
+  function canWriteKeyFile(): boolean {
+    if (readExisting() !== null) return true
+    try {
+      let current = path.dirname(keyFilePath)
+      while (!fs.existsSync(current)) {
+        const parent = path.dirname(current)
+        if (parent === current) return false
+        current = parent
+      }
+      fs.accessSync(current, fs.constants.W_OK)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   return {
+    isAvailable(): boolean {
+      return canWriteKeyFile()
+    },
     getKey(): Buffer | null {
       return readExisting()
     },

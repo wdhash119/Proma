@@ -12,6 +12,7 @@ import {
   resolveDaemonSpawnOptions,
   resolveWindowsPowerShellPath,
   shouldAbortDaemonStartWait,
+  waitForDaemonStop,
 } from './daemon'
 
 const tempDirs: string[] = []
@@ -104,6 +105,39 @@ describe('resolveDaemonEntry', () => {
     const entry = resolveDaemonEntry({ moduleDir, cwd: installRoot, resourcesPath: '' })
 
     expect(entry).toEqual({ path: resolve(bundledEntry), format: 'bundled-cjs' })
+  })
+
+  test('安装版 CLI 在源码仓库目录下运行时优先选自带 app.asar 入口，不被 cwd 的 .ts 劫持', () => {
+    const root = makeTempDir()
+    const installRoot = join(root, 'installed')
+    const resourcesPath = join(installRoot, 'resources')
+    const moduleDir = join(resourcesPath, 'bin')
+    mkdirSync(moduleDir, { recursive: true })
+    const bundledEntry = join(resourcesPath, 'app.asar/dist/proma-daemon.cjs')
+    createFile(bundledEntry)
+
+    // cwd 恰好是 Proma 源码仓库根目录
+    const repoCwd = join(root, 'repo')
+    createFile(join(repoCwd, 'apps/electron/src/headless/proma-daemon.ts'))
+
+    const entry = resolveDaemonEntry({ moduleDir, cwd: repoCwd, resourcesPath: '' })
+
+    expect(entry).toEqual({ path: resolve(bundledEntry), format: 'bundled-cjs' })
+  })
+
+  test('PROMA_DAEMON_ENTRY 环境变量可显式覆盖入口选择', () => {
+    const root = makeTempDir()
+    const customEntry = join(root, 'custom/proma-daemon.cjs')
+    createFile(customEntry)
+
+    const entry = resolveDaemonEntry({
+      moduleDir: join(root, 'empty/bin'),
+      cwd: join(root, 'empty/cwd'),
+      resourcesPath: '',
+      env: { PROMA_DAEMON_ENTRY: customEntry },
+    })
+
+    expect(entry).toEqual({ path: resolve(customEntry), format: 'bundled-cjs' })
   })
 
   test('所有候选都缺失时抛出包含候选路径的可读错误', () => {
@@ -475,5 +509,52 @@ describe('shouldAbortDaemonStartWait', () => {
     expect(shouldAbortDaemonStartWait({ spawnError: null, exit: { code: 1, signal: null } }, true)).toBe(false)
     // powershell.exe 本身无法启动时仍需立即失败
     expect(shouldAbortDaemonStartWait({ spawnError: new Error('ENOENT'), exit: null }, true)).toBe(true)
+  })
+})
+
+describe('waitForDaemonStop', () => {
+  test('等待目标进程退出且锁与发现文件清理完成后才返回 stopped: true', async () => {
+    let poll = 0
+    const result = await waitForDaemonStop({
+      configDir: '/tmp/proma-stop-test',
+      pid: 4321,
+      token: 'tok-1',
+      timeoutMs: 1000,
+      pollIntervalMs: 10,
+      isAlive: () => {
+        poll += 1
+        return poll < 3
+      },
+      readLockPid: () => (poll < 4 ? 4321 : null),
+      readDiscovery: () =>
+        poll < 4
+          ? {
+              version: 1,
+              pid: 4321,
+              transport: 'tcp-loopback',
+              endpoint: 'http://127.0.0.1:9999',
+              token: 'tok-1',
+              startedAt: 1,
+              mode: 'headless',
+            }
+          : null,
+    })
+
+    expect(result).toEqual({ stopped: true, timedOut: false })
+    expect(poll).toBe(4)
+  })
+
+  test('超过等待时间进程仍存活时返回 timedOut: true', async () => {
+    const result = await waitForDaemonStop({
+      configDir: '/tmp/proma-stop-timeout',
+      pid: 9876,
+      timeoutMs: 40,
+      pollIntervalMs: 10,
+      isAlive: () => true,
+      readLockPid: () => 9876,
+      readDiscovery: () => null,
+    })
+
+    expect(result).toEqual({ stopped: false, timedOut: true })
   })
 })

@@ -113,6 +113,23 @@ function requireString(obj: Record<string, unknown>, key: string, method: string
   return value
 }
 
+/** `fs.read` 单次读取体积上限（10 MiB），防止读取超大文件撑爆 Daemon 内存。 */
+export const MAX_CONTROL_FS_READ_BYTES = 10 * 1024 * 1024
+
+/**
+ * 剥离仅限主进程内部入口设置的隐藏回合与受控模式标记，
+ * 供公共控制面 RPC（`agent.send` / `agent.queue.enqueue`）统一调用。
+ */
+export function sanitizePublicAgentInput(obj: Record<string, unknown>): Record<string, unknown> {
+  const {
+    internalTurn: _ignoredInternalTurn,
+    memoryDreamMode: _ignoredMemoryDreamMode,
+    projectMapProposalMode: _ignoredProjectMapProposalMode,
+    ...publicInput
+  } = obj
+  return publicInput
+}
+
 function optionalString(obj: Record<string, unknown>, key: string): string | undefined {
   const value = obj[key]
   return typeof value === 'string' && value.length > 0 ? value : undefined
@@ -212,15 +229,26 @@ export function registerCoreControlRpcHandlers(server: LocalControlServer): stri
   register('fs.read', (params) => {
     const obj = requireRecord(params, 'fs.read')
     const filePath = requireString(obj, 'path', 'fs.read')
+    const st = statSync(filePath)
+    if (!st.isFile()) {
+      throw new Error(`fs.read 目标不是普通文件: ${filePath}`)
+    }
+    if (st.size > MAX_CONTROL_FS_READ_BYTES) {
+      throw new Error(
+        `fs.read 文件体积超过上限（${st.size} 字节 > ${MAX_CONTROL_FS_READ_BYTES} 字节）: ${filePath}`,
+      )
+    }
     const content = readFileSync(filePath, 'utf8')
     return { path: filePath, content }
   })
   register('fs.write', (params) => {
     const obj = requireRecord(params, 'fs.write')
     const filePath = requireString(obj, 'path', 'fs.write')
-    const content = typeof obj.content === 'string' ? obj.content : ''
-    writeFileSync(filePath, content, 'utf8')
-    return { path: filePath, writtenBytes: Buffer.byteLength(content, 'utf8') }
+    if (typeof obj.content !== 'string') {
+      throw new Error('fs.write 参数 "content" 必须为字符串')
+    }
+    writeFileSync(filePath, obj.content, 'utf8')
+    return { path: filePath, writtenBytes: Buffer.byteLength(obj.content, 'utf8') }
   })
   register('fs.stat', (params) => {
     const obj = requireRecord(params, 'fs.stat')
@@ -343,7 +371,11 @@ export function registerCoreControlRpcHandlers(server: LocalControlServer): stri
   register('agent.send', (params) => {
     const obj = requireRecord(params, 'agent.send')
     requireString(obj, 'sessionId', 'agent.send')
-    return launchHeadlessAgentRun(obj as unknown as AgentSendInput)
+    requireString(obj, 'userMessage', 'agent.send')
+    requireString(obj, 'channelId', 'agent.send')
+    // 控制面是公共调用方：统一剥离仅限主进程内部入口设置的隐藏回合标记。
+    const publicInput = sanitizePublicAgentInput(obj)
+    return launchHeadlessAgentRun(publicInput as unknown as AgentSendInput)
   })
   register('agent.stop', (params) => {
     const obj = requireRecord(params, 'agent.stop')
@@ -357,13 +389,8 @@ export function registerCoreControlRpcHandlers(server: LocalControlServer): stri
     requireString(obj, 'userMessage', 'agent.queue.enqueue')
     requireString(obj, 'channelId', 'agent.queue.enqueue')
     const queueMessageId = optionalString(obj, 'queueMessageId') ?? randomUUID()
-    // 控制面是公共调用方：剥离仅限主进程内部入口设置的隐藏回合标记。
-    const {
-      internalTurn: _ignoredInternalTurn,
-      memoryDreamMode: _ignoredMemoryDreamMode,
-      projectMapProposalMode: _ignoredProjectMapProposalMode,
-      ...publicInput
-    } = obj as unknown as Record<string, unknown>
+    // 控制面是公共调用方：统一剥离仅限主进程内部入口设置的隐藏回合标记。
+    const publicInput = sanitizePublicAgentInput(obj)
     const input = {
       ...publicInput,
       sessionId,

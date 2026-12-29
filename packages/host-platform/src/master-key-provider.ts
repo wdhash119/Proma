@@ -18,7 +18,7 @@
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { createFileMasterKeyProvider, type MasterKeyProvider } from './secret-codec'
 
 const MASTER_KEY_LENGTH = 32
@@ -26,6 +26,7 @@ const KEYCHAIN_SERVICE = 'com.proma.master-key'
 const DEFAULT_ACCOUNT = 'proma'
 const DPAPI_SCRIPT_PREFIX = 'Add-Type -AssemblyName System.Security; '
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
+const WINDOWS_POWERSHELL_RELATIVE_PATH = ['System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'] as const
 
 export interface MasterKeyCommandResult {
   /** 进程退出码；命令无法启动时为 null */
@@ -37,7 +38,7 @@ export interface MasterKeyCommandResult {
 }
 
 export interface MasterKeyCommandOptions {
-  /** 写入标准输入的文本（Linux secret-tool store 使用） */
+  /** 写入标准输入的文本（避免通过命令行参数暴露明文密钥） */
   input?: string
   /** 覆盖子进程环境变量 */
   env?: NodeJS.ProcessEnv
@@ -100,13 +101,50 @@ function defaultCommandRunner(
   }
 }
 
-function buildDpapiScript(operation: 'Protect' | 'Unprotect', payloadBase64: string): string {
+function readCaseInsensitiveEnv(
+  env: NodeJS.ProcessEnv | undefined,
+  name: string,
+): string | undefined {
+  if (!env) return undefined
+  const direct = env[name]
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct.trim()
+  const lower = name.toLowerCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim().length > 0) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
+function resolveWindowsPowerShellExecutable(env: NodeJS.ProcessEnv | undefined): string {
+  const source = env ?? process.env
+  const systemRoot = readCaseInsensitiveEnv(source, 'SystemRoot')
+    ?? readCaseInsensitiveEnv(source, 'windir')
+    ?? 'C:\\Windows'
+  return win32.join(systemRoot, ...WINDOWS_POWERSHELL_RELATIVE_PATH)
+}
+
+/**
+ * 构造无敏感数据的 DPAPI 脚本：所有明文/密文负载均经标准输入传递，
+ * 绝不进入命令行参数、Win32_Process 列表或 PowerShell Script Block Logging。
+ */
+function buildDpapiScript(operation: 'Protect' | 'Unprotect'): string {
   return (
     `${DPAPI_SCRIPT_PREFIX}` +
+    `$raw = [Console]::In.ReadToEnd().Trim(); ` +
     `[Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::${operation}(` +
-    `[Convert]::FromBase64String('${payloadBase64}'), ` +
+    `[Convert]::FromBase64String($raw), ` +
     `$null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))`
   )
+}
+
+/** 将单个参数格式化为 macOS `security -i` 交互行安全 token（拒绝 NUL 与换行）。 */
+function quoteSecurityInteractiveArg(value: string): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new Error('macOS Keychain 参数包含非法控制字符')
+  }
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }
 
 export function createPlatformMasterKeyProvider(
@@ -132,9 +170,9 @@ export function createPlatformMasterKeyProvider(
       const blob = readFileSync(dpapiFilePath, 'utf8').trim()
       if (!blob || !BASE64_PATTERN.test(blob)) return null
       const result = runner(
-        'powershell',
-        ['-NoProfile', '-NonInteractive', '-Command', buildDpapiScript('Unprotect', blob)],
-        { env },
+        resolveWindowsPowerShellExecutable(env),
+        ['-NoProfile', '-NonInteractive', '-Command', buildDpapiScript('Unprotect')],
+        { input: blob, env },
       )
       if (result.status !== 0) return null
       return decodeBase64Key(result.stdout)
@@ -146,9 +184,9 @@ export function createPlatformMasterKeyProvider(
   function storeDpapiKey(key: Buffer): boolean {
     try {
       const result = runner(
-        'powershell',
-        ['-NoProfile', '-NonInteractive', '-Command', buildDpapiScript('Protect', key.toString('base64'))],
-        { env },
+        resolveWindowsPowerShellExecutable(env),
+        ['-NoProfile', '-NonInteractive', '-Command', buildDpapiScript('Protect')],
+        { input: key.toString('base64'), env },
       )
       if (result.status !== 0) return false
       const blob = result.stdout.trim()
@@ -198,19 +236,21 @@ export function createPlatformMasterKeyProvider(
   function storeNativeKey(key: Buffer): boolean {
     try {
       if (platform === 'darwin') {
+        // 通过 `security -i` 交互模式从标准输入传递密钥，避免 `-w <secret>` 暴露在进程命令行列表
+        const interactiveCmd = [
+          'add-generic-password',
+          '-U',
+          '-a',
+          quoteSecurityInteractiveArg(account),
+          '-s',
+          quoteSecurityInteractiveArg(KEYCHAIN_SERVICE),
+          '-w',
+          key.toString('base64'),
+        ].join(' ')
         const result = runner(
           'security',
-          [
-            'add-generic-password',
-            '-U',
-            '-a',
-            account,
-            '-s',
-            KEYCHAIN_SERVICE,
-            '-w',
-            key.toString('base64'),
-          ],
-          { env },
+          ['-i'],
+          { input: `${interactiveCmd}\n`, env },
         )
         return result.status === 0
       }
@@ -243,6 +283,13 @@ export function createPlatformMasterKeyProvider(
   }
 
   return {
+    isAvailable(): boolean {
+      // 只读探测：不创建密钥文件也不调用系统写命令。
+      // 既有缓存/文件密钥存在，或回退 0600 文件所在目录可写时，即具备加解密能力。
+      if (cached) return true
+      if (fileProvider.getKey() !== null) return true
+      return fileProvider.isAvailable ? fileProvider.isAvailable() : true
+    },
     getKey(): Buffer | null {
       return resolveExistingKey()
     },

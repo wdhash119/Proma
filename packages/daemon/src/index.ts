@@ -16,6 +16,7 @@ export {
   resolveDefaultConfigDir,
   resolveDefaultControlEndpoint,
   startDaemonBootstrap,
+  writeDiscoveryFileAtomic,
   type ControlTransport,
   type DaemonBootstrapOptions,
   type DaemonControlDiscovery,

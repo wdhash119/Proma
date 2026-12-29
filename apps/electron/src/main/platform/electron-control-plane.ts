@@ -8,14 +8,14 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { readFileSync, unlinkSync } from 'node:fs'
 import {
   DaemonLockConflictError,
   LocalControlServer,
   acquireDaemonLock,
   getDaemonDiscoveryPath,
   resolveDefaultControlEndpoint,
+  writeDiscoveryFileAtomic,
   type DaemonControlDiscovery,
   type DaemonLockHandle,
 } from '@proma/daemon'
@@ -28,13 +28,6 @@ let activeLock: DaemonLockHandle | null = null
 let activeServer: LocalControlServer | null = null
 let activeDiscovery: DaemonControlDiscovery | null = null
 let activeDiscoveryPath: string | null = null
-
-function writeDiscoveryAtomic(path: string, discovery: DaemonControlDiscovery): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const tmpPath = `${path}.${process.pid}.tmp`
-  writeFileSync(tmpPath, JSON.stringify(discovery, null, 2), { encoding: 'utf8', mode: 0o600 })
-  renameSync(tmpPath, path)
-}
 
 function cleanupDiscoveryIfOwned(): void {
   if (!activeDiscoveryPath || !activeDiscovery) return
@@ -135,7 +128,7 @@ export async function startElectronControlPlane(): Promise<void> {
       mode: 'electron',
     }
     const discoveryPath = getDaemonDiscoveryPath(configDir)
-    writeDiscoveryAtomic(discoveryPath, discovery)
+    writeDiscoveryFileAtomic(discoveryPath, discovery)
 
     activeServer = server
     activeDiscovery = discovery
@@ -151,7 +144,15 @@ export async function startElectronControlPlane(): Promise<void> {
 }
 
 /**
- * 同步清理发现文件与 daemon.lock（退出路径必须同步完成，重复调用幂等）。
+ * 同步下线发现文件（`daemon-control.json`），阻止外部客户端继续连入；
+ * 此时保留 `daemon.lock`，确保后续停服与同步落盘仍在单实例锁保护下完成。
+ */
+export function removeElectronDiscoverySync(): void {
+  cleanupDiscoveryIfOwned()
+}
+
+/**
+ * 同步清理发现文件与 `daemon.lock`（退出路径中必须在所有同步落盘完成后调用，重复调用幂等）。
  * 只负责磁盘侧清理，不触碰异步的 LocalControlServer。
  */
 export function cleanupElectronControlPlaneSync(): void {
@@ -167,16 +168,25 @@ export function cleanupElectronControlPlaneSync(): void {
   }
 }
 
-/** 退出前关闭内嵌控制面：先同步释放锁与发现文件，再异步停 server（幂等） */
-export async function stopElectronControlPlane(): Promise<void> {
+/** 仅异步关闭内嵌控制面 server（不提前释放 daemon.lock，供退出路径与同步落盘配合使用） */
+export async function stopElectronControlServerOnly(): Promise<void> {
   const server = activeServer
   activeServer = null
-  cleanupElectronControlPlaneSync()
+  removeElectronDiscoverySync()
   if (server) {
     try {
       await server.stop()
     } catch (error) {
       console.error('[控制面] 关闭内嵌 LocalControlServer 失败:', error)
     }
+  }
+}
+
+/** 退出前关闭内嵌控制面：先下线发现文件并关闭 server，再释放 daemon.lock（幂等） */
+export async function stopElectronControlPlane(): Promise<void> {
+  try {
+    await stopElectronControlServerOnly()
+  } finally {
+    cleanupElectronControlPlaneSync()
   }
 }

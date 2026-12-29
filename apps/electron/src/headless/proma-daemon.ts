@@ -280,8 +280,13 @@ async function registerHeadlessBridges(): Promise<void> {
   bridgesRegistered = true
 }
 
-/** 启动可无头运行的后台服务（每项独立 try/catch 隔离，失败记录日志不阻断）。 */
-async function startHeadlessBackgroundServices(): Promise<void> {
+/**
+ * 启动可无头运行的后台服务（每项独立 try/catch 隔离，失败记录日志不阻断）。
+ * 支持通过 `isShuttingDown` 协同取消：若停机已开始则跳过后续步骤，防止停机竞态。
+ */
+async function startHeadlessBackgroundServices(isShuttingDown: () => boolean): Promise<void> {
+  if (isShuttingDown()) return
+
   // 1. 运行时探测（Shell 环境 + Bun/Git；Node 探测与桌面端一致地跳过）。
   //    与桌面端一样不 await：外部命令耗时不应延迟发现文件落盘，消费者经 getRuntimeReady() 等待同一 Promise。
   await runStartupStep('startRuntimeInitialization', async () => {
@@ -290,12 +295,14 @@ async function startHeadlessBackgroundServices(): Promise<void> {
       console.error('[proma-daemon] 运行时探测失败（已隔离）:', error)
     })
   })
+  if (isShuttingDown()) return
 
   // 2. 工作区文件监听：headless 不传窗口参数（事件统一经 HostEventSink 广播给控制面事件流）。
   await runStartupStep('startWorkspaceWatcher', async () => {
     const { startWorkspaceWatcher } = await import('@proma/daemon/lib/workspace-watcher')
     startWorkspaceWatcher()
   })
+  if (isShuttingDown()) return
 
   // 3. 续跑崩溃遗留的记忆主题归档 journal，避免索引仍引用已移动的正文。
   await runStartupStep('recoverPendingMemoryArchives', async () => {
@@ -308,23 +315,28 @@ async function startHeadlessBackgroundServices(): Promise<void> {
       console.warn(`[proma-daemon] 仍有未处理的记忆归档 journal：${result.skipped.join('、')}`)
     }
   })
+  if (isShuttingDown()) return
 
   // 4. IM Bridge：登记（飞书/钉钉/Slack/微信）→ 启动已配置的 Bridge → 自愈守护。
   await runStartupStep('registerBridges', registerHeadlessBridges)
+  if (isShuttingDown()) return
   await runStartupStep('startAllBridges', async () => {
     const { startAllBridges } = await import('@proma/daemon/lib/bridge-registry')
     await startAllBridges()
   })
+  if (isShuttingDown()) return
   await runStartupStep('startBridgeSelfHealing', async () => {
     const { startBridgeSelfHealing } = await import('@proma/daemon/lib/bridge-registry')
     startBridgeSelfHealing()
   })
+  if (isShuttingDown()) return
 
   // 5. Automation 定时任务调度器（恢复持久化的 active 任务）。
   await runStartupStep('startScheduler', async () => {
     const { startScheduler } = await import('@proma/daemon/lib/automation-scheduler')
     startScheduler()
   })
+  if (isShuttingDown()) return
 
   // 6. 任务/日程提醒调度器：headless 无主窗口，不注入 onNotificationClick，通知经 HostPlatform.notifications 发送。
   await runStartupStep('startPlanningReminderScheduler', async () => {
@@ -398,6 +410,9 @@ async function main(): Promise<void> {
   const configDir = resolveConfigDir()
 
   let controlServer: LocalControlServer | null = null
+  let shuttingDown = false
+  let backgroundReady = false
+  let backgroundInitPromise: Promise<void> | null = null
 
   const ctx = await daemon.startDaemonBootstrap({
     configDir,
@@ -413,6 +428,7 @@ async function main(): Promise<void> {
         appVersion: startedCtx.platform.runtime.appVersion,
         startedAt: startedCtx.discovery.startedAt,
         eventSink: startedCtx.platform.events,
+        getBackgroundReady: () => backgroundReady,
         onShutdownRequest: () => {
           void startedCtx.shutdown('rpc_shutdown')
         },
@@ -439,9 +455,32 @@ async function main(): Promise<void> {
         `[proma-daemon] 控制面已启动（${server.currentTransport}: ${server.currentEndpoint}，核心 RPC ${registeredMethods.length} 个）`,
       )
 
-      await startHeadlessBackgroundServices()
+      // LocalControlServer 监听就绪后立即返回让 bootstrap 写入 daemon-control.json，
+      // 后台服务改为异步初始化并在 daemon.health.backgroundReady 中暴露就绪度，
+      // 避免动态模块加载 / 配置解密 / 后台初始化拖慢 CLI 启动握手导致超时。
+      backgroundInitPromise = startHeadlessBackgroundServices(() => shuttingDown)
+        .then(() => {
+          if (!shuttingDown) {
+            backgroundReady = true
+          }
+        })
+        .catch((error: unknown) => {
+          console.error('[proma-daemon] 后台服务异步初始化异常（已隔离）:', error)
+        })
     },
     onStop: async () => {
+      shuttingDown = true
+      backgroundReady = false
+      // 若后台服务仍在异步初始化中，短暂等待当前步骤收尾，避免停机后才拉起新定时器/监听。
+      if (backgroundInitPromise) {
+        await Promise.race([
+          backgroundInitPromise,
+          new Promise<void>((resolveWait) => {
+            const timer = setTimeout(resolveWait, 2_000)
+            timer.unref?.()
+          }),
+        ])
+      }
       await stopHeadlessBackgroundServices()
       const activeServer = controlServer
       controlServer = null

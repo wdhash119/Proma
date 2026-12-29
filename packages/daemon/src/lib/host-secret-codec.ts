@@ -70,7 +70,8 @@ export function isSecretEncryptionAvailable(): boolean {
   const platform = tryGetHostPlatform()
   if (platform?.secrets.isAvailable()) return true
   if (resolvePreferV2Write(platform)) {
-    return getDefaultMasterKeyProvider().getOrCreateKey() !== null
+    const provider = getDefaultMasterKeyProvider()
+    return provider.isAvailable ? provider.isAvailable() : provider.getKey() !== null
   }
   return false
 }

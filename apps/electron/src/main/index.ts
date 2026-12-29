@@ -8,8 +8,9 @@ import { initElectronHostPlatform } from './platform/electron-host-platform'
 import {
   acquireElectronControlLock,
   cleanupElectronControlPlaneSync,
+  removeElectronDiscoverySync,
   startElectronControlPlane,
-  stopElectronControlPlane,
+  stopElectronControlServerOnly,
 } from './platform/electron-control-plane'
 
 // Dev 与正式版使用独立的 userData 目录，避免共享 Chromium SingletonLock 导致 dev 启动被静默退出
@@ -1073,9 +1074,10 @@ app.on('before-quit', () => {
   stopBridgeSelfHealing()
   stopAllBridges()
   void stopExternalApiServer()
-  // 先同步释放 daemon.lock 与发现文件，再异步停内嵌控制面 server
-  cleanupElectronControlPlaneSync()
-  void stopElectronControlPlane()
+  // 先下线发现文件阻止外部新请求，并启动控制面 server 异步关闭；
+  // 此时继续持有 daemon.lock，待下方全部调度器停止及同步落盘完成后再释放锁。
+  removeElectronDiscoverySync()
+  void stopElectronControlServerOnly()
   // 停止 Computer Use 更新检查定时器
   stopCuaCdnUpdateChecks?.()
   stopCuaCdnUpdateChecks = undefined
@@ -1109,6 +1111,14 @@ app.on('before-quit', () => {
   }
   stopRetiredPiSessionArtifactSweep?.()
   stopRetiredPiSessionArtifactSweep = undefined
+  // 所有同步停服与会话索引 / 协同看板落盘均已完成，此刻才释放 daemon.lock，
+  // 避免新启动的 Headless Daemon 与退出中的桌面端并发读写配置文件。
+  cleanupElectronControlPlaneSync()
   // Clean up system tray before quitting
   destroyTray()
+})
+
+app.on('will-quit', () => {
+  // 幂等兜底：确保退出链路结束前 daemon.lock 与发现文件已清理。
+  cleanupElectronControlPlaneSync()
 })

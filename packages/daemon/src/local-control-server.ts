@@ -12,7 +12,7 @@
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, unlinkSync } from 'node:fs'
+import { chmodSync, existsSync, statSync, unlinkSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { HostEventSink } from '@proma/host-platform'
@@ -40,6 +40,7 @@ import type { DaemonRunMode } from './daemon-lock'
 const WS_MAGIC_GUID = '258EAFA5-E914-47AA-95CA-C5AB0DC85B11'
 const DEFAULT_EVENT_BUFFER_SIZE = 500
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024 // 10 MiB
+const DEFAULT_MAX_WS_MESSAGE_BYTES = 10 * 1024 * 1024 // 10 MiB
 
 export type ControlRpcHandler<P = unknown, R = unknown> = (params: P) => Promise<R> | R
 
@@ -62,14 +63,23 @@ export interface LocalControlServerOptions {
   eventSink?: HostEventSink
   /** 事件环形缓冲区大小（用于断线重连 lastSeq 补发） */
   eventBufferSize?: number
+  /** 可选：返回后台服务是否已完成异步初始化，供 `daemon.health` 暴露就绪度 */
+  getBackgroundReady?: () => boolean
   /** `daemon.shutdown` 回调 */
   onShutdownRequest?: () => Promise<void> | void
+}
+
+interface WsFragmentState {
+  active: boolean
+  chunks: Buffer[]
+  totalBytes: number
 }
 
 interface WsClientConnection {
   readonly socket: Duplex
   topics: Set<string> | null // null 表示订阅全部 topic
   buffer: Buffer
+  fragments: WsFragmentState
   closed: boolean
 }
 
@@ -124,20 +134,26 @@ function encodeWsTextFrame(text: string): Buffer {
   return frame
 }
 
-function decodeWsFrames(buffer: Buffer): {
+function decodeWsFrames(
+  buffer: Buffer,
+  fragments: WsFragmentState,
+): {
   messages: string[]
   closeReceived: boolean
+  protocolError: boolean
   pingPayloads: Buffer[]
   remaining: Buffer
 } {
   const messages: string[] = []
   const pingPayloads: Buffer[] = []
   let closeReceived = false
+  let protocolError = false
   let offset = 0
 
   while (offset + 2 <= buffer.length) {
     const first = buffer[offset]!
     const second = buffer[offset + 1]!
+    const fin = (first & 0x80) !== 0
     const opcode = first & 0x0f
     const masked = (second & 0x80) !== 0
     let payloadLen = second & 0x7f
@@ -149,8 +165,18 @@ function decodeWsFrames(buffer: Buffer): {
       headerLen = 4
     } else if (payloadLen === 127) {
       if (offset + 10 > buffer.length) break
-      payloadLen = Number(buffer.readBigUInt64BE(offset + 2))
+      const bigLen = buffer.readBigUInt64BE(offset + 2)
+      if (bigLen > BigInt(DEFAULT_MAX_WS_MESSAGE_BYTES)) {
+        protocolError = true
+        break
+      }
+      payloadLen = Number(bigLen)
       headerLen = 10
+    }
+
+    if (payloadLen > DEFAULT_MAX_WS_MESSAGE_BYTES) {
+      protocolError = true
+      break
     }
 
     const maskLen = masked ? 4 : 0
@@ -171,8 +197,38 @@ function decodeWsFrames(buffer: Buffer): {
       closeReceived = true
     } else if (opcode === 0x09) {
       pingPayloads.push(payload)
+    } else if (opcode === 0x0a) {
+      // Pong 控制帧，忽略
     } else if (opcode === 0x01) {
-      messages.push(payload.toString('utf8'))
+      if (fin) {
+        fragments.active = false
+        fragments.chunks = []
+        fragments.totalBytes = 0
+        messages.push(payload.toString('utf8'))
+      } else {
+        fragments.active = true
+        fragments.chunks = [payload]
+        fragments.totalBytes = payload.length
+      }
+    } else if (opcode === 0x00) {
+      // RFC 6455 分片续帧
+      if (fragments.active) {
+        fragments.totalBytes += payload.length
+        if (fragments.totalBytes > DEFAULT_MAX_WS_MESSAGE_BYTES) {
+          fragments.active = false
+          fragments.chunks = []
+          fragments.totalBytes = 0
+          protocolError = true
+          break
+        }
+        fragments.chunks.push(payload)
+        if (fin) {
+          messages.push(Buffer.concat(fragments.chunks).toString('utf8'))
+          fragments.active = false
+          fragments.chunks = []
+          fragments.totalBytes = 0
+        }
+      }
     }
 
     offset += frameLen
@@ -181,16 +237,19 @@ function decodeWsFrames(buffer: Buffer): {
   return {
     messages,
     closeReceived,
+    protocolError,
     pingPayloads,
     remaining: buffer.subarray(offset),
   }
 }
 
 function encodeWsPongFrame(payload: Buffer): Buffer {
-  const frame = Buffer.allocUnsafe(2 + payload.length)
+  // RFC 6455 规定控制帧负载不得超过 125 字节
+  const safePayload = payload.length > 125 ? payload.subarray(0, 125) : payload
+  const frame = Buffer.allocUnsafe(2 + safePayload.length)
   frame[0] = 0x8a // FIN + pong
-  frame[1] = payload.length
-  payload.copy(frame, 2)
+  frame[1] = safePayload.length
+  safePayload.copy(frame, 2)
   return frame
 }
 
@@ -221,6 +280,7 @@ export class LocalControlServer {
   private seq = 0
   private activeTransport: ControlTransport
   private boundEndpoint: string
+  private boundUdsIno: number | null = null
 
   constructor(options: LocalControlServerOptions) {
     this.options = options
@@ -306,8 +366,8 @@ export class LocalControlServer {
       void this.handleHttpRequest(req, res)
     })
 
-    server.on('upgrade', (req, socket) => {
-      this.handleUpgradeRequest(req, socket)
+    server.on('upgrade', (req, socket, head) => {
+      this.handleUpgradeRequest(req, socket, head)
     })
 
     const listenTcpLoopback = (port: number): Promise<void> =>
@@ -337,6 +397,11 @@ export class LocalControlServer {
                 chmodSync(this.options.endpoint, 0o600)
               } catch {
                 // 某些文件系统不支持 chmod
+              }
+              try {
+                this.boundUdsIno = statSync(this.options.endpoint).ino
+              } catch {
+                this.boundUdsIno = null
               }
             }
             this.activeTransport = this.options.transport
@@ -391,9 +456,14 @@ export class LocalControlServer {
       })
     }
 
+    const udsIno = this.boundUdsIno
+    this.boundUdsIno = null
     if (this.options.transport === 'uds' && existsSync(this.options.endpoint)) {
       try {
-        unlinkSync(this.options.endpoint)
+        // 仅当磁盘上的 UDS 文件仍属于本次 server（inode 一致）时才清理，避免异步 stop 误删新实例 socket
+        if (udsIno === null || statSync(this.options.endpoint).ino === udsIno) {
+          unlinkSync(this.options.endpoint)
+        }
       } catch {
         // 忽略
       }
@@ -435,6 +505,9 @@ export class LocalControlServer {
       mode: this.options.mode,
       protocolVersion: CONTROL_PROTOCOL_VERSION,
       currentSeq: this.seq,
+      ...(this.options.getBackgroundReady
+        ? { backgroundReady: this.options.getBackgroundReady() }
+        : {}),
     }))
 
     this.registerHandler<undefined, DaemonInfoResult>('daemon.info', () => ({
@@ -522,7 +595,7 @@ export class LocalControlServer {
     })
   }
 
-  private handleUpgradeRequest(req: IncomingMessage, socket: Duplex): void {
+  private handleUpgradeRequest(req: IncomingMessage, socket: Duplex, head: Buffer = Buffer.alloc(0)): void {
     const { pathname } = parseRequestTarget(req.url)
     if (pathname !== CONTROL_EVENTS_PATH) {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
@@ -559,14 +632,21 @@ export class LocalControlServer {
       socket,
       topics: null,
       buffer: Buffer.alloc(0),
+      fragments: { active: false, chunks: [], totalBytes: 0 },
       closed: false,
     }
     this.wsClients.add(client)
 
-    socket.on('data', (chunk: Buffer) => {
+    const processChunk = (chunk: Buffer): void => {
+      if (client.closed || chunk.length === 0) return
       client.buffer = Buffer.concat([client.buffer, chunk])
-      const decoded = decodeWsFrames(client.buffer)
+      const decoded = decodeWsFrames(client.buffer, client.fragments)
       client.buffer = Buffer.from(decoded.remaining)
+
+      if (decoded.protocolError) {
+        this.closeWsClient(client)
+        return
+      }
 
       for (const pingPayload of decoded.pingPayloads) {
         if (!client.closed) socket.write(encodeWsPongFrame(pingPayload))
@@ -579,10 +659,18 @@ export class LocalControlServer {
       if (decoded.closeReceived) {
         this.closeWsClient(client)
       }
-    })
+    }
 
+    socket.on('data', processChunk)
+
+    socket.once('end', () => this.closeWsClient(client))
     socket.once('close', () => this.closeWsClient(client))
     socket.once('error', () => this.closeWsClient(client))
+
+    // 若客户端将首个 WebSocket 帧（如 subscribe）与 HTTP Upgrade 合包发送，立即解析 head
+    if (head.length > 0) {
+      processChunk(head)
+    }
   }
 
   private async handleWsMessage(client: WsClientConnection, text: string): Promise<void> {

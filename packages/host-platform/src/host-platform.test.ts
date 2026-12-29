@@ -181,4 +181,45 @@ describe('@proma/host-platform proma-enc:v2 SecretCodec', () => {
     expect(headlessCodec.decode(v2Cipher)).toBe('new-api-key')
     expect(() => headlessCodec.decode(legacyCipher)).toThrow('请启动一次桌面版 Proma 自动迁移')
   })
+
+  test('主密钥尚未生成时 decodeWithMeta 仍应报告 needsMigrationToV2: true，允许惰性创建迁移', () => {
+    let generatedKey: Buffer | null = null
+    const lazyProvider = {
+      isAvailable: () => true,
+      getKey: () => generatedKey,
+      getOrCreateKey: () => {
+        if (!generatedKey) generatedKey = randomBytes(32)
+        return generatedKey
+      },
+    }
+    const legacyStore: SecretStore = {
+      scheme: 'electron-safe-storage',
+      isAvailable: () => true,
+      encryptString: (plain) => Buffer.from(`legacy:${plain}`, 'utf8'),
+      decryptString: (buf) => buf.toString('utf8').replace(/^legacy:/, ''),
+    }
+    const codec = createSecretCodec({
+      legacyStore,
+      masterKeyProvider: lazyProvider,
+      preferV2Write: true,
+    })
+
+    // 主密钥尚未落盘（getKey() === null），解码旧密文必须标记需要迁移，且不能提前创建主密钥
+    const legacyCipher = Buffer.from('legacy:first-upgrade-secret', 'utf8').toString('base64')
+    expect(lazyProvider.getKey()).toBeNull()
+    expect(codec.decodeWithMeta(legacyCipher)).toEqual({
+      plain: 'first-upgrade-secret',
+      needsMigrationToV2: true,
+    })
+    expect(lazyProvider.getKey()).toBeNull()
+
+    // 随后回写 encode() 触发惰性生成主密钥并升级为 proma-enc:v2
+    const migrated = codec.encode('first-upgrade-secret')
+    expect(codec.isV2(migrated)).toBe(true)
+    expect(lazyProvider.getKey()).not.toBeNull()
+    expect(codec.decodeWithMeta(migrated)).toEqual({
+      plain: 'first-upgrade-secret',
+      needsMigrationToV2: false,
+    })
+  })
 })

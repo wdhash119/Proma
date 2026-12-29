@@ -11,6 +11,7 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -55,9 +56,29 @@ fn exit_code(status: ExitStatus) -> i32 {
     1
 }
 
+/// 解引用符号链接，确保把 `Proma.app/Contents/Resources/bin/proma` 软链到
+/// `/usr/local/bin/proma` 或 `~/.local/bin/proma` 时仍能定位真实的 `bin` 目录。
+/// Windows 上 `fs::canonicalize` 会添加 `\\?\` verbatim 前缀，对普通盘符路径剥离该前缀
+/// 以避免传递给 Electron / Node ESM 时产生路径兼容问题。
+fn resolve_launcher_exe(exe: PathBuf) -> PathBuf {
+    let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(raw) = canonical.to_str() {
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                if !stripped.starts_with(r"UNC\") {
+                    return PathBuf::from(stripped);
+                }
+            }
+        }
+    }
+    canonical
+}
+
 fn main() {
-    let exe = env::current_exe()
+    let raw_exe = env::current_exe()
         .unwrap_or_else(|err| fail(&format!("cannot resolve launcher path: {err}")));
+    let exe = resolve_launcher_exe(raw_exe);
     let bin_dir = exe
         .parent()
         .unwrap_or_else(|| fail("launcher path has no parent directory"));

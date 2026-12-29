@@ -11,9 +11,9 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import {
   configureHostPlatform,
   createNodeHostPlatform,
@@ -23,6 +23,7 @@ import {
   type HostPlatform,
 } from '@proma/host-platform'
 import { acquireDaemonLock, type DaemonLockHandle, type DaemonRunMode } from './daemon-lock'
+import { renameFileWithRetry } from './lib/safe-file'
 
 export type ControlTransport = 'uds' | 'named-pipe' | 'tcp-loopback'
 
@@ -54,6 +55,12 @@ export interface DaemonBootstrapOptions {
   controlTransport?: ControlTransport
   /** 是否注册进程信号（SIGINT/SIGTERM）监听（默认 true；测试可传 false） */
   registerSignals?: boolean
+  /**
+   * 优雅停机完成后的强退兜底超时（ms）。
+   * 防止残留的 Bridge WebSocket / timer 阻止事件循环自然退出导致无锁僵尸进程。
+   * 默认：当 `registerSignals !== false` 时为 5000ms，测试模式（`registerSignals: false`）下为 0（禁用）。
+   */
+  forceExitTimeoutMs?: number
   /** 后台服务启动钩子（供运行时/Bridge/调度器/LocalControlServer 挂载） */
   onStart?: (ctx: DaemonContext) => Promise<void> | void
   /** 后台服务停机钩子（按注册逆序清理资源） */
@@ -102,12 +109,55 @@ export function resolveDefaultControlEndpoint(configDir: string): {
   }
 }
 
-function writeDiscoveryFileAtomic(discoveryPath: string, discovery: DaemonControlDiscovery): void {
-  const dir = join(discoveryPath, '..')
+/**
+ * 原子写入 `daemon-control.json`（0600 权限）。
+ *
+ * 使用 `wx` 独占创建不可预测临时文件并通过 `renameFileWithRetry` 覆盖目标，
+ * 避免 Windows 上与 CLI 每 100ms 轮询 `readFileSync` 争用抛 EPERM/EACCES，
+ * 同时防止同目录 symlink 劫持。
+ */
+export function writeDiscoveryFileAtomic(discoveryPath: string, discovery: DaemonControlDiscovery): void {
+  const dir = dirname(discoveryPath)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const tmpPath = `${discoveryPath}.${process.pid}.tmp`
-  writeFileSync(tmpPath, JSON.stringify(discovery, null, 2), { encoding: 'utf8', mode: 0o600 })
-  renameSync(tmpPath, discoveryPath)
+  const stem = basename(discoveryPath)
+  let tmpPath = ''
+  let fd = -1
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const candidate = join(dir, `.${stem}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
+    try {
+      fd = openSync(candidate, 'wx', 0o600)
+      tmpPath = candidate
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') continue
+      throw error
+    }
+  }
+  if (fd === -1 || !tmpPath) {
+    throw new Error(`无法为发现文件创建临时文件: ${discoveryPath}`)
+  }
+
+  let fdOpen = true
+  try {
+    writeFileSync(fd, JSON.stringify(discovery, null, 2), 'utf8')
+    closeSync(fd)
+    fdOpen = false
+    renameFileWithRetry(tmpPath, discoveryPath)
+  } catch (error) {
+    if (fdOpen) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 忽略
+      }
+    }
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // 忽略
+    }
+    throw error
+  }
 }
 
 export function readDaemonDiscovery(configDir: string): DaemonControlDiscovery | null {
@@ -151,6 +201,7 @@ export async function startDaemonBootstrap(options: DaemonBootstrapOptions = {})
   const configDir = options.configDir ?? resolveDefaultConfigDir()
   const mode: DaemonRunMode = options.mode ?? 'headless'
   const registerSignals = options.registerSignals ?? true
+  const forceExitTimeoutMs = options.forceExitTimeoutMs ?? (registerSignals ? 5_000 : 0)
 
   // 1. 获取单实例互斥锁（冲突直接抛出，避免污染全局 HostPlatform 或写坏发现文件）
   const lock = acquireDaemonLock({ configDir, mode })
@@ -171,7 +222,9 @@ export async function startDaemonBootstrap(options: DaemonBootstrapOptions = {})
     secrets: {
       scheme: 'proma-v2-keychain',
       isAvailable(): boolean {
-        return masterKeyProvider.getOrCreateKey() !== null
+        return masterKeyProvider.isAvailable
+          ? masterKeyProvider.isAvailable()
+          : masterKeyProvider.getKey() !== null
       },
       encryptString(plain: string): Buffer {
         return Buffer.from(codec.encode(plain), 'utf8')
@@ -233,6 +286,13 @@ export async function startDaemonBootstrap(options: DaemonBootstrapOptions = {})
           }
           lock.release()
           detachSignals()
+          if (forceExitTimeoutMs > 0 && reason !== 'startup_failed') {
+            const exitTimer = setTimeout(() => {
+              console.warn(`[proma-daemon] 停机后仍有残留句柄阻止退出（>${forceExitTimeoutMs}ms），强制结束进程`)
+              process.exit(0)
+            }, forceExitTimeoutMs)
+            exitTimer.unref?.()
+          }
         }
       })()
       return stopPromise

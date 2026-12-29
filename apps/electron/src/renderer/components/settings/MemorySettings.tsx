@@ -8,8 +8,10 @@
 import * as React from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
 import {
+  Code2,
   Download,
   History,
+  List,
   Loader2,
   MoreHorizontal,
   RotateCcw,
@@ -65,9 +67,18 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { SettingsCard, SettingsSection } from './primitives'
 import { MemoryImportDialog } from './MemoryImportDialog'
 import { MemoryMcpSetupCard } from './MemoryMcpSetupCard'
+import { MemoryEntryEditor } from './MemoryEntryEditor'
+import { GlobalMemoryEmbeddingCard } from './GlobalMemoryEmbeddingCard'
 import { MemoryDreamPanel } from '@/components/agent-skills/MemoryDreamPanel'
 import { cn } from '@/lib/utils'
 
@@ -136,6 +147,8 @@ export function MemorySettings(): React.ReactElement {
   const [deletingRevisionId, setDeletingRevisionId] = React.useState<string | null>(null)
   const [pendingDeleteRevision, setPendingDeleteRevision] = React.useState<PendingDeleteRevision | null>(null)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
+  const [historyOpen, setHistoryOpen] = React.useState(false)
+  const [editorMode, setEditorMode] = React.useState<'entries' | 'raw'>('entries')
   // 概览（来源列表、字数）与正文各自一个刷新令牌：导入只需要刷新概览时
   // 不能顺带重读正文，否则会把未保存草稿清掉。
   const [overviewToken, setOverviewToken] = React.useState(0)
@@ -542,9 +555,6 @@ export function MemorySettings(): React.ReactElement {
           </SettingsCard>
         )}
 
-        {workspaceSlug && (
-          <MemoryDreamPanel workspaceSlug={workspaceSlug} onApplied={refresh} />
-        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <Select
@@ -717,10 +727,10 @@ export function MemorySettings(): React.ReactElement {
           <div className="flex min-h-0 min-w-0 flex-col gap-2 md:h-full">
             <p className="text-xs text-muted-foreground">{sourceDescription}</p>
             {documentReady && document ? (
-              <SettingsCard divided={false} className="flex flex-1 flex-col gap-3 p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+              <SettingsCard divided={false} className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-medium">{document.target === GLOBAL_PROFILE_TARGET ? '全局画像正文' : document.target}</span>
                       {document.budgetChars !== undefined && (
                         <Badge variant={overBudget ? 'destructive' : 'secondary'}>
@@ -732,23 +742,76 @@ export function MemorySettings(): React.ReactElement {
                       {document.path}
                     </div>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="flex-shrink-0 text-destructive hover:text-destructive"
-                    onClick={() => setDeleteOpen(true)}
-                  >
-                    <Trash2 />
-                    删除
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="inline-flex rounded-md bg-muted p-0.5" role="tablist" aria-label="编辑模式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={editorMode === 'entries'}
+                        onClick={() => setEditorMode('entries')}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors',
+                          editorMode === 'entries'
+                            ? 'bg-background text-foreground shadow-sm'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <List className="size-3.5" />
+                        按条目
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={editorMode === 'raw'}
+                        onClick={() => setEditorMode('raw')}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors',
+                          editorMode === 'raw'
+                            ? 'bg-background text-foreground shadow-sm'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <Code2 className="size-3.5" />
+                        Markdown
+                      </button>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1 px-2 text-xs"
+                      onClick={() => setHistoryOpen(true)}
+                    >
+                      <History className="size-3.5" />
+                      历史版本{history.length > 0 ? ` (${history.length})` : ''}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs text-destructive hover:text-destructive"
+                      onClick={() => setDeleteOpen(true)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      删除
+                    </Button>
+                  </div>
                 </div>
 
-                <Textarea
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  placeholder="这个记忆文件还没有内容。可以直接写入 Markdown 正文。"
-                  className="min-h-[260px] flex-1 resize-none font-mono text-[13px] leading-relaxed"
-                />
+                {editorMode === 'entries' ? (
+                  <MemoryEntryEditor
+                    value={draft}
+                    disabled={saving}
+                    onChange={setDraft}
+                  />
+                ) : (
+                  <Textarea
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    placeholder="这个记忆文件还没有内容。可以直接写入 Markdown 正文。"
+                    className="min-h-[260px] flex-1 resize-none font-mono text-[13px] leading-relaxed"
+                  />
+                )}
 
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs text-muted-foreground">
@@ -781,59 +844,83 @@ export function MemorySettings(): React.ReactElement {
         </div>
       </SettingsSection>
 
+      {/* 检索增强与工作区整理（位于记忆编辑器下方） */}
       <SettingsSection
-        title="历史版本"
-        description="每次保存或 Agent 写入前都会生成快照；恢复同样会先为当前正文留一份快照。历史版本可手动删除，不影响当前正文。"
+        title="检索与记忆整理"
+        description="配置全局语义检索、当前工作区的历史会话检索授权、后台整理（Dreaming）、图谱健康度与 FTS5 缓存。"
       >
-        <SettingsCard divided={false} className="p-2">
-          {history.length === 0 ? (
-            <p className="px-2 py-4 text-sm text-muted-foreground">这个文件还没有历史版本。</p>
-          ) : (
-            <div className="divide-y divide-border/40">
-              {history.map((revision) => (
-                <div key={revision.id} className="flex items-center gap-3 px-2 py-2.5">
-                  <History className="flex-shrink-0 text-muted-foreground" size={14} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm">{revision.summary || '未命名快照'}</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">
-                      {formatTimestamp(revision.createdAt)} · {formatChars(revision.chars)}
-                    </div>
-                  </div>
-                  <div className="flex flex-shrink-0 items-center gap-1.5">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={restoringId !== null || deletingRevisionId !== null || dirty}
-                      title={dirty ? '先保存或放弃正文修改，再恢复历史版本' : undefined}
-                      onClick={() => handleRestore(revision)}
-                    >
-                      {restoringId === revision.id ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-                      恢复
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-muted-foreground hover:text-destructive"
-                      disabled={restoringId !== null || deletingRevisionId !== null}
-                      title="删除这条历史版本（不影响当前正文）"
-                      aria-label={`删除历史版本 ${revision.summary || formatTimestamp(revision.createdAt)}`}
-                      onClick={() => setPendingDeleteRevision({
-                        revision,
-                        ...(workspaceSlug ? { workspaceSlug } : {}),
-                      })}
-                    >
-                      {deletingRevisionId === revision.id ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                      删除
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </SettingsCard>
+        <GlobalMemoryEmbeddingCard />
+        {workspaceSlug ? (
+          <MemoryDreamPanel workspaceSlug={workspaceSlug} onApplied={refresh} hideGlobalEmbedding />
+        ) : (
+          <SettingsCard divided={false} className="px-4 py-3 text-xs text-muted-foreground">
+            当前查看「全局画像」；在上方切换到具体项目工作区后，可配置该项目的历史会话检索授权、后台整理（Dreaming）、图谱健康度与 FTS5 缓存。
+          </SettingsCard>
+        )}
       </SettingsSection>
 
-      <MemoryMcpSetupCard />
+      {/* 跨工具共享（默认折叠，按需展开） */}
+      <MemoryMcpSetupCard defaultCollapsed />
+
+      {/* 历史版本弹窗 */}
+      <Dialog open={historyOpen} onOpenChange={setHistoryOpen}>
+        <DialogContent className="sm:max-w-[580px]">
+          <DialogHeader>
+            <DialogTitle>历史版本</DialogTitle>
+            <DialogDescription>
+              每次保存或 Agent 写入前都会生成快照；恢复同样会先为当前正文留一份快照。历史版本可手动删除，不影响当前正文。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[60vh] overflow-y-auto pr-1 scrollbar-thin">
+            <SettingsCard divided={false} className="p-2">
+              {history.length === 0 ? (
+                <p className="px-2 py-4 text-sm text-muted-foreground">这个文件还没有历史版本。</p>
+              ) : (
+                <div className="divide-y divide-border/40">
+                  {history.map((revision) => (
+                    <div key={revision.id} className="flex items-center gap-3 px-2 py-2.5">
+                      <History className="flex-shrink-0 text-muted-foreground" size={14} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm">{revision.summary || '未命名快照'}</div>
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">
+                          {formatTimestamp(revision.createdAt)} · {formatChars(revision.chars)}
+                        </div>
+                      </div>
+                      <div className="flex flex-shrink-0 items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={restoringId !== null || deletingRevisionId !== null || dirty}
+                          title={dirty ? '先保存或放弃正文修改，再恢复历史版本' : undefined}
+                          onClick={() => handleRestore(revision)}
+                        >
+                          {restoringId === revision.id ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+                          恢复
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-destructive"
+                          disabled={restoringId !== null || deletingRevisionId !== null}
+                          title="删除这条历史版本（不影响当前正文）"
+                          aria-label={`删除历史版本 ${revision.summary || formatTimestamp(revision.createdAt)}`}
+                          onClick={() => setPendingDeleteRevision({
+                            revision,
+                            ...(workspaceSlug ? { workspaceSlug } : {}),
+                          })}
+                        >
+                          {deletingRevisionId === revision.id ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                          删除
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </SettingsCard>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={pendingNavigation !== null}

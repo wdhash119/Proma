@@ -6,7 +6,7 @@
  */
 
 import * as React from 'react'
-import { AlertCircle, Check, CheckCircle2, Copy, Terminal } from 'lucide-react'
+import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronUp, Copy, Terminal } from 'lucide-react'
 import { toast } from 'sonner'
 import type { MemoryMcpSetupInfo } from '@proma/shared'
 import { SettingsCard, SettingsSection } from './primitives'
@@ -71,12 +71,18 @@ args = [${argsToml}]`
   )
 }
 
-export function MemoryMcpSetupCard(): React.ReactElement {
+interface MemoryMcpSetupCardProps {
+  /** 是否默认折叠（减少一次性配置对设置页纵向空间的占用）。 */
+  defaultCollapsed?: boolean
+}
+
+export function MemoryMcpSetupCard({ defaultCollapsed = false }: MemoryMcpSetupCardProps): React.ReactElement {
   const [setupInfo, setSetupInfo] = React.useState<MemoryMcpSetupInfo | null>(null)
   const [error, setError] = React.useState('')
   const [client, setClient] = React.useState<McpClientKind>('claude-code')
   const [permissionMode, setPermissionMode] = React.useState<McpPermissionMode>('readonly')
   const [copied, setCopied] = React.useState(false)
+  const [expanded, setExpanded] = React.useState(!defaultCollapsed)
 
   React.useEffect(() => {
     let cancelled = false
@@ -114,6 +120,17 @@ export function MemoryMcpSetupCard(): React.ReactElement {
     <SettingsSection
       title="跨工具共享记忆（MCP）"
       description="通过本地 Stdio MCP 将 Proma 记忆共享给外部 CLI / IDE Agent。配置写入各外部客户端的用户级设置，零污染项目仓库 AGENTS.md。"
+      action={(
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded ? <ChevronUp className="mr-1 size-3.5" /> : <ChevronDown className="mr-1 size-3.5" />}
+          {expanded ? '收起配置' : '展开配置'}
+        </Button>
+      )}
     >
       <SettingsCard divided={false} className="space-y-4 p-4">
         {error && (
@@ -162,6 +179,8 @@ export function MemoryMcpSetupCard(): React.ReactElement {
           </div>
         </div>
 
+        {expanded && (
+          <>
         {/* 权限档位 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs font-medium text-foreground">权限档位</div>
@@ -235,6 +254,8 @@ export function MemoryMcpSetupCard(): React.ReactElement {
               : '仅暴露 list_workspaces / context / search / inspect 四个只读工具；未启动 Proma 时自动降级读取本地静态快照。'}
           </p>
         </div>
+          </>
+        )}
       </SettingsCard>
     </SettingsSection>
   )

@@ -20,12 +20,15 @@ import type {
 } from '@proma/shared'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { SettingsCard } from '@/components/settings/primitives'
 import { cn } from '@/lib/utils'
 
 interface MemoryDreamPanelProps {
   workspaceSlug: string
   compact?: boolean
+  /** 在设置页已独立展示全局 Embedding 卡片时隐藏此处重复区块。 */
+  hideGlobalEmbedding?: boolean
   onApplied?: () => void
 }
 
@@ -48,6 +51,7 @@ const DEFAULT_LOCAL_EMBED_ENDPOINT_HINT = 'http://127.0.0.1:8000/v1'
 export function MemoryDreamPanel({
   workspaceSlug,
   compact = false,
+  hideGlobalEmbedding = false,
   onApplied,
 }: MemoryDreamPanelProps): React.ReactElement {
   const [settings, setSettings] = React.useState<WorkspaceMemorySettings | null>(null)
@@ -361,12 +365,11 @@ export function MemoryDreamPanel({
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-3">
             <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-              <input
-                type="checkbox"
+              <Switch
                 checked={settings?.transcriptSearchEnabled === true}
                 disabled={savingSettings || !settings}
-                onChange={() => void handleToggleTranscriptSearch()}
-                className="size-3.5 rounded border-border accent-primary"
+                aria-label="允许 Agent 只读检索本工作区历史会话"
+                onCheckedChange={() => void handleToggleTranscriptSearch()}
               />
               <span>允许 Agent 只读检索本工作区历史会话（TranscriptSearch）</span>
             </label>
@@ -390,60 +393,60 @@ export function MemoryDreamPanel({
             </div>
           </div>
 
-          <div className="flex flex-col gap-2 border-t border-border/50 pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                <input
-                  type="checkbox"
-                  checked={embeddingSettings?.enabled === true}
-                  disabled={savingSettings || !embeddingSettings}
-                  onChange={() => void handleToggleLocalEmbedding()}
-                  className="size-3.5 rounded border-border accent-primary"
-                />
-                <Cpu className="size-3.5 shrink-0 text-muted-foreground" />
-                <span>全局 Embedding 语义路（所有项目共用，默认关闭，OpenAI 兼容 /v1/embeddings）</span>
-              </label>
+          {!hideGlobalEmbedding && (
+            <div className="flex flex-col gap-2 border-t border-border/50 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                  <Switch
+                    checked={embeddingSettings?.enabled === true}
+                    disabled={savingSettings || !embeddingSettings}
+                    aria-label="启用全局 Embedding 语义路"
+                    onCheckedChange={() => void handleToggleLocalEmbedding()}
+                  />
+                  <Cpu className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span>全局 Embedding 语义路（所有项目共用，默认关闭，OpenAI 兼容 /v1/embeddings）</span>
+                </label>
+                {embeddingSettings?.enabled === true && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    disabled={savingSettings}
+                    onClick={() => void handleSaveLocalEmbeddingConfig()}
+                  >
+                    保存地址与模型
+                  </Button>
+                )}
+              </div>
               {embeddingSettings?.enabled === true && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2 text-xs"
-                  disabled={savingSettings}
-                  onClick={() => void handleSaveLocalEmbeddingConfig()}
-                >
-                  保存地址与模型
-                </Button>
+                <div className="grid grid-cols-1 gap-2 pl-5 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={embeddingBaseUrlDraft}
+                    onChange={(e) => setEmbeddingBaseUrlDraft(e.target.value)}
+                    placeholder={`全局本机/局域网 OpenAI 基地址（默认 ${DEFAULT_LOCAL_EMBED_ENDPOINT_HINT}）`}
+                    className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                  <input
+                    type="text"
+                    value={embeddingModelDraft}
+                    onChange={(e) => setEmbeddingModelDraft(e.target.value)}
+                    placeholder="全局模型名（默认 bge-m3，如 Qwen3-Embedding-0.6B）"
+                    className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground sm:col-span-2">
+                    <Switch
+                      checked={embeddingSettings?.ollamaFallbackEnabled === true}
+                      disabled={savingSettings || !embeddingSettings}
+                      aria-label="开启 Ollama 回退"
+                      onCheckedChange={() => void handleToggleOllamaFallback()}
+                    />
+                    <span>OpenAI 兼容端点失败时回退 Ollama /api/embed（默认关闭，不自动回退）</span>
+                  </label>
+                </div>
               )}
             </div>
-            {embeddingSettings?.enabled === true && (
-              <div className="grid grid-cols-1 gap-2 pl-5 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={embeddingBaseUrlDraft}
-                  onChange={(e) => setEmbeddingBaseUrlDraft(e.target.value)}
-                  placeholder={`全局本机/局域网 OpenAI 基地址（默认 ${DEFAULT_LOCAL_EMBED_ENDPOINT_HINT}）`}
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-                <input
-                  type="text"
-                  value={embeddingModelDraft}
-                  onChange={(e) => setEmbeddingModelDraft(e.target.value)}
-                  placeholder="全局模型名（默认 bge-m3，如 Qwen3-Embedding-0.6B）"
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                />
-                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground sm:col-span-2">
-                  <input
-                    type="checkbox"
-                    checked={embeddingSettings?.ollamaFallbackEnabled === true}
-                    disabled={savingSettings || !embeddingSettings}
-                    onChange={() => void handleToggleOllamaFallback()}
-                    className="size-3.5 rounded border-border accent-primary"
-                  />
-                  <span>OpenAI 兼容端点失败时回退 Ollama /api/embed（默认关闭，不自动回退）</span>
-                </label>
-              </div>
-            )}
-          </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-3">
             <div className="min-w-0 flex-1 text-[11px] text-muted-foreground">

@@ -19,7 +19,6 @@ const SETTINGS_TAB_IDS = [
   'computer-use',
   'live-compact',
   'vision-relay',
-  'proxy',
   'appearance',
   'about',
   'onboarding',
@@ -40,11 +39,13 @@ export const DEFAULT_SETTINGS_TAB: SettingsTab = 'channels'
 /**
  * 已移除标签页的历史值到现存标签页的映射。
  * 'migration'（原「数据迁移」页）已并入 'storage'（现「数据管理」页）；
- * 'about-you'（原「关于你」页）已扩展为 'memory'（现「记忆管理」页）。
+ * 'about-you'（原「关于你」页）已扩展为 'memory'（现「记忆管理」页）；
+ * 'proxy'（原「代理设置」页）已并入 'search'（现「网络与搜索」页）。
  */
 const LEGACY_SETTINGS_TAB_ALIASES: Record<string, SettingsTab> = {
   migration: 'storage',
   'about-you': 'memory',
+  proxy: 'search',
 }
 
 /**

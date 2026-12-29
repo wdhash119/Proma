@@ -6,7 +6,9 @@ import {
   PRIMARY_PROVIDER_OPTIONS,
   PROXY_MODE_OPTIONS,
   describeProviderStatus,
+  formatProxyModeBadge,
   formatTriedProvider,
+  isApiKeyProvider,
   moveFallbackProvider,
   summarizeTestResult,
 } from './search-settings-ui'
@@ -93,6 +95,17 @@ describe('联网搜索设置页纯函数', () => {
       .toBe('DuckDuckGo 限流（rate_limited）：HTTP 429 · 120ms')
     expect(formatTriedProvider({ provider: 'bing_html', status: 'ok', durationMs: 300 })).toBe('Bing 成功 · 300ms')
   })
+
+  test('Given 引擎代理策略与类型 When 格式化 Then 正确区分 API Key 引擎与代理标签', () => {
+    expect(isApiKeyProvider('tavily')).toBe(true)
+    expect(isApiKeyProvider('bocha')).toBe(true)
+    expect(isApiKeyProvider('searxng')).toBe(false)
+    expect(isApiKeyProvider('duckduckgo')).toBe(false)
+    expect(formatProxyModeBadge({ proxyMode: 'inherit' })).toBe('继承全局')
+    expect(formatProxyModeBadge({ proxyMode: 'direct' })).toBe('直连')
+    expect(formatProxyModeBadge({ proxyMode: 'custom', proxyUrl: 'http://127.0.0.1:7890' })).toBe('自定义代理')
+    expect(formatProxyModeBadge({ proxyMode: 'custom' })).toBe('自定义（未填）')
+  })
 })
 
 describe('SearchSettings 组件契约', () => {
@@ -133,13 +146,26 @@ describe('SearchSettings 组件契约', () => {
     expect(source).not.toContain('apiKey: provider')
   })
 
-  test('Given 设置页注册 When 检查 Then SettingsPanel 与 settings-tab 包含 search 标签页', () => {
+  test('Given 合并后的布局结构 When 检查 Then 密钥/端点/代理收拢到弹窗且全局代理位于连通性诊断上方', () => {
+    expect(source).toContain('ApiKeyDialog')
+    expect(source).toContain('SearxngDialog')
+    expect(source).toContain('ProviderProxyDialog')
+    expect(source).toContain('<ProxySettings />')
+    const proxyIndex = source.lastIndexOf('<ProxySettings />')
+    const diagnosticIndex = source.indexOf('title="连通性诊断"')
+    expect(proxyIndex).toBeGreaterThan(-1)
+    expect(diagnosticIndex).toBeGreaterThan(proxyIndex)
+  })
+
+  test('Given 设置页注册 When 检查 Then SettingsPanel 与 settings-tab 合并 proxy 到 search 标签页', () => {
     const tabSource = readFileSync(join(import.meta.dir, '../../atoms/settings-tab.ts'), 'utf-8')
     const panelSource = readFileSync(join(import.meta.dir, 'SettingsPanel.tsx'), 'utf-8')
     expect(tabSource).toContain("'search'")
     expect(tabSource).toMatch(/'voice-input',\s+'search',/)
+    expect(tabSource).toContain("proxy: 'search'")
     expect(panelSource).toContain("import('./SearchSettings')")
     expect(panelSource).toContain('SEARCH_TAB')
     expect(panelSource).toContain('case "search":')
+    expect(panelSource).not.toContain('case "proxy":')
   })
 })

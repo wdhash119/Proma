@@ -1,13 +1,15 @@
 /**
- * ProxySettings - 代理配置页
+ * ProxySettings — 全局代理配置区块
  *
- * 全局代理配置，支持系统代理自动检测和手动配置。
- * 所有 AI API 请求都会使用这里的代理配置。
+ * 嵌入在「网络与搜索」设置页中（位于连通性诊断上方），
+ * 支持系统代理自动检测和手动配置；所有 AI API 请求与默认策略的联网搜索都会复用此处配置。
  */
 
 import * as React from 'react'
 import { useAtom, useSetAtom } from 'jotai'
 import { Globe, Loader2, CheckCircle2, XCircle, RefreshCw } from 'lucide-react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
 import {
   SettingsSection,
   SettingsCard,
@@ -25,28 +27,21 @@ export function ProxySettings(): React.ReactElement {
   const [detecting, setDetecting] = React.useState(false)
   const [detectResult, setDetectResult] = React.useState<{ success: boolean; message: string } | null>(null)
 
-  // 初始化加载配置
   React.useEffect(() => {
-    loadProxyConfig()
+    void loadProxyConfig()
   }, [loadProxyConfig])
 
-  if (!config) {
-    return (
-      <div className="flex items-center justify-center h-64 text-muted-foreground">
-        <Loader2 size={24} className="animate-spin" />
-        <span className="ml-2">加载中...</span>
-      </div>
-    )
-  }
-
   /** 更新代理配置（本地状态 + 持久化） */
-  const handleUpdate = async (updates: Partial<typeof config>): Promise<void> => {
+  const handleUpdate = async (updates: Partial<NonNullable<typeof config>>): Promise<void> => {
+    if (!config) return
     const updated = { ...config, ...updates }
     setConfig(updated)
     try {
       await updateProxyConfig(updated)
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
       console.error('[代理设置] 更新失败:', error)
+      toast.error(`保存全局代理设置失败：${message}`)
     }
   }
 
@@ -60,10 +55,10 @@ export function ProxySettings(): React.ReactElement {
       setDetectResult({
         success: result.success,
         message: result.success
-          ? `检测到系统代理: ${result.proxyUrl}`
+          ? `检测到系统代理：${result.proxyUrl}`
           : result.message,
       })
-    } catch (error) {
+    } catch {
       setDetectResult({
         success: false,
         message: '检测失败',
@@ -74,125 +69,138 @@ export function ProxySettings(): React.ReactElement {
   }
 
   return (
-    <div className="space-y-6">
-      {/* 代理开关 */}
-      <SettingsSection
-        title="代理配置"
-        description="配置后所有 AI API 请求将通过代理发送"
-      >
+    <SettingsSection
+      title="全局代理"
+      description="配置后所有 AI API 请求，以及代理策略为「继承全局」的搜索引擎都会通过此处代理发送。"
+    >
+      {!config ? (
         <SettingsCard>
-          <SettingsToggle
-            label="启用代理"
-            description="开启后可选择系统代理或手动配置代理地址"
-            checked={config.enabled}
-            onCheckedChange={(enabled) => handleUpdate({ enabled })}
-          />
+          <div className="flex items-center gap-2 px-4 py-4 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" />
+            <span>正在加载全局代理配置...</span>
+          </div>
         </SettingsCard>
-      </SettingsSection>
+      ) : (
+        <SettingsCard divided={false}>
+          <SettingsToggle
+            label="启用全局代理"
+            description="开启后可选择自动检测系统代理，或手动指定 HTTP/HTTPS 代理地址。"
+            checked={config.enabled}
+            onCheckedChange={(enabled) => void handleUpdate({ enabled })}
+          />
 
-      {/* 代理模式选择（仅在启用时显示） */}
-      {config.enabled && (
-        <SettingsSection title="代理模式">
-          <SettingsCard divided={false}>
-            {/* 系统代理选项 */}
-            <div
-              className={cn(
-                'flex items-start gap-3 px-4 py-3 cursor-pointer transition-colors hover:bg-muted/50',
-                config.mode === 'system' && 'bg-accent/10'
-              )}
-              onClick={() => handleUpdate({ mode: 'system' })}
-            >
-              <input
-                type="radio"
-                checked={config.mode === 'system'}
-                onChange={() => handleUpdate({ mode: 'system' })}
-                className="mt-0.5 w-4 h-4 accent-foreground cursor-pointer"
-              />
-              <div className="flex-1">
-                <div className="text-sm font-medium text-foreground flex items-center gap-2">
-                  <Globe size={16} />
-                  <span>系统代理（推荐）</span>
-                </div>
-                <p className="text-xs text-muted-foreground mt-1">
-                  自动检测操作系统的代理设置（macOS 网络偏好设置、Windows Internet 选项等）
-                </p>
-                {config.mode === 'system' && (
-                  <div className="mt-3">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        handleDetectSystemProxy()
-                      }}
-                      disabled={detecting}
-                      className="inline-flex items-center gap-1.5 text-xs text-primary hover:text-primary/80 transition-colors disabled:opacity-50"
-                    >
-                      {detecting ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <RefreshCw size={12} />
-                      )}
-                      <span>检测系统代理</span>
-                    </button>
-                    {detectResult && (
-                      <div
-                        className={cn(
-                          'flex items-center gap-1.5 text-xs mt-2',
-                          detectResult.success ? 'text-emerald-600' : 'text-muted-foreground'
-                        )}
+          {config.enabled && (
+            <>
+              <div className="border-t border-border/50" />
+
+              {/* 系统代理选项 */}
+              <div
+                className={cn(
+                  'flex items-start gap-3 px-4 py-3 cursor-pointer transition-colors hover:bg-muted/50',
+                  config.mode === 'system' && 'bg-muted/35',
+                )}
+                onClick={() => void handleUpdate({ mode: 'system' })}
+              >
+                <input
+                  type="radio"
+                  name="global-proxy-mode"
+                  checked={config.mode === 'system'}
+                  onChange={() => void handleUpdate({ mode: 'system' })}
+                  className="mt-0.5 size-4 accent-foreground cursor-pointer"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                    <Globe className="size-4 shrink-0" />
+                    <span>系统代理（推荐）</span>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    自动读取操作系统的代理设置（Windows Internet 选项、macOS 网络偏好设置等）
+                  </p>
+                  {config.mode === 'system' && (
+                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleDetectSystemProxy()
+                        }}
+                        disabled={detecting}
                       >
-                        {detectResult.success ? (
-                          <CheckCircle2 size={12} />
+                        {detecting ? (
+                          <Loader2 className="mr-1.5 size-3.5 animate-spin" />
                         ) : (
-                          <XCircle size={12} />
+                          <RefreshCw className="mr-1.5 size-3.5" />
                         )}
-                        <span>{detectResult.message}</span>
-                      </div>
-                    )}
+                        检测系统代理
+                      </Button>
+                      {detectResult && (
+                        <div
+                          className={cn(
+                            'flex items-center gap-1.5 text-xs',
+                            detectResult.success
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-muted-foreground',
+                          )}
+                        >
+                          {detectResult.success ? (
+                            <CheckCircle2 className="size-3.5 shrink-0" />
+                          ) : (
+                            <XCircle className="size-3.5 shrink-0" />
+                          )}
+                          <span className="break-all">{detectResult.message}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="border-t border-border/50" />
+
+              {/* 手动配置选项 */}
+              <div
+                className={cn(
+                  'px-4 py-3 cursor-pointer transition-colors hover:bg-muted/50',
+                  config.mode === 'manual' && 'bg-muted/35',
+                )}
+                onClick={() => void handleUpdate({ mode: 'manual' })}
+              >
+                <div className="flex items-start gap-3">
+                  <input
+                    type="radio"
+                    name="global-proxy-mode"
+                    checked={config.mode === 'manual'}
+                    onChange={() => void handleUpdate({ mode: 'manual' })}
+                    className="mt-0.5 size-4 accent-foreground cursor-pointer"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-foreground">手动配置</div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      手动输入全局代理地址和端口
+                    </p>
+                  </div>
+                </div>
+                {config.mode === 'manual' && (
+                  <div
+                    className="mt-2 ml-4"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <SettingsInput
+                      label=""
+                      value={config.manualUrl}
+                      onChange={(value) => void handleUpdate({ manualUrl: value })}
+                      placeholder="http://127.0.0.1:7890"
+                      description="格式：http://host:port 或 https://host:port"
+                    />
                   </div>
                 )}
               </div>
-            </div>
-
-            {/* 分隔线 */}
-            <div className="border-b border-border/50" />
-
-            {/* 手动配置选项 */}
-            <div
-              className={cn(
-                'px-4 py-3 cursor-pointer transition-colors hover:bg-muted/50',
-                config.mode === 'manual' && 'bg-accent/10'
-              )}
-              onClick={() => handleUpdate({ mode: 'manual' })}
-            >
-              <div className="flex items-start gap-3">
-                <input
-                  type="radio"
-                  checked={config.mode === 'manual'}
-                  onChange={() => handleUpdate({ mode: 'manual' })}
-                  className="mt-0.5 w-4 h-4 accent-foreground cursor-pointer"
-                />
-                <div className="flex-1">
-                  <div className="text-sm font-medium text-foreground">手动配置</div>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    手动输入代理地址和端口
-                  </p>
-                </div>
-              </div>
-              {config.mode === 'manual' && (
-                <div className="mt-3 ml-7">
-                  <SettingsInput
-                    label=""
-                    value={config.manualUrl}
-                    onChange={(value) => handleUpdate({ manualUrl: value })}
-                    placeholder="http://127.0.0.1:7890"
-                    description="格式: http://host:port 或 https://host:port"
-                  />
-                </div>
-              )}
-            </div>
-          </SettingsCard>
-        </SettingsSection>
+            </>
+          )}
+        </SettingsCard>
       )}
-    </div>
+    </SettingsSection>
   )
 }

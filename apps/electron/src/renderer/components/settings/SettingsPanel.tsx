@@ -26,7 +26,6 @@ import {
   Brain,
   Monitor,
   Layers,
-  Search,
 } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ShortcutKeycaps } from "@/components/shortcuts/ShortcutKeycaps";
@@ -62,7 +61,6 @@ const ComputerUseSettings = lazyNamed(() => import('./ComputerUseSettings'), 'Co
 const LiveCompactSettings = lazyNamed(() => import('./LiveCompactSettings'), 'LiveCompactSettings')
 const VisionRelaySettings = lazyNamed(() => import('./VisionRelaySettings'), 'VisionRelaySettings')
 const GeneralSettings = lazyNamed(() => import('./GeneralSettings'), 'GeneralSettings')
-const ProxySettings = lazyNamed(() => import('./ProxySettings'), 'ProxySettings')
 const AppearanceSettings = lazyNamed(() => import('./AppearanceSettings'), 'AppearanceSettings')
 const AboutSettings = lazyNamed(() => import('./AboutSettings'), 'AboutSettings')
 const PersonaSettings = lazyNamed(() => import('./PersonaSettings'), 'PersonaSettings')
@@ -83,7 +81,6 @@ const TAB_PRELOADERS: Partial<Record<SettingsTab, () => Promise<unknown>>> = {
   'vision-relay': () => import('./VisionRelaySettings'),
   personas: () => import('./PersonaSettings'),
   memory: () => import('./MemorySettings'),
-  proxy: () => import('./ProxySettings'),
   appearance: () => import('./AppearanceSettings'),
   about: () => import('./AboutSettings'),
   bots: () => import('./BotHubSettings'),
@@ -128,7 +125,6 @@ const BASE_TABS: TabItem[] = [
   { id: "vision-relay", label: "视觉助手", icon: <Eye size={16} /> },
   { id: "personas", label: "人设管理", icon: <Bot size={16} /> },
   { id: "memory", label: "记忆管理", icon: <Brain size={16} /> },
-  { id: "proxy", label: "代理设置", icon: <Globe size={16} /> },
 ];
 
 const BOTS_TAB: TabItem = {
@@ -151,11 +147,11 @@ const VOICE_INPUT_TAB: TabItem = {
   label: "语音输入",
   icon: <Mic size={16} />,
 };
-/** 联网搜索设置：多引擎、密钥、代理策略与连通性诊断 */
+/** 网络与搜索设置：搜索引擎、密钥端点、全局代理与连通性诊断 */
 const SEARCH_TAB: TabItem = {
   id: "search",
-  label: "联网搜索",
-  icon: <Search size={16} />,
+  label: "网络与搜索",
+  icon: <Globe size={16} />,
 };
 /** 尾部 Tabs */
 const TAIL_TABS: TabItem[] = [
@@ -182,8 +178,6 @@ function renderTabContent(tab: SettingsTab): React.ReactElement {
       return <PersonaSettings />;
     case "memory":
       return <MemorySettings />
-    case "proxy":
-      return <ProxySettings />;
     case "appearance":
       return <AppearanceSettings />;
     case "about":

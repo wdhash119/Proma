@@ -3,6 +3,7 @@
  */
 
 import {
+  WEB_SEARCH_API_KEY_PROVIDER_IDS,
   WEB_SEARCH_ERROR_CODE_LABELS,
   WEB_SEARCH_PROVIDER_IDS,
   WEB_SEARCH_PROVIDER_LABELS,
@@ -85,6 +86,24 @@ export function formatTriedProvider(entry: WebSearchTriedProvider): string {
     : `${WEB_SEARCH_ERROR_CODE_LABELS[entry.status] ?? entry.status}（${entry.status}）`
   const detail = entry.detail ? `：${entry.detail}` : ''
   return `${label} ${status}${detail} · ${entry.durationMs}ms`
+}
+
+/** 判断引擎是否需要配置 API Key。 */
+export function isApiKeyProvider(id: WebSearchProviderId): boolean {
+  return (WEB_SEARCH_API_KEY_PROVIDER_IDS as readonly string[]).includes(id)
+}
+
+/** 引擎行代理策略按钮的精简状态标签。 */
+export function formatProxyModeBadge(provider: Pick<WebSearchProviderView, 'proxyMode' | 'proxyUrl'>): string {
+  switch (provider.proxyMode) {
+    case 'direct':
+      return '直连'
+    case 'custom':
+      return provider.proxyUrl?.trim() ? '自定义代理' : '自定义（未填）'
+    case 'inherit':
+    default:
+      return '继承全局'
+  }
 }
 
 /** 测试搜索结果概述：耗时 / 命中条数 / 是否触发降级。 */

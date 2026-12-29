@@ -26,4 +26,9 @@ describe('设置标签页运行时回退', () => {
     expect(normalizeSettingsTab('about-you')).toBe('memory')
     expect(normalizeSettingsTab('memory')).toBe('memory')
   })
+
+  test('Given 已并入网络与搜索页的历史 proxy 标签页 When 校验 Then 映射到 search', () => {
+    expect(normalizeSettingsTab('proxy')).toBe('search')
+    expect(normalizeSettingsTab('search')).toBe('search')
+  })
 })
